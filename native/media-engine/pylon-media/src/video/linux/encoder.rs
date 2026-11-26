@@ -17,6 +17,7 @@ use crate::{
         ffi::{self, Buffer, Codec, Frame, Graph, Options, check},
         preview::PreviewWorker,
         sizing::{EncodeLimits, Resizes, encoded_size},
+        stages::StageLog,
     },
 };
 
@@ -32,6 +33,16 @@ fn sw_format(fourcc: u32) -> Option<ff::AVPixelFormat> {
         _ => return None,
     })
 }
+
+/// The stages of a frame that `PYLON_MEDIA_ENCODE_TIMING` times: choosing (or opening) the import
+/// and encoder, importing the DMA-BUF, the video processor, handing the frame to the encoder,
+/// waiting for its packet.
+const STAGES: [&str; 5] = ["open", "import", "convert", "send", "receive"];
+const OPEN: usize = 0;
+const IMPORT: usize = 1;
+const CONVERT: usize = 2;
+const SEND: usize = 3;
+const RECEIVE: usize = 4;
 
 fn fourcc_text(fourcc: u32) -> String {
     String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
@@ -136,6 +147,8 @@ pub struct VaapiEncoder {
     open: Option<Open>,
     packet: ffi::Packet,
     pts: i64,
+    /// The stage times, when they are measured.
+    stages: StageLog,
     /// Makes every opening fail, to test that the running encoder stays.
     #[cfg(test)]
     fail_open: bool,
@@ -186,6 +199,7 @@ impl VaapiEncoder {
             open: None,
             packet,
             pts: 0,
+            stages: StageLog::new(&STAGES),
             #[cfg(test)]
             fail_open: false,
         })
@@ -406,6 +420,7 @@ impl VaapiEncoder {
                     ])
                 }
             };
+            options.set_extra();
             check(ff::avcodec_open2(c, codec, &mut options.0), &format!("open {name_text}"))?;
             let left = options.left_over();
             if !left.is_empty() {
@@ -452,6 +467,7 @@ impl VaapiEncoder {
             (*imported.0).hw_frames_ctx = import.va_frames.new_ref();
             check(ff::av_hwframe_map(imported.0, drm.0, ff::AV_HWFRAME_MAP_READ as i32), "import the DMA-BUF")?;
             drop(drm);
+            self.stages.mark(IMPORT);
             (*imported.0).pts = pts;
             (*imported.0).color_range = ff::AVColorRange::AVCOL_RANGE_JPEG;
             (*imported.0).colorspace = ff::AVColorSpace::AVCOL_SPC_RGB;
@@ -459,6 +475,7 @@ impl VaapiEncoder {
             drop(imported);
             let converted = Frame::alloc()?;
             check(ff::av_buffersink_get_frame(import.sink, converted.0), "video processor out")?;
+            self.stages.mark(CONVERT);
             Ok(converted)
         }
     }
@@ -474,7 +491,9 @@ impl VaapiEncoder {
 impl FrameEncoder for VaapiEncoder {
     type Frame = DmaBufFrame;
     fn encode(&mut self, frame: &DmaBufFrame, bitrate: u64, divisor: u32, key: bool) -> Result<Packet, Error> {
+        self.stages.begin();
         self.import_for(frame)?;
+        self.stages.mark(OPEN);
         let pts = self.pts;
         let converted = self.convert(frame, pts)?;
         // SAFETY: a new reference to a valid frame.
@@ -492,6 +511,7 @@ impl FrameEncoder for VaapiEncoder {
         if again.is_null() {
             return Err(Error::Media("av_frame_clone failed".into()));
         }
+        self.stages.begin();
         self.encode_converted(Frame(again), bitrate, divisor, key).map(Some)
     }
 
@@ -585,6 +605,7 @@ impl VaapiEncoder {
             };
             check(ff::avcodec_send_frame(open.codec.0, converted.0), "encode")?;
             drop(converted);
+            self.stages.mark(SEND);
 
             let received = ff::avcodec_receive_packet(open.codec.0, self.packet.0);
             if received == ff::AVERROR(ff::EAGAIN) {
@@ -595,6 +616,8 @@ impl VaapiEncoder {
             let data = std::slice::from_raw_parts(packet.data, packet.size as usize).to_vec();
             let is_key = packet.flags & ff::AV_PKT_FLAG_KEY as i32 != 0;
             ff::av_packet_unref(self.packet.0);
+            self.stages.mark(RECEIVE);
+            self.stages.end();
             Ok(Packet { data, key: is_key })
         }
     }

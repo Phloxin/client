@@ -34,6 +34,9 @@ mod preview_cpu;
 // Used by the Linux and Windows encoders (on Windows with fixed limits).
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
 mod sizing;
+// The encode path's stage times, a measurement aid of the Linux and Windows encoders.
+#[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
+mod stages;
 // The compositor's time for a frame: used by the Linux and Windows captures,
 // elsewhere only by its tests.
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "capture")), allow(dead_code))]
@@ -169,6 +172,10 @@ pub trait FrameEncoder: Send {
     fn running_size(&self) -> Option<(u32, u32)> {
         None
     }
+    /// Whether the share asked for motion over detail (the share whose size gives way first),
+    /// told before the first frame. An encoder with a faster way to encode that buys less
+    /// picture for a bit takes it for such a share; the others ignore this.
+    fn prefer_speed(&mut self, _speed: bool) {}
 }
 
 /// Above this much of the target bitrate waiting in the send queue, frames are skipped.
@@ -940,6 +947,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> Source for VideoPipeli
 
     fn set_degrade(&mut self, degrade: crate::Degrade) {
         self.ladder.on = degrade == crate::Degrade::Size;
+        self.encoder.prefer_speed(self.ladder.on);
     }
 
     fn run(&mut self, sink: FrameSink, control: &SourceControl) {
@@ -1675,10 +1683,12 @@ mod tests {
         caps: Arc<Mutex<Vec<Option<(u32, u32)>>>>,
         /// The next frame is a key frame nobody asked for, at the running size.
         key_next: bool,
+        /// What it was told about speed.
+        speed: Arc<Mutex<Vec<bool>>>,
     }
     impl Laddered {
         fn new(bytes: usize) -> Self {
-            Laddered { cap: None, running: None, bytes, caps: Arc::default(), key_next: false }
+            Laddered { cap: None, running: None, bytes, caps: Arc::default(), key_next: false, speed: Arc::default() }
         }
     }
     impl FrameEncoder for Laddered {
@@ -1709,6 +1719,21 @@ mod tests {
 
         fn running_size(&self) -> Option<(u32, u32)> {
             self.running
+        }
+
+        fn prefer_speed(&mut self, speed: bool) {
+            self.speed.lock().unwrap().push(speed);
+        }
+    }
+
+    #[test]
+    fn a_share_that_asked_for_motion_tells_its_encoder_to_prefer_speed() {
+        for (degrade, wanted) in [(crate::Degrade::Size, true), (crate::Degrade::Rate, false)] {
+            let encoder = Laddered::new(100);
+            let speed = encoder.speed.clone();
+            let mut pipeline = VideoPipeline::new(Frames(1), encoder);
+            pipeline.set_degrade(degrade);
+            assert_eq!(*speed.lock().unwrap(), vec![wanted], "{degrade:?}");
         }
     }
 

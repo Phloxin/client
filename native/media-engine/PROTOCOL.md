@@ -32,6 +32,15 @@ pylon-media-host [--insecure-plain] [--test-hooks]
   (53 to 54 a second down to 42 to 45 with 1 ms, 45.5 with 10 ms) while the viewer gained 3.
   Read once, logged (`capture least update interval`); anything else is logged and the default
   used.
+- `PYLON_MEDIA_ENCODE_TIMING`: `1` makes the encoder log one `encode timing:` line a second with
+  the median and the largest time of each stage of a frame (choosing the import, the
+  conversion's calls, handing the frame to the encoder, waiting for its packet). A measurement
+  aid; anything else leaves it off.
+- `PYLON_MEDIA_ENCODER_OPTIONS`: `key=value` pairs separated by commas, set as libavcodec options
+  on the encoder after its own, which they replace (`low_power=1` asks Quick Sync for its
+  fixed-function encoder for every share, `low_power=0` for none; unset, a share that asked for
+  motion gets it). For measurement and support: an option the encoder does not know
+  fails its opening, and the share then goes through Chromium. Read once, logged.
 
 ## Framing
 
@@ -203,6 +212,13 @@ rate. A size that needs more than the maximum is never stepped up to. At most on
 the encoder opens again with a key frame), and the encoder's output is measured afresh from it.
 The frame rate gives way only at the smallest size there is for the content. The `file` and
 `synthetic` sources ignore it. Anything other than `"rate"` or `"size"` is a fatal error.
+
+A `"size"` share is one that asked for motion over detail, and an encoder with a faster way to
+encode takes it for such a share: on Windows Quick Sync is asked for its fixed-function encoder
+(`low_power`), which beside a GPU load takes about a third less time a frame and leaves the load
+a fifth more frames, and buys less picture for a bit (at the quantizer's ceiling a sixth more bits
+at 0.4 to 0.9 dB less). If that encoder does not open, the share is encoded as a `"rate"` share
+is. NVENC and VA-API have no such choice.
 
 While the picture is below full size with `"size"`, the engine asks its transport to sustain
 the rate the next step up needs (the step up's threshold above, so at most the maximum):
