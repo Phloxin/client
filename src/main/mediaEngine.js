@@ -3,16 +3,19 @@
 // with the protocol's JSON lines on its stdin and stdout; its stderr goes to
 // this process's log, line by line. The renderer reaches it over mediaengine:*
 // IPC (the preload's window.api.mediaEngine):
-//   available()     { available, codecs, source, pattern, settingShown, preview }: whether a native
-//                   share is configured (PYLON_NATIVE_SHARE, else the "Native screen share"
-//                   setting in app-settings.json: nativeShareSource.js) and the sidecar
-//                   binary is there, the codecs the last sidecar's hello listed (null while
+//   available()     { available, codecs, source, pattern, settingShown, preview, maxBitrateMbps }:
+//                   whether a native share is configured (PYLON_NATIVE_SHARE, else the
+//                   "Native screen share" setting in app-settings.json: nativeShareSource.js)
+//                   and the sidecar binary is there, the codecs the last sidecar's hello
+//                   listed (null while
 //                   none has said hello in this app's life), the configured source's kind
 //                   ('screen', 'file', 'pattern' or null), the pattern's size and rate for
 //                   'pattern', and whether the setting's row is shown (Windows or Wayland,
 //                   and a sidecar binary), and in development PYLON_NATIVE_PREVIEW's preview
-//                   size and rate (previewRequest.js, else null). Read anew on each call, so
-//                   a change of the setting takes effect at the next share
+//                   size and rate (previewRequest.js, else null), and the "Native share bitrate
+//                   limit" setting as stored (nativeShareMaxBitrateMbps, else null: the
+//                   renderer's lib/nativeShareBitrate.js makes sense of it). Read anew on each
+//                   call, so a change of either setting takes effect at the next share
 //   capture({ maxFps, id })  for the screen source only: starts a sidecar,
 //                   says hello, sends `capture` (at most maxFps frames a second)
 //                   and waits for capture_ready: on Wayland as long as the person
@@ -87,6 +90,8 @@ const isWindows = process.platform === 'win32'
 let windowsCaptureTarget = null
 // () => whether the "Native screen share" setting is on (index.js, app-settings.json).
 let nativeShareSetting = () => false
+// () => the "Native share bitrate limit" setting as stored, or undefined (index.js).
+let nativeShareMaxBitrateSetting = () => undefined
 let unavailableLogged = false
 let quitting = false
 // The last restore token the portal gave, passed with the next capture.
@@ -171,8 +176,8 @@ function settingShown() {
 }
 
 // What the renderer is told: available(), the codecs it decides with, the configured
-// source's kind (and the pattern's shape, which its maximum bitrate is worked out for), and
-// whether the setting's row is shown.
+// source's kind (and the pattern's shape, which its maximum bitrate is worked out for),
+// whether the setting's row is shown, and the bitrate limit setting as stored.
 function status() {
   const source = configuredSource()
   return {
@@ -181,7 +186,8 @@ function status() {
     source: nativeShareSourceKind(source),
     pattern: source?.pattern ? { ...source.pattern } : null,
     settingShown: settingShown(),
-    preview: devPreviewOverride()
+    preview: devPreviewOverride(),
+    maxBitrateMbps: nativeShareMaxBitrateSetting() ?? null
   }
 }
 
@@ -507,9 +513,15 @@ function engineOf(sender, pid) {
 // captureTarget: on Windows, () => { target } for the share being started, throwing
 // when there is nothing it may capture (main/captureTarget.js). Unused elsewhere.
 // nativeShareEnabled: () => whether the "Native screen share" setting is on.
-export function setupMediaEngine({ captureTarget, nativeShareEnabled } = {}) {
+// nativeShareMaxBitrate: () => the "Native share bitrate limit" setting as stored.
+export function setupMediaEngine({
+  captureTarget,
+  nativeShareEnabled,
+  nativeShareMaxBitrate
+} = {}) {
   windowsCaptureTarget = captureTarget ?? null
   if (nativeShareEnabled) nativeShareSetting = nativeShareEnabled
+  if (nativeShareMaxBitrate) nativeShareMaxBitrateSetting = nativeShareMaxBitrate
   ipcMain.handle('mediaengine:available', () => status())
   ipcMain.handle('mediaengine:capture', (event, options) => capture(event.sender, options))
   ipcMain.handle('mediaengine:cancel-capture', (event, id) => cancelCapture(event.sender, id))

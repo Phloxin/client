@@ -18,7 +18,8 @@
 //
 // The frame key never goes into a log, an error or the test hooks.
 import { e2eeEngineKey, e2eeReleaseEngineKey } from '../e2ee'
-import { screenEncodingFor, screenStartBitrateBps } from '../screenVideoProfile'
+import { nativeShareBitrates } from '../nativeShareBitrate'
+import { screenEncodingFor } from '../screenVideoProfile'
 import { engineDtlsParameters } from './auxTransport'
 import { nativeCodecMime } from './nativeCodec'
 import {
@@ -114,8 +115,10 @@ function fittedSize(width, height, maxWidth, maxHeight) {
 // Whether the main process can run the sidecar at all, the codecs the last sidecar's hello
 // listed (null while none has said hello), the configured source's kind ('screen', 'file',
 // 'pattern' or null) with the pattern's { width, height, fps }, whether the setting's row is
-// shown, and PYLON_NATIVE_PREVIEW's { fps, max_width, max_height } in development (else null):
-// { available, codecs, source, pattern, settingShown, preview }. Asked anew at each share.
+// shown, PYLON_NATIVE_PREVIEW's { fps, max_width, max_height } in development (else null), and
+// the bitrate limit setting as stored (else null; lib/nativeShareBitrate.js checks it):
+// { available, codecs, source, pattern, settingShown, preview, maxBitrateMbps }. Asked anew at
+// each share.
 const SOURCE_KINDS = new Set(['screen', 'file', 'pattern'])
 
 export async function nativeEngineStatus() {
@@ -135,7 +138,8 @@ export async function nativeEngineStatus() {
       source,
       pattern,
       settingShown: status?.settingShown === true,
-      preview
+      preview,
+      maxBitrateMbps: status?.maxBitrateMbps ?? null
     }
   } catch {
     return {
@@ -144,7 +148,8 @@ export async function nativeEngineStatus() {
       source: null,
       pattern: null,
       settingShown: false,
-      preview: null
+      preview: null,
+      maxBitrateMbps: null
     }
   }
 }
@@ -226,6 +231,8 @@ export function nativePreviewTally() {
 //                  only while it is (setPreviewSeen on the result follows it afterwards)
 //   previewOverride  PYLON_NATIVE_PREVIEW's { fps, max_width, max_height } from main's status,
 //                  or null (development only)
+//   maxBitrateMbps the "Native share bitrate limit" setting from main's status, as stored, or
+//                  null for the default (lib/nativeShareBitrate.js)
 export async function startNativeShare({
   streamKey,
   aux,
@@ -239,7 +246,8 @@ export async function startNativeShare({
   codec = 'H264',
   configured = null,
   previewSeen = () => false,
-  previewOverride = null
+  previewOverride = null,
+  maxBitrateMbps = null
 }) {
   const engine = mediaEngine()
   if (!engine || !configured) throw new Error('The native media engine is not configured')
@@ -622,13 +630,18 @@ export async function startNativeShare({
     latestKey ??= { format: firstKey.format, epoch: firstKey.epoch, key: firstKey.key }
     step('key')
 
-    const maxBitrate = screenEncodingFor({
+    // Chromium's ceiling for the same share, held under the setting's limit.
+    const ceilingBps = screenEncodingFor({
       width: shape.width,
       height: shape.height,
       fps: shape.fps,
       codec: { mimeType: nativeCodecMime(codec) },
       optimizeFor
     }).maxBitrate
+    const { maxBitrate, startBitrate } = nativeShareBitrates({
+      ceilingBps,
+      limitMbps: maxBitrateMbps
+    })
     note('open', { epoch: latestKey.epoch, codec })
     engineOpen = true
     engineKey = latestKey
@@ -646,10 +659,11 @@ export async function startNativeShare({
           source: { tag: STREAM_SOURCE_TAG, stream_key: streamKey }
         },
         source,
-        // Where Chromium's path starts for the same ceiling, 2.5 to 8 Mbps.
+        // Starts no higher than Chromium's path for the same ceiling, nor 5 Mbps, nor the
+        // maximum (lib/nativeShareBitrate.js).
         // A share for motion gives way on size before frame rate on a tight link.
         video: {
-          start_bitrate: screenStartBitrateBps({ maxBitrate }),
+          start_bitrate: startBitrate,
           max_bitrate: maxBitrate,
           codec,
           degrade: optimizeFor === 'motion' ? 'size' : 'rate'

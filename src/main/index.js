@@ -139,6 +139,9 @@ const DEFAULT_APP_SETTINGS = {
   checkUpdatesOnLaunch: true
   // nativeScreenShare (absent means off): screen shares through the native media engine
   // where it can run (main/mediaEngine.js). Read at each share, not only at startup.
+  // nativeShareMaxBitrateMbps (absent means the default): the most a native share may send,
+  // in Mbps, one of the slider's stops. Passed on as stored; the stops and the default live
+  // in the renderer's lib/nativeShareBitrate.js. Read at each share.
 }
 
 function readAppSettings() {
@@ -1158,10 +1161,12 @@ app.whenReady().then(() => {
   // The native media engine's sidecar (mediaengine:* IPC), behind the "Native screen share"
   // setting (nativeScreenShare in app-settings.json, absent means off), with
   // PYLON_NATIVE_SHARE as the override (main/nativeShareSource.js). The setting is read at
-  // each share, so a change needs no relaunch.
+  // each share, so a change needs no relaunch. The bitrate limit (nativeShareMaxBitrateMbps)
+  // goes to the renderer as stored, in the same status, also read at each share.
   // On Windows it captures the source the picker chose, as this process holds it.
   setupMediaEngine({
     nativeShareEnabled: () => readAppSettings().nativeScreenShare === true,
+    nativeShareMaxBitrate: () => readAppSettings().nativeShareMaxBitrateMbps,
     captureTarget: () =>
       captureTarget({
         sourceId: selectedScreenSourceId,

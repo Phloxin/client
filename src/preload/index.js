@@ -74,11 +74,12 @@ const api = {
   // ice_state, connected, stats, error, capture_changed, preview, preview_frame, closed and
   // exit, as { type, ...fields }.
   mediaEngine: {
-    // { available, codecs, source, pattern, settingShown, preview }: codecs from the last
-    // sidecar's hello, null before the first; source the configured kind ('screen', 'file',
-    // 'pattern' or null), pattern its { width, height, fps } for 'pattern'; settingShown
-    // whether the setting's row belongs in Advanced settings; preview, in development,
-    // PYLON_NATIVE_PREVIEW's { fps, max_width, max_height } or null.
+    // { available, codecs, source, pattern, settingShown, preview, maxBitrateMbps }: codecs
+    // from the last sidecar's hello, null before the first; source the configured kind
+    // ('screen', 'file', 'pattern' or null), pattern its { width, height, fps } for
+    // 'pattern'; settingShown whether the setting's row belongs in Advanced settings; preview,
+    // in development, PYLON_NATIVE_PREVIEW's { fps, max_width, max_height } or null;
+    // maxBitrateMbps the "Native share bitrate limit" setting as stored, or null.
     available: () => ipcRenderer.invoke('mediaengine:available'),
     // Starts a sidecar and asks it for the screen (on Wayland the portal, on
     // Windows the source main holds for this share), at most options.maxFps

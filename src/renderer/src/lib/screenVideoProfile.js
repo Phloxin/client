@@ -57,8 +57,8 @@ export function screenCodecOptionsFor(encoding) {
   return { videoGoogleStartBitrate }
 }
 
-// The same start in bits per second, for a native share: the sidecar starts its
-// estimate and encoder where Chromium's path would for the same ceiling.
+// The same start in bits per second. A native share starts no higher than this
+// (lib/nativeShareBitrate.js caps it further).
 export function screenStartBitrateBps(encoding) {
   return screenCodecOptionsFor(encoding).videoGoogleStartBitrate * 1000
 }

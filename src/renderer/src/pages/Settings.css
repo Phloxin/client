@@ -591,6 +591,176 @@
   color: var(--color-text-secondary);
 }
 
+/* Native share bitrate limit (Advanced): a stepped slider with a mark per stop, its
+   track a moving wave. The thumb is 14px wide and its centre travels from 7px in from
+   each end of the track, so the marks row is inset by 7px to sit under it. */
+.native-share-bitrate-row {
+  align-items: flex-start;
+}
+
+/* Level with the wave's middle line. */
+.native-share-bitrate-row .settings-volume-value {
+  line-height: 44px;
+  /* As wide as the longest value ("20 Mbps"), so the slider keeps its width. */
+  width: 7ch;
+  font-family: var(--font-family-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The wave slider (components/BitrateWaveSlider.jsx): a canvas behind a native range
+   input whose track is transparent. */
+.bitrate-wave {
+  flex: 1;
+  min-width: 0;
+}
+
+.bitrate-wave-track {
+  position: relative;
+  height: 44px;
+}
+
+.bitrate-wave-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.bitrate-wave-input {
+  -webkit-appearance: none;
+  appearance: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+}
+
+.bitrate-wave-input::-webkit-slider-runnable-track {
+  height: 100%;
+  background: transparent;
+}
+
+.bitrate-wave-input::-moz-range-track {
+  background: transparent;
+}
+
+/* A vertical pill, 14px wide as the marks' inset assumes. */
+.bitrate-wave-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  width: 14px;
+  height: 32px;
+  margin-top: 6px;
+  border-radius: 7px;
+  background: var(--color-surface);
+  border: 2px solid var(--color-primary);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.bitrate-wave-input::-webkit-slider-thumb:hover {
+  transform: scaleY(1.08);
+}
+
+.bitrate-wave-input::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 14px;
+  height: 32px;
+  border-radius: 7px;
+  background: var(--color-surface);
+  border: 2px solid var(--color-primary);
+  cursor: pointer;
+}
+
+.bitrate-wave-input:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--ring-color);
+  outline-offset: 2px;
+}
+
+.bitrate-wave-marks {
+  position: relative;
+  height: 36px;
+  margin: 4px 7px 0;
+}
+
+.bitrate-wave-mark {
+  position: absolute;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  transform: translateX(-50%);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+  transition: color 0.12s ease;
+}
+
+.bitrate-wave-notch {
+  width: 2px;
+  height: 5px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--color-text-tertiary) 60%, transparent);
+  transition: background-color 0.12s ease;
+}
+
+/* The default's stop: a dot in place of the notch and the word under its number, in the
+   quiet colour unless it is the selected one. */
+.bitrate-wave-mark.is-default .bitrate-wave-notch {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--color-text-tertiary);
+}
+
+/* The selected stop (exactly one, following the thumb, also while off): number and notch
+   (or the default's dot) in the accent. */
+.bitrate-wave-mark.is-selected {
+  color: var(--color-primary);
+  font-weight: var(--font-weight-semibold);
+}
+
+.bitrate-wave-mark.is-selected .bitrate-wave-notch {
+  background: var(--color-primary);
+}
+
+.bitrate-wave-default {
+  font-size: 10px;
+  font-weight: var(--font-weight-regular);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* Off while the native share toggle is: dimmed, and nothing looks draggable. */
+.native-share-bitrate.is-disabled {
+  opacity: 0.55;
+}
+
+.bitrate-wave-input:disabled {
+  cursor: default;
+}
+
+.bitrate-wave-input:disabled::-webkit-slider-thumb {
+  border-color: var(--color-text-tertiary);
+  cursor: default;
+  transform: none;
+}
+
+.bitrate-wave-input:disabled::-moz-range-thumb {
+  border-color: var(--color-text-tertiary);
+  cursor: default;
+}
+
 /* ── Misc rows used by Audio / Keybinds panels ─────────────────────────── */
 
 .settings-select-row {
