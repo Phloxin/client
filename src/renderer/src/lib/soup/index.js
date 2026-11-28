@@ -118,7 +118,7 @@ export {
 } from './screenShare'
 export { startStreamDebugStats, startVoiceConnectionStats } from './streamDiagnostics'
 
-// This module drives mediasoup-client over the pylon-voice v2 signaling
+// This module drives mediasoup-client over the pylon-voice v1 signaling
 // protocol. The wire format itself (encoders, answer matching, channel state,
 // close codes, and the event-socket stream ops) lives in ./protocol.js;
 // nothing here builds a frame by hand.
