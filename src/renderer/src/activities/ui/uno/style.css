@@ -799,8 +799,9 @@
 
 .mine.acting {
   box-shadow:
-    0 0 0 2px var(--cs-gold),
-    0 0 calc(var(--av) * 0.8) rgb(243 197 82 / 45%);
+    0 0 0 3px #ffd56b,
+    0 0 calc(var(--av) * 0.6) rgb(255 213 107 / 80%),
+    0 0 calc(var(--av) * 1.4) rgb(243 197 82 / 45%);
 }
 
 .mine-head {
@@ -1141,13 +1142,6 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-}
-
-/* The turn on its way from one seat to the next. */
-.spark {
-  position: absolute;
-  border-radius: 50%;
-  background: radial-gradient(circle, #fff 0 25%, var(--cs-gold) 45%, transparent 70%);
 }
 
 /* The colour in play going out from the mat when it changes. */

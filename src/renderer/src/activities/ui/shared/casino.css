@@ -472,11 +472,12 @@
   fill: currentColor;
 }
 
-/* The seat whose turn it is. */
+/* The seat whose turn it is: a wide light-gold ring, a near-solid inner glow and a wide halo. */
 .acting .plate {
   box-shadow:
-    0 0 0 2px var(--cs-gold),
-    0 0 calc(var(--av) * 0.5) rgb(243 197 82 / 60%);
+    0 0 0 3px #ffd56b,
+    0 0 calc(var(--av) * 0.5) rgb(255 213 107 / 90%),
+    0 0 calc(var(--av) * 1.2) rgb(243 197 82 / 55%);
 }
 
 /* A word on the plate's upper edge: Away, All in, Folded, Sitting out. */

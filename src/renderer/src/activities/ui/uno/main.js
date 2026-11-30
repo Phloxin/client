@@ -8,7 +8,7 @@
   const $ = (id) => document.getElementById(id)
   const { same, kindOf, playable, sorted } = unosteps
   const AWAY_TURN_MS = 3000
-  const FLY_MS = 400
+  const FLY_MS = 360
   const DRAW_GAP_MS = 170
   // The most card backs a fan shows; the number beside it is the count.
   const FAN_MAX = 8
@@ -850,19 +850,6 @@
     fx.at(640, () => el.remove())
   }
 
-  // The turn goes from one seat's plate to the next.
-  function spark(from, to, delay) {
-    if (!from || !to || from === to || casino.motion.reduced) return
-    const dot = (seat) => {
-      const r = seat.plate.getBoundingClientRect()
-      const d = Math.max(14, r.height * 0.7)
-      return new DOMRect(r.left + r.width / 2 - d / 2, r.top + r.height / 2 - d / 2, d, d)
-    }
-    const el = document.createElement('i')
-    el.className = 'spark'
-    fx.fly(el, { from: dot(from), to: dot(to), delay, duration: 380, wait: 'hidden', fade: 'out' })
-  }
-
   // The degrees a card in a fan is turned by, for a copy that leaves it or lands on it.
   const turnOf = (el) =>
     el.closest('.fan:not(.open)') ? Number(el.style.getPropertyValue('--uno-i') || 0) * 5 : 0
@@ -960,7 +947,7 @@
         to: $('deck-top'),
         match: true,
         delay: t + i * 70,
-        duration: 340,
+        duration: 306,
         wait: 'hidden'
       })
     }
@@ -980,7 +967,7 @@
           to: $('deck-top'),
           match: true,
           delay: Math.min(i * 8, 160),
-          duration: 340,
+          duration: 306,
           fade: 'out'
         })
       )
@@ -995,7 +982,7 @@
     const gap = Math.max(26, Math.min(95, 2000 / Math.max(1, total)))
     const every = Math.max(1, Math.ceil(120 / gap))
     d.deal.forEach(({ client, card, index }, k) => {
-      arrive(client, card, index, t + k * gap, 340)
+      arrive(client, card, index, t + k * gap, 306)
       if (k % every === 0) cue('deal', t + k * gap)
     })
     const dealt = total * gap
@@ -1158,7 +1145,6 @@
     // The turn stays where it was until everything has played, then goes on.
     setTurn(view, d.was, false)
     fx.at(t, () => setTurn(view, d.turn))
-    if (d.turn != null) spark(seatOf(d.was), seatOf(d.turn), Math.max(0, t - 160))
   }
 
   function drawSnapshot(view) {

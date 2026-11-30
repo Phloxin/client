@@ -321,8 +321,9 @@
 
 .board.acting .board-in {
   box-shadow:
-    0 0 0 2px var(--cs-gold),
-    0 0 calc(var(--av) * 0.7) rgb(243 197 82 / 50%);
+    0 0 0 3px #ffd56b,
+    0 0 calc(var(--av) * 0.6) rgb(255 213 107 / 80%),
+    0 0 calc(var(--av) * 1.4) rgb(243 197 82 / 45%);
 }
 
 .board[data-state='stayed'] .board-in {
