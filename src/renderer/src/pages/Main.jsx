@@ -4280,7 +4280,7 @@ function Main() {
     status: statusOf(presences[client?.id]),
     send: sendAutoPresence,
     // Talking unmuted in voice counts as activity (no mouse/keyboard needed).
-    speaking: voice.selfSpeaking && !micMuted && !deafened
+    speaking: voice.selfTalking && !micMuted && !deafened
   })
 
   // Manual presence (op 6) is a patch: omitted fields are preserved server-side.

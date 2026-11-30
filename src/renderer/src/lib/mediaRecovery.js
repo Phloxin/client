@@ -73,12 +73,13 @@ export async function recoverMicRepublish({
 
   let restoredProcessedStream = restoredStream
   let restoredProcessorStop = () => {}
-  let restoredProcessorTap = null
+  // The chain object itself, so the commit installs it like any other chain.
+  // Null when it failed to build and the raw capture is restored.
+  let restoredProcessor = null
   try {
-    const processed = await buildAudioProcessor(restoredStream, micSettings)
-    restoredProcessedStream = processed.stream
-    restoredProcessorStop = processed.stop
-    restoredProcessorTap = processed.tap
+    restoredProcessor = await buildAudioProcessor(restoredStream, micSettings)
+    restoredProcessedStream = restoredProcessor.stream
+    restoredProcessorStop = restoredProcessor.stop
   } catch (err) {
     // A live raw capture is still a better rollback than a silent producer if
     // the optional processing graph cannot be rebuilt.
@@ -140,7 +141,7 @@ export async function recoverMicRepublish({
     stream: restoredStream,
     processedStream: restoredProcessedStream,
     processorStop: restoredProcessorStop,
-    processorTap: restoredProcessorTap,
+    processor: restoredProcessor,
     previousStop,
     micSettings,
     onStream

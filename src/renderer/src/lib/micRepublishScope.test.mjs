@@ -7,6 +7,7 @@ import {
   micCaptureKey,
   micGraphKey
 } from './micRepublishScope.js'
+import { micGraphPlan } from './micAudioProfile.js'
 
 // Mirrors DEFAULT_SETTINGS in SettingsContext.jsx — every key the classifier can
 // see, so "no tier reacts to this key" is a real assertion and not an omission.
@@ -107,6 +108,41 @@ test('hi-fi drops the browser DSP and captures stereo', () => {
   assert.equal(constraints.autoGainControl, false)
   // The mono speech denoiser cannot preserve a stereo image, so hi-fi skips it
   // regardless of the user's toggle.
-  assert.equal(JSON.parse(micGraphKey(hifi)).useRnnoise, false)
-  assert.equal(JSON.parse(micGraphKey(BASE)).useRnnoise, true)
+  assert.equal(micGraphKey(hifi), micGraphKey({ ...hifi, useRnnoise: false }))
+  assert.notEqual(micGraphKey(BASE), micGraphKey({ ...BASE, useRnnoise: false }))
+})
+
+test('a change in any micGraphPlan field rebuilds at least the graph', () => {
+  // Every combination of the settings the plan reads.
+  const variants = []
+  for (const useRnnoise of [false, true]) {
+    for (const useVolumeGate of [false, true]) {
+      for (const hifiVoice of [false, true]) {
+        variants.push({ ...BASE, useRnnoise, useVolumeGate, hifiVoice })
+      }
+    }
+  }
+
+  const changedFields = new Set()
+  for (const previous of variants) {
+    for (const next of variants) {
+      const before = micGraphPlan(previous)
+      const after = micGraphPlan(next)
+      const fields = Object.keys(before).filter((field) => before[field] !== after[field])
+      if (fields.length === 0) continue
+      for (const field of fields) changedFields.add(field)
+      assert.notEqual(micGraphKey(previous), micGraphKey(next), `the key sees ${fields.join('+')}`)
+      // A plan change on the same capture is the graph tier; one that also moves
+      // the capture (only hi-fi does, and it is the only way to flip `stereo`)
+      // outranks it.
+      const sameCapture = micCaptureKey(previous) === micCaptureKey(next)
+      assert.equal(
+        classifyMicSettingsChange(previous, next),
+        sameCapture ? REPUBLISH_SCOPE.GRAPH : REPUBLISH_SCOPE.FULL,
+        `${fields.join('+')} changed: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`
+      )
+    }
+  }
+  // A field added to the plan must be reachable from these variants too.
+  assert.deepEqual([...changedFields].sort(), Object.keys(micGraphPlan(BASE)).sort())
 })

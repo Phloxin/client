@@ -48,6 +48,7 @@ async function recover({ producer, oldStream, candidateStream = null, failedOper
   const candidateTracks = candidateStream?.getTracks() ?? []
   const errors = []
   const committed = []
+  const processors = []
 
   const recovered = await recoverMicRepublish({
     audioProducers: [producer],
@@ -64,7 +65,11 @@ async function recover({ producer, oldStream, candidateStream = null, failedOper
       assert.equal(previous, oldStream)
       return restoredStream
     },
-    buildAudioProcessor: async (stream) => ({ stream, stop: () => {} }),
+    buildAudioProcessor: async (stream) => {
+      const processor = { stream, stop: () => {} }
+      processors.push(processor)
+      return processor
+    },
     stopRawStream: (stream) => stream?.getTracks().forEach((track) => track.stop()),
     stopCandidate: (stream, processedStream, processorStop) => {
       processorStop?.()
@@ -81,7 +86,7 @@ async function recover({ producer, oldStream, candidateStream = null, failedOper
     onError: (phase, error) => errors.push({ phase, error })
   })
 
-  return { recovered, restoredTrack, candidateTracks, committed, errors }
+  return { recovered, restoredTrack, candidateTracks, committed, errors, processors }
 }
 
 test('getUserMedia failure restores the committed microphone track', async () => {
@@ -102,6 +107,8 @@ test('getUserMedia failure restores the committed microphone track', async () =>
   assert.equal(producer.track.id, 'restored')
   assert.equal(producer.track.readyState, 'live')
   assert.equal(result.committed.length, 1)
+  // The restored chain itself is committed, so it drives local speaking.
+  assert.equal(result.committed[0].processor, result.processors[0])
   assert.deepEqual(result.errors, [])
 })
 

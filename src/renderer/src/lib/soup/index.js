@@ -91,12 +91,7 @@ import {
   voiceTicketError
 } from './protocol'
 
-export {
-  acquireMicCapture,
-  createLevelGateController,
-  createMicLevelMonitor,
-  setVolumeGateThreshold
-} from './localAudio'
+export { acquireMicCapture, buildMicGraph, setVolumeGateThreshold } from './localAudio'
 export {
   getAllStreamAudioState,
   getClientAudioState,
@@ -161,6 +156,15 @@ const unsentTransportCloses = new Set() // LocalId
 // optional RNNoise / volume gate). Tears down its nodes and analysis loop; null
 // when no chain is active.
 let audioProcessorStop = null
+// The committed chain itself (what buildAudioProcessor returned), whose `sound`
+// and `talking` decisions are local speaking state. Null when no chain is
+// active, including a publish of the raw capture after the build failed.
+// Always set and cleared together with audioProcessorStop.
+let committedMicChain = null
+// The settings Test Mic in a call plays the committed chain's output back
+// locally (setLiveMicTestPlayback); this is the chain currently connected.
+let liveMicTestPlaying = false
+let liveMicTestChain = null
 // The raw getUserMedia capture backing the current audio producer. Voice is
 // always published through a separate mono processing track, so this handle is
 // the only way to release the OS mic. Held until the producer it feeds is torn
@@ -175,11 +179,10 @@ let lastCommittedMicSettings = null
 // path stamps the same key onto all audio producers in one transaction, so a
 // single module value is enough to detect a profile change on republish.
 let lastCommittedAudioProfile = null
-// Detector on the processing chain's output node (stays live while muted,
-// unlike the published track), used to warn when we talk while muted, and as
-// the speaking source when there is no volume gate. Its warning handler is set
-// from the UI layer.
-let mutedTalkStop = null
+// Detector on the raw capture, running only when it is published with no chain
+// (the build failed). It then stands in for the chain's decisions. The
+// talking-while-muted warning's handler is set from the UI layer.
+let fallbackDetectorStop = null
 let onTalkingWhileMuted = null
 let lastTalkingWhileMutedAt = 0
 // The warning is a toast plus a chime, so it nags rather than informs if it
@@ -207,6 +210,8 @@ const micSilenced = () => micMuted || micTestActive
 // What the current speaking source says, and the SpeakingFlags last sent on
 // this session (null: nothing sent yet).
 let localSpeaking = false
+// The detector's "talking" decision (auto-idle), apart from the ring's.
+let localTalking = false
 let sentSpeakingFlags = null
 // Our client id (setVoiceSelf), and whether our own ring is shown.
 let selfId = null
@@ -1316,6 +1321,12 @@ function setLocalSpeaking(next) {
   syncSpeaking()
 }
 
+function setLocalTalking(next) {
+  if (next === localTalking) return
+  localTalking = next
+  activeCallbacks.onLocalTalking?.(next)
+}
+
 function syncSpeaking(force = false) {
   const flags = localSpeaking && !micSilenced() ? SpeakingFlags.MICROPHONE : 0
   if (selfId != null && ownRingShown !== (flags !== 0)) {
@@ -1404,7 +1415,8 @@ function closeLocalSource(node) {
 // another device took it over, so op 5 must not be sent), onReconnecting (a
 // new session is starting: remote media is gone, but we stay "joined"),
 // onMediaState, onVideoStream, onStreamEnded, onClientSpeaking (driven by the
-// server's Speakers), onScreenAudioError. Tickets come through the event
+// server's Speakers), onLocalTalking (our own "talking" decision, for auto-idle),
+// onScreenAudioError. Tickets come through the event
 // socket, which Main owns (setVoiceServerHooks).
 export async function connect(callbacks = {}) {
   // A rapid leave→join can arrive before the prior browser close event. Finish
@@ -2717,8 +2729,9 @@ function mediaResetError() {
 // Stop the currently active audio processing chain (if any), releasing its
 // nodes, worklet, and level-check loop.
 function stopAudioProcessor() {
-  audioProcessorStop?.()
-  audioProcessorStop = null
+  const stop = audioProcessorStop
+  stop?.()
+  releaseCommittedMicChain(stop)
 }
 
 // Only one capture can define the device's processing, and while joined to a
@@ -2810,45 +2823,138 @@ export function setTalkingWhileMutedHandler(fn) {
   onTalkingWhileMuted = fn
 }
 
-// Warn (throttled) when we speak while muted. `tap` is the processing chain's
-// pre-destination node (see buildAudioProcessor): it stays live while muted, and
-// it has already been through RNNoise and the volume gate, so a warning only
-// fires on audio loud/clean enough that peers would have received it. Without a
-// chain (processor build failed) we fall back to the raw capture, which is then
-// what would have been published anyway.
-function startLocalSpeakingDetector(stream, tap, gated) {
-  mutedTalkStop?.()
-  let current = true
+// Warn (throttled) when we talk while muted. Fed "talking" at the committed
+// chain's output, which stays live while muted and has been through RNNoise and
+// the volume gate, so a warning only fires on audio peers would have received.
+// "Talking", not "sending sound": quiet sound must not warn a muted user.
+function warnTalkingWhileMuted(isTalking) {
+  if (!isTalking || !micMuted || micTestActive) return
+  const now = performance.now()
+  if (now - lastTalkingWhileMutedAt < TALKING_WHILE_MUTED_COOLDOWN_MS) return
+  lastTalkingWhileMutedAt = now
+  onTalkingWhileMuted?.()
+}
+
+// No chain (the processor build failed): the raw capture is what is published,
+// so a detector on it stands in for the chain's decisions. Local state is set
+// once, from its first reading, rather than from false and then that reading.
+function startFallbackSpeakingDetector(stream) {
+  let current = false
+  let sound = false
+  let talking = false
   const stop = createSpeakingDetector(
     stream,
     (isSpeaking) => {
-      if (!gated && current) setLocalSpeaking(isSpeaking)
-      if (!isSpeaking || !micMuted || micTestActive) return
-      const now = performance.now()
-      if (now - lastTalkingWhileMutedAt < TALKING_WHILE_MUTED_COOLDOWN_MS) return
-      lastTalkingWhileMutedAt = now
-      onTalkingWhileMuted?.()
+      sound = isSpeaking
+      if (current) setLocalSpeaking(isSpeaking)
     },
-    tap
-      ? { audioContext: tap.context, sourceNode: tap.node }
-      : { audioContext: getPlaybackContext() }
+    {
+      audioContext: getPlaybackContext(),
+      onTalkingChange: (isTalking) => {
+        talking = isTalking
+        if (!current) return
+        setLocalTalking(isTalking)
+        warnTalkingWhileMuted(isTalking)
+      }
+    }
   )
-  mutedTalkStop = () => {
+  current = true
+  // Its last false on stop is swallowed: whoever replaces it sets the state.
+  fallbackDetectorStop = () => {
     current = false
     stop()
   }
+  setLocalSpeaking(sound)
+  setLocalTalking(talking)
 }
 
-// A chain whose gate drives local speaking only while it is the committed one.
+function stopFallbackSpeakingDetector() {
+  fallbackDetectorStop?.()
+  fallbackDetectorStop = null
+}
+
+// A chain whose decisions drive local speaking only while it is the committed one.
 async function buildSpeakingAudioProcessor(stream, micSettings) {
   let stop = null
+  const isCommitted = () => stop != null && stop === audioProcessorStop
   const processed = await buildAudioProcessor(stream, micSettings, {
-    onGateOpenChange: (open) => {
-      if (stop != null && stop === audioProcessorStop) setLocalSpeaking(open)
+    onSoundChange: (on) => {
+      if (isCommitted()) setLocalSpeaking(on)
+    },
+    onTalkingChange: (on) => {
+      if (!isCommitted()) return
+      setLocalTalking(on)
+      warnTalkingWhileMuted(on)
     }
   })
   stop = processed.stop
   return processed
+}
+
+// Make `chain` (from buildSpeakingAudioProcessor, or null for the raw capture)
+// the committed one: its decisions are local speaking state from here on. It
+// takes over from the previous chain directly, with no release in between, so
+// the swap itself puts no false between the two (no SetSpeaking(0) then
+// MICROPHONE from here). The state it takes is the new chain's current decision.
+function installCommittedMicChain(stream, chain) {
+  audioProcessorStop = chain?.stop ?? null
+  committedMicChain = chain ?? null
+  stopFallbackSpeakingDetector()
+  if (liveMicTestPlaying) connectLiveMicTest(committedMicChain)
+  if (chain) {
+    setLocalSpeaking(chain.sound())
+    setLocalTalking(chain.talking())
+  } else {
+    startFallbackSpeakingDetector(stream)
+  }
+}
+
+// Release the committed chain if `stop` is still its stop (null: the raw
+// capture with the fallback detector). Nothing drives local speaking state after
+// that (a chain's stop() emits nothing), so it is cleared here. A newer chain
+// installed since is left alone.
+function releaseCommittedMicChain(stop) {
+  if (audioProcessorStop !== stop) return
+  audioProcessorStop = null
+  committedMicChain = null
+  stopFallbackSpeakingDetector()
+  connectLiveMicTest(null)
+  setLocalSpeaking(false)
+  setLocalTalking(false)
+}
+
+// Local playback of a chain's output for the settings Test Mic, on the chain's
+// own context. Moves with the committed chain while the test plays.
+function connectLiveMicTest(chain) {
+  if (liveMicTestChain === chain) return
+  const previous = liveMicTestChain
+  liveMicTestChain = null
+  try {
+    previous?.output.disconnect(previous.context.destination)
+  } catch {
+    // Its nodes were already disconnected when it stopped.
+  }
+  if (!chain) return
+  try {
+    chain.output.connect(chain.context.destination)
+    liveMicTestChain = chain
+  } catch (err) {
+    console.warn('[Soup] Mic test playback failed:', err)
+  }
+}
+
+// What the settings meter shows in a call: the committed chain's own level and
+// gate state, so it can't disagree with what is sent. Null with no chain.
+export function readLiveMicMeter() {
+  return committedMicChain?.meter() ?? null
+}
+
+// The settings Test Mic in a call: we hear the committed chain's output (what
+// peers would get) and peers hear nothing meanwhile. Safe with no chain.
+export function setLiveMicTestPlayback(on) {
+  liveMicTestPlaying = on === true
+  connectLiveMicTest(liveMicTestPlaying ? committedMicChain : null)
+  setMicTestActive(liveMicTestPlaying)
 }
 
 // OverconstrainedError's message is empty in Chromium, and the offending
@@ -2938,40 +3044,32 @@ async function doPublish(micSettings, onStream, generation) {
   setRawMicStream(stream)
 
   // Apply the local processing chain (RNNoise / volume gate). Stop any
-  // previous chain first so its AudioContext and worklet don't leak.
+  // previous chain first so its nodes and pooled RNNoise node don't leak.
   stopAudioProcessor()
   let processedStream = stream
-  let processorTap = null
-  let processorStop = null
-  let processorGated = false
-  let processorGateOpen = () => false
+  let processor = null
   try {
-    const processed = await buildSpeakingAudioProcessor(stream, micSettings)
-    processedStream = processed.stream
-    audioProcessorStop = processed.stop
-    processorStop = processed.stop
-    processorTap = processed.tap
-    processorGated = processed.gated
-    processorGateOpen = processed.gateOpen
+    processor = await buildSpeakingAudioProcessor(stream, micSettings)
+    processedStream = processor.stream
   } catch (err) {
     console.error('[Soup] Failed to build audio processor:', err)
     // Fall back to unprocessed stream
   }
+  const processorStop = processor?.stop ?? null
 
   // A reset (socket drop) can land while we were awaiting the capture and the
   // processing graph — it closes this transport. Drop the candidate rather than
-  // produce on a corpse; the reconnect's publish() starts over.
+  // produce on a corpse; the reconnect's publish() starts over. It was never
+  // committed, so there is nothing to release (and a newer session's chain
+  // must not be touched).
   if (!isCurrent()) {
     stopMicRepublishCandidate(stream, processedStream, processorStop)
-    if (audioProcessorStop === processorStop) audioProcessorStop = null
     if (rawMicStream === stream) setRawMicStream(null)
     throw mediaResetError()
   }
 
   onStream?.(processedStream)
-  // In-graph tap that survives muting, for the talking-while-muted warning.
-  startLocalSpeakingDetector(stream, processorTap, processorGated)
-  setLocalSpeaking(processorGateOpen())
+  installCommittedMicChain(stream, processor)
 
   // Negotiate the channel layout of the track actually handed to mediasoup,
   // not the raw capture feeding the processing graph.
@@ -3012,7 +3110,7 @@ async function doPublish(micSettings, onStream, generation) {
     }
     stopMicRepublishCandidate(stream, processedStream, processorStop)
     if (rawMicStream === stream) setRawMicStream(null)
-    if (audioProcessorStop === processorStop) audioProcessorStop = null
+    releaseCommittedMicChain(processorStop)
     throw err
   }
 
@@ -3052,25 +3150,22 @@ async function disposeMicProducers(producerList, { notifyServer = true } = {}) {
   if (notifyServer) await Promise.all(ids.map((id) => closeServerProducer(id)))
 }
 
+// `processor` is the chain buildSpeakingAudioProcessor returned, or null when it
+// failed to build and the raw capture is published.
 function commitRepublishedMicProcessing({
   stream,
   processedStream,
-  processorStop,
-  processorTap,
-  processorGated,
-  processorGateOpen,
+  processor,
   previousStop,
   micSettings,
   onStream
 }) {
+  // The previous chain's stop() emits nothing and the new chain is installed
+  // straight after, tied to the capture transaction that just became current.
   previousStop?.()
-  audioProcessorStop = processorStop
+  installCommittedMicChain(stream, processor)
   setRawMicStream(stream)
   if (micSettings) lastCommittedMicSettings = { ...micSettings }
-  // Keep the speaking detector tied to the same capture transaction that
-  // just became current. Starting it tears down its previous callback/tap.
-  startLocalSpeakingDetector(stream, processorTap, processorGated === true)
-  setLocalSpeaking(processorGateOpen?.() === true)
   syncSpeaking(true)
   onStream?.(processedStream)
 }
@@ -3080,7 +3175,7 @@ function discardRepublishCandidate({ stream, processedStream, processorStop, pre
   // candidate is abandoned the old processing graph cannot remain useful. Stop
   // it as well, but do not clear a newer graph installed by a reset/reconnect.
   previousStop?.()
-  if (audioProcessorStop === previousStop) audioProcessorStop = null
+  releaseCommittedMicChain(previousStop)
   stopMicRepublishCandidate(stream, processedStream, processorStop)
 }
 
@@ -3093,12 +3188,12 @@ function discardRepublishCandidate({ stream, processedStream, processorStop, pre
 // (rawMicStream, micMuted) are merged in at each call.
 const micRepublishRecoveryEnv = {
   acquireMicCapture,
-  buildAudioProcessor,
+  // A rolled-back chain is wired like any other, so it drives local speaking
+  // once committed.
+  buildAudioProcessor: buildSpeakingAudioProcessor,
   stopRawStream,
   stopCandidate: stopMicRepublishCandidate,
-  onPreviousStopped: (previousStop) => {
-    if (audioProcessorStop === previousStop) audioProcessorStop = null
-  },
+  onPreviousStopped: releaseCommittedMicChain,
   onCommit: commitRepublishedMicProcessing,
   // The committed profile is what a restore reopens, so its deviceId is the one
   // that failed here.
@@ -3221,16 +3316,11 @@ async function doRepublish(micSettings, onStream, expectedGeneration, { graphOnl
   // produce fails.
   let processedStream = stream
   let candidateProcessorStop = () => {}
-  let candidateProcessorTap = null
-  let candidateProcessorGated = false
-  let candidateProcessorGateOpen = () => false
+  let candidateProcessor = null
   try {
-    const processed = await buildSpeakingAudioProcessor(stream, micSettings)
-    processedStream = processed.stream
-    candidateProcessorStop = processed.stop
-    candidateProcessorTap = processed.tap
-    candidateProcessorGated = processed.gated
-    candidateProcessorGateOpen = processed.gateOpen
+    candidateProcessor = await buildSpeakingAudioProcessor(stream, micSettings)
+    processedStream = candidateProcessor.stream
+    candidateProcessorStop = candidateProcessor.stop
   } catch (err) {
     console.error('[Soup] republish audio processor failed:', err)
   }
@@ -3267,10 +3357,7 @@ async function doRepublish(micSettings, onStream, expectedGeneration, { graphOnl
     commitRepublishedMicProcessing({
       stream,
       processedStream,
-      processorStop: candidateProcessorStop,
-      processorTap: candidateProcessorTap,
-      processorGated: candidateProcessorGated,
-      processorGateOpen: candidateProcessorGateOpen,
+      processor: candidateProcessor,
       previousStop: previousProcessorStop,
       micSettings: resolvedMicSettings,
       onStream
@@ -3454,16 +3541,11 @@ async function doGraphOnlyRepublish({
 }) {
   let processedStream = rawStream
   let candidateProcessorStop = () => {}
-  let candidateProcessorTap = null
-  let candidateProcessorGated = false
-  let candidateProcessorGateOpen = () => false
+  let candidateProcessor = null
   try {
-    const processed = await buildSpeakingAudioProcessor(rawStream, micSettings)
-    processedStream = processed.stream
-    candidateProcessorStop = processed.stop
-    candidateProcessorTap = processed.tap
-    candidateProcessorGated = processed.gated
-    candidateProcessorGateOpen = processed.gateOpen
+    candidateProcessor = await buildSpeakingAudioProcessor(rawStream, micSettings)
+    processedStream = candidateProcessor.stream
+    candidateProcessorStop = candidateProcessor.stop
   } catch (err) {
     console.error('[Soup] republish audio processor failed:', err)
   }
@@ -3537,10 +3619,7 @@ async function doGraphOnlyRepublish({
   commitRepublishedMicProcessing({
     stream: rawStream,
     processedStream,
-    processorStop: candidateProcessorStop,
-    processorTap: candidateProcessorTap,
-    processorGated: candidateProcessorGated,
-    processorGateOpen: candidateProcessorGateOpen,
+    processor: candidateProcessor,
     previousStop: previousProcessorStop,
     micSettings: micSettingsForPublishedStream(micSettings, processedStream),
     onStream
@@ -4039,9 +4118,9 @@ function resetMediaState() {
   // was speaking.
   for (const clientId of channelState.speakers) activeCallbacks.onClientSpeaking?.(clientId, false)
   channelState.reset()
-  mutedTalkStop?.()
-  mutedTalkStop = null
+  stopFallbackSpeakingDetector()
   setLocalSpeaking(false)
+  setLocalTalking(false)
   sentSpeakingFlags = null
   resetActiveScreenShare()
   // Some profile-replacement producers intentionally use stopTracks:false so
@@ -4085,6 +4164,9 @@ function resetMediaState() {
   if (ownStream && !intentionalClose) streamRequests.notify(StreamRequest.end(ownStream.key))
   ownStream = null
   device = null
+  // The settings Test Mic played this session's chain; it has nothing to play now.
+  if (liveMicTestPlaying) setLiveMicTestPlayback(false)
+  // Released like every other path, so it also clears local speaking state.
   stopAudioProcessor()
   // Release the raw mic capture — the producers above are closed, so no live
   // producer references it anymore (nothing to keep the OS mic open for).

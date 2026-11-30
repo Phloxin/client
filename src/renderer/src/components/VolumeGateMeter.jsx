@@ -1,69 +1,72 @@
 import { useState, useEffect, useRef } from 'react'
 import {
   acquireMicCapture,
-  createLevelGateController,
-  createMicLevelMonitor,
+  buildMicGraph,
   getRawMicStream,
   onRawMicStreamChange,
+  readLiveMicMeter,
+  setLiveMicTestPlayback,
   setMicTestActive
 } from '../lib/soup'
-import { micProfileWantsStereo } from '../lib/micAudioProfile'
+
+// What a running Test Mic plays: the call's committed chain, or this meter's own
+// graph ({ ctx, graph }) out of a call.
+const LIVE_TEST = 'live'
+
+// Ends a running test's playback. Only refs and soup, so effect cleanups can call it.
+function stopTestPlayback(test) {
+  if (test === LIVE_TEST) {
+    setLiveMicTestPlayback(false)
+    return
+  }
+  try {
+    test.graph.output.disconnect(test.ctx.destination)
+  } catch {
+    // Already detached when its graph stopped.
+  }
+  setMicTestActive(false)
+}
 
 function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnabled }) {
   const [audioLevel, setAudioLevel] = useState(0)
-  const [analyserNode, setAnalyserNode] = useState(null)
+  const [ownGraph, setOwnGraph] = useState(null)
   const [testPlaying, setTestPlaying] = useState(false)
-  const [testGateOpen, setTestGateOpen] = useState(false)
+  const [meterGated, setMeterGated] = useState(false)
+  const [meterGateOpen, setMeterGateOpen] = useState(false)
 
   // The call's capture, when joined to a voice channel. Chromium binds audio
   // processing to the first capture open on a device, so opening a second one
   // here would both show stale processing and poison the call's next republish.
-  // While joined we read the call's capture instead — which means the meter
-  // previews *applied* settings, not the draft. Not previewable while in a
-  // channel; that's the tradeoff for the meter telling the truth.
+  // While joined, the meter builds nothing and shows the call's committed chain
+  // instead: *applied* settings, not the draft. Out of a call it builds the same
+  // graph from the draft, so suppression, the gate and the threshold preview live.
   const [liveMicStream, setLiveMicStream] = useState(() => getRawMicStream())
   useEffect(() => onRawMicStreamChange(setLiveMicStream), [])
 
   const meterRafRef = useRef(null)
-  const testRafRef = useRef(null)
-  const audioCtxRef = useRef(null)
-  const streamRef = useRef(null)
-  const sourceRef = useRef(null)
-  const readRef = useRef(null)
-  const testGainRef = useRef(null)
-  const testPlayingRef = useRef(false)
+  const testRef = useRef(null)
 
   const thresholdRef = useRef(threshold)
   useEffect(() => {
     thresholdRef.current = threshold
   }, [threshold])
 
-  const gateEnabledRef = useRef(gateEnabled)
-
   // ── stopTest defined early so effects below can reference it ──────
   const stopTest = () => {
-    if (!testPlayingRef.current) return
-    cancelAnimationFrame(testRafRef.current)
-    const gain = testGainRef.current
-    const source = sourceRef.current
-    try {
-      gain?.disconnect()
-    } catch {}
-    try {
-      source?.disconnect(gain)
-    } catch {}
-    testGainRef.current = null
-    testPlayingRef.current = false
-    setMicTestActive(false)
+    const test = testRef.current
+    if (!test) return
+    testRef.current = null
+    stopTestPlayback(test)
     setTestPlaying(false)
-    setTestGateOpen(false)
   }
 
   // Closing settings mid-test only tears down the audio graph, so lift the
   // call mute here too or peers would keep hearing nothing.
   useEffect(
     () => () => {
-      if (testPlayingRef.current) setMicTestActive(false)
+      const test = testRef.current
+      testRef.current = null
+      if (test) stopTestPlayback(test)
     },
     []
   )
@@ -73,14 +76,12 @@ function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnable
   useEffect(() => {
     if (gateEnabledPrevRef.current !== gateEnabled) {
       gateEnabledPrevRef.current = gateEnabled
-      gateEnabledRef.current = gateEnabled
       stopTest()
-    } else {
-      gateEnabledRef.current = gateEnabled
     }
   }, [gateEnabled])
 
-  // Stop when any mic setting that affects the stream changes
+  // Stop when any mic setting that affects the stream changes, and when the
+  // call's capture comes, goes or is replaced.
   useEffect(() => {
     stopTest()
   }, [
@@ -93,62 +94,39 @@ function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnable
     liveMicStream
   ])
 
-  // ── Initialize audio context + analyser ──────────────────────────
+  // ── Out of a call: own capture and the mic graph, from the draft ──
   useEffect(() => {
-    let ctx, stream, monitor
-    // Only a capture this component opened may be stopped on teardown; the
-    // call's belongs to soup and stopping it would cut the user's mic.
-    let ownsStream = false
+    if (liveMicStream) return
+    let ctx, stream, graph
     let cancelled = false
-    const releaseStream = () => {
-      if (ownsStream) stream?.getTracks().forEach((track) => track.stop())
+    const release = () => {
+      graph?.stop()
+      stream?.getTracks().forEach((track) => track.stop())
+      if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {})
     }
     const init = async () => {
       try {
         ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 })
-        if (liveMicStream) {
-          stream = liveMicStream
-        } else {
-          // Not in a channel: this meter owns the only capture. Goes through the
-          // shared acquire so the previous one is fully released before the new
-          // one opens, otherwise Chromium reuses its processing config and
-          // toggling AGC here changes nothing.
-          stream = await acquireMicCapture(micSettings)
-          ownsStream = true
-        }
-
+        // This meter owns the only capture. Goes through the shared acquire so
+        // the previous one is fully released before the new one opens, otherwise
+        // Chromium reuses its processing config and toggling AGC here changes
+        // nothing.
+        stream = await acquireMicCapture(micSettings)
         if (cancelled) {
-          releaseStream()
-          if (ctx.state !== 'closed') await ctx.close().catch(() => {})
+          release()
           return
         }
-
         if (ctx.state === 'suspended') await ctx.resume()
-        monitor = await createMicLevelMonitor(ctx, stream, {
-          // Mirror buildAudioProcessor: the mono RNNoise worklet is skipped on a
-          // stereo (Hi-Fi Voice) capture, so the meter must skip it too or it
-          // would show processing the call will not apply.
-          useRnnoise: micSettings.useRnnoise && !micProfileWantsStereo(micSettings)
-        })
-
+        // The live chain's own builder, so the preview is wired as a call is.
+        graph = await buildMicGraph(ctx, stream, micSettings, { threshold: thresholdRef.current })
         if (cancelled) {
-          monitor.stop()
-          releaseStream()
-          if (ctx.state !== 'closed') await ctx.close().catch(() => {})
+          release()
           return
         }
-
-        readRef.current = monitor.read
-        setAnalyserNode(monitor.analyser)
-        audioCtxRef.current = ctx
-        streamRef.current = stream
-        // Test playback uses the same post-RNNoise node the live gate receives.
-        sourceRef.current = monitor.outputNode
+        setOwnGraph({ ctx, graph })
       } catch (err) {
         if (!cancelled) console.error('[VolumeGateMeter] init failed', err)
-        monitor?.stop()
-        releaseStream()
-        if (ctx?.state !== 'closed') ctx?.close().catch(() => {})
+        release()
       }
     }
 
@@ -156,19 +134,15 @@ function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnable
 
     return () => {
       cancelled = true
-      cancelAnimationFrame(meterRafRef.current)
-      cancelAnimationFrame(testRafRef.current)
-      monitor?.stop()
-      try {
-        releaseStream()
-      } catch {}
-      try {
-        ctx?.close()
-      } catch {}
-      audioCtxRef.current = null
-      streamRef.current = null
-      sourceRef.current = null
-      readRef.current = null
+      // A test playing this graph ends with it.
+      const test = testRef.current
+      if (test && test !== LIVE_TEST && test.graph === graph) {
+        testRef.current = null
+        stopTestPlayback(test)
+        setTestPlaying(false)
+      }
+      release()
+      setOwnGraph(null)
     }
   }, [
     micSettings.deviceId,
@@ -176,6 +150,7 @@ function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnable
     micSettings.noiseSuppression,
     micSettings.autoGainControl,
     micSettings.useRnnoise,
+    micSettings.useVolumeGate,
     micSettings.sampleRate,
     micSettings.channelCount,
     // Hi-Fi Voice changes the capture layout and disables the browser DSP, so
@@ -185,58 +160,53 @@ function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnable
   ])
 
   // ── Level-meter polling loop ──────────────────────────────────────
+  // In a call: the committed chain's last reading (its own 25 Hz tick moves the
+  // gate). Out of a call: one update of this meter's graph per frame.
   useEffect(() => {
-    if (!analyserNode) return
-    const read = readRef.current
+    if (!liveMicStream && !ownGraph) return
 
     const loop = () => {
-      setAudioLevel(Math.min(100, read()))
+      let level = 0
+      let gated = false
+      let gateOpen = false
+      if (liveMicStream) {
+        const reading = readLiveMicMeter()
+        if (reading) ({ level, gated, gateOpen } = reading)
+      } else {
+        const reading = ownGraph.graph.update(thresholdRef.current)
+        level = reading.level
+        gated = ownGraph.graph.gated
+        gateOpen = reading.gateOpen
+      }
+      setAudioLevel(Math.min(100, level))
+      setMeterGated(gated)
+      setMeterGateOpen(gateOpen)
       meterRafRef.current = requestAnimationFrame(loop)
     }
 
     loop()
     return () => cancelAnimationFrame(meterRafRef.current)
-  }, [analyserNode])
+  }, [liveMicStream, ownGraph])
 
-  // ── Test: local playback, gating only when gate is enabled ────────
+  // ── Test: play back what is sent (the gate, when on, is in the graph) ─
   const startTest = () => {
-    if (testPlayingRef.current) return
-    const ctx = audioCtxRef.current
-    const source = sourceRef.current
-    const read = readRef.current
-    if (!ctx || !source || !analyserNode || !read) return
-
-    const gain = ctx.createGain()
-    const gateController = gateEnabledRef.current
-      ? createLevelGateController(ctx, gain, read, { threshold: thresholdRef.current })
-      : null
-    if (!gateController) gain.gain.setValueAtTime(1, ctx.currentTime)
-    testGainRef.current = gain
-
-    try {
-      source.connect(gain)
-      gain.connect(ctx.destination)
-    } catch (err) {
-      console.error('[VolumeGateMeter] test connect failed', err)
-      return
-    }
-
-    testPlayingRef.current = true
-    // We are hearing ourselves; peers in the call must not.
-    setMicTestActive(true)
-    setTestPlaying(true)
-    setTestGateOpen(!gateController)
-
-    const tick = () => {
-      if (gateController) {
-        const { open } = gateController.update(thresholdRef.current)
-        setTestGateOpen((previous) => (previous === open ? previous : open))
+    if (testRef.current) return
+    if (liveMicStream) {
+      setLiveMicTestPlayback(true)
+      testRef.current = LIVE_TEST
+    } else {
+      if (!ownGraph) return
+      try {
+        ownGraph.graph.output.connect(ownGraph.ctx.destination)
+      } catch (err) {
+        console.error('[VolumeGateMeter] test connect failed', err)
+        return
       }
-
-      testRafRef.current = requestAnimationFrame(tick)
+      testRef.current = ownGraph
+      // We are hearing ourselves; peers in a call must not.
+      setMicTestActive(true)
     }
-
-    tick()
+    setTestPlaying(true)
   }
 
   // The gate threshold is stored as a unitless 0-100 level (the same scale the
@@ -270,8 +240,8 @@ function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnable
       </div>
       {liveMicStream && (
         <p className="settings-section-desc" style={{ marginTop: 8 }}>
-          You&apos;re in a voice channel, so this meter shows your live mic. Capture settings
-          (gain, noise, echo) preview only after you hit Apply.
+          You&apos;re in a voice channel, so this shows what your mic is sending with the applied
+          settings. Changes preview after you hit Apply.
         </p>
       )}
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
@@ -280,8 +250,8 @@ function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnable
         </button>
         {testPlaying && (
           <p className="volume-gate-info" style={{ margin: 0 }}>
-            {gateEnabled ? (
-              testGateOpen ? (
+            {meterGated ? (
+              meterGateOpen ? (
                 <span className="vg-status vg-on">Audio transmitting</span>
               ) : (
                 <span className="vg-status vg-off">Audio filtered</span>

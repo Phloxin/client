@@ -971,12 +971,15 @@
 }
 
 /* Transparent range input laid over the track; only its thumb is visible and it
-   acts as the draggable threshold marker. */
+   acts as the draggable threshold marker. A range thumb's centre only travels
+   from half a thumb in from each end, so the input overhangs the track by half
+   the 8px (border-box) thumb on both sides: the marker's centre then sits at the
+   same fraction of the track as the bar's end at that level. */
 .vg-slider {
   position: absolute;
-  left: 0;
+  left: -4px;
   top: 0;
-  width: 100%;
+  width: calc(100% + 8px);
   height: 100%;
   margin: 0;
   -webkit-appearance: none;
@@ -989,6 +992,8 @@
 .vg-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
+  /* The border inside the 8px, so the overhang on .vg-slider matches. */
+  box-sizing: border-box;
   width: 8px;
   height: 18px;
   border-radius: 4px;
@@ -1006,6 +1011,7 @@
 }
 
 .vg-slider::-moz-range-thumb {
+  box-sizing: border-box;
   width: 8px;
   height: 18px;
   border-radius: 4px;

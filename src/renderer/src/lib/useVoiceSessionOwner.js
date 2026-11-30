@@ -109,6 +109,8 @@ export function useVoiceSessionOwner({
   const [speakingClients, setSpeakingClients] = useState({})
   // Our own speaking state, for the system-tray mic indicator.
   const [selfSpeaking, setSelfSpeaking] = useState(false)
+  // Our own "talking" decision, for auto-idle.
+  const [selfTalking, setSelfTalking] = useState(false)
   const { micSettings } = useSettings()
 
   const joinedRef = useRef(false)
@@ -424,6 +426,7 @@ export function useVoiceSessionOwner({
     setVideoStreams([])
     setSpeakingClients({})
     setSelfSpeaking(false)
+    setSelfTalking(false)
     onMediaStateRef.current(session.channelId, { state: 'idle' })
     if (info?.failed) {
       setError(info.reason)
@@ -448,6 +451,7 @@ export function useVoiceSessionOwner({
     setVideoStreams([])
     setSpeakingClients({})
     setSelfSpeaking(false)
+    setSelfTalking(false)
   }
 
   // Apply changed mic settings to the live capture — at the cheapest tier that
@@ -562,6 +566,7 @@ export function useVoiceSessionOwner({
     onMediaState: handleMediaState,
     onVideoStream: handleVideoStream,
     onClientSpeaking: handleClientSpeaking,
+    onLocalTalking: setSelfTalking,
     onStreamEnded: handleStreamEnded,
     onStreamPaused: handleStreamPaused,
     onScreenAudioError: handleScreenAudioError
@@ -654,6 +659,7 @@ export function useVoiceSessionOwner({
     setVideoStreams([])
     setSpeakingClients({})
     setSelfSpeaking(false)
+    setSelfTalking(false)
     setSourcePickerOpen(null)
     setSessionChannel(null)
   }
@@ -1024,6 +1030,7 @@ export function useVoiceSessionOwner({
       videoStreams,
       speakingClients,
       selfSpeaking,
+      selfTalking,
       sourcePickerOpen,
       ...actions
     }),
@@ -1037,6 +1044,7 @@ export function useVoiceSessionOwner({
       videoStreams,
       speakingClients,
       selfSpeaking,
+      selfTalking,
       sourcePickerOpen,
       actions
     ]
