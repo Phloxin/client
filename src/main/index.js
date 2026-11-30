@@ -10,7 +10,8 @@ import {
   screen,
   powerMonitor,
   powerSaveBlocker,
-  Menu
+  Menu,
+  Notification
 } from 'electron'
 import { basename, join } from 'path'
 import { createRequire } from 'node:module'
@@ -28,6 +29,7 @@ import { setupMediaEngine } from './mediaEngine'
 import { captureTarget } from './captureTarget'
 import { setupUpdater } from './updater'
 import { setupTray, setTrayVoiceState, destroyTray } from './tray'
+import { createOsNotifier } from './osNotifications'
 import {
   authorizationFor,
   clearSession,
@@ -137,6 +139,9 @@ const DEFAULT_APP_SETTINGS = {
   checkUpdatesOnLaunch: true
   // nativeScreenShare (absent means off): screen shares through the native media engine
   // where it can run (main/mediaEngine.js). Read at each share, not only at startup.
+  // nativeShareMaxBitrateMbps (absent means the default): the most a native share may send,
+  // in Mbps, one of the slider's stops. Passed on as stored; the stops and the default live
+  // in the renderer's lib/nativeShareBitrate.js. Read at each share.
 }
 
 function readAppSettings() {
@@ -1104,6 +1109,36 @@ app.whenReady().then(() => {
     })
   })
 
+  // ─── Desktop notifications (see osNotifications.js) ──────────────────
+  // The renderer decides whether an event pops up; main holds it back while any
+  // Pylon window has focus, and a click brings the main window forward and tells
+  // its renderer what to open. With PYLON_TEST=1 popups are recorded, not shown,
+  // so e2e clients never pop up on the real desktop.
+  const notificationsTestMode = process.env.PYLON_TEST === '1'
+  const notifier = createOsNotifier({
+    Notification,
+    anyWindowFocused: () =>
+      BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isFocused()),
+    onActivate: (target) => {
+      focusMainWindow()
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('notifications:activate', target)
+      }
+    },
+    platform: process.platform,
+    icon: iconPng,
+    testMode: notificationsTestMode
+  })
+  ipcMain.handle('notifications:supported', () => notifier.supported())
+  ipcMain.handle('notifications:show', (_, payload) => notifier.show(payload))
+  ipcMain.on('notifications:close', (_, key) => notifier.close(key))
+  if (notificationsTestMode) {
+    ipcMain.handle('notifications:test-recorded', () => notifier.recorded())
+    ipcMain.handle('notifications:test-assume-unfocused', (_, value) =>
+      notifier.setAssumeUnfocused(value === true)
+    )
+  }
+
   createWindow()
 
   // Windows system-tray icon with the live mic indicator + Open/Mute/Deafen/Quit
@@ -1126,10 +1161,12 @@ app.whenReady().then(() => {
   // The native media engine's sidecar (mediaengine:* IPC), behind the "Native screen share"
   // setting (nativeScreenShare in app-settings.json, absent means off), with
   // PYLON_NATIVE_SHARE as the override (main/nativeShareSource.js). The setting is read at
-  // each share, so a change needs no relaunch.
+  // each share, so a change needs no relaunch. The bitrate limit (nativeShareMaxBitrateMbps)
+  // goes to the renderer as stored, in the same status, also read at each share.
   // On Windows it captures the source the picker chose, as this process holds it.
   setupMediaEngine({
     nativeShareEnabled: () => readAppSettings().nativeScreenShare === true,
+    nativeShareMaxBitrate: () => readAppSettings().nativeShareMaxBitrateMbps,
     captureTarget: () =>
       captureTarget({
         sourceId: selectedScreenSourceId,

@@ -2,24 +2,31 @@ import { loadRnnoise, RnnoiseWorkletNode } from '@sapphi-red/web-noise-suppresso
 import rnnoiseWasmPath from '@sapphi-red/web-noise-suppressor/rnnoise.wasm?url'
 import rnnoiseSimdWasmPath from '@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url'
 import rnnoiseWorkletPath from '@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?url'
-import { createVoiceGraph } from '../voiceAudio'
-import { micConstraints, micProfileUsesRnnoise, micProfileWantsStereo } from '../micAudioProfile'
+import { createVoiceInput } from '../voiceAudio'
+import { micConstraints } from '../micAudioProfile'
+import { buildMicGraph as buildMicGraphWith } from '../micGraph'
 import { createSerialQueue } from '../serialQueue'
 import {
   createLevelGateController,
+  createSoundActivity,
   createSpeakingActivity,
   DEFAULT_VOLUME_GATE_THRESHOLD
 } from '../levelActivity'
+import { createRnnoiseNodePool } from './rnnoiseNodePool'
 
-export { createLevelGateController } from '../levelActivity'
+// Where the mic is measured (see micGraph.js): the gate and the settings bar
+// read a graph's `level` point, and the ring, "talking" (muted warning,
+// auto-idle) and Test Mic its `output` point. The one exception is a publish
+// whose chain failed to build: createSpeakingDetector then reads the raw
+// capture, which is what is sent.
 
 // The RNNoise WASM binary is fetched once and reused across AudioContexts.
 let rnnoiseBinaryPromise = null
 
 // ─── Shared 25 Hz audio ticker ────────────────────────────────────
-// Speaking detectors and the live volume gate all need the same hidden-window-safe
-// cadence. One timer avoids an independent wakeup for every stream while keeping
-// analyser reads exactly where they were.
+// The live mic chain (gate and decisions) and the fallback speaking detector all
+// need the same hidden-window-safe cadence. One timer avoids an independent
+// wakeup for every stream while keeping analyser reads exactly where they were.
 const AUDIO_TICK_INTERVAL_MS = 40
 const audioTickerCallbacks = new Set()
 let audioTickerTimer = null
@@ -85,8 +92,8 @@ function getRnnoiseBinary() {
 // RNNoise worklet module is fetched/compiled once, not on every publish or
 // settings Apply (which used to rebuild the context and re-addModule each
 // time). Suspended on media reset rather than closed, so the compiled module
-// survives for the next publish. RNNoise is trained on 48 kHz audio, so the
-// rate is pinned.
+// and the pooled RNNoise nodes (micRnnoisePool) survive for the next publish.
+// RNNoise is trained on 48 kHz audio, so the rate is pinned.
 let micContext = null
 // Set when the context reports that its output device failed (it renders to
 // the default output even though nothing here is audible). Such a context
@@ -114,6 +121,26 @@ function ensureRnnoiseWorklet(audioContext) {
 async function createRnnoiseProcessor(audioContext) {
   const [binary] = await Promise.all([getRnnoiseBinary(), ensureRnnoiseWorklet(audioContext)])
   return new RnnoiseWorkletNode(audioContext, { maxChannels: 1, wasmBinary: binary })
+}
+
+// The mic chain's RNNoise nodes, reused across rebuilds in the same context. A
+// node's destroy() never reaches its processor, so a retired node would keep its
+// WASM instance until the context closes, and the renderer runs out of WASM
+// memory after about 124 of them. A stopped chain hands its node back instead.
+const micRnnoisePool = createRnnoiseNodePool(createRnnoiseProcessor)
+
+const micGraphCollaborators = {
+  createVoiceInput,
+  createLevelReader: (audioContext) => createSpeechLevelReader(audioContext),
+  acquireRnnoise: (audioContext) => micRnnoisePool.acquire(audioContext),
+  releaseRnnoise: (audioContext, node) => micRnnoisePool.release(audioContext, node),
+  createLevelGateController
+}
+
+// The only mic graph builder (micGraph.js), on the real nodes. Used by the live
+// chain and by the settings meter out of a call, on its own context.
+export function buildMicGraph(audioContext, stream, micSettings, options) {
+  return buildMicGraphWith(micGraphCollaborators, audioContext, stream, micSettings, options)
 }
 
 // Fires when the live mic context failed, so the caller can move the chain
@@ -171,102 +198,94 @@ async function getMicContext() {
 }
 
 // ─── Build the local audio processing chain ──────────────────────
-// Folds the captured mic stream to mono first, then wires it through optional
-// RNNoise denoising (an AudioWorklet that suppresses keyboard/typing and steady
-// background noise while preserving voice) and the optional volume gate.
-// Returns the processed stream plus a stop() that tears the chain down. The
-// processed stream is also the source of truth for the local speaking indicator,
-// so it reflects everything that can affect what peers receive (including
-// RNNoise and a closed volume gate).
+// The live chain: buildMicGraph on the shared mic context, the encoder's
+// destination after the graph's output, and one 25 Hz tick that moves the gate
+// and makes the two decisions at the output: "sound" (the ring: the mic is
+// sending audible sound) and "talking" (the muted warning and auto-idle).
+// Muting disables the destination's *track*, not the graph feeding it, so both
+// keep deciding while muted. stop() emits nothing: local speaking state follows
+// whichever chain soup has committed, and soup clears it when it releases one.
 export async function buildAudioProcessor(stream, micSettings, hooks = {}) {
-  const stereo = micProfileWantsStereo(micSettings)
-  // The RNNoise worklet is a mono, speech-trained denoiser: it cannot preserve a
-  // stereo image and would gut music, which is exactly what Hi-Fi Voice is for.
-  const needsRnnoise = micProfileUsesRnnoise(micSettings)
-  const needsGate = micSettings.useVolumeGate
   // Seed the live threshold from the settings this chain is being built with, so
   // a rebuild and a live drag can't disagree about the current value.
   setVolumeGateThreshold(micSettings.volumeGateThreshold)
 
   const audioContext = await getMicContext()
-  const { source, input, destination } = createVoiceGraph(audioContext, stream, { stereo })
-  // Every node this chain creates, so stop() can detach them from the shared
-  // context (which lives on for the next publish, unlike the old
-  // context-per-publish teardown).
-  const chainNodes = [source, input, destination]
-  let node = input
-  let rnnoiseNode = null
-  let stopGateTicker = null
-  let gateController = null
+  const graph = await buildMicGraph(audioContext, stream, micSettings, {
+    threshold: micSettings.volumeGateThreshold
+  })
+  let destination = null
+  let stopTicker = null
 
-  if (needsRnnoise) {
+  const stop = () => {
+    stopTicker?.()
+    stopTicker = null
+    graph.stop()
     try {
-      rnnoiseNode = await createRnnoiseProcessor(audioContext)
-      node.connect(rnnoiseNode)
-      node = rnnoiseNode
-      console.log('[Soup] RNNoise denoiser applied')
-    } catch (err) {
-      // Fall through to the mono fold and whatever processing remains.
-      console.error('[Soup] RNNoise init failed, skipping:', err)
+      destination?.disconnect()
+    } catch {
+      // Already detached.
     }
+    // The shared context stays open (suspended on media reset) so the
+    // compiled worklet module and the pooled RNNoise nodes are reused by the
+    // next publish.
   }
 
-  if (needsGate) {
-    const reader = createSpeechLevelReader(audioContext)
-    const gate = audioContext.createGain()
-    gateController = createLevelGateController(audioContext, gate, reader.read, {
-      threshold: micSettings.volumeGateThreshold,
-      onOpenChange: hooks.onGateOpenChange
-    })
-    chainNodes.push(...reader.nodes, gate)
-    // Analysis is a sidechain so the speech-band filters never color outgoing
-    // audio. The untouched denoised signal passes through the controlled gain.
-    node.connect(reader.input)
-    node.connect(gate)
-    node = gate
-
-    // 25Hz via the shared ticker, not rAF: level detection needs far less than
-    // display rate, and rAF is throttled/paused when the window is hidden — which
-    // would stall the gate and stick outgoing audio gated/ungated while minimized.
-    // The threshold is read per tick from module state rather than captured, so
-    // dragging the slider moves the gate live instead of needing a republish.
-    stopGateTicker = registerAudioTickerCallback(() => gateController.update(liveGateThreshold))
+  try {
+    // Configured as createVoiceGraph does: Chromium's destination defaults to
+    // stereo, so match the signal and the Opus profile explicitly.
+    destination = audioContext.createMediaStreamDestination()
+    destination.channelCount = graph.plan.stereo ? 2 : 1
+    destination.channelCountMode = 'explicit'
+    graph.output.connect(destination)
+  } catch (err) {
+    stop()
+    throw err
+  }
+  if (graph.gated) {
     console.log('[Soup] Volume gate applied, threshold:', micSettings.volumeGateThreshold)
   }
 
-  node.connect(destination)
-
-  const stop = () => {
-    stopGateTicker?.()
-    stopGateTicker = null
-    gateController?.release()
-    try {
-      rnnoiseNode?.destroy()
-    } catch {
-      // The worklet may already have torn itself down.
+  const sound = createSoundActivity()
+  const talking = createSpeakingActivity()
+  let reading = null
+  let soundOn = false
+  let talkingOn = false
+  // 25Hz via the shared ticker, not rAF: level detection needs far less than
+  // display rate, and rAF is throttled/paused when the window is hidden — which
+  // would stall the gate and stick outgoing audio gated/ungated while minimized.
+  // The threshold is read per tick from module state rather than captured, so
+  // it can move without a rebuild (setVolumeGateThreshold).
+  stopTicker = registerAudioTickerCallback(() => {
+    reading = graph.update(liveGateThreshold)
+    const now = performance.now()
+    const nextSound = sound.update(reading.output.wide.level, now)
+    const nextTalking = talking.update(reading.output.level, reading.output.raw, now)
+    if (nextSound !== soundOn) {
+      soundOn = nextSound
+      hooks.onSoundChange?.(nextSound)
     }
-    for (const chainNode of chainNodes) {
-      try {
-        chainNode.disconnect()
-      } catch {
-        // A partially built or already-stopped chain is safe to ignore.
-      }
+    if (nextTalking !== talkingOn) {
+      talkingOn = nextTalking
+      hooks.onTalkingChange?.(nextTalking)
     }
-    // The shared context stays open (suspended on media reset) so the
-    // compiled worklet module is reused by the next publish.
-  }
+  })
 
-  // `tap` is the last graph node before the destination — everything that decides
-  // what peers receive (mono fold, RNNoise, volume gate) has already been applied.
-  // The muted-talk detector listens there instead of the raw capture, so it only
-  // hears audio that would really be transmitted, and it keeps hearing it while
-  // muted (muting disables the destination's *track*, not the graph feeding it).
   return {
     stream: destination.stream,
     stop,
-    tap: { context: audioContext, node },
-    gated: Boolean(needsGate),
-    gateOpen: () => gateController?.isOpen() === true
+    gated: graph.gated,
+    context: audioContext,
+    output: graph.output,
+    sound: () => soundOn,
+    talking: () => talkingOn,
+    // What the settings meter shows while this chain is the committed one.
+    meter: () => ({
+      level: reading?.level ?? 0,
+      gateOpen: reading?.gateOpen ?? graph.gateOpen(),
+      gated: graph.gated,
+      threshold: liveGateThreshold
+    })
   }
 }
 
@@ -314,10 +333,16 @@ export function acquireMicCapture(micSettings, previousStream) {
 // normal speech, and loud speech occupy distinct parts of the meter instead of
 // clustering near its upper end. Smoothing uses real elapsed time, so meter (rAF)
 // and detector/gate (25 Hz) respond alike.
+// wide() is a second reading on the same scale that continues under 0, down to
+// -100 dBFS, so the detector can see sound quieter than the meter's zero.
 const SPEECH_LEVEL_FLOOR_DB = -60
 const SPEECH_LEVEL_CEILING_DB = -5
+const SPEECH_LEVEL_WIDE_FLOOR_DB = -100
 const SPEECH_LEVEL_ATTACK_MS = 35
 const SPEECH_LEVEL_RELEASE_MS = 180
+
+const speechLevelOf = (db) =>
+  ((db - SPEECH_LEVEL_FLOOR_DB) / (SPEECH_LEVEL_CEILING_DB - SPEECH_LEVEL_FLOOR_DB)) * 100
 
 function createSpeechLevelReader(audioContext) {
   const highpass = audioContext.createBiquadFilter()
@@ -338,6 +363,8 @@ function createSpeechLevelReader(audioContext) {
   const data = new Float32Array(analyser.fftSize)
   let smoothedLevel = 0
   let lastRawLevel = 0
+  let wideSmoothedLevel = 0
+  let wideRawLevel = 0
   let lastReadAt = null
 
   const read = () => {
@@ -347,18 +374,16 @@ function createSpeechLevelReader(audioContext) {
 
     const rms = Math.sqrt(sumSquares / data.length)
     const db = rms > 0 ? 20 * Math.log10(rms) : SPEECH_LEVEL_FLOOR_DB
-    const rawLevel = Math.max(
-      0,
-      Math.min(
-        100,
-        ((db - SPEECH_LEVEL_FLOOR_DB) / (SPEECH_LEVEL_CEILING_DB - SPEECH_LEVEL_FLOOR_DB)) * 100
-      )
-    )
+    const rawLevel = Math.max(0, Math.min(100, speechLevelOf(db)))
     lastRawLevel = rawLevel
+    // Digital silence reads as the wide floor.
+    const wideDb = rms > 0 ? Math.max(db, SPEECH_LEVEL_WIDE_FLOOR_DB) : SPEECH_LEVEL_WIDE_FLOOR_DB
+    wideRawLevel = Math.min(100, speechLevelOf(wideDb))
 
     const now = performance.now()
     if (lastReadAt == null) {
       smoothedLevel = rawLevel
+      wideSmoothedLevel = wideRawLevel
     } else {
       const elapsedMs = Math.max(1, now - lastReadAt)
       const timeConstant =
@@ -366,6 +391,10 @@ function createSpeechLevelReader(audioContext) {
       const alpha = 1 - Math.exp(-elapsedMs / timeConstant)
       smoothedLevel += (rawLevel - smoothedLevel) * alpha
       if (smoothedLevel < 0.05) smoothedLevel = 0
+      const wideTimeConstant =
+        wideRawLevel > wideSmoothedLevel ? SPEECH_LEVEL_ATTACK_MS : SPEECH_LEVEL_RELEASE_MS
+      const wideAlpha = 1 - Math.exp(-elapsedMs / wideTimeConstant)
+      wideSmoothedLevel += (wideRawLevel - wideSmoothedLevel) * wideAlpha
     }
     lastReadAt = now
     return smoothedLevel
@@ -376,7 +405,8 @@ function createSpeechLevelReader(audioContext) {
     analyser,
     nodes: [highpass, lowpass, analyser],
     read,
-    raw: () => lastRawLevel
+    raw: () => lastRawLevel,
+    wide: () => ({ level: wideSmoothedLevel, raw: wideRawLevel })
   }
 }
 
@@ -394,92 +424,55 @@ export function setVolumeGateThreshold(threshold) {
   liveGateThreshold = value
 }
 
-// Build the same post-browser/post-RNNoise analysis sidechain used by the live
-// gate. The returned outputNode is also suitable for local test playback.
-export async function createMicLevelMonitor(audioContext, stream, micSettings) {
-  const source = audioContext.createMediaStreamSource(stream)
-  let outputNode = source
-  let rnnoiseNode = null
-
-  if (micSettings.useRnnoise) {
-    try {
-      rnnoiseNode = await createRnnoiseProcessor(audioContext)
-      source.connect(rnnoiseNode)
-      outputNode = rnnoiseNode
-    } catch (err) {
-      console.error('[Soup] RNNoise monitor init failed, using raw mic:', err)
-    }
-  }
-
-  const reader = createSpeechLevelReader(audioContext)
-  outputNode.connect(reader.input)
-
-  const stop = () => {
-    try {
-      outputNode.disconnect(reader.input)
-    } catch {
-      // Already disconnected during a settings rebuild.
-    }
-    for (const node of reader.nodes) {
-      try {
-        node.disconnect()
-      } catch {
-        // A partially initialized monitor is safe to tear down.
-      }
-    }
-    try {
-      rnnoiseNode?.destroy()
-    } catch {
-      // The worklet may already have torn itself down.
-    }
-    try {
-      source.disconnect()
-    } catch {
-      // Source may be the output node and already disconnected above.
-    }
-  }
-
-  return { source, outputNode, analyser: reader.analyser, read: reader.read, stop }
-}
-
 // ─── Detect speaking activity on an audio stream ──────────────────
-// Returns a stop function. Calls onChange(isSpeaking) whenever the
-// speaking state changes, and once more with false on stop.
-// The on-level follows the stream's noise floor (createSpeakingActivity).
+// For a publish with no chain (it failed to build and the raw capture is sent),
+// so the stream itself is the output. Returns a stop function. Calls
+// onChange(isSpeaking) whenever the speaking state changes, and once more with
+// false on stop. The same two decisions as the live chain: onChange is "sending
+// sound" (createSoundActivity on the wide reading), onTalkingChange is
+// "talking" (createSpeakingActivity on the clamped reading).
 export function createSpeakingDetector(
   stream,
   onChange,
   {
-    threshold = 12,
     hysteresis = 3,
     holdMs = 250,
+    onTalkingChange = null,
     audioContext: providedContext = null,
     sourceNode: providedSource = null
   } = {}
 ) {
   if (!stream.getAudioTracks().length) return () => {}
 
-  // When the caller hands us its playback context and the per-stream source node
-  // (the remote-voice path does), detection adds only analysis nodes — no extra
-  // AudioContext (a live render thread) and no second createMediaStreamSource per
-  // stream (a separate, drift-prone track→WebAudio bridge). Standalone callers
-  // (e.g. the settings mic test) pass neither and get a private context + own
-  // source, closed on stop exactly as before.
+  // When the caller hands us a context (soup passes its playback context) and
+  // optionally a source node, detection adds only analysis nodes — no extra
+  // AudioContext (a live render thread) and no second createMediaStreamSource
+  // (a separate, drift-prone track→WebAudio bridge). A caller passing neither
+  // gets a private context + own source, closed on stop.
   const ownContext = !providedContext
   const audioContext = providedContext ?? new (window.AudioContext || window.webkitAudioContext)()
   const reader = createSpeechLevelReader(audioContext)
   const source = providedSource ?? audioContext.createMediaStreamSource(stream)
   source.connect(reader.input)
 
-  const activity = createSpeakingActivity({ threshold, hysteresis, holdMs })
+  const sound = createSoundActivity({ holdMs })
+  const talking = createSpeakingActivity({ hysteresis, holdMs })
   let speaking = false
+  let isTalking = false
 
   const tick = () => {
     const level = reader.read()
-    const next = activity.update(level, reader.raw(), performance.now())
-    if (next === speaking) return
-    speaking = next
-    onChange(next)
+    const now = performance.now()
+    const nextSpeaking = sound.update(reader.wide().level, now)
+    const nextTalking = talking.update(level, reader.raw(), now)
+    if (nextSpeaking !== speaking) {
+      speaking = nextSpeaking
+      onChange(nextSpeaking)
+    }
+    if (nextTalking !== isTalking) {
+      isTalking = nextTalking
+      onTalkingChange?.(nextTalking)
+    }
   }
   // 25Hz via the shared hidden-window-safe ticker. Registration invokes the
   // callback once immediately, matching the previous startup behavior.
@@ -488,6 +481,7 @@ export function createSpeakingDetector(
   return () => {
     unregisterTicker()
     if (speaking) onChange(false)
+    if (isTalking) onTalkingChange?.(false)
     try {
       // A provided (shared) source also feeds the playback gain, so only detach
       // our own tap into the analysis chain — never a full source.disconnect().

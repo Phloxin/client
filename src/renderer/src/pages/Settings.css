@@ -367,13 +367,43 @@
 
 /* Toast toggle — only on notifications that raise a banner. Tinted while the
    banner is on, muted (and crossed-out icon) once it's suppressed. */
-.sound-toast-btn.active {
+.sound-toast-btn.active,
+.sound-os-btn.active {
   border-color: var(--color-primary);
   color: var(--color-primary);
 }
 
-.sound-toast-btn:not(.active) {
+.sound-toast-btn:not(.active),
+.sound-os-btn:not(.active) {
   color: var(--color-text-tertiary);
+}
+
+/* Desktop-notification toggle — same look as the toast one, dimmed while the
+   Desktop notifications switch is off (or no notification service exists). */
+.sound-os-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.sound-os-btn:disabled:hover {
+  background: transparent;
+}
+
+.sound-os-btn:disabled:active {
+  transform: none;
+}
+
+/* Desktop notifications row: Send test + the master switch. */
+.os-notify-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-md);
+  flex-shrink: 0;
+}
+
+.os-notify-row .toggle-switch input:disabled + .toggle-slider {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* Header row of a notification-sound section: section title + master toggle. */
@@ -559,6 +589,176 @@
   font-size: var(--font-size-sm);
   font-variant-numeric: tabular-nums;
   color: var(--color-text-secondary);
+}
+
+/* Native share bitrate limit (Advanced): a stepped slider with a mark per stop, its
+   track a moving wave. The thumb is 14px wide and its centre travels from 7px in from
+   each end of the track, so the marks row is inset by 7px to sit under it. */
+.native-share-bitrate-row {
+  align-items: flex-start;
+}
+
+/* Level with the wave's middle line. */
+.native-share-bitrate-row .settings-volume-value {
+  line-height: 44px;
+  /* As wide as the longest value ("20 Mbps"), so the slider keeps its width. */
+  width: 7ch;
+  font-family: var(--font-family-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The wave slider (components/BitrateWaveSlider.jsx): a canvas behind a native range
+   input whose track is transparent. */
+.bitrate-wave {
+  flex: 1;
+  min-width: 0;
+}
+
+.bitrate-wave-track {
+  position: relative;
+  height: 44px;
+}
+
+.bitrate-wave-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.bitrate-wave-input {
+  -webkit-appearance: none;
+  appearance: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+}
+
+.bitrate-wave-input::-webkit-slider-runnable-track {
+  height: 100%;
+  background: transparent;
+}
+
+.bitrate-wave-input::-moz-range-track {
+  background: transparent;
+}
+
+/* A vertical pill, 14px wide as the marks' inset assumes. */
+.bitrate-wave-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  width: 14px;
+  height: 32px;
+  margin-top: 6px;
+  border-radius: 7px;
+  background: var(--color-surface);
+  border: 2px solid var(--color-primary);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.bitrate-wave-input::-webkit-slider-thumb:hover {
+  transform: scaleY(1.08);
+}
+
+.bitrate-wave-input::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 14px;
+  height: 32px;
+  border-radius: 7px;
+  background: var(--color-surface);
+  border: 2px solid var(--color-primary);
+  cursor: pointer;
+}
+
+.bitrate-wave-input:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--ring-color);
+  outline-offset: 2px;
+}
+
+.bitrate-wave-marks {
+  position: relative;
+  height: 36px;
+  margin: 4px 7px 0;
+}
+
+.bitrate-wave-mark {
+  position: absolute;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  transform: translateX(-50%);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+  transition: color 0.12s ease;
+}
+
+.bitrate-wave-notch {
+  width: 2px;
+  height: 5px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--color-text-tertiary) 60%, transparent);
+  transition: background-color 0.12s ease;
+}
+
+/* The default's stop: a dot in place of the notch and the word under its number, in the
+   quiet colour unless it is the selected one. */
+.bitrate-wave-mark.is-default .bitrate-wave-notch {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--color-text-tertiary);
+}
+
+/* The selected stop (exactly one, following the thumb, also while off): number and notch
+   (or the default's dot) in the accent. */
+.bitrate-wave-mark.is-selected {
+  color: var(--color-primary);
+  font-weight: var(--font-weight-semibold);
+}
+
+.bitrate-wave-mark.is-selected .bitrate-wave-notch {
+  background: var(--color-primary);
+}
+
+.bitrate-wave-default {
+  font-size: 10px;
+  font-weight: var(--font-weight-regular);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* Off while the native share toggle is: dimmed, and nothing looks draggable. */
+.native-share-bitrate.is-disabled {
+  opacity: 0.55;
+}
+
+.bitrate-wave-input:disabled {
+  cursor: default;
+}
+
+.bitrate-wave-input:disabled::-webkit-slider-thumb {
+  border-color: var(--color-text-tertiary);
+  cursor: default;
+  transform: none;
+}
+
+.bitrate-wave-input:disabled::-moz-range-thumb {
+  border-color: var(--color-text-tertiary);
+  cursor: default;
 }
 
 /* ── Misc rows used by Audio / Keybinds panels ─────────────────────────── */
@@ -765,16 +965,21 @@
   bottom: 0;
   background: linear-gradient(90deg, var(--color-success), var(--color-primary));
   border-radius: 5px;
-  transition: width 0.06s linear;
+  /* No transition here. The width is rewritten every animation frame and the level is
+     already smoothed in createSpeechLevelReader (lib/soup/localAudio.js). A transition
+     retargeted every frame can be held at zero progress, which left the bar empty. */
 }
 
 /* Transparent range input laid over the track; only its thumb is visible and it
-   acts as the draggable threshold marker. */
+   acts as the draggable threshold marker. A range thumb's centre only travels
+   from half a thumb in from each end, so the input overhangs the track by half
+   the 8px (border-box) thumb on both sides: the marker's centre then sits at the
+   same fraction of the track as the bar's end at that level. */
 .vg-slider {
   position: absolute;
-  left: 0;
+  left: -4px;
   top: 0;
-  width: 100%;
+  width: calc(100% + 8px);
   height: 100%;
   margin: 0;
   -webkit-appearance: none;
@@ -787,6 +992,8 @@
 .vg-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
+  /* The border inside the 8px, so the overhang on .vg-slider matches. */
+  box-sizing: border-box;
   width: 8px;
   height: 18px;
   border-radius: 4px;
@@ -804,6 +1011,7 @@
 }
 
 .vg-slider::-moz-range-thumb {
+  box-sizing: border-box;
   width: 8px;
   height: 18px;
   border-radius: 4px;

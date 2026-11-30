@@ -1,7 +1,12 @@
 import { useState, useEffect } from 'react'
 import { IconAlertTriangle, IconCircleCheck, IconDownload } from '@tabler/icons-react'
-import { useSettings } from '../context/SettingsContext'
+import BitrateWaveSlider from './BitrateWaveSlider'
 import { resetCameraCodecPreference, resetScreenCodecPreference } from '../lib/soup'
+import {
+  NATIVE_SHARE_BITRATE_STOPS_MBPS,
+  NATIVE_SHARE_DEFAULT_BITRATE_MBPS,
+  nativeShareLimitMbps
+} from '../lib/nativeShareBitrate'
 
 // The keep-awake blocker is only wired up for Windows and Linux in main.
 const supportsIdleInhibitor = window.api?.platform === 'win32' || window.api?.platform === 'linux'
@@ -15,16 +20,21 @@ let cachedSettings = null
 // sidecar binary): asked at each mount, cached like the settings above.
 let cachedNativeShareShown = null
 
-// Advanced settings. Two kinds live here:
-//   - Codec badge: a renderer-only appearance pref (localStorage via context).
+// Advanced settings. (The stream codec badge became the stream view's Debug
+// Information overlay, toggled from a stream's right-click menu.) A first group holds
+// hardware acceleration, keep system awake and diagnostic logs; the two native share rows
+// sit under a "Screen Share" heading in a group of their own, all of it shown only where
+// main says the native share can work.
 //   - Hardware acceleration: a Chromium startup flag the MAIN process applies
 //     before app 'ready', so it's persisted main-side and needs a relaunch.
 //   - Keep system awake: a power-save blocker main starts/stops on the fly.
 //   - Native screen share: main reads it at each share (main/mediaEngine.js), so it applies
 //     to the next share with no relaunch. Shown only where main says it can work.
+//   - Native share bitrate limit: the most a native share may send, a slider over the
+//     stops in lib/nativeShareBitrate.js (nativeShareMaxBitrateMbps in app-settings.json,
+//     absent means the default). Main passes it on in the media engine's status at each
+//     share, so it applies to the next share. Shown with the toggle, usable only while it is on.
 function AdvancedSettings() {
-  const { appearanceSettings, updateAppearanceSettings } = useSettings()
-
   // Seed from the cache so a remount shows the right state immediately; null
   // only on the very first mount, before the main process has ever answered.
   const seedHwAccel = cachedSettings ? cachedSettings.hardwareAcceleration !== false : null
@@ -37,6 +47,9 @@ function AdvancedSettings() {
   )
   const [nativeShare, setNativeShare] = useState(
     cachedSettings ? cachedSettings.nativeScreenShare === true : null
+  )
+  const [nativeShareLimit, setNativeShareLimit] = useState(
+    nativeShareLimitMbps(cachedSettings?.nativeShareMaxBitrateMbps)
   )
   const [nativeShareShown, setNativeShareShown] = useState(cachedNativeShareShown === true)
   const [diagnosticsAvailable, setDiagnosticsAvailable] = useState(false)
@@ -55,6 +68,7 @@ function AdvancedSettings() {
         setAppliedHwAccel(enabled)
         setPreventSleep(settings?.preventSleep === true)
         setNativeShare(settings?.nativeScreenShare === true)
+        setNativeShareLimit(nativeShareLimitMbps(settings?.nativeShareMaxBitrateMbps))
       })
       .catch((error) => {
         console.error('[AdvancedSettings] Failed to load app settings:', error)
@@ -63,6 +77,7 @@ function AdvancedSettings() {
         setAppliedHwAccel(true)
         setPreventSleep(false)
         setNativeShare(false)
+        setNativeShareLimit(NATIVE_SHARE_DEFAULT_BITRATE_MBPS)
       })
     return () => {
       cancelled = true
@@ -111,6 +126,13 @@ function AdvancedSettings() {
     if (cachedSettings) cachedSettings.nativeScreenShare = enabled
     window.electron?.ipcRenderer?.send('set-app-settings', { nativeScreenShare: enabled })
   }
+
+  const changeNativeShareLimit = (mbps) => {
+    setNativeShareLimit(mbps)
+    if (cachedSettings) cachedSettings.nativeShareMaxBitrateMbps = mbps
+    window.electron?.ipcRenderer?.send('set-app-settings', { nativeShareMaxBitrateMbps: mbps })
+  }
+  const nativeShareLimitDisabled = nativeShare !== true
 
   const toggleHwAccel = (enabled) => {
     setHwAccel(enabled)
@@ -163,8 +185,8 @@ function AdvancedSettings() {
             <label htmlFor="hw-accel-toggle">Hardware Acceleration</label>
             <p className="settings-section-desc">
               Use the GPU for video encoding and rendering. Leave on for the best screen-share
-              performance. Turn off only if you see black frames, crashes, or graphical glitches —
-              this forces slower software encoding. Restarts the app.
+              performance. Turn off only if you see black frames, crashes, or graphical glitches,
+              since this forces slower software encoding. Restarts the app.
             </p>
           </div>
           <label className="toggle-switch">
@@ -189,25 +211,6 @@ function AdvancedSettings() {
           </div>
         )}
 
-        <div className="settings-section settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor="codec-badge-toggle">Stream Codec Badge</label>
-            <p className="settings-section-desc">
-              Show the video codec and hardware/software encoder (e.g. “AV1 HW”) on the focused
-              stream, so you can confirm what a share is actually using.
-            </p>
-          </div>
-          <label className="toggle-switch">
-            <input
-              type="checkbox"
-              id="codec-badge-toggle"
-              checked={appearanceSettings.showCodecBadge !== false}
-              onChange={(e) => updateAppearanceSettings({ showCodecBadge: e.target.checked })}
-            />
-            <span className="toggle-slider" />
-          </label>
-        </div>
-
         {supportsIdleInhibitor && (
           <div className="settings-section settings-toggle-row">
             <div className="settings-toggle-copy">
@@ -225,29 +228,6 @@ function AdvancedSettings() {
                 checked={preventSleep ?? false}
                 disabled={preventSleep == null}
                 onChange={(e) => togglePreventSleep(e.target.checked)}
-              />
-              <span className="toggle-slider" />
-            </label>
-          </div>
-        )}
-
-        {nativeShareShown && (
-          <div className="settings-section settings-toggle-row">
-            <div className="settings-toggle-copy">
-              <label htmlFor="native-share-toggle">Native screen share (experimental)</label>
-              <p className="settings-section-desc">
-                Screen shares are captured and encoded outside the browser engine, which keeps the
-                frame rate up while a game uses the GPU. If it cannot start, the share falls back to
-                the normal path by itself.
-              </p>
-            </div>
-            <label className="toggle-switch">
-              <input
-                type="checkbox"
-                id="native-share-toggle"
-                checked={nativeShare ?? false}
-                disabled={nativeShare == null}
-                onChange={(e) => toggleNativeShare(e.target.checked)}
               />
               <span className="toggle-slider" />
             </label>
@@ -289,6 +269,64 @@ function AdvancedSettings() {
           </div>
         )}
       </div>
+
+      {nativeShareShown && (
+        <>
+          <div className="theme-switcher-header">
+            <h3>Screen Share</h3>
+          </div>
+
+          <div className="settings-panel-group">
+            <div className="settings-section settings-toggle-row">
+              <div className="settings-toggle-copy">
+                <label htmlFor="native-share-toggle">Native Screen Share (Experimental)</label>
+                <p className="settings-section-desc">
+                  Captures and encodes your screen with Pylon's own native encoder instead of the
+                  browser's, which can keep the frame rate up while a game is using the GPU. If it
+                  cannot start, the share falls back to the standard method automatically. If you
+                  are already streaming, restart the stream for the change to take effect.
+                </p>
+              </div>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  id="native-share-toggle"
+                  checked={nativeShare ?? false}
+                  disabled={nativeShare == null}
+                  onChange={(e) => toggleNativeShare(e.target.checked)}
+                />
+                <span className="toggle-slider" />
+              </label>
+            </div>
+
+            <div
+              className={`settings-section native-share-bitrate${
+                nativeShareLimitDisabled ? ' is-disabled' : ''
+              }`}
+            >
+              <label htmlFor="native-share-bitrate-slider">Native Share Bitrate Limit</label>
+              <p className="settings-section-desc">
+                The most your native screen share may send. Lower it if your game lags or loses
+                packets while you share; raise it for a sharper picture on a fast upload. Keep it
+                under about two thirds of your upload speed. If you are already streaming, restart
+                the stream for the change to take effect.
+              </p>
+              <div className="settings-volume-row native-share-bitrate-row">
+                <BitrateWaveSlider
+                  id="native-share-bitrate-slider"
+                  stops={NATIVE_SHARE_BITRATE_STOPS_MBPS}
+                  value={nativeShareLimit}
+                  defaultValue={NATIVE_SHARE_DEFAULT_BITRATE_MBPS}
+                  unit="Mbps"
+                  disabled={nativeShareLimitDisabled}
+                  onChange={changeNativeShareLimit}
+                />
+                <span className="settings-volume-value">{nativeShareLimit} Mbps</span>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   )
 }

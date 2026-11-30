@@ -1622,7 +1622,8 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
       codec,
       configured,
       previewSeen: () => selfScreenPreviewSeen,
-      previewOverride: status.preview
+      previewOverride: status.preview,
+      maxBitrateMbps: status.maxBitrateMbps
     })
   } catch (error) {
     // A capture startNativeShare did not take over is closed here.

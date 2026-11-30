@@ -11,7 +11,7 @@
 // each tier does.
 // Extension-qualified so node:test can load this module directly (the bundler
 // resolves either form).
-import { micConstraints, micProfileUsesRnnoise, micProfileWantsStereo } from './micAudioProfile.js'
+import { micConstraints, micGraphPlan } from './micAudioProfile.js'
 
 export const REPUBLISH_SCOPE = {
   // Nothing that affects capture or encoding changed (playback-only keys, or a
@@ -33,15 +33,11 @@ export function micCaptureKey(micSettings) {
   return JSON.stringify(micConstraints(micSettings))
 }
 
-// The processing-graph identity: what buildAudioProcessor would actually wire up.
-// RNNoise is the *effective* value (a stereo profile skips the mono denoiser),
-// so a toggle that changes nothing observable doesn't force a rebuild.
+// The processing-graph identity: the plan buildMicGraph wires up. RNNoise is the
+// *effective* value (a stereo profile skips the mono denoiser), so a toggle that
+// changes nothing observable doesn't force a rebuild.
 export function micGraphKey(micSettings) {
-  return JSON.stringify({
-    useRnnoise: micProfileUsesRnnoise(micSettings),
-    useVolumeGate: micSettings?.useVolumeGate === true,
-    stereo: micProfileWantsStereo(micSettings)
-  })
+  return JSON.stringify(micGraphPlan(micSettings))
 }
 
 // Classify previous → next. Ordered most- to least-expensive, and deliberately

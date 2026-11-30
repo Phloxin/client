@@ -89,6 +89,17 @@ export function micProfileUsesRnnoise(micSettings) {
   return micSettings?.useRnnoise === true && !micProfileWantsStereo(micSettings)
 }
 
+// What these settings wire into the mic graph. The single statement of it:
+// buildMicGraph follows this and the republish classifier compares it, so a tool
+// added here reaches both.
+export function micGraphPlan(micSettings) {
+  return {
+    stereo: micProfileWantsStereo(micSettings),
+    rnnoise: micProfileUsesRnnoise(micSettings),
+    gate: micSettings?.useVolumeGate === true
+  }
+}
+
 export function buildMicOpusOptions(micSettings) {
   const profile = selectedMicAudioProfile(micSettings)
   const resolvedChannelCount = Number(
