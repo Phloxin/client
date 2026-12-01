@@ -1,0 +1,88 @@
+/* ComposerEditor: the editable is the only text layer. It grows with its
+   content to ten lines, then scrolls itself. Content-box, so the
+   cap is ten lines whatever padding and border a box gives it. */
+.composer-editor > .ProseMirror {
+  box-sizing: content-box;
+  max-height: 10lh;
+  overflow-y: auto;
+  outline: none;
+  color: var(--color-text);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-md);
+  line-height: 1.45;
+}
+
+.composer-editor > .ProseMirror p {
+  margin: 0;
+}
+
+.composer-editor > .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  color: var(--color-text-muted);
+  pointer-events: none;
+}
+
+.composer-editor > .ProseMirror[contenteditable='false'] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Markdown styled as it is typed (lib/composer/markdownStyle.js), in the look
+   of the rendered message. The font size and line height never change, so no
+   line changes height. A mention pill inside styled text stays a pill. */
+.composer-editor > .ProseMirror .md-strong {
+  font-weight: var(--font-weight-bold);
+}
+
+.composer-editor > .ProseMirror .md-em {
+  font-style: italic;
+}
+
+.composer-editor > .ProseMirror .md-u {
+  text-decoration-line: underline;
+}
+
+.composer-editor > .ProseMirror .md-del {
+  text-decoration-line: line-through;
+}
+
+/* Overlapping decorations share one element. */
+.composer-editor > .ProseMirror .md-u.md-del {
+  text-decoration-line: underline line-through;
+}
+
+/* The themes' code background is the input's own, so code is tinted with
+   the hairline instead. No border or radius: a decorated range is drawn as
+   one element per fragment, which would show seams. */
+.composer-editor > .ProseMirror .md-code:not(.chat-mention) {
+  font-family: var(--font-family-mono);
+  background: var(--hairline);
+}
+
+/* A link's colour only: the box never navigates. */
+.composer-editor > .ProseMirror .md-link:not(.chat-mention) {
+  color: var(--color-primary);
+}
+
+.composer-editor > .ProseMirror .md-marker:not(.chat-mention) {
+  color: var(--color-text-muted);
+}
+
+.composer-editor > .ProseMirror p.md-quote {
+  padding-left: 12px;
+  border-left: 3px solid var(--color-border-light);
+  color: var(--color-text-tertiary);
+}
+
+.composer-editor > .ProseMirror p.md-heading {
+  color: var(--color-text);
+  font-weight: var(--font-weight-bold);
+}
+
+.composer-editor > .ProseMirror p.md-code-block {
+  padding-inline: 8px;
+  font-family: var(--font-family-mono);
+  background: var(--hairline);
+}

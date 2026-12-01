@@ -328,7 +328,8 @@
   font-weight: var(--font-weight-semibold);
 }
 
-/* Rendered <@id> user mention inside message text. */
+/* Rendered <@id> user mention inside message text, and the same pill in the
+   composer and the message editor (ComposerEditor). */
 .chat-mention {
   padding: 0 3px;
   border-radius: var(--radius-sm);
@@ -643,19 +644,14 @@
   margin-top: 4px;
 }
 
-.chat-message-edit-input {
-  field-sizing: content;
-  width: 100%;
-  resize: none;
+/* The editable is the box (see ComposerEditor.css for its sizing). */
+.chat-message-edit .composer-editor > .ProseMirror {
   padding: 8px 10px;
+  /* Revealing the caret keeps the padding in view. */
+  scroll-padding-block: 8px;
   border: 1px solid var(--color-primary);
   border-radius: var(--radius-sm);
   background: var(--color-background-mute);
-  color: var(--color-text);
-  font-family: var(--font-family-primary);
-  font-size: var(--font-size-md);
-  line-height: 1.45;
-  outline: none;
 }
 
 .chat-message-edit-hint {
@@ -1339,68 +1335,19 @@ button.chat-reply-preview:focus-visible {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 12%, transparent);
 }
 
-.chat-input-bar textarea {
-  flex: 1;
-  min-width: 0;
-  resize: none;
-  border: none;
-  outline: none;
-  background: transparent;
-  color: var(--color-text);
-  font-family: var(--font-family-primary);
-  font-size: var(--font-size-md);
-  line-height: 1.45;
-  padding: 7px 6px;
-  field-sizing: content;
-  max-height: calc(10lh + 14px);
-}
-
-/* Composer with a mention-highlight backdrop: the div behind mirrors the text
-   (with .chat-mention pills) while the textarea types transparent glyphs, so
-   only the backdrop's styled text shows. Caret and selection stay native. */
-.chat-input-wrap {
-  position: relative;
-  display: flex;
+/* The composer's editor (ComposerEditor): one text layer that grows to its
+   line cap, then scrolls itself. */
+.chat-input-bar .composer-editor {
   flex: 1;
   min-width: 0;
 }
 
-.chat-input-wrap textarea {
-  position: relative;
-  z-index: 1;
-  color: transparent;
-  caret-color: var(--color-text);
-}
-
-.chat-input-highlight {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
+.chat-input-bar .composer-editor > .ProseMirror {
   padding: 7px 6px;
-  color: var(--color-text);
-  font-family: var(--font-family-primary);
-  font-size: var(--font-size-md);
-  line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-word;
-  pointer-events: none;
+  /* Revealing the caret keeps the padding in view. */
+  scroll-padding-block: 7px;
 }
 
-/* The pill's horizontal padding must not add advance width here, or backdrop
-   text drifts right of the textarea's (invisible) glyphs and the caret looks
-   misplaced. Negative margins cancel it out; the pill bleeds 3px into the
-   neighboring spaces instead. */
-.chat-input-highlight .chat-mention {
-  margin: 0 -3px;
-  /* Same reason: semibold glyphs are wider than the textarea's regular ones. */
-  font-weight: inherit;
-}
-
-.chat-input-bar textarea::placeholder {
-  color: var(--color-text-muted);
-}
-
-.chat-input-bar textarea:disabled,
 .chat-icon-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;

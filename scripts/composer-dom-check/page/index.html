@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <title>Composer DOM check</title>
+    <style>
+      .dc-shell {
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+      }
+      .dc-probe {
+        justify-content: flex-end;
+        width: 480px;
+      }
+    </style>
+    <script>
+      // No preload here. Modules ChatPanel pulls in (lib/soup) subscribe to
+      // window.api at load; they get a stand-in that accepts and does nothing.
+      const empty = () => ''
+      const inert = new Proxy(function () {}, {
+        get: (_target, key) => {
+          if (key === Symbol.toPrimitive || key === 'toString' || key === 'valueOf') return empty
+          return key === 'then' || typeof key === 'symbol' ? undefined : inert
+        },
+        apply: () => inert
+      })
+      window.api = inert
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./harness.jsx"></script>
+  </body>
+</html>

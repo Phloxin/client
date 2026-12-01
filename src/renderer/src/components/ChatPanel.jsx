@@ -31,6 +31,8 @@ import ImageViewer from './ImageViewer'
 import FileViewer from './FileViewer'
 import EmojiPicker from './EmojiPicker'
 import ComposerPlusMenu from './ComposerPlusMenu'
+import ComposerEditor from './ComposerEditor'
+import { sameWire } from '../lib/composer/wire'
 import { renderMarkdown } from '../lib/markdown'
 import { callMessageLabel, isCallMessage } from '../lib/callMessages'
 import { activityMessageLabel, clientLookup, isActivityMessage } from '../lib/activities/cards'
@@ -91,47 +93,6 @@ function formatDateLabel(ts) {
   return d.toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' })
 }
 
-// Replace [start, end) in a textarea with `text`. execCommand is deprecated but
-// is the only route that keeps the native undo stack intact for a React-
-// controlled textarea — when it no-ops (it returns false, and Chromium refuses
-// it outright in some builds) fall back to writing the value through the native
-// setter so React's onChange still fires, losing only the undo entry.
-function replaceRange(el, start, end, text) {
-  el.setSelectionRange(start, end)
-  if (document.execCommand('insertText', false, text)) return
-  const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
-  setValue.call(el, el.value.slice(0, start) + text + el.value.slice(end))
-  el.setSelectionRange(start + text.length, start + text.length)
-  el.dispatchEvent(new Event('input', { bubbles: true }))
-}
-
-// Formatting hotkeys for the composer and message editor: wrap (or unwrap) the
-// selection in a markdown marker. Returns true when the key was handled.
-const FORMAT_MARKERS = { b: '**', i: '*', u: '__', e: '`' }
-function handleFormatHotkey(e, el) {
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || !el) return false
-  const key = e.key.toLowerCase()
-  const marker = e.shiftKey ? (key === 'x' ? '~~' : null) : FORMAT_MARKERS[key]
-  if (!marker) return false
-  e.preventDefault()
-  const start = el.selectionStart
-  const end = el.selectionEnd
-  const selected = el.value.slice(start, end)
-  const wrapped =
-    el.value.slice(start - marker.length, start) === marker &&
-    el.value.slice(end, end + marker.length) === marker
-  if (wrapped) {
-    // Already wrapped → toggle off: reselect including the markers, replace
-    // with the bare text, and restore the selection.
-    replaceRange(el, start - marker.length, end + marker.length, selected)
-    el.setSelectionRange(start - marker.length, end - marker.length)
-  } else {
-    replaceRange(el, start, end, marker + selected + marker)
-    el.setSelectionRange(start + marker.length, end + marker.length)
-  }
-  return true
-}
-
 // Splits text into grapheme clusters so a ZWJ sequence, flag, or skin-tone
 // variant counts as one visual emoji rather than its component code points.
 // Created once — Segmenter construction isn't cheap.
@@ -174,82 +135,19 @@ const MessageText = memo(function MessageText({ text, resolveMention, onImageCli
   )
 })
 
-// @mention autocomplete for a textarea (the composer's and the message
-// editor's). The host feeds it from onChange, onKeyDown, and onBlur, and renders
-// MentionList from `matches` while there are any.
-function useMentionAutocomplete(clients, textareaRef) {
-  // { start, query } while the caret sits in an @token being typed, else null.
-  // `start` is the index of the '@' in the text.
-  const [mention, setMention] = useState(null)
-  const [index, setIndex] = useState(0)
-
-  const matches = mention
-    ? [
-        // @everyone isn't a roster entry — synthesize it, listed first like
-        // Discord. `name` is all select needs to insert the token.
-        ...('everyone'.includes(mention.query.toLowerCase())
-          ? [{ id: '@everyone', name: 'everyone', everyone: true }]
-          : []),
-        ...(clients || []).filter((c) =>
-          c.name?.toLowerCase().includes(mention.query.toLowerCase())
-        )
-      ].slice(0, 8)
-    : []
-
-  // Re-derive the active @token from the text before the caret. "@" opens the
-  // popup; the query narrows as they keep typing (word chars only, so a space
-  // or punctuation ends the token).
-  const update = (value, caret) => {
-    const m = value.slice(0, caret).match(/(?:^|\s)@(\w*)$/)
-    setMention(m ? { start: caret - m[1].length - 1, query: m[1] } : null)
-    setIndex(0)
-  }
-
-  const close = () => setMention(null)
-
-  // Replace the in-progress @token with the chosen name. The text keeps the
-  // friendly "@name"; the host encodes it to <@id> when it sends.
-  const select = (client) => {
-    const el = textareaRef.current
-    replaceRange(el, mention.start, el.selectionEnd, `@${client.name} `)
-    close()
-  }
-
-  // The popup captures navigation keys while it's open. True when it took the key.
-  const handleKey = (e) => {
-    if (!matches.length) return false
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault()
-      const delta = e.key === 'ArrowDown' ? 1 : -1
-      setIndex((i) => (i + delta + matches.length) % matches.length)
-      return true
-    }
-    if (e.key === 'Enter' || e.key === 'Tab') {
-      e.preventDefault()
-      select(matches[index])
-      return true
-    }
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      close()
-      return true
-    }
-    return false
-  }
-
-  return { matches, index, setIndex, update, handleKey, close, select }
-}
-
+// The @mention popup's rows, from a ComposerEditor's mention state. `onPick`
+// and `onHover` take the row's index.
 function MentionList({ matches, index, onPick, onHover }) {
   return matches.map((c, i) => (
     <button
       key={c.id}
       type="button"
       className={`chat-mention-item${i === index ? ' active' : ''}`}
-      // mousedown so this fires before the textarea's blur closes us
+      // mousedown, and no focus change, so this fires before the editor's
+      // blur closes the popup
       onMouseDown={(e) => {
         e.preventDefault()
-        onPick(c)
+        onPick(i)
       }}
       onMouseEnter={() => onHover(i)}
     >
@@ -270,70 +168,59 @@ function MentionList({ matches, index, onPick, onHover }) {
   ))
 }
 
-// Inline editor swapped in for a message's text while it's being edited.
-// Enter saves, Shift+Enter newlines, Escape cancels.
+// Inline editor swapped in for a message's text while it's being edited: the
+// message's wire text, as sent. Enter saves, Shift+Enter newlines, Escape
+// cancels.
 // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
-function MessageEditor({ initialText, clients, onSave, onCancel }) {
-  const [value, setValue] = useState(initialText)
-  const ref = useRef(null)
-  const mention = useMentionAutocomplete(clients, ref)
+function MessageEditor({ initialWire, clients, onSave, onCancel }) {
+  const editorRef = useRef(null)
+  const wrapRef = useRef(null)
+  const [blank, setBlank] = useState(() => !initialWire.trim())
+  const [mention, setMention] = useState(null)
   const overlayAnim = useAnimationCategory('overlays')
   // The list would clip a popup positioned inside it, so this one is fixed to
-  // the window: below the textarea, or ending just above it when there's no room.
+  // the window: below the editor, or ending just above it when there's no room.
   const popRef = useRef(null)
-  const mentionCount = mention.matches.length
-  const [popPos, setPopPos] = useState(null)
-  useLayoutEffect(() => {
-    if (!mentionCount) return
-    const r = ref.current.getBoundingClientRect()
-    setPopPos({ x: r.left, y: r.bottom + 6, flipY: r.top - 6 })
-  }, [mentionCount])
-  const popStyle = useMenuPosition(popRef, mentionCount ? popPos : null)
+  const anchor = mention?.anchorRect
+  const popPos = useMemo(
+    () => anchor && { x: anchor.left, y: anchor.bottom + 6, flipY: anchor.top - 6 },
+    [anchor]
+  )
+  const popStyle = useMenuPosition(popRef, popPos)
 
-  // Caret at the end, then reveal the whole editor, hint line included; focus's
-  // own scroll would stop at the textarea.
+  // Caret at the end (the editor starts there), then reveal the whole editor,
+  // hint line included; focusing does not scroll.
   useLayoutEffect(() => {
-    const el = ref.current
-    if (!el) return
-    el.focus({ preventScroll: true })
-    el.setSelectionRange(el.value.length, el.value.length)
-    el.parentElement.scrollIntoView({ block: 'nearest' })
+    editorRef.current.focus()
+    wrapRef.current.scrollIntoView({ block: 'nearest' })
   }, [])
 
-  const trimmed = value.trim()
   const submit = () => {
-    if (!trimmed) return
+    const editor = editorRef.current
+    if (editor.isBlank()) return
+    const wire = editor.getWire()
     // No change → just close, so we don't issue a needless edit (which would
     // stamp an edited_timestamp for nothing).
-    if (trimmed === initialText.trim()) onCancel()
-    else onSave(trimmed)
-  }
-
-  const handleKeyDown = (e) => {
-    if (mention.handleKey(e)) return
-    if (handleFormatHotkey(e, ref.current)) return
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
-      submit()
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      onCancel()
-    }
+    if (sameWire(wire, initialWire)) onCancel()
+    else onSave(wire.trim())
   }
 
   return (
-    <div className="chat-message-edit">
-      <textarea
-        ref={ref}
-        className="chat-message-edit-input"
-        rows={1}
-        value={value}
-        onChange={(e) => {
-          setValue(e.target.value)
-          mention.update(e.target.value, e.target.selectionEnd)
+    <div className="chat-message-edit" ref={wrapRef}>
+      <ComposerEditor
+        ref={editorRef}
+        initialWire={initialWire}
+        roster={clients}
+        onChange={(wire) => setBlank(!wire.trim())}
+        onEnter={() => {
+          submit()
+          return true
         }}
-        onKeyDown={handleKeyDown}
-        onBlur={mention.close}
+        onEscape={() => {
+          onCancel()
+          return true
+        }}
+        onMentionState={setMention}
       />
       <div className="chat-message-edit-hint">
         escape to{' '}
@@ -341,12 +228,12 @@ function MessageEditor({ initialText, clients, onSave, onCancel }) {
           cancel
         </button>
         {' • '}enter to{' '}
-        <button type="button" onClick={submit} disabled={!trimmed}>
+        <button type="button" onClick={submit} disabled={blank}>
           save
         </button>
       </div>
       <AnimatePresence>
-        {mentionCount > 0 && (
+        {mention && (
           <motion.div
             ref={popRef}
             className="chat-mention-pop in-editor"
@@ -356,7 +243,7 @@ function MessageEditor({ initialText, clients, onSave, onCancel }) {
             <MentionList
               matches={mention.matches}
               index={mention.index}
-              onPick={mention.select}
+              onPick={mention.pick}
               onHover={mention.setIndex}
             />
           </motion.div>
@@ -557,58 +444,6 @@ async function copyImageToClipboard(url) {
   }
 }
 
-// Encode plain "@name" tokens to the wire form <@id> — the server only parses
-// <@id>. Longest names first so "@timothy" isn't half-eaten by a client named
-// "tim". @everyone has no client entry, so it passes through untouched.
-function encodeMentions(text, clients) {
-  if (!text.includes('@') || !clients?.length) return text
-  const named = clients.filter((c) => c.name).sort((a, b) => b.name.length - a.name.length)
-  let out = text
-  for (const c of named) {
-    const esc = c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    out = out.replace(new RegExp(`@${esc}(?!\\w)`, 'gi'), `<@${c.id}>`)
-  }
-  return out
-}
-
-// The reverse, for the message editor. A token whose user can't be resolved
-// stays as <@id>, so saving the edit keeps the mention.
-function decodeMentions(text, resolveMention) {
-  return text.replace(/<@(\d+)>/g, (raw, id) => {
-    const name = resolveMention(id)
-    return name ? `@${name}` : raw
-  })
-}
-
-// Composer text split into plain segments and mention pills, for the highlight
-// backdrop behind the textarea. Same matching rules as encodeMentions (plus bare
-// @everyone, which the server matches as a standalone whitespace-delimited
-// token), so what lights up is exactly what the server will treat as a mention.
-function composerMentionNodes(text, clients) {
-  if (!text) return text
-  const alts = (clients || [])
-    .filter((c) => c.name)
-    .map((c) => c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .sort((a, b) => b.length - a.length)
-    .map((name) => `@${name}(?!\\w)`)
-  alts.push('(?<=^|\\s)@everyone(?=\\s|$)')
-  const re = new RegExp(alts.join('|'), 'gi')
-  const out = []
-  let last = 0
-  let m
-  while ((m = re.exec(text))) {
-    if (m.index > last) out.push(text.slice(last, m.index))
-    out.push(
-      <span className="chat-mention" key={m.index}>
-        {m[0]}
-      </span>
-    )
-    last = m.index + m[0].length
-  }
-  out.push(text.slice(last))
-  return out
-}
-
 // One-line summary of a message for a reply preview. Markdown is left as-is
 // (a preview isn't the place to render it), but `<@id>` tokens are resolved the
 // same way the message body resolves them, and newlines collapse so a
@@ -696,21 +531,29 @@ function ChatPanel({
   const [matchIndex, setMatchIndex] = useState(0)
   const searchRef = useRef(null)
 
+  // The composer's @mention popup state (see ComposerEditor), or null.
+  const [mention, setMention] = useState(null)
+
   // Swap the composer over to the new channel's draft when channelKey changes
-  // without a remount (in-render state adjustment, per React docs).
+  // without a remount (in-render state adjustment, per React docs). The editor
+  // itself remounts per channel (its key) and loads that draft.
   const [draftKey, setDraftKey] = useState(channelKey)
   if (draftKey !== channelKey) {
     setDraftKey(channelKey)
     setText(drafts.get(channelKey) || '')
+    setMention(null)
     // Replies are same-channel only, so the pending target can't survive a
     // channel switch (drafts do — they're stored per channel).
     setReplyTo(null)
     setSearch(null)
   }
 
-  const updateText = (value) => {
-    setText(value)
-    drafts.set(channelKey, value)
+  // The composer's wire text, mirrored for the draft, the typing notice and
+  // the list re-pin; the editor owns the document and is never fed it back.
+  const updateText = (wire) => {
+    setText(wire)
+    drafts.set(channelKey, wire)
+    if (wire) onTyping?.()
   }
   // Compact display drops the avatar and shows a name/time header on every
   // message (no grouping), for a tighter single-line-per-message list.
@@ -749,11 +592,9 @@ function ChatPanel({
   const msgMenuRef = useRef(null)
   const fileInputRef = useRef(null)
   const msgMenuStyle = useMenuPosition(msgMenuRef, msgMenu)
-  const highlightRef = useRef(null)
   const emojiRef = useRef(null)
   const listRef = useRef(null)
-  const inputRef = useRef(null)
-  const mention = useMentionAutocomplete(clients, inputRef)
+  const composerRef = useRef(null)
   const dragCounterRef = useRef(0)
   // Last-seen scroll metrics, the channel we measured them in, and a flag set
   // when a scroll-up load is prepending older messages (so we hold the viewport
@@ -870,9 +711,9 @@ function ChatPanel({
     }
   }
 
-  // The composer sizes itself to its text (field-sizing), squeezing the list.
-  // While following, keep the newest message in view: pinBottom's scrollHeight
-  // read forces the layout that includes the composer's new height.
+  // The composer sizes itself to its text, squeezing the list. While
+  // following, keep the newest message in view: pinBottom's scrollHeight read
+  // forces the layout that includes the composer's new height.
   useLayoutEffect(() => {
     const list = listRef.current
     if (!list || !followRef.current) return
@@ -885,27 +726,6 @@ function ChatPanel({
     setScrolledUp(false)
     setNewBelow(false)
   }, [text])
-
-  // Past its line cap the composer shows a scrollbar, which narrows the
-  // textarea's text but not the backdrop's; inset the backdrop to match so both
-  // wrap at the same width.
-  useEffect(() => {
-    const el = inputRef.current
-    const sides = ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth']
-    const observer = new ResizeObserver(([entry]) => {
-      // A resize queued before the composer unmounted can still be delivered after it.
-      const highlight = highlightRef.current
-      if (!highlight) return
-      const cs = getComputedStyle(el)
-      const scrollbar = sides.reduce(
-        (w, prop) => w - parseFloat(cs[prop]),
-        entry.borderBoxSize[0].inlineSize - entry.contentBoxSize[0].inlineSize
-      )
-      highlight.style.right = `${scrollbar}px`
-    })
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [])
 
   // Close the emoji picker on outside click
   useEffect(() => {
@@ -988,7 +808,7 @@ function ChatPanel({
   const closeSearch = () => {
     setSearch(null)
     setMatchIndex(0)
-    inputRef.current?.focus()
+    composerRef.current?.focus()
   }
 
   // Queue files on the composer (picker, paste, or drop). Anything over the
@@ -1038,66 +858,52 @@ function ChatPanel({
   }
 
   const insertEmoji = (emoji) => {
-    const el = inputRef.current
-    el.focus()
-    replaceRange(el, el.selectionStart, el.selectionEnd, emoji)
+    composerRef.current?.focus()
+    composerRef.current?.insertText(emoji)
   }
 
-  const handlePaste = (e) => {
-    if (disabled) return
-    const items = Array.from(e.clipboardData?.items || [])
-    const imageItems = items.filter((item) => item.type.startsWith('image/'))
-    if (!imageItems.length) return
-    e.preventDefault()
-    const files = imageItems.map((item) => {
-      const blob = item.getAsFile()
-      const ext = blob.type.split('/')[1] || 'png'
-      return new File([blob], `pasted-image-${Date.now()}.${ext}`, { type: blob.type })
-    })
-    addFiles(files)
+  // Images pasted into the composer become attachments.
+  const handlePasteFiles = (blobs) => {
+    addFiles(
+      blobs.map((blob) => {
+        const ext = blob.type.split('/')[1] || 'png'
+        return new File([blob], `pasted-image-${Date.now()}.${ext}`, { type: blob.type })
+      })
+    )
   }
 
+  // Enter in the composer. It never makes a new line, so the key is always taken.
   const handleSend = () => {
-    if (disabled) return
-    const trimmed = text.trim()
-    if (!trimmed && !attachments.length) return
-    onSend?.(encodeMentions(trimmed, clients), attachments, replyTo?.id, {
-      public: sharePublic
-    })
-    mention.close()
-    setText('')
+    const editor = composerRef.current
+    if (disabled || !editor) return true
+    // Nothing to send when the text trims to nothing.
+    if (editor.isBlank() && !attachments.length) return true
+    onSend?.(editor.getWire().trim(), attachments, replyTo?.id, { public: sharePublic })
+    editor.clear()
     drafts.delete(channelKey)
     setAttachments([])
     setSharePublic(false)
     setReplyTo(null)
     setShowEmoji(false)
+    return true
   }
 
-  const handleKeyDown = (e) => {
-    if (mention.handleKey(e)) return
-    // Escape drops the pending reply (the mention popup above already claimed
-    // Escape for itself while it's open).
-    if (e.key === 'Escape' && replyTo) {
-      e.preventDefault()
-      setReplyTo(null)
-      return
-    }
-    // Up-arrow in an empty composer jumps straight to editing your own most
-    // recent message (matching Discord/Slack). Only fires when the last message
-    // in the feed is ours, so we never steal caret navigation from a draft.
-    if (e.key === 'ArrowUp' && !text && !attachments.length && !disabled) {
-      const last = [...feed].reverse().find((entry) => entry.type === 'message')
-      if (last && selfId != null && last.authorId === selfId && last.kind === 'default') {
-        e.preventDefault()
-        setEditingId(last.id)
-        return
-      }
-    }
-    if (handleFormatHotkey(e, inputRef.current)) return
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
-      handleSend()
-    }
+  // Escape drops the pending reply (an open mention popup takes Escape first).
+  const dropReply = () => {
+    if (!replyTo) return false
+    setReplyTo(null)
+    return true
+  }
+
+  // Up-arrow in an empty composer jumps straight to editing your own most
+  // recent message (matching Discord/Slack). Only fires when the last message
+  // in the feed is ours, so we never steal caret navigation from a draft.
+  const editLastMessage = () => {
+    if (attachments.length || disabled) return false
+    const last = [...feed].reverse().find((entry) => entry.type === 'message')
+    if (!last || selfId == null || last.authorId !== selfId || last.kind !== 'default') return false
+    setEditingId(last.id)
+    return true
   }
 
   const handleDragEnter = (e) => {
@@ -1161,7 +967,7 @@ function ChatPanel({
   // from wherever the user was reading.
   const startReply = (entry) => {
     setReplyTo(entry)
-    inputRef.current?.focus()
+    composerRef.current?.focus()
   }
 
   // Jump to a reply's target. Only works for messages already loaded into the
@@ -1517,10 +1323,10 @@ function ChatPanel({
                   )}
                   {isEditing ? (
                     <MessageEditor
-                      initialText={decodeMentions(entry.text || '', resolveMention)}
+                      initialWire={entry.text || ''}
                       clients={clients}
                       onSave={(content) => {
-                        onEditMessage?.(entry.id, encodeMentions(content, clients))
+                        onEditMessage?.(entry.id, content)
                         setEditingId(null)
                       }}
                       onCancel={() => setEditingId(null)}
@@ -1793,39 +1599,28 @@ function ChatPanel({
             onStartActivity={onStartActivity}
             onJoinRoom={onJoinRoom}
           />
-          <div className="chat-input-wrap">
-            {/* Highlight backdrop: mirrors the textarea's text with mention
-                pills; the textarea above it types in transparent glyphs. */}
-            <div className="chat-input-highlight" ref={highlightRef} aria-hidden="true">
-              {composerMentionNodes(text, clients)}
-            </div>
-            <textarea
-              ref={inputRef}
-              rows={1}
-              placeholder={disabled ? 'Join a channel to chat' : 'Message...'}
-              value={text}
-              onChange={(e) => {
-                updateText(e.target.value)
-                mention.update(e.target.value, e.target.selectionEnd)
-                if (e.target.value) onTyping?.()
-              }}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-              onBlur={mention.close}
-              onScroll={(e) => {
-                // Keep the backdrop aligned when the composer scrolls at max height.
-                if (highlightRef.current) highlightRef.current.scrollTop = e.target.scrollTop
-              }}
-              disabled={disabled}
-            />
-          </div>
+          <ComposerEditor
+            // A channel switch remounts it on that channel's draft.
+            key={channelKey}
+            ref={composerRef}
+            initialWire={drafts.get(channelKey) || ''}
+            placeholder={disabled ? 'Join a channel to chat' : 'Message...'}
+            disabled={disabled}
+            roster={clients}
+            onChange={updateText}
+            onEnter={handleSend}
+            onArrowUpEmpty={editLastMessage}
+            onEscape={dropReply}
+            onPasteFiles={handlePasteFiles}
+            onMentionState={setMention}
+          />
           <AnimatePresence>
-            {mention.matches.length > 0 && (
+            {mention && (
               <motion.div className="chat-mention-pop" {...menuPop(overlayAnim)}>
                 <MentionList
                   matches={mention.matches}
                   index={mention.index}
-                  onPick={mention.select}
+                  onPick={mention.pick}
                   onHover={mention.setIndex}
                 />
               </motion.div>

@@ -17,12 +17,10 @@ import sql from 'highlight.js/lib/languages/sql'
 import mdLang from 'highlight.js/lib/languages/markdown'
 import yaml from 'highlight.js/lib/languages/yaml'
 import 'highlight.js/styles/github-dark.css'
+import { parseInlineMarkdown, parseMarkdown } from './markdownParse'
 import { MermaidBlock } from './mermaidBlock'
 
-// Discord-flavoured restricted markdown, built on simple-markdown (the same
-// engine Discord's chat markdown uses). We keep only chat-appropriate rules —
-// headings, bold/italic/underline/strike, inline code, fenced code blocks,
-// blockquotes, and links — deliberately excluding images, tables, and raw HTML.
+// Rendering of the chat markdown dialect, which markdownParse.js defines.
 //
 // We use simple-markdown only to *parse* (text → AST) and render the AST to
 // React ourselves with real JSX. simple-markdown's own react output hand-builds
@@ -58,69 +56,6 @@ for (const [name, lang] of [
 ]) {
   hljs.registerLanguage(name, lang)
 }
-
-const d = SimpleMarkdown.defaultRules
-
-// `<@snowflake>` user-mention token (server-encoded). The display name is
-// resolved at parse time from state.resolveMention (id string → name), so the
-// render pass stays context-free. Unknown ids fall back to "unknown".
-const mention = {
-  order: d.autolink.order - 0.5,
-  match: SimpleMarkdown.inlineRegex(/^<@(\d+)>/),
-  parse: (capture, _parse, state) => ({
-    id: capture[1],
-    name: state.resolveMention?.(capture[1]) || 'unknown'
-  })
-}
-
-// Bare `@everyone`. The server only counts it as a mention when it stands alone
-// between whitespace (see parse_mentions), so match the same shape: the trailing
-// boundary comes from the lookahead, the leading one from prevCapture (the text
-// rule always breaks before '@', so we get first look at it).
-const everyone = {
-  order: mention.order,
-  match: (source, _state, prevCapture) =>
-    /(?:^|\s)$/.test(prevCapture) ? /^@everyone(?=\s|$)/.exec(source) : null,
-  parse: () => ({})
-}
-
-// A fenced block carries the click handler from parse state, so a diagram can
-// open in the image viewer while the render pass stays context-free.
-const fence = {
-  ...d.fence,
-  parse: (capture, parse, state) => ({
-    ...d.fence.parse(capture, parse, state),
-    onImageClick: state.onImageClick
-  })
-}
-
-const rules = {
-  mention,
-  everyone,
-  // Block-level
-  heading: d.heading,
-  codeBlock: d.codeBlock,
-  fence,
-  blockQuote: d.blockQuote,
-  table: d.table,
-  nptable: d.nptable,
-  newline: d.newline,
-  paragraph: d.paragraph,
-  // Inline
-  escape: d.escape,
-  autolink: d.autolink,
-  url: d.url,
-  link: d.link,
-  strong: d.strong,
-  em: d.em,
-  u: d.u,
-  del: d.del,
-  inlineCode: d.inlineCode,
-  br: d.br,
-  text: d.text
-}
-
-const parser = SimpleMarkdown.parserFor(rules)
 
 // Highlighting runs inside MessageText's memoized render, so a separate React
 // component and hook would add work without avoiding any repeated parsing.
@@ -254,91 +189,12 @@ function renderNode(node, key) {
   }
 }
 
-// Which block construct (if any) a line starts. Headings cap at 3 '#'s (Discord),
-// and require either a space, end-of-line, or a non-'#' char after them.
-function blockKind(line) {
-  if (/^ *#{1,3}(?: |$|[^#])/.test(line)) return 'heading'
-  if (/^ *>/.test(line)) return 'quote'
-  return null
-}
-
-// A table's alignment/separator row, e.g. `| --- | :--: |` or `--- | ---`.
-function isTableSeparator(line) {
-  return /^ *\|?[ :|-]*-[ :|-]*\|? *$/.test(line) && line.includes('-')
-}
-
-// Discord treats a single newline around a block construct (heading, blockquote,
-// code fence) as a block boundary, but CommonMark/simple-markdown require a blank
-// line. Bridge the gap by inserting blank lines around those constructs, never
-// inside a fence, so code contents are untouched. Consecutive blockquote lines
-// stay grouped.
-function normalizeBlocks(source) {
-  const lines = source.split('\n')
-  const out = []
-  let inFence = false
-  const isFence = (line) => /^\s*```/.test(line)
-  // A fence that never closes isn't padded, so it stays part of the paragraph.
-  const lastFence = lines.findLastIndex(isFence)
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    if (isFence(line)) {
-      inFence = !inFence
-      if (inFence && i < lastFence && out.length && out[out.length - 1].trim() !== '') {
-        out.push('')
-      }
-      out.push(line)
-      if (!inFence && i + 1 < lines.length && lines[i + 1].trim() !== '') out.push('')
-      continue
-    }
-    if (inFence) {
-      out.push(line)
-      continue
-    }
-
-    let kind = blockKind(line)
-    const next = i + 1 < lines.length ? lines[i + 1] : null
-    const prevKind = i > 0 ? blockKind(lines[i - 1]) : null
-    const blankAbove = out.length === 0 || out[out.length - 1].trim() === ''
-    // A table's first line is its header — detected by the separator row beneath.
-    if (!kind && line.includes('|') && next !== null && isTableSeparator(next)) {
-      kind = 'tableStart'
-    }
-
-    if (kind === 'heading') {
-      if (!blankAbove) out.push('')
-      out.push(line)
-      if (next !== null && next.trim() !== '') out.push('')
-    } else if (kind === 'tableStart') {
-      // Only the boundary before the table needs adding; its rows follow inline.
-      if (!blankAbove) out.push('')
-      out.push(line)
-    } else if (kind === 'quote') {
-      // Only pad the start/end of a quote group, so multi-line quotes stay intact.
-      if (!blankAbove && prevKind !== 'quote') out.push('')
-      out.push(line)
-      if (next !== null && next.trim() !== '' && blockKind(next) !== 'quote') out.push('')
-    } else {
-      out.push(line)
-    }
-  }
-
-  return out.join('\n')
-}
-
 // Parse a message string into React nodes. Soft (single) newlines are preserved
 // by the .chat-message-text { white-space: pre-wrap } styling; blank lines split
 // paragraphs.
 export function renderMarkdown(source, resolveMention, onImageClick) {
   if (!source) return null
-  // Normalize block spacing (Discord-style), then add the trailing blank line
-  // simple-markdown's block grammar expects.
-  const tree = parser(`${normalizeBlocks(source)}\n\n`, {
-    inline: false,
-    resolveMention,
-    onImageClick
-  })
-  return renderNodes(tree)
+  return renderNodes(parseMarkdown(source, { resolveMention, onImageClick }))
 }
 
 // Same rules, inline only: links (bare or `[text](url)`), emphasis and code,
@@ -348,5 +204,5 @@ export function renderMarkdown(source, resolveMention, onImageClick) {
 // the layout apart.
 export function renderInlineMarkdown(source, resolveMention) {
   if (!source) return null
-  return renderNodes(parser(source, { inline: true, resolveMention }))
+  return renderNodes(parseInlineMarkdown(source, resolveMention))
 }
