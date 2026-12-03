@@ -743,6 +743,61 @@
   height: auto;
 }
 
+/* A large diagram: a bounded preview plus a button to the lightbox. The frame
+   hugs the preview but stays wide enough that the button text never wraps, and
+   never wider than the column. */
+.chat-mermaid.collapsed {
+  width: fit-content;
+  min-width: 180px;
+  max-width: min(640px, 100%);
+}
+
+/* The preview width sets the scale and the viewBox gives the height, so there
+   are no letterbox bars. It sits on this wrapper rather than the svg because
+   Mermaid's inline max-width on the svg would beat a max-width set here, and
+   a narrow column must still shrink the preview. */
+.chat-mermaid-preview {
+  width: var(--chat-mermaid-preview-width);
+  max-width: 100%;
+  max-height: var(--chat-mermaid-preview-height);
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+.chat-mermaid.collapsed svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* Cut off at the bottom: fade out so it reads as "continues below" on any
+   theme's background. */
+.chat-mermaid-preview.cropped {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 48px), transparent);
+}
+
+.chat-mermaid-more {
+  display: block;
+  margin-top: 6px;
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  color: var(--color-primary);
+  cursor: pointer;
+}
+
+.chat-mermaid-more:hover {
+  text-decoration: underline;
+}
+
+.chat-mermaid-more:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
 .chat-mermaid-error {
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);

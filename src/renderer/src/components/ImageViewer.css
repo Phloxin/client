@@ -5,7 +5,7 @@
 .image-viewer-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.8);
+  background: rgba(0, 0, 0, 0.88);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -34,6 +34,13 @@
   -webkit-user-drag: none;
   transform-origin: center center;
   will-change: transform;
+}
+
+/* A promoted layer keeps the fitted raster and scales that bitmap, so a zoomed
+   SVG (a diagram's labels) turns blurry. Unpromoted, it is redrawn at the
+   zoomed size. Raster images gain nothing from that and keep the layer. */
+.image-viewer-img.vector {
+  will-change: auto;
 }
 
 /* ── Controls (top-right, styled like the stream controls) ─────────────────── */
