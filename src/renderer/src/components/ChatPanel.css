@@ -954,6 +954,80 @@
   cursor: default;
 }
 
+/* Inline preview of a text attachment, under its card. */
+.chat-attachment-text {
+  display: flex;
+  flex-direction: column;
+  width: 380px;
+  max-width: 100%;
+  margin-top: 4px;
+  background: var(--color-background-mute);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.chat-attachment-text-body {
+  margin: 0;
+  padding: 8px 12px;
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  white-space: pre;
+  tab-size: 4;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.chat-attachment-text.expanded .chat-attachment-text-body {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+/* The height of a collapsed preview, held while the text loads. */
+.chat-attachment-text-loading {
+  box-sizing: content-box;
+  height: 6lh;
+}
+
+.chat-attachment-text-note {
+  padding: 6px 12px;
+  border-top: 1px solid var(--hairline);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.chat-attachment-text-link {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: var(--color-primary);
+  cursor: pointer;
+}
+
+.chat-attachment-text-link:hover {
+  text-decoration: underline;
+}
+
+.chat-attachment-text-toggle {
+  padding: 4px 12px 6px;
+  border: none;
+  border-top: 1px solid var(--hairline);
+  background: transparent;
+  font: inherit;
+  font-size: var(--font-size-xs);
+  text-align: left;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.chat-attachment-text-toggle:hover {
+  color: var(--color-text);
+}
+
 /* ── Link/media embeds: card with an accent signal bar. ────────────────── */
 
 .chat-embed {
@@ -1212,90 +1286,6 @@ button.chat-reply-preview:focus-visible {
   color: var(--color-text);
 }
 
-/* ── Pending attachment previews (above the composer) ──────────────────── */
-
-.chat-attachment-previews {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-sm);
-  padding: 8px 20px 0;
-}
-
-.chat-attachment-preview {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
-  background: var(--color-background-mute);
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-sm);
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-sm);
-  max-width: 240px;
-}
-
-.chat-attachment-preview img {
-  width: 30px;
-  height: 30px;
-  object-fit: cover;
-  border-radius: var(--radius-xs);
-}
-
-.chat-attachment-preview-name {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-
-.chat-attachment-remove {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  flex-shrink: 0;
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--color-text-tertiary);
-  cursor: pointer;
-  transition:
-    background 0.12s ease,
-    color 0.12s ease;
-}
-
-.chat-attachment-remove:hover {
-  background: color-mix(in srgb, var(--color-danger) 15%, transparent);
-  color: var(--color-danger);
-}
-
-/* "Create public link" row under the pending attachments: one quiet line in
-   the reply bar's tone, applying to every file in the message. */
-.chat-share-public {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  align-self: flex-start;
-  margin: 6px 20px 0;
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-sm);
-  white-space: nowrap;
-  cursor: pointer;
-  user-select: none;
-}
-
-.chat-share-public input {
-  margin: 0;
-  accent-color: var(--color-primary);
-  cursor: pointer;
-}
-
-.chat-share-public:hover {
-  color: var(--color-text);
-}
-
 /* Body of a message whose only content was a file that has since been deleted. */
 .chat-message-removed,
 .chat-message-unsupported {
@@ -1369,11 +1359,13 @@ button.chat-reply-preview:focus-visible {
   margin: 8px 20px 16px;
 }
 
+/* The box: pending attachments (ComposerAttachments) on top when there are
+   any, then the text row. The box grows upward as the strip opens, since the
+   composer is docked at the bottom. */
 .chat-input-bar {
   position: relative; /* anchors the @mention autocomplete popup */
   display: flex;
-  align-items: flex-end;
-  gap: 4px;
+  flex-direction: column;
   flex: 1 1 auto;
   min-width: 0;
   padding: 6px;
@@ -1388,6 +1380,13 @@ button.chat-reply-preview:focus-visible {
 .chat-input-bar:focus-within {
   border-color: color-mix(in srgb, var(--color-primary) 55%, transparent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 12%, transparent);
+}
+
+.chat-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 0;
 }
 
 /* The composer's editor (ComposerEditor): one text layer that grows to its

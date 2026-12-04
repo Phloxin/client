@@ -317,6 +317,7 @@ function messageFromApi(msg) {
     attachments: (msg.attachments || []).map((a) => ({
       id: a.id,
       name: a.filename,
+      description: a.description ?? null,
       kind: kindFromContentType(a.content_type),
       contentType: a.content_type,
       size: a.size,
@@ -3925,9 +3926,10 @@ function Main() {
   }
 
   // Send a chat message (with any attachments) from a chat tab to its channel.
-  // `options.public` (the composer's "Create public link") mints a share token
-  // for every attachment at upload; the field is left off otherwise.
-  const handleSendMessage = async (tab, text, attachments, replyToId, options = {}) => {
+  // Each attachment goes up under the name and description set in the
+  // composer. `public` mints a share token for that file at upload and is
+  // left off for a private one.
+  const handleSendMessage = async (tab, text, attachments, replyToId) => {
     const channelId = tab.ref
     if (channelId == null) return
     // Sending from a preview tab pins it.
@@ -3937,9 +3939,9 @@ function Main() {
       content: text || undefined,
       attachments: attachments.map((a, i) => ({
         ref: i,
-        filename: a.file.name,
-        description: null,
-        ...(options.public ? { public: true } : {})
+        filename: a.name,
+        description: a.description.trim() || null,
+        ...(a.public ? { public: true } : {})
       })),
       // Replies are same-channel only, so `channel_id` is left off (the server
       // rejects it when it names another channel). `fail_if_not_exists` keeps
@@ -3953,7 +3955,7 @@ function Main() {
       'payload_json',
       new Blob([JSON.stringify(payload)], { type: 'application/json' })
     )
-    attachments.forEach((a, i) => formData.append(`files[${i}]`, a.file, a.file.name))
+    attachments.forEach((a, i) => formData.append(`files[${i}]`, a.file, a.name))
     attachments.forEach((a) => URL.revokeObjectURL(a.url))
 
     try {
