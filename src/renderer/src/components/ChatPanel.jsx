@@ -3,7 +3,6 @@ import {
   IconMoodSmile,
   IconX,
   IconFileText,
-  IconPhotoVideo,
   IconPlayerPlayFilled,
   IconPencil,
   IconTrash,
@@ -32,6 +31,8 @@ import FileViewer from './FileViewer'
 import EmojiPicker from './EmojiPicker'
 import ComposerPlusMenu from './ComposerPlusMenu'
 import ComposerEditor from './ComposerEditor'
+import ComposerAttachments from './ComposerAttachments'
+import AttachmentEditModal from './AttachmentEditModal'
 import { sameWire } from '../lib/composer/wire'
 import { renderMarkdown } from '../lib/markdown'
 import { callMessageLabel, isCallMessage } from '../lib/callMessages'
@@ -41,6 +42,8 @@ import ActivityCard from './ActivityCard'
 import { WATCH_TOGETHER } from '../lib/activities/watchTogether'
 import { isUnknownMessage, UNKNOWN_MESSAGE_TEXT } from '../lib/messageKinds'
 import { fitAttachments, formatBytes, previewKind } from '../lib/attachments'
+import { messageCharLimit, messageTooLong } from '../lib/messageLength'
+import TextAttachmentPreview from './TextAttachmentPreview'
 import { useClientMenu } from './ClientContextMenu'
 import { useClientActions } from '../context/ClientActionsContext'
 import { useAnimationCategory, useSettings } from '../context/SettingsContext'
@@ -382,7 +385,8 @@ function FileAttachment({ attachment, onPreview, onDownload }) {
   }
 
   return (
-    <div className="chat-attachment-file">
+    // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+    <div className="chat-attachment-file" title={attachment.description || undefined}>
       <IconFileText size={24} className="chat-attachment-file-icon" />
       <div className="chat-attachment-file-info">
         {canPreview ? (
@@ -517,10 +521,10 @@ function ChatPanel({
     (activityAccess === 'ok' || channelRooms.some((r) => r.activity_id === WATCH_TOGETHER))
   const [text, setText] = useState(() => drafts.get(channelKey) || '')
   const [attachments, setAttachments] = useState([])
-  // "Create public link" for every attachment in the next message. Resets after
-  // a send and whenever the pending list empties (in-render adjustment).
-  const [sharePublic, setSharePublic] = useState(false)
-  if (sharePublic && !attachments.length) setSharePublic(false)
+  // The pending attachment whose options dialog is open, or null. The dialog
+  // only shows while that file is still pending.
+  const [editingAttachmentId, setEditingAttachmentId] = useState(null)
+  const editingAttachment = attachments.find((a) => a.id === editingAttachmentId) ?? null
   // Feed entry this message will reply to, or null. Declared before the
   // channel-swap block below, which clears it during render.
   const [replyTo, setReplyTo] = useState(null)
@@ -595,6 +599,7 @@ function ChatPanel({
   const emojiRef = useRef(null)
   const listRef = useRef(null)
   const composerRef = useRef(null)
+  const attachmentStripRef = useRef(null)
   const dragCounterRef = useRef(0)
   // Last-seen scroll metrics, the channel we measured them in, and a flag set
   // when a scroll-up load is prepending older messages (so we hold the viewport
@@ -829,7 +834,9 @@ function ChatPanel({
         file,
         name: file.name,
         kind: attachmentKind(file),
-        url: URL.createObjectURL(file)
+        url: URL.createObjectURL(file),
+        public: false,
+        description: ''
       }))
     ])
   }
@@ -850,11 +857,30 @@ function ChatPanel({
   }
 
   const removeAttachment = (id) => {
+    if (id === editingAttachmentId) setEditingAttachmentId(null)
     setAttachments((prev) => {
       const target = prev.find((a) => a.id === id)
       if (target) URL.revokeObjectURL(target.url)
       return prev.filter((a) => a.id !== id)
     })
+  }
+
+  // A pending attachment's name, description or visibility, from its dialog.
+  const updateAttachment = (id, patch) => {
+    setAttachments((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)))
+  }
+
+  // The strip's order is the order the files are sent in.
+  const reorderAttachments = (nextList) => {
+    setAttachments(nextList)
+  }
+
+  // Focus goes back to the pencil of the tile the dialog was opened for, or to
+  // the message box when that tile is gone.
+  const closeAttachmentEditor = () => {
+    const id = editingAttachmentId
+    setEditingAttachmentId(null)
+    if (!attachmentStripRef.current?.focusEdit(id)) composerRef.current?.focus()
   }
 
   const insertEmoji = (emoji) => {
@@ -872,17 +898,30 @@ function ChatPanel({
     )
   }
 
+  // Pasted text too long for one message is attached as a file instead.
+  const handlePasteLongText = (text) => {
+    addFiles([new File([text], 'message.txt', { type: 'text/plain' })])
+  }
+
   // Enter in the composer. It never makes a new line, so the key is always taken.
   const handleSend = () => {
     const editor = composerRef.current
     if (disabled || !editor) return true
     // Nothing to send when the text trims to nothing.
     if (editor.isBlank() && !attachments.length) return true
-    onSend?.(editor.getWire().trim(), attachments, replyTo?.id, { public: sharePublic })
+    const wire = editor.getWire().trim()
+    // The server would reject it, and the box is cleared before that answer
+    // comes back, so the text would be lost.
+    const tooLong = messageTooLong(wire, messageCharLimit())
+    if (tooLong) {
+      onError?.(tooLong)
+      return true
+    }
+    onSend?.(wire, attachments, replyTo?.id)
     editor.clear()
     drafts.delete(channelKey)
     setAttachments([])
-    setSharePublic(false)
+    setEditingAttachmentId(null)
     setReplyTo(null)
     setShowEmoji(false)
     return true
@@ -1326,6 +1365,13 @@ function ChatPanel({
                       initialWire={entry.text || ''}
                       clients={clients}
                       onSave={(content) => {
+                        // The server would reject it, so the editor stays open
+                        // with the text rather than closing on a failed edit.
+                        const tooLong = messageTooLong(content, messageCharLimit())
+                        if (tooLong) {
+                          onError?.(tooLong)
+                          return
+                        }
                         onEditMessage?.(entry.id, content)
                         setEditingId(null)
                       }}
@@ -1398,18 +1444,32 @@ function ChatPanel({
                           {a.kind === 'image' ? (
                             <img
                               src={a.url}
-                              alt={a.name}
+                              alt={a.description || a.name}
+                              title={a.description || undefined}
                               className="chat-attachment-image"
                               onClick={() => setViewerImage({ url: a.url, name: a.name })}
                             />
                           ) : a.kind === 'video' ? (
-                            <video src={a.url} controls />
-                          ) : (
-                            <FileAttachment
-                              attachment={a}
-                              onPreview={setViewerFile}
-                              onDownload={downloadAttachment}
+                            <video
+                              src={a.url}
+                              controls
+                              title={a.description || undefined}
+                              aria-label={a.description || undefined}
                             />
+                          ) : (
+                            <>
+                              <FileAttachment
+                                attachment={a}
+                                onPreview={setViewerFile}
+                                onDownload={downloadAttachment}
+                              />
+                              {previewKind(a.name, a.contentType) != null && (
+                                <TextAttachmentPreview
+                                  attachment={a}
+                                  onOpenViewer={() => setViewerFile(a)}
+                                />
+                              )}
+                            </>
                           )}
                         </div>
                       ))}
@@ -1516,45 +1576,6 @@ function ChatPanel({
         </div>
       )}
 
-      {!!attachments.length && (
-        <div className="chat-attachment-previews">
-          {attachments.map((a) => (
-            <div key={a.id} className="chat-attachment-preview">
-              {a.kind === 'image' ? (
-                <img src={a.url} alt={a.name} />
-              ) : a.kind === 'video' ? (
-                <IconPhotoVideo size={20} />
-              ) : (
-                <IconFileText size={20} />
-              )}
-              <span className="chat-attachment-preview-name">{a.name}</span>
-              <button
-                type="button"
-                className="chat-attachment-remove"
-                title="Remove"
-                onClick={() => removeAttachment(a.id)}
-              >
-                <IconX size={14} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-      {!!attachments.length && (
-        <label
-          className="chat-share-public"
-          title="Anyone with the link can open these files, no account needed."
-        >
-          <input
-            type="checkbox"
-            checked={sharePublic}
-            onChange={(e) => setSharePublic(e.target.checked)}
-            disabled={disabled}
-          />
-          Create public link
-        </label>
-      )}
-
       <AnimatePresence>
         {typingUsers.length > 0 && (
           <motion.div
@@ -1580,69 +1601,80 @@ function ChatPanel({
 
       <div className="chat-composer">
         <div className="chat-input-bar">
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            style={{ display: 'none' }}
-            onChange={handleFiles}
-            disabled={disabled}
+          <ComposerAttachments
+            ref={attachmentStripRef}
+            attachments={attachments}
+            onEdit={setEditingAttachmentId}
+            onRemove={removeAttachment}
+            onReorder={reorderAttachments}
+            onFocusEditor={() => composerRef.current?.focus()}
           />
-          <ComposerPlusMenu
-            disabled={disabled}
-            onAttach={() => fileInputRef.current?.click()}
-            catalog={activityCatalog}
-            rooms={channelRooms}
-            roomTabs={roomTabs}
-            access={activityAccess}
-            nameOf={resolveMention}
-            onStartActivity={onStartActivity}
-            onJoinRoom={onJoinRoom}
-          />
-          <ComposerEditor
-            // A channel switch remounts it on that channel's draft.
-            key={channelKey}
-            ref={composerRef}
-            initialWire={drafts.get(channelKey) || ''}
-            placeholder={disabled ? 'Join a channel to chat' : 'Message...'}
-            disabled={disabled}
-            roster={clients}
-            onChange={updateText}
-            onEnter={handleSend}
-            onArrowUpEmpty={editLastMessage}
-            onEscape={dropReply}
-            onPasteFiles={handlePasteFiles}
-            onMentionState={setMention}
-          />
-          <AnimatePresence>
-            {mention && (
-              <motion.div className="chat-mention-pop" {...menuPop(overlayAnim)}>
-                <MentionList
-                  matches={mention.matches}
-                  index={mention.index}
-                  onPick={mention.pick}
-                  onHover={mention.setIndex}
-                />
-              </motion.div>
-            )}
-          </AnimatePresence>
-          <div className="chat-emoji-wrapper" ref={emojiRef}>
-            <button
-              type="button"
-              className="chat-icon-btn"
-              title="Emoji"
-              onClick={() => setShowEmoji((prev) => !prev)}
+          <div className="chat-input-row">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              style={{ display: 'none' }}
+              onChange={handleFiles}
               disabled={disabled}
-            >
-              <IconMoodSmile size={20} />
-            </button>
+            />
+            <ComposerPlusMenu
+              disabled={disabled}
+              onAttach={() => fileInputRef.current?.click()}
+              catalog={activityCatalog}
+              rooms={channelRooms}
+              roomTabs={roomTabs}
+              access={activityAccess}
+              nameOf={resolveMention}
+              onStartActivity={onStartActivity}
+              onJoinRoom={onJoinRoom}
+            />
+            <ComposerEditor
+              // A channel switch remounts it on that channel's draft.
+              key={channelKey}
+              ref={composerRef}
+              initialWire={drafts.get(channelKey) || ''}
+              placeholder={disabled ? 'Join a channel to chat' : 'Message...'}
+              disabled={disabled}
+              roster={clients}
+              onChange={updateText}
+              onEnter={handleSend}
+              onArrowUpEmpty={editLastMessage}
+              onEscape={dropReply}
+              onPasteFiles={handlePasteFiles}
+              onPasteLongText={handlePasteLongText}
+              onMentionState={setMention}
+            />
             <AnimatePresence>
-              {showEmoji && (
-                <motion.div className="chat-emoji-pop" {...menuPop(overlayAnim)}>
-                  <EmojiPicker onSelect={insertEmoji} />
+              {mention && (
+                <motion.div className="chat-mention-pop" {...menuPop(overlayAnim)}>
+                  <MentionList
+                    matches={mention.matches}
+                    index={mention.index}
+                    onPick={mention.pick}
+                    onHover={mention.setIndex}
+                  />
                 </motion.div>
               )}
             </AnimatePresence>
+            <div className="chat-emoji-wrapper" ref={emojiRef}>
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title="Emoji"
+                onClick={() => setShowEmoji((prev) => !prev)}
+                disabled={disabled}
+              >
+                <IconMoodSmile size={20} />
+              </button>
+              <AnimatePresence>
+                {showEmoji && (
+                  <motion.div className="chat-emoji-pop" {...menuPop(overlayAnim)}>
+                    <EmojiPicker onSelect={insertEmoji} />
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
           </div>
         </div>
         {callAction && (
@@ -1856,6 +1888,17 @@ function ChatPanel({
             kind={previewKind(viewerFile.name, viewerFile.contentType)}
             onClose={() => setViewerFile(null)}
             onDownload={() => downloadAttachment(viewerFile)}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {editingAttachment && (
+          <AttachmentEditModal
+            key={editingAttachment.id}
+            attachment={editingAttachment}
+            onSave={updateAttachment}
+            onClose={closeAttachmentEditor}
           />
         )}
       </AnimatePresence>

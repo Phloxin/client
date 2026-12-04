@@ -19,6 +19,9 @@ pub struct EncodedFrame {
     pub data: Vec<u8>,
     pub key: bool,
     pub capture_time: Instant,
+    /// The stream it was made for: 0, then the one each codec change names
+    /// (`SourceControl::take_codec_wanted`). The engine sends only the current stream's frames.
+    pub stream: u64,
 }
 
 /// Something that produces encoded frames on its own thread.
@@ -102,6 +105,13 @@ pub struct SourceControl {
     report: Mutex<SourceReport>,
     failed: AtomicBool,
     failure: Mutex<Option<String>>,
+    /// A codec the engine asked the source to change to, not yet taken, and the stream its
+    /// frames are for from then on.
+    codec_change: AtomicBool,
+    codec_wanted: Mutex<Option<(VideoCodec, u64)>>,
+    /// The stream whose encoder did not open for its codec, and why, not yet reported.
+    encoder_failing: AtomicBool,
+    encoder_failure: Mutex<Option<(u64, String)>>,
 }
 
 impl SourceControl {
@@ -163,6 +173,39 @@ impl SourceControl {
             return None;
         }
         self.failure.lock().ok().and_then(|f| f.clone())
+    }
+
+    /// Once, the codec the engine asked for and the stream the frames are for from then on. A
+    /// source that changes codec starts that stream with a key frame.
+    pub fn take_codec_wanted(&self) -> Option<(VideoCodec, u64)> {
+        if !self.codec_change.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        self.codec_wanted.lock().ok().and_then(|mut wanted| wanted.take())
+    }
+
+    /// Asks the source to change to `codec` for `stream`, replacing a change not yet taken.
+    pub(crate) fn want_codec(&self, codec: VideoCodec, stream: u64) {
+        if let Ok(mut wanted) = self.codec_wanted.lock() {
+            *wanted = Some((codec, stream));
+        }
+        self.codec_change.store(true, Ordering::Relaxed);
+    }
+
+    /// The encoder did not open for `stream`'s codec. Not fatal: the engine reports it and the
+    /// source sends nothing until it is asked for another codec.
+    pub fn encoder_failed(&self, stream: u64, message: impl Into<String>) {
+        if let Ok(mut failure) = self.encoder_failure.lock() {
+            *failure = Some((stream, message.into()));
+        }
+        self.encoder_failing.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_encoder_failure(&self) -> Option<(u64, String)> {
+        if !self.encoder_failing.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        self.encoder_failure.lock().ok().and_then(|mut failure| failure.take())
     }
 
     /// The report, with the encode times, capture delays and frame intervals taken out.
@@ -280,10 +323,10 @@ impl FileSource {
         Self::from_annex_b(&stream, fps)
     }
 
-    /// A file of the session's codec: Annex-B for H264, IVF for AV1.
+    /// A file of the session's codec: Annex-B for H264 (either profile), IVF for AV1.
     pub fn open_for(path: impl AsRef<Path>, fps: u32, codec: VideoCodec) -> Result<Self, Error> {
         match codec {
-            VideoCodec::H264 => Self::open(path, fps),
+            VideoCodec::H264 | VideoCodec::H264High => Self::open(path, fps),
             VideoCodec::Av1 => {
                 let path = path.as_ref();
                 let file = std::fs::read(path).map_err(|e| Error::io(&path.display().to_string(), e))?;
@@ -335,19 +378,29 @@ impl FileSource {
 }
 
 impl Source for FileSource {
-    // The target bitrate and key frame requests are ignored, the file is what it is.
+    // The target bitrate and key frame requests are ignored, the file is what it is. So is a
+    // codec change: the host allows only one the file fits (H264 and H264High are both Annex-B),
+    // and the new stream starts at the file's first key frame.
     fn run(&mut self, sink: FrameSink, control: &SourceControl) {
         let start = Instant::now();
+        let len = self.units.len() as u64;
+        let first_key = self.keys.iter().position(|key| *key).unwrap_or(0) as u64;
+        // The stream, and the frame number and unit it began at.
+        let (mut stream, mut began, mut from) = (0, 0u64, 0u64);
         for n in 0u64.. {
             let at = frame_time(start, n, self.fps);
             if !wait_until(at, control) {
                 return;
             }
-            let index = (n % self.units.len() as u64) as usize;
+            if let Some((_, next)) = control.take_codec_wanted() {
+                (stream, began, from) = (next, n, first_key);
+            }
+            let index = ((from + n - began) % len) as usize;
             let frame = EncodedFrame {
                 data: self.units[index].clone(),
                 key: self.keys[index],
                 capture_time: at,
+                stream,
             };
             if sink.push(frame) == Err(PushError::Closed) {
                 return;
@@ -400,10 +453,16 @@ impl Source for SyntheticSource {
     fn run(&mut self, sink: FrameSink, control: &SourceControl) {
         let start = Instant::now();
         let mut first = true;
+        let mut stream = 0;
         for n in 0u64.. {
             let at = frame_time(start, n, self.fps);
             if !wait_until(at, control) {
                 return;
+            }
+            // The same made-up stream in either H264 profile, from a key frame.
+            if let Some((_, next)) = control.take_codec_wanted() {
+                stream = next;
+                first = true;
             }
             let key = std::mem::take(&mut first) | control.take_key_frame_wanted();
             let bytes = (control.target_bitrate() / 8 / self.fps as u64) as usize * if key { 4 } else { 1 };
@@ -411,6 +470,7 @@ impl Source for SyntheticSource {
                 data: self.frame(key, bytes),
                 key,
                 capture_time: at,
+                stream,
             };
             if sink.push(frame) == Err(PushError::Closed) {
                 return;
@@ -444,7 +504,7 @@ mod tests {
     #[test]
     fn full_sink_counts_drops() {
         let (sink, receiver, dropped) = frame_channel(1);
-        let frame = EncodedFrame { data: vec![], key: false, capture_time: Instant::now() };
+        let frame = EncodedFrame { data: vec![], key: false, capture_time: Instant::now(), stream: 0 };
         assert_eq!(sink.push(frame.clone()), Ok(()));
         assert_eq!(sink.push(frame.clone()), Err(PushError::Full));
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
@@ -466,6 +526,47 @@ mod tests {
         let source = FileSource::from_annex_b(&[0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 1, 0, 0, 1, 0x41, 2], 30).unwrap();
         assert_eq!(source.keys, vec![true, false]);
         assert!(FileSource::open("/nonexistent/file.h264", 30).is_err());
+    }
+
+    #[test]
+    fn a_file_source_starts_the_stream_of_a_codec_change_at_its_first_key_frame() {
+        // A delta frame, the key frame (SPS and IDR), two delta frames, looping.
+        let stream = [0, 0, 1, 0x41, 1, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 1, 0, 0, 1, 0x41, 2, 0, 0, 1, 0x41, 3];
+        let mut source = FileSource::from_annex_b(&stream, 240).unwrap();
+        assert_eq!(source.keys, vec![false, true, false, false]);
+        let control = Arc::new(SourceControl::default());
+        let (sink, frames, _) = frame_channel(64);
+        let running = {
+            let control = control.clone();
+            std::thread::spawn(move || source.run(sink, &control))
+        };
+        let before: Vec<EncodedFrame> = (0..5).map(|_| frames.recv().unwrap()).collect();
+        assert!(before.iter().all(|f| f.stream == 0));
+        assert_eq!(before.iter().map(|f| f.key).collect::<Vec<_>>(), vec![false, true, false, false, false]);
+        control.want_codec(VideoCodec::H264, 1);
+        // Frames made before the change are of stream 0; stream 1 begins with the key frame.
+        let after: Vec<EncodedFrame> = frames.iter().skip_while(|f| f.stream == 0).take(5).collect();
+        assert!(after.iter().all(|f| f.stream == 1));
+        assert_eq!(after.iter().map(|f| f.key).collect::<Vec<_>>(), vec![true, false, false, false, true]);
+        control.stop();
+        drop(frames);
+        running.join().unwrap();
+    }
+
+    #[test]
+    fn a_codec_change_is_taken_once_and_the_latest_wins() {
+        let control = SourceControl::default();
+        assert_eq!(control.take_codec_wanted(), None);
+        control.want_codec(VideoCodec::H264High, 1);
+        control.want_codec(VideoCodec::H264, 2);
+        assert_eq!(control.take_codec_wanted(), Some((VideoCodec::H264, 2)));
+        assert_eq!(control.take_codec_wanted(), None);
+        assert_eq!(control.take_encoder_failure(), None);
+        control.encoder_failed(2, "no encoder");
+        assert_eq!(control.take_encoder_failure(), Some((2, "no encoder".to_string())));
+        assert_eq!(control.take_encoder_failure(), None);
+        // An encoder that did not open is not a failure of the source.
+        assert_eq!(control.failure(), None);
     }
 
     #[test]

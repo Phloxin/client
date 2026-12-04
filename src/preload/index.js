@@ -8,11 +8,11 @@ ipcRenderer.on('audiocapture:port', (e) => {
   window.postMessage({ type: 'audiocapture:port' }, '*', e.ports)
 })
 
-// Screen-share codec override from the environment (PREFER_SCREENSHARE_CODEC=
+// Screen-share codec preference from the environment (PREFER_SCREENSHARE_CODEC=
 // H264|AV1|VP9|VP8). Normalized here so the renderer reads a clean value or null;
-// invalid values are ignored (main logs a warning to the terminal). This pins
-// the codec the share is produced with and disables the adaptive downgrade —
-// see pickVideoCodec/maybeDowngradeScreenCodec in renderer/src/lib/soup.js.
+// invalid values are ignored (main logs a warning to the terminal). The share
+// tries this codec first and steps down from it as from any other; the picker's
+// Preferred Codec wins over it — see renderer/src/lib/soup/nativeCodec.js.
 function preferredScreenshareCodec() {
   const raw = process.env.PREFER_SCREENSHARE_CODEC?.trim().toUpperCase()
   return raw === 'H264' || raw === 'AV1' || raw === 'VP9' || raw === 'VP8' ? raw : null
@@ -71,8 +71,8 @@ const api = {
   // The native media engine's sidecar (main/mediaEngine.js). Whether a screen share goes
   // through it (PYLON_NATIVE_SHARE, else the "Native screen share" setting) is main's call,
   // told in available()'s reply. onEvent hears
-  // ice_state, connected, stats, error, capture_changed, preview, preview_frame, closed and
-  // exit, as { type, ...fields }.
+  // ice_state, connected, stats, error, capture_changed, preview, preview_frame,
+  // encoder_failed, closed and exit, as { type, ...fields }.
   mediaEngine: {
     // { available, codecs, source, pattern, settingShown, preview, maxBitrateMbps }: codecs
     // from the last sidecar's hello, null before the first; source the configured kind
@@ -88,8 +88,11 @@ const api = {
     // cancelCapture(options.id) closes it while it is still pending.
     capture: (options) => ipcRenderer.invoke('mediaengine:capture', options),
     cancelCapture: (id) => ipcRenderer.invoke('mediaengine:cancel-capture', id),
+    // Resolves with `opened`'s fields, its pid and the codec it opened with.
     open: (params) => ipcRenderer.invoke('mediaengine:open', params),
     // These name the sidecar (open's or capture's pid). Main ignores them for any other.
+    // setCodec resolves with codec_set's { codec, rtp_parameters }, rejects when refused.
+    setCodec: (pid, codec) => ipcRenderer.invoke('mediaengine:set-codec', pid, codec),
     start: (pid) => ipcRenderer.invoke('mediaengine:start', pid),
     setKey: (pid, key) => ipcRenderer.invoke('mediaengine:set-key', pid, key),
     close: (pid) => ipcRenderer.invoke('mediaengine:close', pid),

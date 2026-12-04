@@ -242,7 +242,7 @@ configureScreenShare({
   getProducerTransport: () => producerTransport,
   getCallbacks: () => activeCallbacks,
   closeServerProducer,
-  videoCodecAllowed: (mimeType) => channelState.allowsVideo(mimeType),
+  videoCodecAllowed: (codec) => channelState.allowsVideoCodec(codec),
   createStream: createOwnStream,
   releaseStream: releaseOwnStream,
   setSourcePaused: setServerSourcePaused,
@@ -2646,11 +2646,12 @@ async function createAuxTransport() {
         : Promise.reject(mediaResetError()),
     // A Stream source on this transport, through createSource like every
     // source of ours. Resolves with its id (the LocalId as a string, like a
-    // producer's).
-    createSource: async (rtpParameters, streamKey) => {
+    // producer's). `replaces` (such an id) swaps that source for this one on the
+    // node, as a Chromium producer's appData.replaces does: viewers keep the tile.
+    createSource: async (rtpParameters, streamKey, replaces = null) => {
       const node = await createSource(
         rtpParameters,
-        { produced: 'ScreenShare', streamKey },
+        { produced: 'ScreenShare', streamKey, replaces },
         isCurrent,
         transport
       )

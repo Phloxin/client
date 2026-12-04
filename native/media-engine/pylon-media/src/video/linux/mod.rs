@@ -95,6 +95,25 @@ pub fn av1_encode_available() -> bool {
     })
 }
 
+/// Whether this build on this machine encodes H264 High: FFmpeg has `h264_vaapi` and the driver
+/// an H264 High encode config, asked as for AV1. No encoder is opened. Asked once per process.
+pub fn h264_high_encode_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        use ffmpeg_sys_next as ff;
+        super::ffi::quiet_logs();
+        // SAFETY: a lookup by name.
+        if unsafe { ff::avcodec_find_encoder_by_name(c"h264_vaapi".as_ptr()) }.is_null() {
+            return false;
+        }
+        let available = super::ffi::device(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, va::RENDER_NODE)
+            .and_then(|display| va::encode_limits(&display, VideoCodec::H264High))
+            .is_ok();
+        tracing::info!(available, "H264 High encode");
+        available
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -32,8 +32,14 @@ export function setStreamPreviewBehind(value) {
 }
 
 // What isConfigSupported is asked about, before any frame said more: Constrained Baseline at
-// level 4.2 (1080p at 60) for H264, Main profile 8 bit at level 4.0 for AV1.
-export const STREAM_PROBE_CODECS = { H264: 'avc1.42E02A', AV1: 'av01.0.08M.08' }
+// level 4.2 (1080p at 60) for H264, Constrained High at the same level for H264High (the
+// sidecar's High stream sets constraint_set4 and 5 in its SPS, so that is what its key frames
+// say), Main profile 8 bit at level 4.0 for AV1.
+export const STREAM_PROBE_CODECS = {
+  H264: 'avc1.42E02A',
+  H264High: 'avc1.640C2A',
+  AV1: 'av01.0.08M.08'
+}
 
 // Chromium takes 'prefer-hardware' as "hardware only" and refuses it where there is no hardware
 // decoder; 'no-preference' is the hardware where there is one, else software.
@@ -193,10 +199,12 @@ export function av1CodecString(bytes) {
   }
 }
 
-// The codec string of a key frame of `codec` ('h264' or 'av1', as preview_frame names it).
+// The codec string of a key frame of `codec` ('h264' or 'av1', as preview_frame names it). A
+// High share's frames are H264 to this, under either name: the profile comes from the SPS.
 export function streamCodecString(codec, bytes) {
-  if (codec === 'h264') return h264CodecString(bytes)
-  if (codec === 'av1') return av1CodecString(bytes)
+  const name = typeof codec === 'string' ? codec.toLowerCase() : ''
+  if (name === 'h264' || name === 'h264high') return h264CodecString(bytes)
+  if (name === 'av1') return av1CodecString(bytes)
   return null
 }
 
@@ -210,7 +218,7 @@ const pixelRate = (shape) => {
 }
 
 // { mode: 'stream', hardwareAcceleration } when this VideoDecoder says it decodes the share's
-// codec ('H264' or 'AV1'), first with the hardware, else { mode: 'jpeg', reason }. With only
+// codec ('H264High', 'H264' or 'AV1'), first with the hardware, else { mode: 'jpeg', reason }. With only
 // 'no-preference' the stream only when the share's `shape` ({ width, height, fps }, what is sent)
 // is at most SOFTWARE_PIXEL_RATE (no shape: no limit). After a stream preview of this run
 // could not keep up, always the JPEGs.

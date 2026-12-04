@@ -88,6 +88,30 @@ enum Next {
     Exit(i32),
 }
 
+/// What the session's source can change its codec to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceKind {
+    /// The file and synthetic sources (named) send their H264 as it is, in either profile; never
+    /// AV1, nor from AV1 (the file is IVF then).
+    Bitstream(&'static str),
+    /// The pattern and the screen, through the hardware encoder: the codecs `hello` lists.
+    Encoder,
+}
+
+impl SourceKind {
+    /// Why a change from `from` to `to` cannot be made, `None` when it can.
+    fn refuses(self, from: VideoCodec, to: VideoCodec) -> Option<String> {
+        match self {
+            SourceKind::Bitstream(name) if (from == VideoCodec::Av1) != (to == VideoCodec::Av1) => {
+                Some(format!("the {name} source sends its {} as it is, it cannot change to {}", from.name(), to.name()))
+            }
+            SourceKind::Bitstream(_) => None,
+            SourceKind::Encoder if !hello_codecs().contains(&to.name()) => Some(format!("this sidecar cannot encode {} here", to.name())),
+            SourceKind::Encoder => None,
+        }
+    }
+}
+
 struct Host<W: FnMut(&str) -> bool> {
     flags: Flags,
     started_at: Instant,
@@ -98,6 +122,11 @@ struct Host<W: FnMut(&str) -> bool> {
     engine: Option<Engine>,
     source: Option<Box<dyn Source>>,
     started: bool,
+    /// The codec of the stream being sent, and what the session's source may change it to.
+    codec: VideoCodec,
+    source_kind: Option<SourceKind>,
+    /// A stream `set_codec` made after the source started, waiting for `start`.
+    stream_waiting: bool,
     capture_tried: bool,
     capture: Option<ScreenCapture>,
     capture_ready: bool,
@@ -131,6 +160,9 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             engine: None,
             source: None,
             started: false,
+            codec: VideoCodec::H264,
+            source_kind: None,
+            stream_waiting: false,
             capture_tried: false,
             capture: None,
             capture_ready: false,
@@ -268,10 +300,16 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                 let Some(engine) = self.engine.as_mut() else {
                     return self.error("start before opened");
                 };
-                let Some(source) = self.source.take() else {
+                // The first starts the source (with a stream made before it, if any), one after
+                // `codec_set` that stream.
+                let result = if let Some(source) = self.source.take() {
+                    engine.start(source)
+                } else if std::mem::take(&mut self.stream_waiting) {
+                    engine.start_stream()
+                } else {
                     return self.error("already started");
                 };
-                match engine.start(source) {
+                match result {
                     Ok(()) => {
                         self.started = true;
                         Next::Continue
@@ -279,6 +317,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                     Err(e) => self.error(format!("start: {e}")),
                 }
             }
+            Request::SetCodec { codec } => self.set_codec(codec.to_engine()),
             Request::Key(key) => {
                 let Some(engine) = self.engine.as_ref() else {
                     return self.error("key before opened");
@@ -344,14 +383,14 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         }
         let codec = open.video.codec.to_engine();
         // No AV1 on Windows, whatever the source.
-        if codec != VideoCodec::H264 && cfg!(target_os = "windows") {
+        if codec == VideoCodec::Av1 && cfg!(target_os = "windows") {
             return self.fatal(format!("open: {} is not supported on Windows, only H264", codec.name()));
         }
-        // Only the pattern and the screen have a picture to preview.
-        let preview_refused = match &open.source {
-            SourceSpec::File { .. } => Some("the file source has no picture to preview"),
-            SourceSpec::Synthetic { .. } => Some("the synthetic source has no picture to preview"),
-            SourceSpec::Pattern(_) | SourceSpec::Screen(_) => None,
+        // Only the pattern and the screen have a picture to preview, and an encoder.
+        let (preview_refused, source_kind) = match &open.source {
+            SourceSpec::File { .. } => (Some("the file source has no picture to preview"), SourceKind::Bitstream("file")),
+            SourceSpec::Synthetic { .. } => (Some("the synthetic source has no picture to preview"), SourceKind::Bitstream("synthetic")),
+            SourceSpec::Pattern(_) | SourceSpec::Screen(_) => (None, SourceKind::Encoder),
         };
         let mut source: Box<dyn Source> = match open.source {
             // Annex-B for H264, IVF for AV1.
@@ -366,7 +405,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                 if open.e2ee.is_some() {
                     return self.fatal("open: the synthetic source is only sent unencrypted");
                 }
-                if codec != VideoCodec::H264 {
+                if codec == VideoCodec::Av1 {
                     return self.fatal("open: the synthetic source is H264 only");
                 }
                 match SyntheticSource::new(fps) {
@@ -413,11 +452,35 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         self.preview_refused = preview_refused;
         self.engine = Some(engine);
         self.source = Some(source);
+        self.codec = codec;
+        self.source_kind = Some(source_kind);
         forward(events, self.inputs.clone());
         self.go_on(Reply::Opened {
             dtls_parameters: opened.dtls_parameters,
             rtp_parameters: opened.rtp_parameters,
         })
+    }
+
+    /// Ends the stream being sent and makes the next in `codec`, answered with `codec_set`; its
+    /// frames go after the next `start`. Refused, the session as it was, when the source cannot
+    /// make `codec` or the router has no entry for it. Whether the encoder opens in it is known
+    /// only at its first frame: `encoder_failed` when it does not.
+    fn set_codec(&mut self, codec: VideoCodec) -> Next {
+        let (Some(engine), Some(kind)) = (self.engine.as_ref(), self.source_kind) else {
+            return self.error("set_codec before opened");
+        };
+        if let Some(refused) = kind.refuses(self.codec, codec) {
+            return self.error(format!("set_codec: {refused}"));
+        }
+        match engine.set_codec(codec) {
+            Ok(rtp_parameters) => {
+                self.codec = codec;
+                // Before the first `start` the source starts with this stream.
+                self.stream_waiting = self.source.is_none();
+                self.go_on(Reply::CodecSet { codec: codec.name(), rtp_parameters })
+            }
+            Err(e) => self.error(format!("set_codec: {e}")),
+        }
     }
 
     fn engine_event(&mut self, event: Event) -> Next {
@@ -427,6 +490,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             Event::KeyFrameRequest(kind) => self.go_on(Reply::KeyFrameRequest { kind }),
             Event::Stats(stats) => self.go_on(Reply::Stats(stats)),
             Event::Error { message, fatal } => self.go_on(Reply::Error { message, fatal }),
+            Event::EncoderFailed { codec, message } => self.go_on(Reply::EncoderFailed { codec: codec.name(), message }),
             Event::Closed(reason) => {
                 // The engine stopped by itself: the transport is gone or a fatal error came first.
                 let (reason, code) = match reason {
@@ -511,12 +575,8 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         if !self.stream_preview_on || generation != self.stream_generation {
             return Next::Continue;
         }
-        let codec = match frame.codec {
-            VideoCodec::H264 => "h264",
-            VideoCodec::Av1 => "av1",
-        };
         self.go_on(Reply::PreviewFrame {
-            codec,
+            codec: preview_codec(frame.codec),
             key: frame.key,
             t_ms: frame.t_ms,
             data: protocol::FrameData(STANDARD.encode(&frame.data)),
@@ -529,9 +589,22 @@ impl<W: FnMut(&str) -> bool> Host<W> {
     }
 }
 
-/// What `hello.codecs` says: H264 always, AV1 when this build on this machine encodes it.
+/// The codec of a `preview_frame`, in lower case.
+fn preview_codec(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::H264High => "h264high",
+        VideoCodec::Av1 => "av1",
+    }
+}
+
+/// What `hello.codecs` says: H264 always, H264High after it and AV1 after that when this build on
+/// this machine encodes them.
 fn hello_codecs() -> Vec<&'static str> {
     let mut codecs = vec![VideoCodec::H264.name()];
+    if pylon_media::video::h264_high_encode_available() {
+        codecs.push(VideoCodec::H264High.name());
+    }
     if pylon_media::video::av1_encode_available() {
         codecs.push(VideoCodec::Av1.name());
     }
@@ -868,11 +941,19 @@ mod tests {
             json!(["file"])
         };
         assert_eq!(lines.borrow()[1]["hello"]["sources"], sources);
-        // AV1 only where this build on this machine encodes it.
-        let codecs = if pylon_media::video::av1_encode_available() { json!(["H264", "AV1"]) } else { json!(["H264"]) };
-        assert_eq!(lines.borrow()[1]["hello"]["codecs"], codecs);
-        if !cfg!(all(feature = "encode", target_os = "linux")) {
-            assert_eq!(codecs, json!(["H264"]));
+        // H264High and AV1 only where this build on this machine encodes them, in that order.
+        let high = pylon_media::video::h264_high_encode_available();
+        let av1 = pylon_media::video::av1_encode_available();
+        let codecs: Vec<&str> = [Some("H264"), high.then_some("H264High"), av1.then_some("AV1")].into_iter().flatten().collect();
+        assert_eq!(lines.borrow()[1]["hello"]["codecs"], json!(codecs));
+        if !cfg!(feature = "encode") {
+            // A build without an encoder.
+            assert_eq!(codecs, ["H264"]);
+        } else if cfg!(target_os = "windows") {
+            // Quick Sync and NVENC both encode High.
+            assert_eq!(codecs, ["H264", "H264High"]);
+        } else if !cfg!(target_os = "linux") {
+            assert_eq!(codecs, ["H264"]);
         }
 
         let (mut host, lines) = host_with_hooks();
@@ -1021,6 +1102,200 @@ mod tests {
     }
 
     #[test]
+    fn h264_high_opens_take_the_routers_high_entry() {
+        let _serial = serial();
+        let path = std::env::temp_dir().join(format!("pylon-media-host-high-{}.h264", std::process::id()));
+        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
+        let caps: Value = serde_json::from_str(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap();
+        let open = |caps: &Value| {
+            json!({ "open": {
+                "router_rtp_capabilities": caps,
+                "transport": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/transport.json")).unwrap(),
+                "e2ee": null,
+                "source": { "file": { "path": path, "fps": 30 } },
+                "video": { "start_bitrate": 1_500_000, "max_bitrate": 8_000_000, "codec": "H264High" },
+            }})
+            .to_string()
+        };
+
+        // A router with Baseline only: a fatal error that says what is missing.
+        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
+        host.line(r#"{"hello": {"protocol": 1}}"#);
+        assert_eq!(exit_code(host.line(&open(&caps))), Some(1));
+        assert!(lines.borrow()[1]["error"]["message"].as_str().unwrap().contains("router has no H264High"), "{}", lines.borrow()[1]);
+
+        // The node's list, High after Baseline: High's entry and RTX, on Windows too.
+        let mut both = caps.clone();
+        let codecs = both["codecs"].as_array_mut().unwrap();
+        let (mut high, mut rtx) = (codecs[0].clone(), codecs[1].clone());
+        high["parameters"]["profile-level-id"] = json!("640034");
+        high["preferredPayloadType"] = json!(102);
+        rtx["parameters"]["apt"] = json!(102);
+        rtx["preferredPayloadType"] = json!(103);
+        codecs.extend([high, rtx]);
+        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
+        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let next = host.line(&open(&both));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        let rtp = lines.borrow()[1]["opened"]["rtp_parameters"].clone();
+        assert_eq!(rtp["codecs"][0]["mimeType"], "video/H264");
+        assert_eq!(rtp["codecs"][0]["payloadType"], 102);
+        assert_eq!(rtp["codecs"][0]["parameters"]["profile-level-id"], "640034");
+        assert_eq!(rtp["codecs"][1]["parameters"]["apt"], 102);
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    /// The node's router: the test data's Baseline entry (100, its RTX 101), then High (102, 103).
+    fn router_with_high() -> Value {
+        let mut caps: Value = serde_json::from_str(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap();
+        let codecs = caps["codecs"].as_array_mut().unwrap();
+        let (mut high, mut rtx) = (codecs[0].clone(), codecs[1].clone());
+        high["parameters"]["profile-level-id"] = json!("640034");
+        high["preferredPayloadType"] = json!(102);
+        rtx["parameters"]["apt"] = json!(102);
+        rtx["preferredPayloadType"] = json!(103);
+        codecs.extend([high, rtx]);
+        caps
+    }
+
+    /// An `open` of a file source in `codec` on `caps`, sent in the clear.
+    fn open_file(path: &std::path::Path, codec: &str, caps: &Value) -> String {
+        json!({ "open": {
+            "router_rtp_capabilities": caps,
+            "transport": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/transport.json")).unwrap(),
+            "e2ee": null,
+            "source": { "file": { "path": path, "fps": 30 } },
+            "video": { "start_bitrate": 1_500_000, "max_bitrate": 8_000_000, "codec": codec },
+        }})
+        .to_string()
+    }
+
+    #[test]
+    fn set_codec_before_opened_or_unparsed_is_refused_and_not_fatal() {
+        let _serial = serial();
+        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
+        host.line(r#"{"hello": {"protocol": 1}}"#);
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "H264"}}"#)), None);
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "VP9"}}"#)), None);
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {}}"#)), None);
+        let lines = lines.borrow();
+        assert_eq!(lines[1]["error"], json!({"message": "set_codec before opened", "fatal": false, "t_ms": lines[1]["error"]["t_ms"]}));
+        assert_eq!(lines[2]["error"]["message"], "set_codec: the fields do not fit the message");
+        assert_eq!(lines[2]["error"]["fatal"], false);
+        assert_eq!(lines[3]["error"]["message"], "set_codec: missing field `codec`");
+    }
+
+    #[test]
+    fn a_codec_change_answers_the_next_streams_rtp_parameters_and_waits_for_start() {
+        let _serial = serial();
+        let path = std::env::temp_dir().join(format!("pylon-media-host-set-codec-{}.h264", std::process::id()));
+        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
+        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
+        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let next = host.line(&open_file(&path, "H264High", &router_with_high()));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        let opened = lines.borrow()[1]["opened"]["rtp_parameters"].clone();
+        assert_eq!((opened["mid"].clone(), opened["codecs"][0]["payloadType"].clone()), (json!("0"), json!(102)));
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+
+        // High to Baseline: the Baseline entry, new SSRCs, the next mid.
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "H264"}}"#)), None);
+        let set = lines.borrow()[2]["codec_set"].clone();
+        assert_eq!(set["codec"], "H264");
+        let rtp = &set["rtp_parameters"];
+        assert_eq!(rtp["mid"], "1");
+        assert_eq!(rtp["codecs"][0]["mimeType"], "video/H264");
+        assert_eq!(rtp["codecs"][0]["payloadType"], 100);
+        assert_eq!(rtp["codecs"][0]["parameters"]["profile-level-id"], "420034");
+        assert_eq!(rtp["codecs"][1]["parameters"]["apt"], 100);
+        assert_eq!(rtp["codecs"][1]["payloadType"], 101);
+        assert_ne!(rtp["encodings"][0]["ssrc"], opened["encodings"][0]["ssrc"]);
+        assert_ne!(rtp["encodings"][0]["rtx"]["ssrc"], opened["encodings"][0]["rtx"]["ssrc"]);
+        // Of the shape `opened` carries.
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(rtp), keys(&opened));
+        // The new stream's start, once; a second is refused.
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert_eq!(lines.borrow().len(), 3, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert_eq!(lines.borrow()[3]["error"]["message"], "already started");
+
+        // The file is Annex-B: never AV1. Refused, the session goes on.
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "AV1"}}"#)), None);
+        assert_eq!(lines.borrow()[4]["error"]["message"], "set_codec: the file source sends its H264 as it is, it cannot change to AV1");
+        assert_eq!(lines.borrow()[4]["error"]["fatal"], false);
+        // And back to High.
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "H264High"}}"#)), None);
+        assert_eq!(lines.borrow()[5]["codec_set"]["rtp_parameters"]["mid"], "2");
+        assert_eq!(lines.borrow()[5]["codec_set"]["rtp_parameters"]["codecs"][0]["payloadType"], 102);
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    #[test]
+    fn a_codec_the_router_lacks_is_refused_and_the_session_goes_on() {
+        let _serial = serial();
+        let path = std::env::temp_dir().join(format!("pylon-media-host-set-codec-lacks-{}.h264", std::process::id()));
+        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
+        let caps: Value = serde_json::from_str(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap();
+        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
+        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let next = host.line(&open_file(&path, "H264", &caps));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        // Before `start`: the stream the source starts with.
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "H264High"}}"#)), None);
+        let refused = lines.borrow()[2]["error"].clone();
+        assert_eq!(refused["fatal"], false);
+        assert!(refused["message"].as_str().unwrap().starts_with("set_codec: invalid parameters: router has no H264High"), "{refused}");
+        assert!(host.engine.is_some() && host.source.is_some());
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "H264"}}"#)), None);
+        assert_eq!(lines.borrow()[3]["codec_set"]["rtp_parameters"]["mid"], "1");
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert_eq!(lines.borrow()[4]["error"]["message"], "already started");
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    #[test]
+    fn an_encoder_that_did_not_open_is_reported_and_a_codec_change_follows() {
+        let _serial = serial();
+        let path = std::env::temp_dir().join(format!("pylon-media-host-encoder-failed-{}.h264", std::process::id()));
+        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
+        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
+        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let next = host.line(&open_file(&path, "H264High", &router_with_high()));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        // As the engine reports it: not fatal, the process goes on.
+        let failed = Event::EncoderFailed { codec: VideoCodec::H264High, message: "open h264_vaapi: Invalid argument".into() };
+        assert_eq!(exit_code(host.engine_event(failed)), None);
+        assert_eq!(lines.borrow()[2]["encoder_failed"]["codec"], "H264High");
+        assert_eq!(lines.borrow()[2]["encoder_failed"]["message"], "open h264_vaapi: Invalid argument");
+        assert!(host.engine.is_some());
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "H264"}}"#)), None);
+        assert_eq!(lines.borrow()[3]["codec_set"]["codec"], "H264");
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert_eq!(lines.borrow().len(), 4, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    #[test]
+    fn an_encoder_source_changes_only_to_a_codec_hello_lists() {
+        let codecs = hello_codecs();
+        for codec in [VideoCodec::H264, VideoCodec::H264High, VideoCodec::Av1] {
+            let refused = SourceKind::Encoder.refuses(VideoCodec::H264, codec);
+            assert_eq!(refused.is_none(), codecs.contains(&codec.name()), "{codec:?}: {refused:?}");
+        }
+        let file = SourceKind::Bitstream("file");
+        assert_eq!(file.refuses(VideoCodec::H264High, VideoCodec::H264), None);
+        assert_eq!(file.refuses(VideoCodec::Av1, VideoCodec::Av1), None);
+        assert!(file.refuses(VideoCodec::Av1, VideoCodec::H264).is_some());
+    }
+
+    #[test]
     fn preview_is_refused_before_open_and_for_sources_without_a_picture() {
         let _serial = serial();
         const PREVIEW: &str = r#"{"preview": {"fps": 5, "max_width": 480, "max_height": 270}}"#;
@@ -1126,6 +1401,13 @@ mod tests {
     }
 
     const STREAM_OFF: &str = r#"{"preview": {"fps": 0, "max_width": 1280, "max_height": 720, "mode": "stream"}}"#;
+
+    #[test]
+    fn a_stream_preview_frame_names_its_codec() {
+        assert_eq!(preview_codec(VideoCodec::H264), "h264");
+        assert_eq!(preview_codec(VideoCodec::H264High), "h264high");
+        assert_eq!(preview_codec(VideoCodec::Av1), "av1");
+    }
 
     #[test]
     fn a_frame_of_an_earlier_stream_preview_tap_is_not_written() {

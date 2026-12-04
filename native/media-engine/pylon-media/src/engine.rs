@@ -14,11 +14,12 @@ use std::{
 
 use pylon_e2ee::{Codec, Encryptor};
 use serde::Serialize;
+use serde_json::Value;
 use str0m::{
     Candidate, Event as RtcEvent, Input, Output, Rtc, IceConnectionState,
     bwe::{Bitrate, BweKind},
     config::Fingerprint,
-    format::{Codec as RtpCodec, FormatParams},
+    format::{Codec as RtpCodec, CodecConfig, FormatParams},
     ice::IceCreds,
     media::{Frequency, KeyframeRequestKind, MediaKind, Mid},
     net::{Protocol, Receive, Transmit},
@@ -139,6 +140,8 @@ pub enum CloseReason {
 /// The engine's counters, once a second after connecting.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Stats {
+    /// The codec of the stream being sent, as `hello.codecs` names it.
+    pub codec: &'static str,
     pub ms_since_open: u64,
     pub frames_sent: u64,
     pub key_frames_sent: u64,
@@ -226,6 +229,9 @@ pub enum Event {
     KeyFrameRequest(KeyFrameKind),
     Stats(Stats),
     Error { message: String, fatal: bool },
+    /// The encoder did not open for the stream's codec before its first frame. Not fatal: the
+    /// transport and the source go on, nothing is sent until `set_codec`.
+    EncoderFailed { codec: VideoCodec, message: String },
     Closed(CloseReason),
 }
 
@@ -317,6 +323,10 @@ enum Command {
     DropMedia(u64),
     /// The stream preview on (with its tap) or off.
     StreamPreview(Option<PreviewTap>),
+    /// Ends the stream and declares the next in the wire's codec, answering its RTP parameters.
+    SetCodec(Wire, Numbers, Sender<Value>),
+    /// The host's source for the new stream exists: its frames may go.
+    StartStream,
     Close,
 }
 
@@ -326,6 +336,10 @@ pub struct Engine {
     thread: Option<JoinHandle<()>>,
     encrypted: bool,
     started: bool,
+    /// What a codec change takes its payload types and extensions from, and the payload types
+    /// str0m was built with.
+    router_rtp_capabilities: Value,
+    payload_types: Vec<u8>,
 }
 
 fn random_u32() -> Result<u32, Error> {
@@ -364,6 +378,29 @@ impl Numbers {
             seq: (random_u32()? % 32767) as u64 + 1,
             rtp_base: random_u32()?,
         })
+    }
+}
+
+/// Registers `wire`'s codec and its RTX with str0m.
+fn add_codec(config: &mut CodecConfig, wire: &Wire) {
+    match wire.format {
+        Format::H264 { profile_level_id } => {
+            config.add_h264(wire.pt.into(), Some(wire.rtx_pt.into()), true, profile_level_id);
+        }
+        // The general entry with the router's parameters.
+        Format::Av1 { profile, level_idx, tier, .. } => config.add_config(
+            wire.pt.into(),
+            Some(wire.rtx_pt.into()),
+            RtpCodec::Av1,
+            Frequency::NINETY_KHZ,
+            None,
+            FormatParams {
+                profile: Some(profile),
+                level_idx: Some(level_idx),
+                tier: Some(tier),
+                ..Default::default()
+            },
+        ),
     }
 }
 
@@ -409,11 +446,26 @@ impl Engine {
         let start = Bitrate::bps(params.video.start_bitrate);
         let max = Bitrate::bps(params.video.max_bitrate);
 
+        // str0m takes its codecs only when it is built, so the router's other video codecs are
+        // there too for a codec change later. The session's own goes first: str0m pads and probes
+        // with the first one before media flows.
+        let wires: Vec<Wire> = std::iter::once(wire.clone())
+            .chain(
+                [VideoCodec::H264, VideoCodec::H264High, VideoCodec::Av1]
+                    .into_iter()
+                    .filter(|codec| *codec != wire.codec)
+                    .filter_map(|codec| Wire::from_router_capabilities(&params.router_rtp_capabilities, codec).ok()),
+            )
+            .collect();
         let mut exts = ExtensionMap::empty();
         exts.set(wire.mid_id, Extension::RtpMid);
         exts.set(wire.abs_send_time_id, Extension::AbsoluteSendTime);
         exts.set(wire.twcc_id, Extension::TransportSequenceNumber);
-        if let Format::Av1 { dependency_descriptor_id, .. } = wire.format {
+        // Written only on frames that carry a descriptor, the AV1 ones.
+        if let Some(dependency_descriptor_id) = wires.iter().find_map(|wire| match wire.format {
+            Format::Av1 { dependency_descriptor_id, .. } => Some(dependency_descriptor_id),
+            Format::H264 { .. } => None,
+        }) {
             exts.set(dependency_descriptor_id, Extension::with_serializer(DEPENDENCY_DESCRIPTOR_URI, DependencyDescriptorSerializer));
         }
         let mut config = Rtc::builder()
@@ -423,25 +475,10 @@ impl Engine {
             .set_extension_map(exts)
             .enable_bwe(Some(start))
             .set_stats_interval(Some(STATS_INTERVAL));
-        match wire.format {
-            Format::H264 { profile_level_id } => {
-                config.codec_config().add_h264(wire.pt.into(), Some(wire.rtx_pt.into()), true, profile_level_id);
-            }
-            // The general entry with the router's parameters.
-            Format::Av1 { profile, level_idx, tier, .. } => config.codec_config().add_config(
-                wire.pt.into(),
-                Some(wire.rtx_pt.into()),
-                RtpCodec::Av1,
-                Frequency::NINETY_KHZ,
-                None,
-                FormatParams {
-                    profile: Some(profile),
-                    level_idx: Some(level_idx),
-                    tier: Some(tier),
-                    ..Default::default()
-                },
-            ),
+        for wire in &wires {
+            add_codec(config.codec_config(), wire);
         }
+        let payload_types = wires.iter().map(|wire| wire.pt).collect();
         let mut rtc = config.build(Instant::now());
         rtc.add_local_candidate(local_candidate);
         rtc.add_remote_candidate(remote_candidate);
@@ -472,7 +509,7 @@ impl Engine {
 
         let opened = Opened {
             dtls_parameters,
-            rtp_parameters: wire.rtp_parameters(numbers.ssrc, numbers.rtx_ssrc, &cname),
+            rtp_parameters: wire.rtp_parameters(MID, numbers.ssrc, numbers.rtx_ssrc, &cname),
         };
 
         tracing::info!(
@@ -502,6 +539,10 @@ impl Engine {
             socket,
             local,
             wire,
+            stream: 0,
+            mid: MID.into(),
+            waiting: None,
+            stream_began: None,
             ssrc: Ssrc::from(numbers.ssrc),
             seq: numbers.seq,
             rtp_clock: RtpClock::new(numbers.rtp_base),
@@ -544,10 +585,34 @@ impl Engine {
                 thread: Some(thread),
                 encrypted,
                 started: false,
+                router_rtp_capabilities: params.router_rtp_capabilities,
+                payload_types,
             },
             opened,
             event_rx,
         ))
+    }
+
+    /// Ends the stream being sent and makes the next one in `codec` on the same transport: the
+    /// router's entry for it, new SSRCs, a mid of its own (the node takes it as a new source).
+    /// Returns its RTP parameters for `CreateSource`. Its frames go once `start_stream` (or
+    /// `start`, before the source was started) says the node has it; until then the source's
+    /// frames are dropped. An error before anything changed when the router has no `codec`.
+    pub fn set_codec(&self, codec: VideoCodec) -> Result<Value, Error> {
+        let wire = Wire::from_router_capabilities(&self.router_rtp_capabilities, codec)?;
+        if !self.payload_types.contains(&wire.pt) {
+            return Err(Error::invalid(format!("payload type {} of {} was not there at open", wire.pt, codec.name())));
+        }
+        let numbers = Numbers::pick()?;
+        let (reply, answer) = mpsc::channel();
+        self.send(Command::SetCodec(wire, numbers, reply))?;
+        answer.recv().map_err(|_| Error::Closed)
+    }
+
+    /// The node has the stream `set_codec` made: the source changes to its codec, and its frames
+    /// go from the first one in it, a key frame.
+    pub fn start_stream(&self) -> Result<(), Error> {
+        self.send(Command::StartStream)
     }
 
     fn send(&self, command: Command) -> Result<(), Error> {
@@ -615,7 +680,16 @@ struct Transport {
     rtc: Rtc,
     socket: UdpSocket,
     local: SocketAddr,
+    /// The stream being sent: its codec, number (0, then one more for each codec change; the
+    /// source's frames carry it) and mid.
     wire: Wire,
+    stream: u64,
+    mid: Mid,
+    /// The codec of a stream `set_codec` made whose start has not come yet.
+    waiting: Option<VideoCodec>,
+    /// When the stream after a codec change was made, and the frames dropped since, until its
+    /// first frame is sent.
+    stream_began: Option<(Instant, u64)>,
     ssrc: Ssrc,
     seq: u64,
     rtp_clock: RtpClock,
@@ -765,6 +839,9 @@ impl Transport {
             if let Some(failure) = self.control.failure() {
                 return Err(format!("source: {failure}"));
             }
+            if let Some((stream, message)) = self.control.take_encoder_failure() {
+                self.encoder_failed(stream, message);
+            }
             self.sample_queue();
             self.follow_sustain();
 
@@ -815,7 +892,15 @@ impl Transport {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Start(source) => self.pending_source = Some(source),
+            // A stream made before the source started is the one it starts with.
+            Command::Start(source) => {
+                self.pending_source = Some(source);
+                self.start_stream();
+            }
+            Command::SetCodec(wire, numbers, reply) => {
+                let _ = reply.send(self.new_stream(wire, numbers));
+            }
+            Command::StartStream => self.start_stream(),
             Command::SetKey(format, epoch, key) => {
                 if let Some((encryptor, _)) = &mut self.encryption {
                     encryptor.set_key(format, epoch, &key);
@@ -837,6 +922,71 @@ impl Transport {
             }
             Command::Close => {}
         }
+    }
+
+    /// Ends the stream being sent (its media and SSRCs go from str0m, nothing more of it is sent)
+    /// and declares the next: `wire`'s codec, `numbers`' SSRCs, sequence and timestamps, a mid of
+    /// its own, since the node's old source keeps its mid until the new one replaces it. Returns
+    /// the new stream's RTP parameters. Its frames wait for `start_stream`.
+    fn new_stream(&mut self, wire: Wire, numbers: Numbers) -> Value {
+        let ended = (self.stream, self.wire.codec.name(), self.stats.frames_sent);
+        self.stream += 1;
+        let mid_text = self.stream.to_string();
+        let mid = Mid::from(mid_text.as_str());
+        let cname = {
+            let mut api = self.rtc.direct_api();
+            api.remove_media(self.mid);
+            let cname = api.declare_media(mid, MediaKind::Video).cname().to_owned();
+            api.declare_stream_tx(Ssrc::from(numbers.ssrc), Some(Ssrc::from(numbers.rtx_ssrc)), mid, None);
+            cname
+        };
+        let rtp_parameters = wire.rtp_parameters(&mid_text, numbers.ssrc, numbers.rtx_ssrc, &cname);
+        tracing::info!(
+            ended = ended.0,
+            ended_codec = ended.1,
+            frames_sent = ended.2,
+            stream = self.stream,
+            mid = %mid_text,
+            codec = wire.codec.name(),
+            pt = wire.pt,
+            rtx_pt = wire.rtx_pt,
+            ssrc = numbers.ssrc,
+            rtx_ssrc = numbers.rtx_ssrc,
+            "new stream"
+        );
+        self.mid = mid;
+        self.waiting = Some(wire.codec);
+        self.wire = wire;
+        self.ssrc = Ssrc::from(numbers.ssrc);
+        self.seq = numbers.seq;
+        self.rtp_clock = RtpClock::new(numbers.rtp_base);
+        self.frame_number = 0;
+        self.stream_began = Some((Instant::now(), 0));
+        // The preview's decoder starts again from the new stream's first frame, a key frame.
+        if let Some(preview) = &mut self.stream_preview {
+            preview.waiting_for_key = true;
+        }
+        rtp_parameters
+    }
+
+    /// The node has the stream: the source is asked to change to its codec, and the frames it
+    /// makes for it from then on go.
+    fn start_stream(&mut self) {
+        if let Some(codec) = self.waiting.take() {
+            tracing::info!(stream = self.stream, codec = codec.name(), "stream started");
+            self.control.want_codec(codec, self.stream);
+        }
+    }
+
+    /// The source's encoder did not open for `stream`: reported for the stream being sent, which
+    /// sends nothing until the next codec change. One of a stream already ended is only logged.
+    fn encoder_failed(&mut self, stream: u64, message: String) {
+        if stream != self.stream {
+            tracing::info!(stream, now = self.stream, %message, "the encoder of an ended stream did not open");
+            return;
+        }
+        tracing::warn!(stream, codec = self.wire.codec.name(), %message, "the encoder did not open");
+        self.emit(Event::EncoderFailed { codec: self.wire.codec, message });
     }
 
     fn start_source(&mut self) -> Result<(), String> {
@@ -973,6 +1123,7 @@ impl Transport {
         let mut encode_ms = report.encode_ms;
         let (encode_ms_median, encode_ms_max) = median_max(&mut encode_ms);
         let mut stats = self.stats.clone();
+        stats.codec = self.wire.codec.name();
         stats.ms_since_open = self.ms_since_open();
         stats.frames_dropped_source = self.source_dropped.load(Ordering::Relaxed);
         stats.queued_packets = self.queue.packets;
@@ -1032,8 +1183,19 @@ impl Transport {
     }
 
     fn send_frame(&mut self, frame: EncodedFrame) -> Result<(), String> {
+        // Frames of an ended stream, and any made before the source took a codec change, are
+        // dropped: the stream that follows starts with a key frame of its own.
+        if frame.stream != self.stream {
+            if let Some((_, dropped)) = &mut self.stream_began {
+                *dropped += 1;
+            }
+            return Ok(());
+        }
+        if let Some((began, dropped)) = self.stream_began.take() {
+            tracing::info!(stream = self.stream, key = frame.key, dropped, ms = began.elapsed().as_secs_f64() * 1000.0, "first frame of the stream");
+        }
         let codec = match self.wire.codec {
-            VideoCodec::H264 => Codec::H264,
+            VideoCodec::H264 | VideoCodec::H264High => Codec::H264,
             VideoCodec::Av1 => Codec::Av1,
         };
         let sealed = match &mut self.encryption {
@@ -1071,7 +1233,7 @@ impl Transport {
             }
         };
         let payloads = match self.wire.codec {
-            VideoCodec::H264 => h264::packetize(&data, PAYLOAD_LIMIT),
+            VideoCodec::H264 | VideoCodec::H264High => h264::packetize(&data, PAYLOAD_LIMIT),
             VideoCodec::Av1 => match av1::packetize(&data, frame.key, PAYLOAD_LIMIT) {
                 Ok(payloads) => payloads,
                 Err(error) => {
@@ -1082,7 +1244,7 @@ impl Transport {
         };
         if payloads.is_empty() {
             match self.wire.codec {
-                VideoCodec::H264 => tracing::warn!(bytes = data.len(), "frame without NAL units dropped"),
+                VideoCodec::H264 | VideoCodec::H264High => tracing::warn!(bytes = data.len(), "frame without NAL units dropped"),
                 VideoCodec::Av1 => tracing::warn!(bytes = data.len(), "frame without OBUs to send dropped"),
             }
             // The frames after it refer to it, as after an encryption failure.
@@ -1097,7 +1259,7 @@ impl Transport {
         let last = payloads.len() - 1;
         // AV1: a Dependency Descriptor on every packet.
         let descriptors = match self.wire.codec {
-            VideoCodec::H264 => Vec::new(),
+            VideoCodec::H264 | VideoCodec::H264High => Vec::new(),
             VideoCodec::Av1 => DependencyDescriptor::for_frame(frame.key, self.frame_number, payloads.len()),
         };
 
@@ -1129,8 +1291,9 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{E2eeParams, SourceBinding, VideoParams};
-    use serde_json::{Value, json};
+    use crate::{E2eeParams, FileSource, SourceBinding, VideoParams};
+    use serde_json::json;
+    use std::sync::atomic::AtomicBool;
 
     fn params() -> OpenParams {
         OpenParams {
@@ -1155,6 +1318,252 @@ mod tests {
         assert!(rtp["headerExtensions"].as_array().unwrap().iter().any(|e| e["uri"] == DEPENDENCY_DESCRIPTOR_URI && e["id"] == 7));
         engine.close();
         assert_eq!(events.iter().last(), Some(Event::Closed(CloseReason::Requested)));
+    }
+
+    #[test]
+    fn open_with_h264_high() {
+        let mut high = params();
+        high.video.codec = VideoCodec::H264High;
+        // The router of the test data has Baseline only.
+        let Err(error) = Engine::open(high.clone()) else {
+            panic!("opened without a High entry");
+        };
+        assert!(error.to_string().contains("H264High"), "{error}");
+        // The node's list: Baseline, its RTX, High, its RTX.
+        let codecs = high.router_rtp_capabilities["codecs"].as_array_mut().unwrap();
+        let mut entry = codecs[0].clone();
+        entry["parameters"]["profile-level-id"] = json!("640034");
+        entry["preferredPayloadType"] = json!(102);
+        let mut rtx = codecs[1].clone();
+        rtx["parameters"]["apt"] = json!(102);
+        rtx["preferredPayloadType"] = json!(103);
+        codecs.extend([entry, rtx]);
+        let (mut engine, opened, events) = Engine::open(high).unwrap();
+        let rtp = &opened.rtp_parameters;
+        assert_eq!(rtp["codecs"][0]["mimeType"], "video/H264");
+        assert_eq!(rtp["codecs"][0]["payloadType"], 102);
+        assert_eq!(rtp["codecs"][0]["parameters"]["profile-level-id"], "640034");
+        assert_eq!(rtp["codecs"][1]["parameters"]["apt"], 102);
+        assert_eq!(rtp["codecs"][1]["payloadType"], 103);
+        engine.close();
+        assert_eq!(events.iter().last(), Some(Event::Closed(CloseReason::Requested)));
+    }
+
+    /// The node's router: the test data's Baseline entry (100, its RTX 101), then High (102, 103).
+    fn router_with_high() -> Value {
+        let mut caps: Value = serde_json::from_str(include_str!("../testdata/router_rtp_capabilities.json")).unwrap();
+        let codecs = caps["codecs"].as_array_mut().unwrap();
+        let mut entry = codecs[0].clone();
+        entry["parameters"]["profile-level-id"] = json!("640034");
+        entry["preferredPayloadType"] = json!(102);
+        let mut rtx = codecs[1].clone();
+        rtx["parameters"]["apt"] = json!(102);
+        rtx["preferredPayloadType"] = json!(103);
+        codecs.extend([entry, rtx]);
+        caps
+    }
+
+    /// A stand-in for the node on loopback: an ICE-lite str0m in RTP mode with the router's two
+    /// H264 entries and the media of mids 0 and 1, the DTLS server. Its transport parameters as
+    /// the node sends them.
+    fn loopback_node(caps: &Value) -> (Rtc, UdpSocket, Value) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let wires: Vec<Wire> = [VideoCodec::H264, VideoCodec::H264High].map(|codec| Wire::from_router_capabilities(caps, codec).unwrap()).into();
+        let mut exts = ExtensionMap::empty();
+        exts.set(wires[0].mid_id, Extension::RtpMid);
+        exts.set(wires[0].abs_send_time_id, Extension::AbsoluteSendTime);
+        exts.set(wires[0].twcc_id, Extension::TransportSequenceNumber);
+        let mut config = Rtc::builder()
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .set_rtp_mode(true)
+            .set_ice_lite(true)
+            .clear_codecs()
+            .set_extension_map(exts);
+        for wire in &wires {
+            add_codec(config.codec_config(), wire);
+        }
+        let mut rtc = config.build(Instant::now());
+        rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
+        let (credentials, fingerprint) = {
+            let mut api = rtc.direct_api();
+            api.set_ice_controlling(false);
+            for mid in ["0", "1"] {
+                api.declare_media(mid.into(), MediaKind::Video);
+            }
+            (api.local_ice_credentials(), api.local_dtls_fingerprint().clone())
+        };
+        let fingerprint = fingerprint.bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
+        let transport = json!({
+            "id": "loopback",
+            "ice_parameters": { "usernameFragment": credentials.ufrag, "password": credentials.pass, "iceLite": true },
+            "ice_candidates": [{ "foundation": "udpcandidate", "priority": 1, "address": "127.0.0.1", "port": address.port(), "type": "host", "protocol": "udp" }],
+            "dtls_parameters": { "role": "auto", "fingerprints": [{ "algorithm": "sha-256", "value": fingerprint }] },
+        });
+        (rtc, socket, transport)
+    }
+
+    /// One media packet the loopback node received: payload type, SSRC, mid (while sent), the
+    /// payload's first bytes.
+    type Received = (u8, u32, Option<String>, Vec<u8>);
+
+    /// Runs the loopback node until `stop`, handing over each media packet of `pts`.
+    fn run_loopback_node(mut rtc: Rtc, socket: UdpSocket, stop: &AtomicBool, pts: [u8; 2], received: Sender<Received>) {
+        socket.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        let local = socket.local_addr().unwrap();
+        let mut buffer = vec![0u8; 2000];
+        let mut told = false;
+        while !stop.load(Ordering::Relaxed) {
+            let timeout = loop {
+                match rtc.poll_output().unwrap() {
+                    Output::Timeout(at) => break at,
+                    Output::Transmit(transmit) => {
+                        let _ = socket.send_to(&transmit.contents, transmit.destination);
+                    }
+                    Output::Event(RtcEvent::RtpPacket(packet)) if pts.contains(&*packet.header.payload_type) => {
+                        let mid = packet.header.ext_vals.mid.map(|mid| mid.to_string());
+                        let head = packet.payload[..packet.payload.len().min(4)].to_vec();
+                        let _ = received.send((*packet.header.payload_type, *packet.header.ssrc, mid, head));
+                    }
+                    Output::Event(_) => {}
+                }
+            };
+            if let Ok((len, source)) = socket.recv_from(&mut buffer) {
+                // str0m answers only a peer whose ufrag it was told, which the node does not check:
+                // it is taken from the engine's first binding request.
+                if !told
+                    && let Some(ufrag) = stun_remote_ufrag(&buffer[..len])
+                {
+                    rtc.direct_api().set_remote_ice_credentials(IceCreds { ufrag, pass: String::new() });
+                    told = true;
+                }
+                if let Ok(receive) = Receive::new(Protocol::Udp, source, local, &buffer[..len]) {
+                    rtc.handle_input(Input::Receive(Instant::now(), receive)).unwrap();
+                }
+            }
+            let now = Instant::now();
+            if timeout <= now {
+                rtc.handle_input(Input::Timeout(now)).unwrap();
+            }
+        }
+    }
+
+    /// The sender's ufrag in a STUN binding request's USERNAME (`receiver:sender`).
+    fn stun_remote_ufrag(packet: &[u8]) -> Option<String> {
+        if packet.len() < 20 || packet[..2] != [0x00, 0x01] || packet[4..8] != [0x21, 0x12, 0xa4, 0x42] {
+            return None;
+        }
+        let mut at = 20;
+        while at + 4 <= packet.len() {
+            let kind = u16::from_be_bytes([packet[at], packet[at + 1]]);
+            let len = u16::from_be_bytes([packet[at + 2], packet[at + 3]]) as usize;
+            let value = packet.get(at + 4..at + 4 + len)?;
+            if kind == 0x0006 {
+                let text = std::str::from_utf8(value).ok()?;
+                return text.split_once(':').map(|(_, sender)| sender.to_string());
+            }
+            at += 4 + len.div_ceil(4) * 4;
+        }
+        None
+    }
+
+    /// Whether an H264 payload starts a key frame: a STAP-A whose first unit is an SPS, or an IDR.
+    fn starts_key_frame(head: &[u8]) -> bool {
+        match head.first().map(|b| b & 0x1f) {
+            Some(24) => head.get(3).is_some_and(|b| b & 0x1f == 7),
+            Some(5) => true,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn a_codec_change_sends_the_next_stream_on_the_same_connection() {
+        let caps = router_with_high();
+        let (mut node, socket, transport) = loopback_node(&caps);
+        let mut high = params();
+        high.router_rtp_capabilities = caps;
+        high.transport = transport;
+        high.video.codec = VideoCodec::H264High;
+        let (mut engine, opened, events) = Engine::open(high).unwrap();
+        let fingerprint = opened.dtls_parameters["fingerprints"][0]["value"].as_str().unwrap();
+        let bytes = fingerprint.split(':').map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
+        {
+            let mut api = node.direct_api();
+            api.set_remote_fingerprint(Fingerprint { hash_func: "sha-256".into(), bytes });
+            api.start_dtls(false).unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (received_tx, received) = mpsc::channel();
+        let running = {
+            let stop = stop.clone();
+            std::thread::spawn(move || run_loopback_node(node, socket, &stop, [100, 102], received_tx))
+        };
+        let next = || received.recv_timeout(Duration::from_secs(5)).expect("a media packet");
+
+        // A key frame (SPS, PPS, IDR) and three delta frames, looping, 60 a second.
+        let mut file = Vec::new();
+        for (n, nal) in [&[0x67u8, 0x42, 0xc0, 0x34][..], &[0x68, 0xce, 0x3c, 0x80], &[0x65, 1, 2, 3], &[0x41, 1], &[0x41, 2], &[0x41, 3]].into_iter().enumerate() {
+            file.extend_from_slice(if n < 3 { &[0, 0, 0, 1][..] } else { &[0, 0, 1][..] });
+            file.extend_from_slice(nal);
+        }
+        engine.start(Box::new(FileSource::from_annex_b(&file, 60).unwrap())).unwrap();
+        let first_ssrc = opened.rtp_parameters["encodings"][0]["ssrc"].as_u64().unwrap() as u32;
+        let first: Vec<Received> = (0..6).map(|_| next()).collect();
+        assert!(first.iter().all(|(pt, ssrc, mid, _)| *pt == 102 && *ssrc == first_ssrc && mid.as_deref().is_none_or(|mid| mid == "0")), "{first:?}");
+
+        // The new stream: Baseline's entry, new SSRCs, the next mid.
+        let rtp = engine.set_codec(VideoCodec::H264).unwrap();
+        assert_eq!(rtp["mid"], "1");
+        assert_eq!(rtp["codecs"][0]["payloadType"], 100);
+        assert_eq!(rtp["codecs"][0]["parameters"]["profile-level-id"], "420034");
+        assert_eq!(rtp["codecs"][1]["parameters"]["apt"], 100);
+        let ssrc = rtp["encodings"][0]["ssrc"].as_u64().unwrap() as u32;
+        let rtx = rtp["encodings"][0]["rtx"]["ssrc"].as_u64().unwrap();
+        assert!(ssrc != first_ssrc && rtx != opened.rtp_parameters["encodings"][0]["rtx"]["ssrc"].as_u64().unwrap());
+        // Until the node has it nothing of either stream goes, beyond what was on its way.
+        std::thread::sleep(Duration::from_millis(200));
+        let between: Vec<Received> = received.try_iter().collect();
+        assert!(between.iter().all(|(_, s, _, _)| *s == first_ssrc), "{between:?}");
+        assert!(between.len() <= 4, "{between:?}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(received.try_iter().count(), 0);
+
+        engine.start_stream().unwrap();
+        let after: Vec<Received> = (0..6).map(|_| next()).collect();
+        assert!(after.iter().all(|(pt, s, _, _)| *pt == 100 && *s == ssrc), "{after:?}");
+        assert_eq!(after[0].2.as_deref(), Some("1"));
+        assert!(starts_key_frame(&after[0].3), "{after:?}");
+        assert!(!starts_key_frame(&after[1].3), "{after:?}");
+        // The statistics name the new stream's codec.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let stats = loop {
+            match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Event::Stats(stats)) if stats.codec == "H264" => break stats,
+                Ok(_) => {}
+                Err(error) => panic!("no stats of the new stream: {error}"),
+            }
+        };
+        assert!(stats.key_frames_sent >= 2);
+
+        stop.store(true, Ordering::Relaxed);
+        running.join().unwrap();
+        engine.close();
+        assert_eq!(events.iter().last(), Some(Event::Closed(CloseReason::Requested)));
+    }
+
+    #[test]
+    fn a_codec_the_router_lacks_is_refused_before_anything_changes() {
+        let (mut engine, opened, events) = Engine::open(params()).unwrap();
+        assert!(matches!(engine.set_codec(VideoCodec::H264High), Err(Error::InvalidParameters(m)) if m.contains("router has no H264High")));
+        assert!(engine.set_codec(VideoCodec::Av1).is_err());
+        // The same codec again is a new stream too.
+        let rtp = engine.set_codec(VideoCodec::H264).unwrap();
+        assert_eq!(rtp["mid"], "1");
+        assert_ne!(rtp["encodings"][0]["ssrc"], opened.rtp_parameters["encodings"][0]["ssrc"]);
+        assert_eq!(engine.set_codec(VideoCodec::H264).unwrap()["mid"], "2");
+        engine.close();
+        assert_eq!(events.iter().last(), Some(Event::Closed(CloseReason::Requested)));
+        assert_eq!(engine.set_codec(VideoCodec::H264), Err(Error::Closed));
     }
 
     #[test]
@@ -1370,7 +1779,7 @@ mod tests {
         assert!(matches!(next_frame(None), Ok(None)));
         let (sink, frames, _) = frame_channel(2);
         assert!(matches!(next_frame(Some(&frames)), Ok(None)));
-        sink.push(EncodedFrame { data: vec![1], key: true, capture_time: Instant::now() }).unwrap();
+        sink.push(EncodedFrame { data: vec![1], key: true, capture_time: Instant::now(), stream: 0 }).unwrap();
         // A source thread that panicked drops its sink like one that returned.
         let source = std::thread::spawn(move || {
             let _sink = sink;

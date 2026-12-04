@@ -6,6 +6,7 @@ import { useAnimationCategory } from '../context/SettingsContext'
 import { overlayPop, scrimFade } from '../lib/motionPresets'
 import { renderMarkdown, highlightCode } from '../lib/markdown'
 import { fileExtension, formatBytes } from '../lib/attachments'
+import { readTextPrefix } from '../lib/textPreview'
 import './FileViewer.css'
 
 // Only this much of a file is fetched for the preview — attachments run up to
@@ -19,27 +20,6 @@ const MARKDOWN_TABS = [
   { id: 'rendered', label: 'Preview' },
   { id: 'source', label: 'Source' }
 ]
-
-// Read at most `limit` bytes of the response as UTF-8 and cancel the rest of
-// the download. A multi-byte character cut at the limit stays buffered in the
-// streaming decoder rather than turning into a replacement glyph.
-async function readTextPrefix(res, limit) {
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let text = ''
-  let received = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) return { text: text + decoder.decode(), truncated: false }
-    if (received + value.length > limit) {
-      text += decoder.decode(value.subarray(0, limit - received), { stream: true })
-      reader.cancel().catch(() => {})
-      return { text, truncated: true }
-    }
-    received += value.length
-    text += decoder.decode(value, { stream: true })
-  }
-}
 
 // In-app viewer for text attachments (.txt, .md, source files). `kind` comes
 // from previewKind(): markdown gets a rendered/source toggle, everything else

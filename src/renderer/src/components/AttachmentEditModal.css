@@ -1,0 +1,217 @@
+/* ============================================================================
+   ATTACHMENT EDIT DIALOG: a pending attachment's name, description and
+   visibility. The shell, backdrop and footer are the delete confirmation's
+   (ChatPanel.css).
+   ============================================================================ */
+
+.chat-confirm-modal.attachment-edit {
+  display: flex;
+  flex-direction: column;
+  width: min(440px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  outline: none;
+}
+
+/* Everything above the footer, which stays put on a short window. */
+.attachment-edit-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px 18px;
+}
+
+.attachment-edit-title {
+  margin-bottom: 12px;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
+}
+
+.attachment-edit-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 96px;
+  max-height: 240px;
+  overflow: hidden;
+  background: var(--color-background-mute);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+}
+
+.attachment-edit-image,
+.attachment-edit-video {
+  display: block;
+  max-width: 100%;
+  max-height: 238px;
+  object-fit: contain;
+}
+
+.attachment-edit-video {
+  width: 100%;
+  background: rgb(var(--shadow-tint));
+}
+
+.attachment-edit-text-wrap {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  width: 100%;
+  max-height: 238px;
+}
+
+.attachment-edit-text {
+  flex: 1 1 auto;
+  min-height: 96px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+
+.attachment-edit-note {
+  flex: none;
+  padding: 5px 12px;
+  border-top: 1px solid var(--hairline);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.attachment-edit-status {
+  padding: 24px 16px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.attachment-edit-file {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 22px 16px 18px;
+  color: var(--color-text-tertiary);
+}
+
+.attachment-edit-file svg {
+  margin-bottom: 6px;
+}
+
+.attachment-edit-file-type {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.attachment-edit-file-size {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.attachment-edit-meta {
+  margin-top: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Fields: the add-server dialog's labels and inputs. */
+.attachment-edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 14px;
+}
+
+.attachment-edit-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--spacing-sm);
+}
+
+.attachment-edit-label {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-text-tertiary);
+}
+
+.attachment-edit-counter {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.attachment-edit-counter.over {
+  color: var(--color-danger);
+}
+
+.attachment-edit-input {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--color-background-mute);
+  color: var(--color-text);
+  font-size: var(--font-size-base);
+  font-family: var(--font-family-primary);
+  outline: none;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.attachment-edit-input::placeholder {
+  color: var(--color-text-muted);
+}
+
+.attachment-edit-input:focus {
+  border-color: var(--color-primary);
+}
+
+.attachment-edit-input[aria-invalid='true'] {
+  border-color: var(--color-danger);
+}
+
+.attachment-edit-error {
+  font-size: var(--font-size-sm);
+  line-height: 1.35;
+  color: var(--color-danger);
+}
+
+/* Two even halves across the dialog, as on the add-server dialog's tabs. */
+.attachment-edit-visibility .seg-tab {
+  flex: 1;
+}
+
+.attachment-edit-help {
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
+  color: var(--color-text-tertiary);
+}
+
+/* The delete confirmation has Cancel and a danger button. This dialog's
+   confirming button is the primary one. */
+.attachment-edit .chat-confirm-btn.primary {
+  background: var(--gradient-primary);
+  color: var(--color-accent-contrast);
+}
+
+.attachment-edit .chat-confirm-btn.primary:hover:not(:disabled) {
+  background: var(--gradient-primary-hover);
+}
+
+.attachment-edit .chat-confirm-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+  transform: none;
+}

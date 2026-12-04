@@ -9,7 +9,7 @@ use serde_json::Value;
 pub const PROTOCOL: u32 = 1;
 
 /// Every message name the host may send.
-const REQUESTS: [&str; 9] = ["hello", "capture", "open", "start", "key", "set_max_bitrate", "preview", "test_drop_media", "close"];
+const REQUESTS: [&str; 10] = ["hello", "capture", "open", "start", "key", "set_max_bitrate", "set_codec", "preview", "test_drop_media", "close"];
 
 /// A message from the host.
 #[derive(Debug, Deserialize, PartialEq)]
@@ -21,6 +21,8 @@ pub enum Request {
     Start {},
     Key(Key),
     SetMaxBitrate { bps: u64 },
+    /// The next stream in another codec, after `opened`. The codec must be said.
+    SetCodec { codec: Codec },
     Preview(Preview),
     TestDropMedia { count: u64 },
     Close {},
@@ -194,7 +196,7 @@ pub enum PatternKind {
 pub struct Video {
     pub start_bitrate: u64,
     pub max_bitrate: u64,
-    /// `"H264"` (when absent) or `"AV1"`. Anything else does not parse, which
+    /// `"H264"` (when absent), `"H264High"` or `"AV1"`. Anything else does not parse, which
     /// makes `open` fail.
     #[serde(default)]
     pub codec: Codec,
@@ -228,6 +230,8 @@ pub enum Codec {
     #[default]
     #[serde(rename = "H264")]
     H264,
+    #[serde(rename = "H264High")]
+    H264High,
     #[serde(rename = "AV1")]
     Av1,
 }
@@ -236,6 +240,7 @@ impl Codec {
     pub fn to_engine(self) -> VideoCodec {
         match self {
             Codec::H264 => VideoCodec::H264,
+            Codec::H264High => VideoCodec::H264High,
             Codec::Av1 => VideoCodec::Av1,
         }
     }
@@ -371,6 +376,17 @@ pub enum Reply {
         dtls_parameters: Value,
         rtp_parameters: Value,
     },
+    /// The stream `set_codec` made: its codec and its RTP parameters, of the shape `opened`'s.
+    CodecSet {
+        codec: &'static str,
+        rtp_parameters: Value,
+    },
+    /// The encoder did not open for the stream's codec. Not fatal: nothing is sent until
+    /// `set_codec`.
+    EncoderFailed {
+        codec: &'static str,
+        message: String,
+    },
     IceState {
         state: IceState,
     },
@@ -468,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn the_codec_is_h264_unless_av1_is_said() {
+    fn the_codec_is_h264_unless_another_is_said() {
         let mut open: Value = serde_json::from_str(OPEN).unwrap();
         let parsed = |open: &Value| match parse(&open.to_string()) {
             Ok(Request::Open(parsed)) => Ok(parsed.video.codec),
@@ -481,11 +497,41 @@ mod tests {
         open["open"]["video"]["codec"] = json!("AV1");
         assert_eq!(parsed(&open), Ok(Codec::Av1));
         assert_eq!(Codec::Av1.to_engine(), VideoCodec::Av1);
+        open["open"]["video"]["codec"] = json!("H264High");
+        assert_eq!(parsed(&open), Ok(Codec::H264High));
+        assert_eq!(Codec::H264High.to_engine(), VideoCodec::H264High);
+        assert_eq!(Codec::H264.to_engine(), VideoCodec::H264);
         // Anything else is an `open` that does not parse, which the host makes fatal.
-        for other in [json!("av1"), json!("VP8"), json!(1), json!(null)] {
+        for other in [json!("av1"), json!("VP8"), json!("h264high"), json!("H264HIGH"), json!("H264 High"), json!(1), json!(null)] {
             open["open"]["video"]["codec"] = other;
             assert_eq!(parsed(&open), Err(ParseError::Invalid { name: "open".into(), message: "the fields do not fit the message".into() }));
         }
+    }
+
+    #[test]
+    fn set_codec_parses_with_a_codec_open_takes() {
+        assert_eq!(parse(r#"{"set_codec": {"codec": "H264"}}"#), Ok(Request::SetCodec { codec: Codec::H264 }));
+        assert_eq!(parse(r#"{"set_codec": {"codec": "H264High"}}"#), Ok(Request::SetCodec { codec: Codec::H264High }));
+        assert_eq!(parse(r#"{"set_codec": {"codec": "AV1"}}"#), Ok(Request::SetCodec { codec: Codec::Av1 }));
+        // The codec must be said, and be one of those names.
+        assert_eq!(parse(r#"{"set_codec": {}}"#).unwrap_err().to_string(), "set_codec: missing field `codec`");
+        for other in [json!("VP9"), json!("h264"), json!(null), json!(1)] {
+            let line = json!({ "set_codec": { "codec": other } }).to_string();
+            assert_eq!(parse(&line).unwrap_err().to_string(), "set_codec: the fields do not fit the message");
+        }
+    }
+
+    #[test]
+    fn codec_set_and_encoder_failed_print() {
+        let line = |reply: Reply| serde_json::from_str::<Value>(&reply.to_line(2.5)).unwrap();
+        assert_eq!(
+            line(Reply::CodecSet { codec: "H264", rtp_parameters: json!({"mid": "1"}) }),
+            json!({"codec_set": {"codec": "H264", "rtp_parameters": {"mid": "1"}, "t_ms": 2.5}})
+        );
+        assert_eq!(
+            line(Reply::EncoderFailed { codec: "H264High", message: "open h264_vaapi: Invalid argument".into() }),
+            json!({"encoder_failed": {"codec": "H264High", "message": "open h264_vaapi: Invalid argument", "t_ms": 2.5}})
+        );
     }
 
     #[test]
@@ -741,7 +787,7 @@ mod tests {
             "capture_delay_ms_median", "capture_delay_ms_max", "frame_interval_ms_median",
             "frame_interval_ms_p95", "frame_interval_ms_max", "frame_gaps_long", "send_interval_ms_p95",
             "send_interval_ms_max", "capture_frames_untimed", "encoded_width", "encoded_height",
-            "size_steps_down", "size_steps_up", "rtx_bytes_sent", "sustain_bitrate_bps",
+            "size_steps_down", "size_steps_up", "rtx_bytes_sent", "sustain_bitrate_bps", "codec",
         ] {
             assert!(fields.contains_key(name), "{name}");
         }

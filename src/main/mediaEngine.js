@@ -29,16 +29,21 @@
 //                   and says hello first; resolves with `opened` (and the pid) or
 //                   rejects. Its `source` is this process's own reading of the
 //                   configured source, and only the fields `open` has are passed on.
-//                   Its video.codec ('H264' when absent, or 'AV1') goes to the sidecar
-//                   only when that sidecar's hello listed it, else the open fails
+//                   Its video.codec ('H264' when absent, 'H264High' or 'AV1') goes to the sidecar
+//                   only when that sidecar's hello listed it, else the open fails. With
+//                   video.codecs instead (the renderer's ordered list, sent while it knows no
+//                   sidecar's codecs) the first that sidecar's hello lists goes, and the
+//                   answer's `codec` says which (openRequest.js)
+//   setCodec(pid, codec)   `set_codec` (H264High, H264 or AV1) to that sidecar: resolves with
+//                   codec_set's { codec, rtp_parameters }, rejects when the sidecar refused it
 //   start(pid), setKey(pid, key), close(pid)   the protocol's messages, for the
 //                   sidecar with that pid only
 //   preview(pid, { fps, max_width, max_height, mode })   asks that sidecar for the sharer's
 //                   preview: JPEG pictures, or with mode 'stream' the encoded share itself;
 //                   refused (false) outside the protocol's limits
 // and gets 'mediaengine:event' messages: ice_state, connected, stats, error,
-// capture_changed, preview, preview_frame, closed, and exit once the process is gone. One
-// sidecar per window at a time.
+// capture_changed, preview, preview_frame, encoder_failed, closed, and exit once the process is
+// gone. One sidecar per window at a time.
 //
 // `open` and `key` carry the frame key, so nothing written to a sidecar is ever
 // logged. `preview` and `preview_frame` messages are the sharer's screen: they go only to the window that
@@ -48,9 +53,9 @@ import { app, ipcMain } from 'electron'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
-import { engineGone, failWaiters, settleWaiter, waitFor } from './engineWaiters'
+import { engineGone, failWaiters, refusedAnswer, settleWaiter, waitFor } from './engineWaiters'
 import { mediaEngineHostPath } from './mediaEngineHost'
-import { openBody } from './openRequest'
+import { openBody, openCodec, setCodecBody } from './openRequest'
 import { previewOverride, previewRequestBody } from './previewRequest'
 import {
   nativeShareSettingApplies,
@@ -76,12 +81,14 @@ const EVENTS = new Set([
   // The stream preview's encoded frames: relayed as they come, base64 and all, as
   // the JPEGs are.
   'preview_frame',
+  // Not fatal: the share changes its codec (set_codec) or goes elsewhere.
+  'encoder_failed',
   'closed'
 ])
 // The events that carry the sharer's screen.
 const PICTURES = new Set(['preview', 'preview_frame'])
 // Sidecar messages that answer a request.
-const ANSWERS = new Set(['hello', 'opened', 'capture_ready', 'capture_cancelled'])
+const ANSWERS = new Set(['hello', 'opened', 'capture_ready', 'capture_cancelled', 'codec_set'])
 
 // webContents id -> engine
 const engines = new Map()
@@ -241,6 +248,9 @@ function onLine(engine, line) {
   if (name === 'error' && body.fatal) {
     failWaiters(engine, new Error(body.message ?? 'media engine error'))
   }
+  // A refused request whose answer is waited for; the error goes to the renderer too.
+  const refused = name === 'error' && !body.fatal ? refusedAnswer(body.message) : null
+  if (refused) settleWaiter(engine, refused, new Error(body.message))
   if (name === 'closed') failWaiters(engine, new Error(`media engine closed (${body.reason})`))
   // Pictures of the screen stop once the sidecar is being closed: after a reload or a crashed
   // renderer the page there does not own it.
@@ -484,18 +494,19 @@ async function open(sender, params) {
   const { timedOut, clear } = deadline('media engine open timed out')
   try {
     if (!captured) await greet(engine, timedOut)
-    // Only a codec this sidecar said it has. Before the share is live a failure sends it to
-    // Chromium.
-    const codec = body.video.codec
-    if (!engine.codecs?.includes(codec)) {
+    // Only a codec this sidecar said it has: the first of the renderer's it lists. Before the
+    // share is live a failure sends it to Chromium.
+    const codec = openCodec(params, engine.codecs)
+    if (codec == null) {
       throw new Error(
-        `media engine cannot send ${codec} here, its hello lists ${(engine.codecs ?? []).join(', ') || 'none'}`
+        `media engine cannot send ${body.video.codec} here, its hello lists ${(engine.codecs ?? []).join(', ') || 'none'}`
       )
     }
-    if (!write(engine, { open: body })) throw new Error('media engine is gone')
+    const sent = openBody(params, openSource(configured, params?.source), codec)
+    if (!write(engine, { open: sent })) throw new Error('media engine is gone')
     const opened = waitFor(engine, 'opened')
     const answer = await Promise.race([opened, timedOut])
-    return { ...answer, pid: engine.pid }
+    return { ...answer, pid: engine.pid, codec }
   } catch (err) {
     void shutdown(engine)
     throw new Error(err?.message ?? String(err))
@@ -508,6 +519,25 @@ async function open(sender, params) {
 function engineOf(sender, pid) {
   const engine = engines.get(sender.id)
   return engine && !engine.gone && pid != null && engine.pid === pid ? engine : null
+}
+
+// `set_codec` to the sidecar with `pid`: codec_set's { codec, rtp_parameters }, or a rejection
+// with the sidecar's refusal. The sidecar answers at once; one that does not within the open's
+// time counts as refused, and the renderer's share goes on as it decides.
+async function setCodec(sender, pid, codec) {
+  const engine = engineOf(sender, pid)
+  if (!engine) throw new Error('media engine is gone')
+  const body = setCodecBody(codec)
+  if (engine.waiting.has('codec_set')) throw new Error('set_codec: one is under way')
+  const { timedOut, clear } = deadline('set_codec timed out')
+  try {
+    const answer = waitFor(engine, 'codec_set')
+    if (!write(engine, { set_codec: body })) throw new Error('media engine is gone')
+    return await Promise.race([answer, timedOut])
+  } finally {
+    clear()
+    engine.waiting.delete('codec_set')
+  }
 }
 
 // captureTarget: on Windows, () => { target } for the share being started, throwing
@@ -526,6 +556,7 @@ export function setupMediaEngine({
   ipcMain.handle('mediaengine:capture', (event, options) => capture(event.sender, options))
   ipcMain.handle('mediaengine:cancel-capture', (event, id) => cancelCapture(event.sender, id))
   ipcMain.handle('mediaengine:open', (event, params) => open(event.sender, params))
+  ipcMain.handle('mediaengine:set-codec', (event, pid, codec) => setCodec(event.sender, pid, codec))
   ipcMain.handle('mediaengine:start', (event, pid) => {
     const engine = engineOf(event.sender, pid)
     return engine ? write(engine, { start: {} }) : false

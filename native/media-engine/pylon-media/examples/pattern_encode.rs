@@ -1,13 +1,14 @@
 // The pattern producer and the VA-API encoder without the transport, for measuring them alone:
 //   cargo run --release --features encode --example pattern_encode -- \
 //     width=1920 height=1080 fps=60 frames=600 bitrate=6000000 still=0 out=p.h264 csv=p.csv \
-//     [keys=120,121] [rates=300:2000000] [filler=1] [kind=screen|stress] [divs=300:3]
+//     [keys=120,121] [rates=300:2000000] [filler=1] [kind=screen|stress] [divs=300:3] [codec=h264|h264high]
 // Writes the Annex-B stream and one CSV line per frame: frame,bytes,key,encode_ms.
+// `codec` is the H264 profile: `h264` (Constrained Baseline, the default) or `h264high` (High).
 
 use std::{collections::HashMap, io::Write, time::Instant};
 
 use pylon_media::{
-    SourceControl,
+    SourceControl, VideoCodec,
     video::{EncoderConfig, FrameEncoder, FrameProducer, PatternKind, PatternProducer, Produced, VaapiEncoder},
 };
 
@@ -36,7 +37,13 @@ fn main() {
         .collect();
 
     let mut producer = PatternProducer::new(width, height, fps, still, if get("kind", "screen") == "stress" { PatternKind::Stress } else { PatternKind::Screen }).expect("pattern");
-    let mut encoder = VaapiEncoder::new(EncoderConfig { width, height, fps, start_bitrate: bitrate, filler: get("filler", "0") == "1" }).expect("encoder");
+    let codec = match get("codec", "h264").as_str() {
+        "h264" => VideoCodec::H264,
+        "h264high" => VideoCodec::H264High,
+        other => panic!("codec is h264 or h264high, not {other}"),
+    };
+    let mut encoder =
+        VaapiEncoder::with_codec(EncoderConfig { width, height, fps, start_bitrate: bitrate, filler: get("filler", "0") == "1" }, codec).expect("encoder");
     let control = SourceControl::default();
     let mut out = std::fs::File::create(get("out", "/tmp/pattern.h264")).expect("out");
     let mut csv = std::fs::File::create(get("csv", "/tmp/pattern.csv")).expect("csv");

@@ -77,14 +77,15 @@ pub fn pattern_source(
         },
         device,
         (width, height),
+        codec,
     )?;
     Ok(Box::new(VideoPipeline::new(producer, encoder)))
 }
 
-/// The encoders here are H264's.
+/// The encoders here are H264's, Constrained Baseline or High.
 pub(crate) fn refuse_other_than_h264(codec: crate::VideoCodec) -> Result<(), Error> {
     match codec {
-        crate::VideoCodec::H264 => Ok(()),
+        crate::VideoCodec::H264 | crate::VideoCodec::H264High => Ok(()),
         other => Err(Error::invalid(format!("{} is not supported on Windows, only H264", other.name()))),
     }
 }
@@ -103,7 +104,7 @@ mod tests {
     fn encoder(width: u32, height: u32, start_bitrate: u64) -> (Arc<device::Device>, D3d11Encoder) {
         let device = device::Device::open().unwrap();
         let config = EncoderConfig { width, height, fps: 60, start_bitrate, filler: false };
-        let encoder = D3d11Encoder::new(config, device.clone(), (width, height)).unwrap();
+        let encoder = D3d11Encoder::new(config, device.clone(), (width, height), crate::VideoCodec::H264).unwrap();
         (device, encoder)
     }
 

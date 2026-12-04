@@ -105,6 +105,7 @@ function ImageViewer({ src, name, onClose }) {
   }
 
   const overlayAnim = useAnimationCategory('overlays')
+  const isSvg = /^data:image\/svg\+xml/.test(src ?? '') || /\.svg$/i.test(name ?? '')
 
   return (
     // Callers render this inside <AnimatePresence> so the exit animations play.
@@ -149,7 +150,7 @@ function ImageViewer({ src, name, onClose }) {
           src={src}
           alt={name}
           draggable={false}
-          className="image-viewer-img"
+          className={`image-viewer-img${isSvg ? ' vector' : ''}`}
           style={{
             transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`
           }}

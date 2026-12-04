@@ -136,13 +136,13 @@ impl ScreenCapture {
         })
     }
 
-    /// The hardware encoder on the capture's device, for frames up to `max_width` by
+    /// The hardware encoder on the capture's device in `codec`, for frames up to `max_width` by
     /// `max_height`, opened for the item's size. Only once the capture has started.
-    pub fn encoder(&self, fps: u32, max_width: u32, max_height: u32, max_bitrate: u64) -> Result<D3d11Encoder, Error> {
+    pub fn encoder(&self, fps: u32, max_width: u32, max_height: u32, max_bitrate: u64, codec: crate::VideoCodec) -> Result<D3d11Encoder, Error> {
         let started = self.shared.started.lock().map_err(|_| Error::Media("capture state poisoned".into()))?.clone();
         let (device, size) = started.ok_or_else(|| Error::Media("the capture has not started".into()))?;
         let config = EncoderConfig { width: max_width, height: max_height, fps, start_bitrate: max_bitrate, filler: false };
-        D3d11Encoder::new(config, device, size)
+        D3d11Encoder::new(config, device, size, codec)
     }
 
     /// Tells the capture to stop without waiting for it. Its producers end at their next call.
@@ -263,7 +263,7 @@ impl FrameProducer for CaptureProducer {
 
 /// The screen source of the protocol: the capture through the hardware encoder, scaled down to
 /// fit `max_width` by `max_height` (and up to the least size), at most `fps` frames a second.
-/// H264 only.
+/// H264 only, in either profile.
 pub fn capture_source(
     capture: &ScreenCapture,
     fps: u32,
@@ -274,7 +274,7 @@ pub fn capture_source(
 ) -> Result<Box<dyn crate::Source>, Error> {
     super::refuse_other_than_h264(codec)?;
     let producer = capture.producer(fps)?;
-    let encoder = capture.encoder(fps, max_width, max_height, max_bitrate)?;
+    let encoder = capture.encoder(fps, max_width, max_height, max_bitrate, codec)?;
     Ok(Box::new(VideoPipeline::new(producer, encoder)))
 }
 
@@ -399,7 +399,7 @@ mod tests {
         };
         eprintln!("ready: {info:?}");
         let source = capture.producer(60).unwrap();
-        let encoder = capture.encoder(60, 1920, 1080, 4_000_000).unwrap();
+        let encoder = capture.encoder(60, 1920, 1080, 4_000_000, crate::VideoCodec::H264).unwrap();
         let mut pipeline = VideoPipeline::new(source, encoder);
         let control = SourceControl::default();
         control.set_target_bitrate(4_000_000);

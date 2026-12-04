@@ -20,8 +20,11 @@ pub struct OpenParams {
 /// The video codec of a session. H264 when nothing is said.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VideoCodec {
+    /// H264 Constrained Baseline.
     #[default]
     H264,
+    /// H264 High, on the router's High entry. Packetized, encrypted and sized as `H264`.
+    H264High,
     Av1,
 }
 
@@ -30,6 +33,7 @@ impl VideoCodec {
     pub fn name(self) -> &'static str {
         match self {
             VideoCodec::H264 => "H264",
+            VideoCodec::H264High => "H264High",
             VideoCodec::Av1 => "AV1",
         }
     }
@@ -37,7 +41,7 @@ impl VideoCodec {
     /// The MIME type in the router's capabilities and the RTP parameters.
     pub(crate) fn mime(self) -> &'static str {
         match self {
-            VideoCodec::H264 => "video/H264",
+            VideoCodec::H264 | VideoCodec::H264High => "video/H264",
             VideoCodec::Av1 => "video/AV1",
         }
     }
