@@ -257,22 +257,61 @@ export const SpeakingFlags = Object.freeze({ MICROPHONE: 1 })
 
 // The server's video codec ladder (VideoCodec), best first, with each codec's
 // mime type. Channel/Codecs list a channel's allowed codecs in this order.
+// H264High and H264 share a mime type: the router lists H264 twice, told apart
+// by the entry's profile-level-id (videoCodecOf).
 const VIDEO_CODEC_MIME = Object.freeze({
   Av1: 'video/av1',
   Vp9: 'video/vp9',
+  H264High: 'video/h264',
   H264: 'video/h264',
   Vp8: 'video/vp8'
 })
 
 // mediasoup mime type ("video/AV1") → VideoCodec, or null for one off the ladder.
+// A mime type alone names the plain codec: video/h264 is H264, never H264High,
+// which only a codec entry's profile can say (videoCodecOf).
 export function videoCodecForMime(mimeType) {
   const mime = typeof mimeType === 'string' ? mimeType.toLowerCase() : ''
-  return Object.keys(VIDEO_CODEC_MIME).find((codec) => VIDEO_CODEC_MIME[codec] === mime) ?? null
+  return (
+    Object.keys(VIDEO_CODEC_MIME).find(
+      (codec) => codec !== 'H264High' && VIDEO_CODEC_MIME[codec] === mime
+    ) ?? null
+  )
 }
 
 // VideoCodec → lowercase mime type, or null.
 export function videoCodecMime(codec) {
-  return VIDEO_CODEC_MIME[codec] ?? null
+  return Object.hasOwn(VIDEO_CODEC_MIME, codec) ? VIDEO_CODEC_MIME[codec] : null
+}
+
+// Whether an H264 profile-level-id ("640034") is the High profile: profile_idc
+// 0x64 with constraint flags other than Constrained High's 0x0c, which mediasoup
+// does not pair with High.
+export function isH264HighProfileLevelId(profileLevelId) {
+  if (typeof profileLevelId !== 'string' || !/^[0-9a-f]{6}$/i.test(profileLevelId)) return false
+  const id = profileLevelId.toLowerCase()
+  return id.startsWith('64') && id.slice(2, 4) !== '0c'
+}
+
+// The VideoCodec of one codec entry ({ mimeType, parameters }: a device's or
+// router's capability, or one of a producer's or consumer's RTP codecs), or null
+// for one off the ladder. H264 whose profile is High is H264High, any other
+// H264 is H264.
+export function videoCodecOf(codec) {
+  const name = videoCodecForMime(codec?.mimeType)
+  if (name === 'H264' && isH264HighProfileLevelId(codec?.parameters?.['profile-level-id'])) {
+    return 'H264High'
+  }
+  return name
+}
+
+// The VideoCodec RTP parameters carry: that of their first codec that is not
+// RTX, or null.
+export function videoCodecOfRtpParameters(rtpParameters) {
+  const codec = rtpParameters?.codecs?.find(
+    (entry) => typeof entry?.mimeType === 'string' && !entry.mimeType.toLowerCase().endsWith('/rtx')
+  )
+  return codec ? videoCodecOf(codec) : null
 }
 
 // The externally tagged variant name of an encoded message.
@@ -1100,11 +1139,12 @@ export class VoiceChannelState {
     return this.codecs
   }
 
-  // Would the server take video in this codec right now? A codec off its
-  // ladder isn't checked, and nothing is before the first snapshot.
-  allowsVideo(mimeType) {
-    const codec = videoCodecForMime(mimeType)
-    return codec == null || this.codecs == null || this.codecs.allowed.includes(codec)
+  // Would the server take video in this codec (a VideoCodec name: videoCodecOf
+  // tells H264High from H264) right now? A codec off its ladder isn't checked,
+  // and nothing is before the first snapshot.
+  allowsVideoCodec(codec) {
+    if (videoCodecMime(codec) == null) return true
+    return this.codecs == null || this.codecs.allowed.includes(codec)
   }
 
   // Speakers is always the full set (including this client). Replace, then

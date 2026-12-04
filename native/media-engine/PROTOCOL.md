@@ -39,8 +39,12 @@ pylon-media-host [--insecure-plain] [--test-hooks]
 - `PYLON_MEDIA_ENCODER_OPTIONS`: `key=value` pairs separated by commas, set as libavcodec options
   on the encoder after its own, which they replace (`low_power=1` asks Quick Sync for its
   fixed-function encoder for every share, `low_power=0` for none; unset, a share that asked for
-  motion gets it). For measurement and support: an option the encoder does not know
-  fails its opening, and the share then goes through Chromium. Read once, logged.
+  motion gets it). On Linux with AMD's radeonsi driver on a chip with VCN, H264 (and H264High) is opened with
+  `compression_level=3`, the driver's balance preset, and `compression_level=0` gives the speed
+  preset back. Quick Sync is opened with `preset=fast` (target usage 5), `preset=medium` gives the
+  driver's default back. The options go to whichever encoder opens, NVENC included. For
+  measurement and support: an option the encoder does not know fails its opening (`encoder_failed`,
+  and on Windows, where the encoder opens at `open`, a failed `open`). Read once, logged.
 
 ## Framing
 
@@ -95,6 +99,20 @@ and the node's stream should not exist before there is something to send:
 {"open": {... "source": {"screen": {...}}}} ->
   and on as above
 ```
+
+A session changes its codec (an addition) on the same capture and the same transport, with a new
+stream the node takes as a new source:
+
+```
+{"set_codec": {"codec": "H264"}}         ->   any time after opened
+                                         <-   {"codec_set": {"codec", "rtp_parameters", ...}}
+  host: CreateSource with rtp_parameters, replacing the source of the stream before
+{"start": {}}                            ->
+  media in the new codec, from a key frame
+```
+
+An encoder that does not open in the session's codec is not fatal (an addition): the sidecar says
+`encoder_failed` and sends nothing, and the host changes the codec as above (or closes).
 
 ## Host to sidecar
 
@@ -163,7 +181,7 @@ cannot be read) is a fatal error.
 | `transport` | object | the send transport's parameters, untouched: `id`, `ice_parameters`, `ice_candidates`, `dtls_parameters` (camelCase inside) |
 | `e2ee` | object or `null` | frame encryption, see below. `null` is refused without `--insecure-plain` |
 | `source` | object | where frames come from, see below |
-| `video` | object | `start_bitrate`, `max_bitrate`, integers 1 to 1000000000, and `codec` (optional): `"H264"` (the default) or `"AV1"`, anything else is a fatal error. See "AV1" below. `degrade` (optional, an addition): `"rate"` (the default) or `"size"`, what gives way first on a tight link, see below; anything else is a fatal error |
+| `video` | object | `start_bitrate`, `max_bitrate`, integers 1 to 1000000000, and `codec` (optional): `"H264"` (the default, Constrained Baseline), `"H264High"` (an addition, H264 High) or `"AV1"`, anything else is a fatal error. See "H264High" and "AV1" below. `degrade` (optional, an addition): `"rate"` (the default) or `"size"`, what gives way first on a tight link, see below; anything else is a fatal error |
 
 `e2ee`, fixed for the life of the session except for what `key` replaces:
 
@@ -180,8 +198,8 @@ cannot be read) is a fatal error.
 
 | | |
 |---|---|
-| `{"file": {"path": "<Annex-B H264 file>", "fps": 30}}` | the file's access units, one per frame interval by the wall clock, looping. With `"codec": "AV1"` the file is IVF of AV1 and its temporal units are sent the same way (a key frame is one with a sequence header) |
-| `{"synthetic": {"fps": 30}}` | made-up H264 that follows the target bitrate. Only with `--test-hooks`, only with `"e2ee": null`, and only H264 (fatal with `"codec": "AV1"`) |
+| `{"file": {"path": "<Annex-B H264 file>", "fps": 30}}` | the file's access units, one per frame interval by the wall clock, looping. With `"codec": "H264High"` it is Annex-B too, sent as it is. With `"codec": "AV1"` the file is IVF of AV1 and its temporal units are sent the same way (a key frame is one with a sequence header) |
+| `{"synthetic": {"fps": 30}}` | made-up H264 that follows the target bitrate. Only with `--test-hooks`, only with `"e2ee": null`, and only H264 or H264High, the same made-up stream (fatal with `"codec": "AV1"`) |
 | `{"pattern": {"width": 1920, "height": 1080, "fps": 60, "kind": "screen", "still": false}}` | a test pattern drawn by the sidecar, handed to the hardware encoder as a DMA-BUF (Linux) or a D3D11 texture (Windows) and sent at its own size and rate, with a frame counter and a UTC clock. `kind` (optional, default `"screen"`): `"screen"` is still colour bars with a small moving box and every 10 s a cut to or from a page of text that scrolls slowly, `"stress"` a field of fine detail and noise moving every frame with a full change every 10 s. `still` (optional, default `false`): the first frame repeated unchanged. Only in a sidecar built with the `encode` feature, refused (fatal) otherwise. Needs no flag, works with or without `e2ee` |
 
 | `{"screen": {"fps": 60, "max_width": 1920, "max_height": 1080}}` | the captured screen, after `capture_ready`, handed to the hardware encoder as the compositor's DMA-BUFs (or uploaded from memory when those cannot be used) on Linux, as the capture's own D3D11 textures on Windows. The capture's own size is sent, scaled down to fit `max_width` by `max_height` and never up. Frames come when the screen changes, at most `fps` a second go to the encoder (the newest wins), and when nothing changes nothing is sent. A key frame asked for while nothing changes is made from the last frame. A changed size (a resized window) is reported as `capture_changed`. The encoder takes it up only once it has stayed the same for 300 ms, and not sooner than 1 s after the encoder was last opened: then it opens again at the new size with a key frame. Until then frames are scaled to the size the encoder runs at, and if nothing newer comes the last frame is encoded again at the new size once it is taken up. A frame held back by the frame rate divisor or a deep send queue is sent once they allow, when nothing newer came. Only in a sidecar built with the `capture` feature. Before `capture_ready` it is a fatal error |
@@ -229,10 +247,28 @@ transport's own floor of 50 kbps. Nor is anything while no frame has been encode
 still picture): the rate returns with the next frame encoded. A changed rate is handed to the
 transport when the size changed or the rate moved by more than 5 %.
 
-The engine picks the session's codec (H264 unless `video.codec` says AV1) and its RTX payload
-type and the mid, abs-send-time and transport-wide-cc header extension ids from
+The engine picks the session's codec (H264 unless `video.codec` says H264High or AV1) and its RTX
+payload type and the mid, abs-send-time and transport-wide-cc header extension ids from
 `router_rtp_capabilities`, and uses the transport's first UDP candidate (TCP candidates are
-ignored) and its sha-256 fingerprint. A router without the codec or its RTX is a fatal error.
+ignored) and its sha-256 fingerprint. A router without the codec or its RTX is a fatal error. The
+router's other entries for H264, H264High and AV1 are made known to the transport too, for a
+`set_codec` later; the session's own comes first (the transport's padding and probes before media
+flows use it).
+
+The router may list `video/H264` more than once, one entry for each profile. H264 takes the first
+`video/H264` entry whose `profile-level-id` is not High, H264High the first whose
+`profile-level-id` is High (profile_idc `64`, and not Constrained High: the constraint flags `0c`
+of the second byte not both set), whatever their order; each takes the RTX entry whose `apt` is
+its own payload type, and the RTP parameters carry that entry's parameters (`profile-level-id`
+`640034` from the node). A router without a High entry makes an H264High `open` a fatal error
+("router has no H264High").
+
+H264High (`"codec": "H264High"`, an addition): packetized, encrypted (the E2EE format's H264
+codec), sized and stepped down exactly as H264; only the stream differs: the `pattern` and
+`screen` sources encode it in the High profile (`profile_idc` 100, CABAC) with
+`h264_vaapi` on Linux and `h264_qsv` or `h264_nvenc` on Windows, with the same settings as H264
+otherwise (no B frames, one slice, key frames only when asked, BT.709 in the VUI). `file` sends
+the Annex-B file as it is. `hello.codecs` lists it where it can be encoded, see `hello`.
 
 AV1 (`"codec": "AV1"`, AV1 step 2): the router's `video/AV1` entry with its `profile`,
 `level-idx` and `tier`, and the Dependency Descriptor header extension
@@ -259,8 +295,11 @@ format's AV1 codec.
 
 ### `start`
 
-Hands the source to the engine. Media flows once the transport is connected. Before `opened`,
-or a second time, it is an error that is not fatal. No answer.
+Hands the source to the engine. Media flows once the transport is connected. After a
+`codec_set` (an addition), once more: the host has made the new stream's source, and the stream's
+media flows, from its first frame in the new codec, a key frame. A `codec_set` before the first
+`start` is the stream that `start` begins with. Before `opened`, or a second time without a
+`codec_set` between, it is an error that is not fatal. No answer.
 
 ```json
 {"start": {}}
@@ -289,6 +328,46 @@ before `opened` or outside 1 to 1000000000. No answer.
 
 ```json
 {"set_max_bitrate": {"bps": 4000000}}
+```
+
+### `set_codec`
+
+An addition. Changes the session's video codec, keeping the capture, the transport (ICE, DTLS,
+the bandwidth estimate) and the session. Allowed at any time after `opened` and before `close`,
+again too. Answered with `codec_set`.
+
+| field | type | |
+|---|---|---|
+| `codec` | string | required: `"H264"`, `"H264High"` or `"AV1"`, as `open`'s `video.codec`, taking the router entry `open` would take for it |
+
+What it does, in this order:
+
+- It is refused, an error that is not fatal whose message starts with `set_codec`, with
+  nothing changed (the stream being sent goes on): before `opened` (`set_codec before opened`), a
+  codec that does not parse or is missing, a codec the source cannot make (the `file` and
+  `synthetic` sources send their H264 as it is, in either profile, and never change between H264
+  and AV1, the file being Annex-B or IVF; the `pattern` and `screen` sources only to a codec
+  `hello.codecs` lists here), a router without an entry for it or its RTX ("router has no ...").
+- Otherwise the stream being sent ends: nothing more of it is sent (no resends either), and the
+  frames the source makes from now on are dropped, never queued.
+- The next stream is declared on the same transport: the router's entry for the codec and its
+  RTX, new SSRCs (the node sees a new source), and a mid of its own, one more than the stream
+  before (`"0"` is `open`'s stream, then `"1"`, `"2"`, ...), because the node's old source keeps its
+  mid until the new one replaces it. The same codec again is a new stream too.
+- `codec_set` answers with its RTP parameters.
+- Nothing is sent of it until the next `start` (the host has made the stream's source on the
+  node): then the source changes to the codec. The pattern's and the screen's encoder opens in it
+  at the size frames are encoded at now and the bitrate asked for then; its first frame is a key
+  frame, made at once from the newest frame (on a screen that does not move too). The file source
+  starts its new stream at its first key frame, the synthetic one with a key frame. `stats` and
+  `encoder_failed` name the new codec from `codec_set` on, `preview_frame` from the new stream's
+  first frame, a key frame (the stream preview waits for it).
+
+Whether the encoder opens in the codec is known only at its first frame: when it does not,
+`encoder_failed` names the codec, and the session waits for another `set_codec` or `close`.
+
+```json
+{"set_codec": {"codec": "H264"}}
 ```
 
 ### `preview`
@@ -379,7 +458,7 @@ Accepted at any time.
 |---|---|
 | `protocol` | 1 |
 | `engine` | the `pylon-media-host` crate version |
-| `codecs` | `["H264"]`, and `"AV1"` after it when this sidecar can encode AV1 here: built with `encode` on Linux, FFmpeg with `av1_vaapi`, and a driver with an AV1 Profile 0 encode config (asked once per process, no encoder opened) |
+| `codecs` | `["H264"]`; `"H264High"` directly after it when this sidecar can encode H264 High here: built with `encode` on Linux, FFmpeg with `h264_vaapi`, and a driver with an H264 High encode config (asked once per process, no encoder opened), or built with `encode` on Windows (Quick Sync and NVENC both encode it); and `"AV1"` after those when this sidecar can encode AV1 here: built with `encode` on Linux, FFmpeg with `av1_vaapi`, and a driver with an AV1 Profile 0 encode config (asked once per process, no encoder opened) |
 | `sources` | the sources `open` accepts: `["file"]`, `"pattern"` in a sidecar built with the `encode` feature, `"screen"` (and with it `capture`) in one built with the `capture` feature, both on Linux and Windows only, `"synthetic"` under `--test-hooks` |
 
 ```json
@@ -432,7 +511,7 @@ Both values are for the host to forward to the node untouched.
 | field | |
 |---|---|
 | `dtls_parameters` | for `ConnectTransport`: `{"role": "client", "fingerprints": [{"algorithm": "sha-256", "value": "AB:..."}]}` |
-| `rtp_parameters` | for `CreateSource`: mid `"0"`, the session's codec (H264 or AV1) and RTX with the router's payload types, the three header extensions (four with AV1: the Dependency Descriptor), one encoding with a random SSRC and RTX SSRC, and str0m's random CNAME |
+| `rtp_parameters` | for `CreateSource`: mid `"0"`, the session's codec (H264, H264High as `video/H264` with the High entry's parameters, or AV1) and RTX with the router's payload types, the three header extensions (four with AV1: the Dependency Descriptor), one encoding with a random SSRC and RTX SSRC, and str0m's random CNAME |
 
 ```json
 {"opened": {
@@ -441,6 +520,43 @@ Both values are for the host to forward to the node untouched.
                      "encodings": [{"ssrc": 4074920211, "rtx": {"ssrc": 1292475779}}],
                      "rtcp": {"cname": "Qx3...", "reducedSize": true}},
   "t_ms": 30.75}}
+```
+
+### `codec_set`
+
+An addition. The answer to `set_codec`: the new stream, for the host to forward to the node
+untouched, replacing the source of the stream before.
+
+| field | |
+|---|---|
+| `codec` | the codec, as `set_codec` named it |
+| `rtp_parameters` | for `CreateSource`, exactly of the shape `opened` carries: the stream's mid (`"1"` after the first change, one more after each), the codec's router entry and its RTX, the header extensions, one encoding with new random SSRCs, a new CNAME |
+
+```json
+{"codec_set": {"codec": "H264",
+  "rtp_parameters": {"mid": "1", "codecs": [...], "headerExtensions": [...],
+                     "encodings": [{"ssrc": 2214011879, "rtx": {"ssrc": 3790232144}}],
+                     "rtcp": {"cname": "Lm0...", "reducedSize": true}},
+  "t_ms": 9120.4}}
+```
+
+### `encoder_failed`
+
+An addition. The encoder did not open in the stream's codec: an error from its first frame
+(opening it, or the frame's import, conversion or encoding before anything was encoded in that
+codec), for the session's first codec or one `set_codec` changed to. Not fatal: the capture and
+the transport go on, nothing is sent, the newest frame is kept, and the session waits for
+`set_codec` (whose stream starts from that frame) or `close`. An encoder that fails after it has
+encoded a frame in its codec is a fatal `error` as before. On Windows the encoder of the first codec
+opens at `open`, whose failure is a failed `open` as before.
+
+| field | |
+|---|---|
+| `codec` | the codec that did not open, as `hello.codecs` names it |
+| `message` | the encoder's error |
+
+```json
+{"encoder_failed": {"codec": "H264High", "message": "open h264_vaapi: Invalid argument", "t_ms": 2410.7}}
 ```
 
 ### `ice_state`
@@ -471,10 +587,11 @@ ignores it.
 
 ### `stats`
 
-Once a second after `connected`. Counters are totals since `open`.
+Once a second after `connected`. Counters are totals since `open`, across codec changes.
 
 | field | |
 |---|---|
+| `codec` | the codec of the stream being sent (the last `codec_set`'s, else `open`'s), as `hello.codecs` names it (an addition) |
 | `ms_since_open` | |
 | `frames_sent` | frames handed to the transport |
 | `key_frames_sent` | of those, key frames |
@@ -544,8 +661,8 @@ Only to the host, never logged: it is the sharer's screen in the clear.
 
 | field | |
 |---|---|
-| `codec` | `"h264"` (Annex B, one access unit, with its SPS and PPS in a key frame) or `"av1"` (one temporal unit, OBUs with their size fields, with its sequence header in a key frame) |
-| `key` | whether it is a key frame. The first frame after a request, and after a drop, is one |
+| `codec` | `"h264"` (Annex B, one access unit, with its SPS and PPS in a key frame), `"h264high"` (an addition: the same for an H264High session, its SPS with `profile_idc` 100) or `"av1"` (one temporal unit, OBUs with their size fields, with its sequence header in a key frame): the codec of the stream the frame was sent in, which a `set_codec` changes |
+| `key` | whether it is a key frame. The first frame after a request, after a drop, and of a new stream after `set_codec`, is one |
 | `t_ms` | **not** when it was written, as on every other message: the frame's capture time in milliseconds since `open` (the time its RTP timestamp is made from) |
 | `data` | the frame as base64 (standard alphabet, padded) |
 
@@ -562,10 +679,11 @@ Only to the host, never logged: it is the sharer's screen in the clear.
 
 Not fatal: a line that is not JSON, an unknown message, a request with fields that do not
 parse (other than `open`), a request out of order, a refused `test_drop_media`, a second
-`open`, a second `capture` or one after `open`, a refused `preview` and a preview that stopped. Fatal: a protocol other than 1, any failed
+`open`, a second `capture` or one after `open`, a refused `preview` and a preview that stopped, a
+refused `set_codec`. An encoder that did not open is `encoder_failed`, not an `error`. Fatal: a protocol other than 1, any failed
 `open`, `capture` without the feature, a capture that failed (the portal or PipeWire, Windows Graphics Capture, a Windows target that does not exist), an
-engine failure after `open` (also a source that stopped, or an engine thread that ended
-without closing).
+engine failure after `open` (also a source that stopped, an encoder that failed after it encoded
+a frame, or an engine thread that ended without closing).
 
 A message never repeats what the host sent, because a line may carry the frame key: a line
 that is not JSON is reported by its line and column, an unknown message by its name only when

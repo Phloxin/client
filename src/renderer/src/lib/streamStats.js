@@ -1,13 +1,16 @@
 // Browser-independent WebRTC stats calculations shared by the adaptive encoder
 // policy and the diagnostics panel. Keeping the delta state in caller-owned
 // maps lets independent pollers inspect the same sender without interfering.
+import { videoCodecOf } from './soup/protocol.js'
 
-// Short codec name (for example AV1, VP9, or H264), skipping RTX.
+// Short codec name (for example AV1, VP9, or H264), skipping RTX. H264 in the
+// High profile is 'H264 High': its mime type is plain H264's.
 export function codecLabel(rtpParameters) {
-  const mime = rtpParameters?.codecs?.find(
+  const codec = rtpParameters?.codecs?.find(
     (codec) => typeof codec.mimeType === 'string' && !codec.mimeType.toLowerCase().endsWith('/rtx')
-  )?.mimeType
-  return mime?.split('/')[1]
+  )
+  const label = codec?.mimeType.split('/')[1]
+  return label && videoCodecOf(codec) === 'H264High' ? `${label} High` : label
 }
 
 // Windowed rate in kbps from a cumulative byte counter.

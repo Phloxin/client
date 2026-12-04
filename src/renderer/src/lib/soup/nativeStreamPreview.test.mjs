@@ -11,6 +11,7 @@ import {
   createStreamPreviewDecoder,
   h264CodecString,
   setStreamPreviewBehind,
+  streamCodecString,
   streamPreviewBehind
 } from './nativeStreamPreview.js'
 
@@ -180,6 +181,32 @@ test('chooseStreamPreview asks for the hardware first, then any decoder, else JP
   assert.equal((await chooseStreamPreview(decoderSaying(['no-preference']), 'VP9')).mode, 'jpeg')
   const throwing = { isConfigSupported: async () => Promise.reject(new TypeError('bad')) }
   assert.equal((await chooseStreamPreview(throwing, 'H264')).mode, 'jpeg')
+})
+
+test('a High share is probed as the Constrained High its SPS says, at the level of Baseline', async () => {
+  const asked = []
+  const decoder = {
+    isConfigSupported: async (config) => {
+      asked.push(config.codec)
+      return { supported: true, config }
+    }
+  }
+  assert.deepEqual(await chooseStreamPreview(decoder, 'H264High'), {
+    mode: 'stream',
+    hardwareAcceleration: 'prefer-hardware'
+  })
+  assert.deepEqual(asked, ['avc1.640C2A'])
+})
+
+test("a High share's key frames are H264 under either name, the profile from the SPS", () => {
+  // profile_idc 100 with constraint_set4 and 5, as the sidecar's High stream writes it
+  const highIdr = [0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x2a, 0xac, ...IDR.slice(9)]
+  for (const name of ['h264', 'h264high', 'H264High']) {
+    assert.equal(streamCodecString(name, new Uint8Array(highIdr)), 'avc1.640C2A', name)
+    assert.equal(streamCodecString(name, new Uint8Array(IDR)), 'avc1.42E02A', name)
+  }
+  assert.equal(streamCodecString('vp9', new Uint8Array(IDR)), null)
+  assert.equal(streamCodecString(undefined, new Uint8Array(IDR)), null)
 })
 
 // A VideoDecoder that keeps what it is given; the test makes its pictures and errors.

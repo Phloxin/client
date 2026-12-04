@@ -1,6 +1,6 @@
 // The requests waiting on a sidecar's answers (mediaEngine.js): one waiter per answer name
-// (hello, opened, capture_ready, capture_cancelled) in `engine.waiting`. Kept apart from the
-// process handling so it can be tested under node.
+// (hello, opened, capture_ready, capture_cancelled, codec_set) in `engine.waiting`. Kept apart
+// from the process handling so it can be tested under node.
 //
 // A sidecar that is gone answers nothing, so every request fails at once when it exits, and
 // a waiter made after that fails at once too: a capture must never wait on a
@@ -37,4 +37,11 @@ export function engineGone(engine, error) {
   engine.gone = true
   engine.exitError = error
   failWaiters(engine, error)
+}
+
+// The answer a non-fatal `error` stands in for, by the request its message names: a refused
+// `set_codec` (PROTOCOL.md: "an error that is not fatal whose message starts with set_codec")
+// is the answer its `codec_set` waiter gets. Null for any other error.
+export function refusedAnswer(message) {
+  return typeof message === 'string' && message.startsWith('set_codec') ? 'codec_set' : null
 }

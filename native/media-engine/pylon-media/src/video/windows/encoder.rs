@@ -12,7 +12,7 @@ use super::{
     preview::{D3d11Preview, PreviewFrame},
 };
 use crate::{
-    Error,
+    Error, VideoCodec,
     video::{
         EncoderConfig, FrameEncoder, Packet, Preview,
         ffi::{self, Buffer, Codec, Frame, Options, check},
@@ -117,6 +117,8 @@ pub struct D3d11Encoder {
     /// `kept` does: its frames are references into the import's pool.
     preview: Option<PreviewWorker<PreviewFrame>>,
     config: EncoderConfig,
+    /// `H264` or `H264High`, the profile the encoder opens with.
+    codec: VideoCodec,
     device: Arc<Device>,
     backend: Backend,
     /// Quick Sync's device, derived from the D3D11 device.
@@ -140,19 +142,23 @@ pub struct D3d11Encoder {
     /// Quick Sync is asked for its fixed-function encoder (`low_power`): for a share that asked for
     /// motion over detail (`prefer_speed`), until an opening with it failed.
     low_power: std::cell::Cell<bool>,
+    /// The codec changed: the next opening is at the bitrate asked for then, not the share's
+    /// start (Quick Sync's buffer is fixed at opening and is to fit the target).
+    codec_changed: bool,
 }
 
 // SAFETY: the FFmpeg objects are only touched by the thread that owns the encoder.
 unsafe impl Send for D3d11Encoder {}
 
 impl D3d11Encoder {
-    /// The encoder for the device's vendor. It is opened here once for an input of `first` (the
-    /// pattern's size, or the captured item's), so that an encoder that does not open
-    /// fails the source; a first frame of that size is encoded with it.
-    pub(crate) fn new(config: EncoderConfig, device: Arc<Device>, first: (u32, u32)) -> Result<Self, Error> {
+    /// The encoder for the device's vendor, in `codec` (H264 in either profile). It is opened here
+    /// once for an input of `first` (the pattern's size, or the captured item's), so that an encoder
+    /// that does not open fails the source; a first frame of that size is encoded with it.
+    pub(crate) fn new(config: EncoderConfig, device: Arc<Device>, first: (u32, u32), codec: VideoCodec) -> Result<Self, Error> {
         if config.width < 16 || config.height < 16 || config.width > 4096 || config.height > 4096 {
             return Err(Error::invalid(format!("size {}x{} is not in 16 to 4096", config.width, config.height)));
         }
+        super::refuse_other_than_h264(codec)?;
         crate::source::check_fps(config.fps)?;
         ffi::quiet_logs();
         let backend = match device.vendor {
@@ -185,6 +191,7 @@ impl D3d11Encoder {
         let mut encoder = D3d11Encoder {
             preview: None,
             config,
+            codec,
             device,
             backend,
             qsv,
@@ -199,6 +206,7 @@ impl D3d11Encoder {
             pts: 0,
             stages: StageLog::new(&STAGES),
             low_power: std::cell::Cell::new(false),
+            codec_changed: false,
         };
         if first.0 == 0 || first.1 == 0 {
             return Err(Error::invalid(format!("first input {}x{} is empty", first.0, first.1)));
@@ -369,18 +377,23 @@ impl D3d11Encoder {
             (*c).colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
             (*c).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
             (*c).color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            let high = self.codec == VideoCodec::H264High;
             let mut options = match self.backend {
                 Backend::QuickSync => {
                     // HRD conformance off: the bitrate then changes on the open encoder.
                     (*c).strict_std_compliance = -1; // FF_COMPLIANCE_UNOFFICIAL
                     (*c).rc_buffer_size = quick_sync_buffer_bits(bitrate);
                     Options::new(&[
-                        // MFX_PROFILE_AVC_CONSTRAINED_BASELINE: "baseline" is plain Baseline here.
-                        ("profile", "578".into()),
+                        // 578 is MFX_PROFILE_AVC_CONSTRAINED_BASELINE: "baseline" is plain Baseline here.
+                        ("profile", if high { "high" } else { "578" }.into()),
                         ("async_depth", "1".into()),
                         ("forced_idr", "1".into()),
                         ("look_ahead", "0".into()),
                         ("max_qp_p", "48".into()),
+                        // Target usage 5 in place of the driver's 4: on a UHD 620 a 1080p frame took 7.19 ms
+                        // against 8.41 (6.08 against 6.31 with low_power) at the same picture. 6 is faster
+                        // still there, but newer Intel drivers run 6 as 7, which was not measured.
+                        ("preset", "fast".into()),
                     ])
                 }
                 Backend::Nvenc => {
@@ -391,7 +404,7 @@ impl D3d11Encoder {
                         ("zerolatency", "1".into()),
                         ("delay", "0".into()),
                         ("rc", "vbr".into()),
-                        ("profile", "baseline".into()),
+                        ("profile", if high { "high" } else { "baseline" }.into()),
                         ("forced-idr", "1".into()),
                         // From nvenc-reconfig-no-idr.patch: a new bitrate without a key frame.
                         ("reconfig_idr", "0".into()),
@@ -409,8 +422,8 @@ impl D3d11Encoder {
                 return Err(Error::Media(format!("{name} did not take {left:?}{patch}")));
             }
             match self.backend {
-                Backend::QuickSync => tracing::info!(width, height, fps, bitrate, level = (*c).level, low_power, "h264_qsv open"),
-                Backend::Nvenc => tracing::info!(width, height, fps, bitrate, level = (*c).level, "h264_nvenc open"),
+                Backend::QuickSync => tracing::info!(width, height, fps, bitrate, level = (*c).level, low_power, codec = self.codec.name(), "h264_qsv open"),
+                Backend::Nvenc => tracing::info!(width, height, fps, bitrate, level = (*c).level, codec = self.codec.name(), "h264_nvenc open"),
             }
             Ok(Open { codec: context, size: (width, height), bitrate, fresh: true })
         }
@@ -468,7 +481,7 @@ impl FrameEncoder for D3d11Encoder {
     }
 
     fn size_floor(&self) -> Option<f64> {
-        // H264 only on Windows.
+        // H264 only on Windows, in either profile.
         Some(crate::video::FLOOR_H264)
     }
 
@@ -493,6 +506,18 @@ impl FrameEncoder for D3d11Encoder {
             Ok(open) => self.open = Some(open),
             Err(error) => tracing::warn!(%error, "the encoder did not open again for a share that asked for motion, it stays as it was opened"),
         }
+    }
+
+    fn set_codec(&mut self, codec: VideoCodec) -> Result<(), Error> {
+        super::refuse_other_than_h264(codec)?;
+        // The running encoder goes before the next one opens, at the next frame: one encoder at a
+        // time. The import and the kept frame stay, so a still screen's kept frame is the new
+        // codec's first. Both H264 profiles have the same sizes.
+        self.open = None;
+        self.codec = codec;
+        self.codec_changed = true;
+        tracing::info!(encoder = self.backend.name(), codec = codec.name(), "the encoder opens in another codec at the next frame");
+        Ok(())
     }
 
     fn offer_preview(&mut self, preview: &Arc<Preview>) -> bool {
@@ -527,7 +552,10 @@ impl D3d11Encoder {
             let Some(import) = &self.import else {
                 return Err(Error::Media("no import".into()));
             };
-            self.open = Some(self.open_encoder(import, self.config.start_bitrate)?);
+            // After a codec change at the bitrate in force, as an opening at a new size is.
+            let at = if self.codec_changed { bitrate.max(REOPEN_LEAST_BITRATE) } else { self.config.start_bitrate };
+            self.open = Some(self.open_encoder(import, at)?);
+            self.codec_changed = false;
         }
         let (Some(open), Some(import)) = (&mut self.open, &self.import) else {
             return Err(Error::Media("no encoder".into()));
@@ -621,7 +649,7 @@ mod tests {
     fn encoder(width: u32, height: u32, start_bitrate: u64) -> (Arc<Device>, D3d11Encoder) {
         let device = Device::open().unwrap();
         let config = EncoderConfig { width, height, fps: 60, start_bitrate, filler: false };
-        let encoder = D3d11Encoder::new(config, device.clone(), (width, height)).unwrap();
+        let encoder = D3d11Encoder::new(config, device.clone(), (width, height), VideoCodec::H264).unwrap();
         (device, encoder)
     }
 

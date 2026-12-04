@@ -3,7 +3,7 @@
 // beside the program:
 //   cargo run --release -p pylon-media --features capture --example capture_encode_windows -- \
 //     seconds=20 fps=60 bitrate=8000000 target=primary max=1920x1080 [max_fps=60] \
-//     out=t.h264 csv=t.csv json=t.json [encode=0] [speed=1]
+//     out=t.h264 csv=t.csv json=t.json [encode=0] [speed=1] [codec=h264|h264high]
 // `target` is `primary`, `window:<handle>` or `monitor:<x>,<y>` (a point in physical pixels).
 // Encodes what comes for `seconds` (or until the item closes) at no more than `fps`, keeping the
 // last frame as the pipeline does, and writes the Annex-B stream, one CSV line per frame
@@ -12,6 +12,7 @@
 // With `encode=0` the frames are taken and let go with no encoder, to measure the capture alone.
 // With `speed=1` the encoder is told what a share that asked for motion over detail tells it.
 // With `bitrate2=<bps>` the second half of the run is encoded at that bitrate, changed in place.
+// `codec` is the H264 profile: `h264` (Constrained Baseline, the default) or `h264high` (High).
 
 #[cfg(not(windows))]
 fn main() {
@@ -34,7 +35,7 @@ mod imp {
     };
 
     use pylon_media::{
-        SourceControl,
+        SourceControl, VideoCodec,
         video::{
             FrameEncoder, FrameProducer, Produced,
             capture::{CaptureEvent, CaptureTarget, ScreenCapture, init_runtime, make_dpi_aware},
@@ -82,6 +83,11 @@ mod imp {
         let (max_width, max_height) = max.split_once('x').map(|(w, h)| (w.parse().expect("max"), h.parse().expect("max"))).expect("max=<w>x<h>");
         let target_text = get("target", "primary");
         let encode = num("encode", "1") != 0;
+        let codec = match get("codec", "h264").as_str() {
+            "h264" => VideoCodec::H264,
+            "h264high" => VideoCodec::H264High,
+            other => panic!("codec is h264 or h264high, not {other}"),
+        };
 
         let filter = std::env::var("PYLON_MEDIA_LOG").unwrap_or_else(|_| "info".into());
         tracing_subscriber::fmt()
@@ -117,7 +123,7 @@ mod imp {
         eprintln!("ready after {ready_ms:.0} ms: {info:?}");
 
         let mut producer = capture.producer(fps).expect("producer");
-        let mut encoder = encode.then(|| capture.encoder(fps, max_width, max_height, bitrate).expect("encoder"));
+        let mut encoder = encode.then(|| capture.encoder(fps, max_width, max_height, bitrate, codec).expect("encoder"));
         if num("speed", "0") != 0
             && let Some(encoder) = encoder.as_mut()
         {
@@ -211,6 +217,7 @@ mod imp {
         let (delay_median, delay_p99, delay_max) = spread(&mut delay_ms);
         let totals = json!({
             "target": target_text,
+            "codec": codec.name(),
             "ready_ms": ready_ms,
             "width": info.width,
             "height": info.height,

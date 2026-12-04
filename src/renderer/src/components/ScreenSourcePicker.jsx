@@ -62,7 +62,7 @@ function ScreenSourcePicker({ onSelect, onCancel, initialTab = 'screens' }) {
   // motion ('motion', for video-heavy shares). Threaded to soup as optimizeFor.
   const [optimizeFor, setOptimizeFor] = useState(prefs.optimizeFor ?? 'motion')
   // 'auto' keeps soup's AV1-first selection with its adaptive H.264 fallback;
-  // an explicit codec pins it for the share.
+  // an explicit codec is tried first and steps down as 'auto' does.
   const [codecPref, setCodecPref] = useState(prefs.codecPref ?? 'auto')
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [caps, setCaps] = useState(null)
@@ -515,7 +515,7 @@ function ScreenSourcePicker({ onSelect, onCancel, initialTab = 'screens' }) {
                   </div>
 
                   <div className="picker-quality-group">
-                    <span className="picker-quality-label">Codec</span>
+                    <span className="picker-quality-label">Preferred Codec</span>
                     <div className="picker-segment">
                       {[
                         { value: 'auto', label: 'Automatic' },

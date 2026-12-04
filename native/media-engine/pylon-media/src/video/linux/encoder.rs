@@ -100,7 +100,7 @@ struct Import {
 /// The libavcodec encoder for a codec.
 fn encoder_name(codec: VideoCodec) -> &'static std::ffi::CStr {
     match codec {
-        VideoCodec::H264 => c"h264_vaapi",
+        VideoCodec::H264 | VideoCodec::H264High => c"h264_vaapi",
         VideoCodec::Av1 => c"av1_vaapi",
     }
 }
@@ -135,6 +135,8 @@ pub struct VaapiEncoder {
     va: Buffer,
     drm: Buffer,
     limits: EncodeLimits,
+    /// The VA driver is Mesa's radeonsi on a chip that encodes with VCN.
+    radeonsi_vcn: bool,
     /// The last converted frame, for a key frame when nothing new comes. It goes
     /// before the import whose pool it is from.
     kept: Option<Frame>,
@@ -149,6 +151,9 @@ pub struct VaapiEncoder {
     pts: i64,
     /// The stage times, when they are measured.
     stages: StageLog,
+    /// The codec changed: the next opening is at the bitrate asked for then, not the share's
+    /// start.
+    codec_changed: bool,
     /// Makes every opening fail, to test that the running encoder stays.
     #[cfg(test)]
     fail_open: bool,
@@ -179,6 +184,9 @@ impl VaapiEncoder {
         }
         let limits = va::encode_limits(&va, codec)?;
         tracing::debug!(min = ?limits.min, max = ?limits.max, codec = codec.name(), "encode sizes of the driver");
+        let vendor = va::vendor_string(&va);
+        tracing::debug!(%vendor, "VA driver");
+        let radeonsi_vcn = va::is_radeonsi_vcn(&vendor);
         // SAFETY: plain allocation.
         let packet = ffi::Packet(unsafe { ff::av_packet_alloc() });
         if packet.0.is_null() {
@@ -191,6 +199,7 @@ impl VaapiEncoder {
             va,
             drm,
             limits,
+            radeonsi_vcn,
             kept: None,
             import: None,
             resizes: Resizes::default(),
@@ -200,6 +209,7 @@ impl VaapiEncoder {
             packet,
             pts: 0,
             stages: StageLog::new(&STAGES),
+            codec_changed: false,
             #[cfg(test)]
             fail_open: false,
         })
@@ -401,8 +411,8 @@ impl VaapiEncoder {
             (*c).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
             (*c).color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
             let mut options = match self.codec {
-                VideoCodec::H264 => Options::new(&[
-                    ("profile", "constrained_baseline".into()),
+                VideoCodec::H264 | VideoCodec::H264High => Options::new(&[
+                    ("profile", if self.codec == VideoCodec::H264High { "high" } else { "constrained_baseline" }.into()),
                     ("rc_mode", "CBR".into()),
                     ("async_depth", "1".into()),
                     ("slices", "1".into()),
@@ -420,6 +430,13 @@ impl VaapiEncoder {
                     ])
                 }
             };
+            // radeonsi reads the quality level as bit fields: 3 is "valid" and the balance preset
+            // (unset it is the speed preset). On VCN 4 it took no more time a frame and gave more picture
+            // for the bits. Other drivers read the number as a scale and the older VCE block was not
+            // measured, so it goes to radeonsi with VCN only.
+            if matches!(self.codec, VideoCodec::H264 | VideoCodec::H264High) && self.radeonsi_vcn {
+                options.set("compression_level", "3");
+            }
             options.set_extra();
             check(ff::avcodec_open2(c, codec, &mut options.0), &format!("open {name_text}"))?;
             let left = options.left_over();
@@ -428,7 +445,7 @@ impl VaapiEncoder {
                     "{name_text} did not take {left:?}: FFmpeg without ffmpeg-vaapi-rate-change.patch?"
                 )));
             }
-            tracing::info!(width, height, fps, bitrate, level = (*c).level, "{name_text} open");
+            tracing::info!(width, height, fps, bitrate, level = (*c).level, codec = self.codec.name(), "{name_text} open");
             Ok(Open { codec: context, size: (width, height), bitrate, divisor: 1, fresh: true })
         }
     }
@@ -471,6 +488,11 @@ impl VaapiEncoder {
             (*imported.0).pts = pts;
             (*imported.0).color_range = ff::AVColorRange::AVCOL_RANGE_JPEG;
             (*imported.0).colorspace = ff::AVColorSpace::AVCOL_SPC_RGB;
+            // The desktop's R'G'B' is already display-referred: the frame says its transfer and primaries
+            // are the output's, so the driver converts only the matrix and the range (untagged, radeonsi
+            // lifts the mid-tones).
+            (*imported.0).color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            (*imported.0).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
             check(ff::av_buffersrc_add_frame_flags(import.source, imported.0, 0), "video processor in")?;
             drop(imported);
             let converted = Frame::alloc()?;
@@ -534,13 +556,31 @@ impl FrameEncoder for VaapiEncoder {
 
     fn size_floor(&self) -> Option<f64> {
         Some(match self.codec {
-            VideoCodec::H264 => crate::video::FLOOR_H264,
+            VideoCodec::H264 | VideoCodec::H264High => crate::video::FLOOR_H264,
             VideoCodec::Av1 => crate::video::FLOOR_AV1,
         })
     }
 
     fn running_size(&self) -> Option<(u32, u32)> {
         self.open.as_ref().map(|open| open.size)
+    }
+
+    fn set_codec(&mut self, codec: VideoCodec) -> Result<(), Error> {
+        let name = encoder_name(codec);
+        // SAFETY: a lookup by name.
+        if unsafe { ff::avcodec_find_encoder_by_name(name.as_ptr()) }.is_null() {
+            return Err(Error::Media(format!("this FFmpeg has no {} encoder", name.to_string_lossy())));
+        }
+        let limits = va::encode_limits(&self.va, codec)?;
+        // The running encoder goes before the next one opens, at the next frame: one encoder at
+        // a time. The import and the kept frame stay, so a still screen's kept frame is the new
+        // codec's first; a size the new codec's limits change is taken up by that frame.
+        self.open = None;
+        self.codec = codec;
+        self.limits = limits;
+        self.codec_changed = true;
+        tracing::info!(codec = codec.name(), "the encoder opens in another codec at the next frame");
+        Ok(())
     }
 
     fn offer_preview(&mut self, preview: &Arc<Preview>) -> bool {
@@ -572,7 +612,10 @@ impl VaapiEncoder {
             let Some(import) = &self.import else {
                 return Err(Error::Media("no import".into()));
             };
-            self.open = Some(self.open_encoder(import, self.config.start_bitrate)?);
+            // After a codec change at the bitrate in force, as a share's first frame at its start.
+            let at = if self.codec_changed { bitrate } else { self.config.start_bitrate };
+            self.open = Some(self.open_encoder(import, at)?);
+            self.codec_changed = false;
         }
         let Some(open) = &mut self.open else {
             return Err(Error::Media("no encoder".into()));
