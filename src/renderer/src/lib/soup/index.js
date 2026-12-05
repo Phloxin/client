@@ -31,8 +31,10 @@ import {
   applyAllAudioState,
   buildAudioGraph,
   configurePlayback,
+  getAttenuationSnapshot,
   getPlaybackContext,
   playbackDiagnostics,
+  setSelfTalking as setPlaybackSelfTalking,
   setSoundMuted as setPlaybackSoundMuted,
   teardownAudioGraph
 } from './playback'
@@ -99,6 +101,7 @@ export {
   setClientAudioState,
   setMasterVolume,
   setOutputDevice,
+  setStreamAttenuation,
   setStreamAudioState,
   subscribeStreamAudio
 } from './playback'
@@ -232,7 +235,9 @@ const sinkSources = new Map()
 const channelState = new VoiceChannelState()
 
 configurePlayback({
-  getRemoteConsumers: () => remoteConsumers
+  getRemoteConsumers: () => remoteConsumers,
+  // Stream attenuation needs only "talking"; the "sound" callback is unused.
+  createTalkingDetector: (stream, options) => createSpeakingDetector(stream, () => {}, options)
 })
 configureMediaDevices({
   getSelectedInputId: () => lastCommittedMicSettings?.deviceId ?? null
@@ -264,6 +269,7 @@ configureTestHooks({
   getRemoteConsumers: () => remoteConsumers,
   getProducers: () => producers,
   getShareContexts,
+  getAttenuation: getAttenuationSnapshot,
   dropVoiceSocket: () =>
     forceVoiceReconnect('Test harness dropped the voice socket', CloseAction.Resume)
 })
@@ -1325,6 +1331,14 @@ function setLocalTalking(next) {
   if (next === localTalking) return
   localTalking = next
   activeCallbacks.onLocalTalking?.(next)
+  pushSelfTalking()
+}
+
+// Stream attenuation's "when I speak". Talking keeps being detected while the
+// mic is silenced, and talking nobody hears must not duck the streams.
+// Not driven from syncSpeaking, which returns early.
+function pushSelfTalking() {
+  setPlaybackSelfTalking(localTalking && !micSilenced())
 }
 
 function syncSpeaking(force = false) {
@@ -4199,6 +4213,7 @@ export function rebindCallbacks(newCallbacks) {
 export function setMicMuted(muted) {
   micMuted = muted
   syncSpeaking()
+  pushSelfTalking()
   // Each mute starts a fresh warning budget, so muting and immediately talking
   // is always warned about even if the last warning was seconds ago.
   if (muted) lastTalkingWhileMutedAt = 0
@@ -4211,6 +4226,7 @@ export function setMicMuted(muted) {
 export function setMicTestActive(active) {
   micTestActive = active
   syncSpeaking()
+  pushSelfTalking()
   applyMicPause()
 }
 

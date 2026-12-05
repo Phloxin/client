@@ -9,12 +9,14 @@ import { frameJitterMs, interFrameSnapshot } from './streamStats'
 let getRemoteConsumers = () => new Map()
 let getProducers = () => []
 let getShareContexts = () => []
+let getAttenuation = () => null
 let dropVoiceSocket = () => {}
 
 export function configureTestHooks(dependencies = {}) {
   if (dependencies.getRemoteConsumers) getRemoteConsumers = dependencies.getRemoteConsumers
   if (dependencies.getProducers) getProducers = dependencies.getProducers
   if (dependencies.getShareContexts) getShareContexts = dependencies.getShareContexts
+  if (dependencies.getAttenuation) getAttenuation = dependencies.getAttenuation
   if (dependencies.dropVoiceSocket) dropVoiceSocket = dependencies.dropVoiceSocket
 }
 
@@ -188,6 +190,11 @@ if (typeof window !== 'undefined' && window.api?.isTestHarness) {
     rtcStats,
     nativeShare,
     nativePreview,
+    // Stream attenuation (soup/playback.js), read only: { settings, selfTalking, target,
+    // busGain, talkers: [{ clientId, talking }] }. selfTalking is already masked by mute,
+    // target is the gain the streams head for, busGain the stream bus's gain now (null
+    // without one), talkers every remote mic.
+    attenuation: () => getAttenuation(),
     setStreamPreviewBehind: (value) => setStreamPreviewBehind(value === true),
     dropVoiceSocket: () => dropVoiceSocket(),
     // Desktop notifications (main/osNotifications.js), which main records instead of showing

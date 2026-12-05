@@ -35,6 +35,11 @@ function AudioSettings({ micSettings, updateMicSettings }) {
 
   const isDirty = JSON.stringify(draftSettings) !== JSON.stringify(micSettings)
 
+  // Switched off, nothing is lowered, so the amount and whose talking counts
+  // have nothing to choose.
+  const attenuationOff = draftSettings.streamAttenuationEnabled !== true
+  const attenuationAmount = draftSettings.streamAttenuation ?? 50
+
   const handleApply = () => {
     updateMicSettings(draftSettings)
   }
@@ -53,26 +58,7 @@ function AudioSettings({ micSettings, updateMicSettings }) {
       </div>
 
       <div className="settings-panel-group">
-        {/* 1. Microphone Device */}
-        <div className="settings-section">
-          <label>Input Device</label>
-          <div className="settings-select-row">
-            <IconMicrophone size={18} stroke={2} />
-            <select
-              value={draftSettings.deviceId || 'default'}
-              onChange={(e) => updateDraft({ deviceId: e.target.value })}
-            >
-              <option value="default">Default Device</option>
-              {audioDevices.map((device) => (
-                <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Audio Input ${device.deviceId.slice(0, 8)}`}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {/* 2. Output Device */}
+        {/* 1. Output Device */}
         <div className="settings-section">
           <label>Output Device</label>
           <p className="settings-section-desc">
@@ -94,7 +80,7 @@ function AudioSettings({ micSettings, updateMicSettings }) {
           </div>
         </div>
 
-        {/* 3. Output Volume */}
+        {/* 2. Output Volume */}
         <div className="settings-section">
           <label>Output Volume</label>
           <p className="settings-section-desc">
@@ -111,6 +97,31 @@ function AudioSettings({ micSettings, updateMicSettings }) {
               className="settings-volume-slider"
             />
             <span className="settings-volume-value">{draftSettings.outputVolume ?? 100}%</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="theme-switcher-header">
+        <h3>Microphone</h3>
+      </div>
+
+      <div className="settings-panel-group">
+        {/* 3. Microphone Device */}
+        <div className="settings-section">
+          <label>Input Device</label>
+          <div className="settings-select-row">
+            <IconMicrophone size={18} stroke={2} />
+            <select
+              value={draftSettings.deviceId || 'default'}
+              onChange={(e) => updateDraft({ deviceId: e.target.value })}
+            >
+              <option value="default">Default Device</option>
+              {audioDevices.map((device) => (
+                <option key={device.deviceId} value={device.deviceId}>
+                  {device.label || `Audio Input ${device.deviceId.slice(0, 8)}`}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 
@@ -262,6 +273,85 @@ function AudioSettings({ micSettings, updateMicSettings }) {
               id="hifiVoice"
               checked={draftSettings.hifiVoice === true}
               onChange={(e) => updateDraft({ hifiVoice: e.target.checked })}
+            />
+            <span className="toggle-slider" />
+          </label>
+        </div>
+      </div>
+
+      <div className="theme-switcher-header">
+        <h3>Streams</h3>
+      </div>
+
+      <div className="settings-panel-group">
+        {/* 10. Stream Attenuation - lowers watched streams while someone talks; the amount and
+            whose talking counts are greyed while it is off */}
+        <div className="settings-section settings-toggle-row">
+          <div className="settings-toggle-copy">
+            <label htmlFor="streamAttenuationEnabled">Stream Attenuation</label>
+            <p className="settings-section-desc">
+              Lowers the audio of streams you&apos;re watching while someone talks.
+            </p>
+          </div>
+          <label className="toggle-switch">
+            <input
+              type="checkbox"
+              id="streamAttenuationEnabled"
+              checked={!attenuationOff}
+              onChange={(e) => updateDraft({ streamAttenuationEnabled: e.target.checked })}
+            />
+            <span className="toggle-slider" />
+          </label>
+        </div>
+
+        <div className="settings-section stream-attenuation-row">
+          <label>Amount</label>
+          <div className="settings-volume-row">
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value={attenuationAmount}
+              disabled={attenuationOff}
+              onChange={(e) => updateDraft({ streamAttenuation: Number(e.target.value) })}
+              className="settings-volume-slider"
+            />
+            <span className="settings-volume-value">{attenuationAmount}%</span>
+          </div>
+        </div>
+
+        <div className="settings-section settings-toggle-row stream-attenuation-row">
+          <div className="settings-toggle-copy">
+            <label htmlFor="streamAttenuationOthers">When others speak</label>
+          </div>
+          <label className="toggle-switch">
+            <input
+              type="checkbox"
+              id="streamAttenuationOthers"
+              checked={draftSettings.streamAttenuationOthers !== false}
+              disabled={attenuationOff}
+              onChange={(e) => updateDraft({ streamAttenuationOthers: e.target.checked })}
+            />
+            <span className="toggle-slider" />
+          </label>
+        </div>
+
+        <div className="settings-section settings-toggle-row stream-attenuation-row">
+          <div className="settings-toggle-copy">
+            <label htmlFor="streamAttenuationSelf">When I speak</label>
+            <p className="settings-section-desc">
+              Best with headphones: through speakers, the stream&apos;s own sound reaches your mic
+              and counts as you talking.
+            </p>
+          </div>
+          <label className="toggle-switch">
+            <input
+              type="checkbox"
+              id="streamAttenuationSelf"
+              checked={draftSettings.streamAttenuationSelf === true}
+              disabled={attenuationOff}
+              onChange={(e) => updateDraft({ streamAttenuationSelf: e.target.checked })}
             />
             <span className="toggle-slider" />
           </label>

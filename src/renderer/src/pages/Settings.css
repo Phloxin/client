@@ -406,6 +406,23 @@
   cursor: not-allowed;
 }
 
+/* Stream attenuation's "when others / I speak" switches, greyed while it is switched off. */
+.stream-attenuation-row .toggle-switch input:disabled + .toggle-slider {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Its amount slider, greyed the same way. The thumb sets its own cursor and grows on hover. */
+.stream-attenuation-row .settings-volume-slider:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.stream-attenuation-row .settings-volume-slider:disabled::-webkit-slider-thumb {
+  cursor: not-allowed;
+  transform: none;
+}
+
 /* Header row of a notification-sound section: section title + master toggle. */
 .sound-section-head > label {
   font-size: var(--font-size-md, 15px);

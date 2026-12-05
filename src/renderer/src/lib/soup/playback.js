@@ -1,10 +1,21 @@
 import { getServerHost } from '../serverConfig'
 import { configureMediaDevices, shortDeviceId, subscribeDeviceChange } from '../mediaDevices'
+import {
+  applyRamp,
+  detectorsNeeded,
+  duckTarget,
+  normalizeAttenuation,
+  rampPlan
+} from '../streamAttenuation'
 
 let getRemoteConsumers = () => new Map()
+// (stream, { audioContext, sourceNode, onTalkingChange }) -> stop. Handed in by
+// soup so this module doesn't pull in the mic chain (RNNoise, the mic context).
+let createTalkingDetector = null
 
 export function configurePlayback(dependencies = {}) {
   if (dependencies.getRemoteConsumers) getRemoteConsumers = dependencies.getRemoteConsumers
+  if (dependencies.createTalkingDetector) createTalkingDetector = dependencies.createTalkingDetector
 }
 
 let soundMuted = false
@@ -39,26 +50,31 @@ const streamAudioOverrides = createAudioOverrideStore(
 // ─── Rebuildable remote-audio Web Audio graph ────────────────────
 // Given an audio entry (carries stream / clientId / producedType), build the
 // playback graph: one source node off entry.stream on the shared playback
-// context -> gain (per-client volume, may exceed 1) -> destination. Speaking
-// rings come from the server's Speakers event, so nothing here analyses the
-// received audio. Gain starts at 0; callers must run
-// applyAllAudioState() afterwards to set the real volume. Isolated from the
-// <audio> element so the graph can be torn down and rebuilt (health self-heal)
-// without dropping the WebRTC track pull.
+// context -> gain (per-client volume, may exceed 1) -> destination. Stream
+// audio passes through the context's stream bus on the way (see Stream
+// attenuation). Speaking rings come from the server's Speakers event; the only
+// analysis of received audio is the talking detector a mic entry carries while
+// stream attenuation needs one, tapped off the same source node. Gain starts at
+// 0; callers must run applyAllAudioState() afterwards to set the real volume.
+// Isolated from the <audio> element so the graph can be torn down and rebuilt
+// (health self-heal) without dropping the WebRTC track pull.
 export function buildAudioGraph(entry) {
   const ctx = getPlaybackContext()
   const srcNode = ctx.createMediaStreamSource(entry.stream)
   const gainNode = ctx.createGain()
   gainNode.gain.value = 0 // start silent; applyAllAudioState() sets the real value
   srcNode.connect(gainNode)
-  gainNode.connect(ctx.destination)
+  gainNode.connect(entry.producedType === 'ScreenShareAudio' ? streamBusFor(ctx) : ctx.destination)
 
   entry.srcNode = srcNode
   entry.gain = gainNode
 }
 
 // Tear down only the rebuildable graph nodes (leaves the <audio> element alone).
+// Every way a graph goes (removal, a heal rebuild, a context replacement, a
+// session reset, a failed build) passes here, so the talking detector goes too.
 export function teardownAudioGraph(entry) {
+  stopTalkDetector(entry)
   try {
     entry.srcNode?.disconnect()
   } catch {
@@ -71,6 +87,8 @@ export function teardownAudioGraph(entry) {
   }
   entry.srcNode = null
   entry.gain = null
+  // A talker whose graph just went must not hold the duck.
+  applyStreamDuck()
 }
 
 // Lazily create (and resume) the shared playback AudioContext. Created on the
@@ -319,6 +337,165 @@ export function applyAllAudioState() {
       gain = muted ? 0 : (override?.volume ?? 1) * masterVolume
     }
     rampGainTo(entry.gain, gain)
+  }
+  // Every build, deafen and override change ends here, and each can change who
+  // is heard talking.
+  syncAttenuation()
+}
+
+// ─── Stream attenuation ──────────────────────────────────────────
+// While someone talks, every watched stream plays quieter by the user's amount
+// (streamAttenuation.js). Talking is decided here from each remote mic's
+// decoded audio, by a detector tapped off the entry's own source node: the
+// speaking flag on the wire is "sound", which steady noise keeps lit.
+//
+// The duck is automation on one bus per playback context that all stream audio
+// passes through after its own gain, so it never fights the user-volume ramp,
+// and per-stream, per-client and master levels compose with it unchanged. A
+// default GainNode mixes mono and stereo exactly as the destination does.
+let attenuation = normalizeAttenuation()
+// Our own talking, already masked by mute and the settings mic test.
+let selfTalking = false
+// { context, node, scheduledTarget }, made only by a stream entry's build. The
+// last scheduled target lives on the bus because only a bus has one: kept
+// beside it, it would move while there's no bus to apply it to, and the next
+// real change would then be skipped as already scheduled.
+let streamBus = null
+
+// The bus on `ctx`, made on first use at the gain this moment calls for. No
+// ramp: nothing plays through it yet.
+function streamBusFor(ctx) {
+  if (streamBus?.context !== ctx) {
+    const target = currentDuckTarget()
+    const node = ctx.createGain()
+    node.gain.value = target
+    node.connect(ctx.destination)
+    streamBus = { context: ctx, node, scheduledTarget: target }
+  }
+  return streamBus.node
+}
+
+function isMicEntry(entry) {
+  return entry.kind === 'audio' && entry.producedType !== 'ScreenShareAudio'
+}
+
+// Read off the entries each time, with no talker list of its own, so nothing
+// can go stale: an entry's state goes with the entry.
+function remoteTalkers() {
+  const talkers = []
+  for (const entry of getRemoteConsumers().values()) {
+    if (isMicEntry(entry)) talkers.push({ clientId: entry.clientId, talking: !!entry.talking })
+  }
+  return talkers
+}
+
+// A client muted or turned to 0 here can't be heard, so their talking doesn't
+// duck anything.
+function isClientAudible(clientId) {
+  const override = clientAudioOverrides.get(clientId)
+  return !override?.muted && (override?.volume ?? 1) > 0
+}
+
+function currentDuckTarget() {
+  return duckTarget({
+    settings: attenuation,
+    deafened: soundMuted,
+    selfTalking,
+    talkers: remoteTalkers(),
+    isClientAudible
+  })
+}
+
+// Moves the bus toward the current target. Never calls getPlaybackContext(),
+// which creates and resumes one: without a bus there is nothing to duck, and
+// the next stream's bus starts at the right gain.
+function applyStreamDuck() {
+  // A dropped or replaced context's bus would keep the closed context alive.
+  if (streamBus && streamBus.context !== playbackContext) streamBus = null
+  if (!streamBus) return
+  const plan = rampPlan(streamBus.scheduledTarget, currentDuckTarget())
+  if (!plan) return
+  applyRamp(streamBus.node.gain, streamBus.context.currentTime, plan)
+  streamBus.scheduledTarget = plan.target
+}
+
+function attachTalkDetector(entry) {
+  if (!createTalkingDetector) return
+  // The token is in place before the factory runs: the detector reads once
+  // synchronously before it returns its stop.
+  const detector = {}
+  entry.talkDetector = detector
+  try {
+    detector.stop = createTalkingDetector(entry.stream, {
+      audioContext: entry.srcNode.context,
+      sourceNode: entry.srcNode,
+      onTalkingChange: (on) => {
+        // A stopped or replaced detector's last word (its final "not talking").
+        if (entry.talkDetector !== detector) return
+        entry.talking = on
+        applyStreamDuck()
+      }
+    })
+  } catch (err) {
+    console.error('[Soup] stream attenuation talking detector failed:', err)
+    entry.talkDetector = null
+    entry.talking = false
+  }
+}
+
+// The token goes first, so the detector's final "not talking" is ignored and
+// the caller decides when the duck is re-applied.
+function stopTalkDetector(entry) {
+  const detector = entry.talkDetector
+  entry.talkDetector = null
+  entry.talking = false
+  try {
+    detector?.stop?.()
+  } catch (err) {
+    console.warn('[Soup] stream attenuation talking detector stop failed:', err)
+  }
+}
+
+// Detectors run whenever ducking for others can happen, not only while a stream
+// is heard: attaching on watch or undeafen would restart the noise floor
+// exactly when the duck becomes audible, and the target already covers both.
+function syncTalkDetectors() {
+  const needed = detectorsNeeded(attenuation)
+  for (const entry of getRemoteConsumers().values()) {
+    if (!isMicEntry(entry) || !entry.srcNode) continue
+    if (needed && !entry.talkDetector) attachTalkDetector(entry)
+    else if (!needed && entry.talkDetector) stopTalkDetector(entry)
+  }
+}
+
+function syncAttenuation() {
+  syncTalkDetectors()
+  applyStreamDuck()
+}
+
+// { enabled, amount, others, self } from the audio settings: enabled is the
+// on/off switch, amount the percentage to lower streams by (0 lowers nothing),
+// others and self pick whose talking ducks them.
+export function setStreamAttenuation(settings) {
+  attenuation = normalizeAttenuation(settings)
+  syncAttenuation()
+}
+
+// Whether we are talking, already masked by mute and the settings mic test.
+export function setSelfTalking(talking) {
+  selfTalking = !!talking
+  applyStreamDuck()
+}
+
+// A read-only view for the test harness.
+export function getAttenuationSnapshot() {
+  const bus = streamBus?.context === playbackContext ? streamBus : null
+  return {
+    settings: { ...attenuation },
+    selfTalking,
+    target: currentDuckTarget(),
+    busGain: bus ? bus.node.gain.value : null,
+    talkers: remoteTalkers()
   }
 }
 

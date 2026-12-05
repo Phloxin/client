@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react'
-import { setOutputDevice, setMasterVolume } from '../lib/soup'
+import { setOutputDevice, setMasterVolume, setStreamAttenuation } from '../lib/soup'
 import {
   setSoundStateMap,
   setToastStateMap,
@@ -41,6 +41,15 @@ const DEFAULT_SETTINGS = {
   hifiVoice: false,
   outputDeviceId: 'default',
   outputVolume: 100,
+  // Stream attenuation lowers watched streams' audio while someone talks. Off
+  // until the user switches it on, so nothing changes on update. The amount is
+  // the percent to lower by, 50 (-12 dB) so that switching it on does something
+  // at once. The two switches pick whose talking counts: other people's, and
+  // our own.
+  streamAttenuationEnabled: false,
+  streamAttenuation: 50,
+  streamAttenuationOthers: true,
+  streamAttenuationSelf: false,
   // Bumped when a change makes an existing stored value mean something different;
   // read by migrateMicSettings to rewrite old saves.
   settingsVersion: MIC_SETTINGS_VERSION
@@ -366,6 +375,20 @@ export function SettingsProvider({ children }) {
   useEffect(() => {
     setMasterVolume((micSettings.outputVolume ?? 100) / 100)
   }, [micSettings.outputVolume])
+
+  useEffect(() => {
+    setStreamAttenuation({
+      enabled: micSettings.streamAttenuationEnabled,
+      amount: micSettings.streamAttenuation,
+      others: micSettings.streamAttenuationOthers,
+      self: micSettings.streamAttenuationSelf
+    })
+  }, [
+    micSettings.streamAttenuationEnabled,
+    micSettings.streamAttenuation,
+    micSettings.streamAttenuationOthers,
+    micSettings.streamAttenuationSelf
+  ])
 
   const updateMicSettings = (newSettings) => {
     const merged = {
