@@ -189,7 +189,7 @@ function ClientSummary({ client, roles = [], vanity = [], isSelf = false, onSetA
           (client_type.version). Absent when the user is offline or predates it. */}
       {presence?.client_type?.version && (
         <section className="client-summary-section">
-          <h3 className="client-summary-heading">App Version</h3>
+          <h3 className="client-summary-heading">Pylon Version</h3>
           <p className="client-summary-value">{presence.client_type.version}</p>
         </section>
       )}

@@ -481,6 +481,19 @@ function normalizeClientVoice(c, voiceState = null) {
   }
 }
 
+const OS_NAMES = { linux: 'Linux', win32: 'Windows', darwin: 'macOS' }
+// The server refuses Identify outright when the version label is longer than this.
+const MAX_CLIENT_VERSION_CHARS = 32
+
+// The Identify version label with the OS name appended, e.g. "0.1.8 (Linux)".
+// Left as the bare version when the platform is unknown or the label would not fit.
+function withOsName(version) {
+  const os = OS_NAMES[window.api?.platform]
+  if (!version || !os) return version
+  const labeled = `${version} (${os})`
+  return labeled.length <= MAX_CLIENT_VERSION_CHARS ? labeled : version
+}
+
 function Main() {
   //Server Connection State Hooks
   const { token, applyAuthResponse, clearAuth, client } = useAuth()
@@ -3653,9 +3666,9 @@ function Main() {
       }
       // App version to report in the Identify handshake (server attaches it to
       // our client record). Best-effort — null if the IPC isn't available.
-      const appVersion = await window.electron?.ipcRenderer
-        ?.invoke('get-app-version')
-        .catch(() => null)
+      const appVersion = withOsName(
+        await window.electron?.ipcRenderer?.invoke('get-app-version').catch(() => null)
+      )
       if (closedByUs) return
       ws = new WebSocket(eventSocketUrl())
       eventsWsRef.current = ws
