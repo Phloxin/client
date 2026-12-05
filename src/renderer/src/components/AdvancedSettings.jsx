@@ -159,12 +159,12 @@ function AdvancedSettings() {
         setExportStatus('idle')
       } else {
         setExportStatus('error')
-        setExportError(result?.error || 'The diagnostic log could not be exported.')
+        setExportError(result?.error || 'The debug log could not be exported.')
       }
     } catch (error) {
       console.error('[AdvancedSettings] Diagnostic log export failed:', error)
       setExportStatus('error')
-      setExportError(error?.message || 'The diagnostic log could not be exported.')
+      setExportError(error?.message || 'The debug log could not be exported.')
     }
   }
 
@@ -237,10 +237,9 @@ function AdvancedSettings() {
         {diagnosticsAvailable && (
           <div className="settings-section settings-toggle-row">
             <div className="settings-toggle-copy">
-              <label>Diagnostic Logs</label>
+              <label>Debug Logs</label>
               <p className="settings-section-desc">
                 Export recent production warnings, errors, and crash details for troubleshooting.
-                Routine health and media-stat messages are not included.
               </p>
               <p
                 className={`settings-diagnostic-export-status ${
@@ -249,7 +248,7 @@ function AdvancedSettings() {
                 role="status"
                 aria-live="polite"
               >
-                {exportStatus === 'saved' && 'Diagnostic logs exported.'}
+                {exportStatus === 'saved' && 'Debug logs exported.'}
                 {exportStatus === 'error' && exportError}
               </p>
             </div>

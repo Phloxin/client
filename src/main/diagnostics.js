@@ -236,7 +236,7 @@ function existingLogPaths() {
 
 function buildExportContents() {
   const sections = [
-    'Pylon diagnostic logs',
+    'Pylon debug logs',
     `Exported: ${new Date().toISOString()}`,
     `Version: ${app.getVersion()}`,
     `Platform: ${process.platform} ${process.arch}`,
@@ -251,14 +251,14 @@ function buildExportContents() {
 
 async function exportLogs(event) {
   if (!productionDiagnosticsEnabled() || !logDirectory) {
-    return { ok: false, error: 'Diagnostic logs are only available in the installed app.' }
+    return { ok: false, error: 'Debug logs are only available in the installed app.' }
   }
 
   try {
     const win = BrowserWindow.fromWebContents(event.sender)
     const date = new Date().toISOString().slice(0, 10)
     const { canceled, filePath } = await dialog.showSaveDialog(win, {
-      title: 'Export Diagnostic Logs',
+      title: 'Export Debug Logs',
       defaultPath: join(app.getPath('documents'), `pylon-diagnostics-${date}.log`),
       filters: [{ name: 'Log file', extensions: ['log'] }],
       properties: ['createDirectory', 'showOverwriteConfirmation']
@@ -273,7 +273,7 @@ async function exportLogs(event) {
     return { ok: true }
   } catch (error) {
     logDiagnostic('error', 'diagnostics:export', error)
-    return { ok: false, error: error?.message || 'The diagnostic log could not be exported.' }
+    return { ok: false, error: error?.message || 'The debug log could not be exported.' }
   }
 }
 
