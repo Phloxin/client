@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
+import { showMinMaxButtons } from '../main/desktopSession'
 
 // MessagePorts can't cross the contextBridge, so the PCM port from main is
 // relayed into the page world via window.postMessage (the page listens for
@@ -62,6 +63,9 @@ if (isTestHarness) {
 // Custom APIs for renderer
 const api = {
   platform: process.platform,
+  // Read here rather than over IPC so the title bar knows on its first render
+  // whether to show minimize + maximize, without a flash of the wrong buttons.
+  showMinMaxButtons: showMinMaxButtons(process.env, process.platform),
   preferScreenshareCodec: preferredScreenshareCodec(),
   insecureConnections,
   voiceEndpointOverride,

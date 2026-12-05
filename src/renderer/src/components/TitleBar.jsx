@@ -12,6 +12,10 @@ import Inbox from './Inbox'
 //
 // controlsOnly drops the bell/inbox and the icon+title, leaving a bare drag
 // strip plus the window controls — used by the frameless stream popout.
+//
+// On Linux under a window manager (sway, Hyprland, i3, …) minimize + maximize do
+// nothing useful, so only close shows; the preload decides (see desktopSession.js,
+// including the PYLON_WINDOW_BUTTONS override). Windows and macOS show all three.
 function TitleBar({
   controlsOnly = false,
   title,
@@ -34,6 +38,14 @@ function TitleBar({
     ipc.on('window-maximized-change', handler)
     return () => ipc.removeAllListeners('window-maximized-change')
   }, [ipc])
+
+  const showMinMax = window.api?.showMinMaxButtons !== false
+  // On the full bar the controls keep their width so the title stays centered;
+  // the space left by the hidden buttons becomes drag area.
+  const controlsClass =
+    !showMinMax && !controlsOnly
+      ? 'title-bar-controls title-bar-controls-close-only'
+      : 'title-bar-controls'
 
   return (
     <div className={controlsOnly ? 'title-bar title-bar-bare' : 'title-bar'}>
@@ -64,23 +76,27 @@ function TitleBar({
           </>
         )}
       </div>
-      <div className="title-bar-controls">
-        <button
-          type="button"
-          className="title-bar-btn"
-          onClick={() => ipc?.send('window-minimize')}
-          title="Minimize"
-        >
-          <IconMinus size={16} />
-        </button>
-        <button
-          type="button"
-          className="title-bar-btn"
-          onClick={() => ipc?.send('window-maximize-toggle')}
-          title={maximized ? 'Restore' : 'Maximize'}
-        >
-          {maximized ? <IconCopy size={14} /> : <IconSquare size={14} />}
-        </button>
+      <div className={controlsClass}>
+        {showMinMax && (
+          <>
+            <button
+              type="button"
+              className="title-bar-btn"
+              onClick={() => ipc?.send('window-minimize')}
+              title="Minimize"
+            >
+              <IconMinus size={16} />
+            </button>
+            <button
+              type="button"
+              className="title-bar-btn"
+              onClick={() => ipc?.send('window-maximize-toggle')}
+              title={maximized ? 'Restore' : 'Maximize'}
+            >
+              {maximized ? <IconCopy size={14} /> : <IconSquare size={14} />}
+            </button>
+          </>
+        )}
         <button
           type="button"
           className="title-bar-btn title-bar-close"
