@@ -12,9 +12,9 @@
   display: flex;
   align-items: center;
   gap: 14px;
-  /* Same vertical padding as the banner variant so the name sits at the same
-     height whether or not a banner gradient is present. */
-  padding: 18px 0;
+  /* The banner gradient lands after the avatar's colors are sampled, so the
+     card is padded the same with or without it and nothing shifts when it does. */
+  padding: 18px 16px;
 }
 
 .client-summary-avatar {
@@ -42,7 +42,6 @@
    sampled from the icon's colors (inline style; only present when an icon is
    set and readable). */
 .channel-summary-banner {
-  padding: 18px 16px;
   border-radius: var(--radius-md);
   box-shadow: inset 0 0 0 1px var(--hairline);
 }

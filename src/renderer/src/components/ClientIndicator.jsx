@@ -209,22 +209,18 @@ function ClientIndicator({
 
   const gagged = !!client.server_mute
 
-  // Single-click opens this client's summary; double-click opens a DM. A click
-  // always precedes a dblclick, so the single-click action is deferred briefly and
-  // cancelled if a double-click follows. stopPropagation keeps both off the
-  // enclosing channel row (whose double-click joins voice).
-  const clickTimerRef = useRef(null)
-  useEffect(() => () => clearTimeout(clickTimerRef.current), [])
-
+  // Single-click opens this client's summary at once; double-click opens a DM.
+  // Both land in the pane's preview tab, so the DM replaces the summary the first
+  // click opened, the same way a channel row's click previews and its
+  // double-click joins. stopPropagation keeps both off the enclosing channel row
+  // (whose double-click joins voice).
   const handleClick = (e) => {
     if (!onShowClientSummary) return
     e.stopPropagation()
-    clearTimeout(clickTimerRef.current)
-    clickTimerRef.current = setTimeout(() => onShowClientSummary(client.id), 200)
+    onShowClientSummary(client.id)
   }
 
   const handleDoubleClick = (e) => {
-    clearTimeout(clickTimerRef.current)
     if (isSelf || !onOpenDm) return
     e.stopPropagation()
     onOpenDm(client.id)
@@ -425,7 +421,6 @@ function ClientIndicator({
             title={`Watch ${client.name}'s stream`}
             onClick={(e) => {
               e.stopPropagation()
-              clearTimeout(clickTimerRef.current)
               onWatchStream(client.id)
             }}
             onDoubleClick={(e) => e.stopPropagation()}
@@ -446,7 +441,6 @@ function ClientIndicator({
           title={`Message ${client.name}`}
           onClick={(e) => {
             e.stopPropagation()
-            clearTimeout(clickTimerRef.current)
             onOpenDm(client.id)
           }}
           onDoubleClick={(e) => e.stopPropagation()}
