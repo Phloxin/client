@@ -133,6 +133,17 @@ html[data-client-panel-position='right'] .sidebar {
   flex: 1;
 }
 
+/* Background Transparency: the track's own alpha (.seg-tabs), scaled by the opacity
+   setting. Only this rail's track: the same control inside dialogs sits on their
+   solid fill and keeps it. */
+html[data-transparency='true'] .sidebar-view-tabs {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) calc(0.8 * var(--transparency-opacity, 85%)),
+    transparent
+  );
+}
+
 .sidebar-view-tabs .seg-tab {
   flex: 1;
 }

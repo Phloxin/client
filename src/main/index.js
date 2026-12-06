@@ -142,6 +142,9 @@ const DEFAULT_APP_SETTINGS = {
   // nativeShareMaxBitrateMbps (absent means the default): the most a native share may send,
   // in Mbps, one of the slider's stops. Passed on as stored; the stops and the default live
   // in the renderer's lib/nativeShareBitrate.js. Read at each share.
+  // transparentWindow (absent means off, Linux only): the renderer's Background
+  // Transparency setting, kept here because the main window's surface can only be made
+  // transparent when the window is created. See the window-transparency section below.
 }
 
 function readAppSettings() {
@@ -437,6 +440,20 @@ function isYouTubeRequest(url) {
   }
 }
 
+// ─── Window transparency (Linux) ────────────────────────────────────
+// Background Transparency fades the page's surfaces toward transparent. On Linux
+// the desktop shows through them only if the window's own surface is transparent,
+// and Electron can set that only when the window is created. So main keeps a copy
+// of the renderer's setting (written from set-window-vibrancy below) and reads it
+// here, and a change applies on the next launch. While the setting is off the
+// window stays opaque, which lets the compositor skip drawing whatever is behind
+// it. Windows needs none of this: its Acrylic material goes on a live window.
+let transparentWindowSetting =
+  process.platform === 'linux' && appSettings.transparentWindow === true
+// Windows created with a transparent surface. The renderer asks (window-is-transparent)
+// and fades its surfaces only when the desktop can actually show through.
+const transparentWindows = new WeakSet()
+
 function createWindow() {
   // A hidden BrowserWindow normally gets revealed after Chromium's first paint.
   // With GPU acceleration disabled on Linux (notably native Wayland), that first
@@ -448,6 +465,8 @@ function createWindow() {
   // Last session's geometry, or null when the setting is off, nothing was saved,
   // or the saved position no longer lands on a connected display.
   const restored = restorableWindowBounds()
+
+  const transparent = transparentWindowSetting
 
   // Create the browser window. Assigned to the module-level ref so the tray can
   // reach it after close-to-tray hides it.
@@ -461,7 +480,10 @@ function createWindow() {
     minWidth: MIN_CONTENT_WIDTH,
     minHeight: MIN_CONTENT_HEIGHT,
     show: showImmediately,
-    backgroundColor: '#1e1e1e',
+    // A transparent window starts fully clear; any solid color here would be what
+    // shows through the page's see-through surfaces instead of the desktop.
+    transparent,
+    backgroundColor: transparent ? '#00000000' : '#1e1e1e',
     // Frameless: the renderer draws its own Discord-style title bar (see
     // TitleBar.jsx). Window controls are driven via the window-* IPC below.
     frame: false,
@@ -475,6 +497,7 @@ function createWindow() {
       backgroundThrottling: false
     }
   })
+  if (transparent) transparentWindows.add(mainWindow)
 
   attachWindowDiagnostics(mainWindow)
   mainWindow.webContents.on('did-create-window', (childWindow) => {
@@ -896,8 +919,13 @@ app.whenReady().then(() => {
   })
 
   // ─── Window transparency / vibrancy ───────────────────────────────
-  // On Windows 11+ applies native Acrylic blur-behind material.
-  // On Linux the CSS backdrop-filter handles the blur; nothing extra needed.
+  // Sent by the renderer at startup and on every appearance change.
+  // Windows 11+: the native Acrylic material, applied to the live window, draws
+  // the blurred desktop behind the page. Linux has no equivalent: CSS
+  // backdrop-filter blurs only the page's own pixels, never the desktop, and the
+  // window surface can be made transparent only at creation. So on Linux the
+  // setting is stored for the next launch (see transparentWindowSetting), and
+  // any blur behind the window is the compositor's own.
   ipcMain.on('set-window-vibrancy', (e, enabled) => {
     const win = BrowserWindow.fromWebContents(e.sender)
     if (!win) return
@@ -907,7 +935,15 @@ app.whenReady().then(() => {
       } catch {
         // setBackgroundMaterial not available on older Windows builds
       }
+    } else if (process.platform === 'linux' && (enabled === true) !== transparentWindowSetting) {
+      transparentWindowSetting = enabled === true
+      writeAppSettings({ transparentWindow: transparentWindowSetting })
     }
+  })
+  // Asked synchronously by the preload, so the first paint already knows whether
+  // this window can show the desktop through its surfaces.
+  ipcMain.on('window-is-transparent', (e) => {
+    e.returnValue = transparentWindows.has(BrowserWindow.fromWebContents(e.sender))
   })
 
   // ─── Custom title bar window controls ─────────────────────────────

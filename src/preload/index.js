@@ -37,6 +37,13 @@ const voiceEndpointOverride = import.meta.env.DEV
 
 const isTestHarness = process.env.PYLON_TEST === '1'
 
+// Whether main created this window with a transparent surface. Only Linux decides
+// that at window creation (Windows applies its Acrylic material to a live window),
+// so only Linux asks. Synchronous so the pre-paint appearance init in the renderer's
+// main.jsx already knows. Consumed by applyAppearanceSettings in lib/uiSettings.js.
+const windowTransparent =
+  process.platform === 'linux' && ipcRenderer.sendSync('window-is-transparent') === true
+
 // Desktop notifications, shown by main (main/osNotifications.js); whether an event
 // pops up is the renderer's call (renderer/src/lib/osNotifications.js).
 const notifications = {
@@ -67,6 +74,7 @@ const api = {
   // whether to show minimize + maximize, without a flash of the wrong buttons.
   showMinMaxButtons: showMinMaxButtons(process.env, process.platform),
   preferScreenshareCodec: preferredScreenshareCodec(),
+  windowTransparent,
   insecureConnections,
   voiceEndpointOverride,
   // Installs window.pylonTest (renderer lib/testHooks.js) for the e2e harness.

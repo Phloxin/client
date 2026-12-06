@@ -57,7 +57,6 @@ const DEFAULT_SETTINGS = {
 
 const DEFAULT_APPEARANCE = {
   transparencyEnabled: false,
-  transparencyBlur: 20,
   transparencyOpacity: 85,
   gradientsEnabled: true,
   shadowsEnabled: true,

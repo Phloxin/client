@@ -14,7 +14,8 @@ import {
   IconPlayerPlayFilled,
   IconAdjustments,
   IconSettings,
-  IconUser
+  IconUser,
+  IconAlertTriangle
 } from '@tabler/icons-react'
 import { useSettings } from '../context/SettingsContext'
 import { ThemeSwitcher } from '../components/ThemeSwitcher'
@@ -36,6 +37,12 @@ import {
 import { osNotifySupported, osRowOn, sendTestOsNotification } from '../lib/osNotifications'
 import { UI_FONTS } from '../lib/uiSettings'
 import './Settings.css'
+
+// On Linux, Background Transparency needs a window created with a transparent
+// surface, which main decides at startup; windowTransparent says whether this one was.
+const isLinux = window.api?.platform === 'linux'
+const windowTransparent = window.api?.windowTransparent === true
+const relaunchApp = () => window.electron?.ipcRenderer?.send('relaunch-app')
 
 const sections = [
   {
@@ -224,8 +231,13 @@ function Settings({ account }) {
                   <div className="settings-toggle-copy">
                     <label htmlFor="transparency-toggle">Background Transparency</label>
                     <p className="settings-section-desc">
-                      Show a blurred, semi-transparent window background. Requires compositor blur
-                      support on Linux (KDE, GNOME with blur plugin). Uses Acrylic on Windows 11.
+                      {isLinux
+                        ? 'Let the desktop show through a semi-transparent window background. ' +
+                          'Needs a compositing window manager. Any blur comes from the ' +
+                          'compositor: Hyprland blurs by default, KDE and GNOME need a blur ' +
+                          'effect or extension. Restarts the app.'
+                        : 'Show a blurred, semi-transparent window background. Uses Acrylic ' +
+                          'on Windows 11.'}
                     </p>
                   </div>
                   <label className="toggle-switch">
@@ -241,48 +253,37 @@ function Settings({ account }) {
                   </label>
                 </div>
 
-                {appearanceSettings.transparencyEnabled && (
-                  <>
-                    <div className="settings-section">
-                      <label>Blur Amount</label>
-                      <div className="settings-volume-row">
-                        <input
-                          type="range"
-                          className="settings-volume-slider"
-                          min={0}
-                          max={40}
-                          value={appearanceSettings.transparencyBlur}
-                          onChange={(e) =>
-                            updateAppearanceSettings({ transparencyBlur: Number(e.target.value) })
-                          }
-                        />
-                        <span className="settings-volume-value">
-                          {appearanceSettings.transparencyBlur}px
-                        </span>
-                      </div>
-                    </div>
+                {isLinux && appearanceSettings.transparencyEnabled !== windowTransparent && (
+                  <div className="settings-section settings-restart-notice">
+                    <IconAlertTriangle size={18} stroke={2} />
+                    <span>Restart required to apply the background-transparency change.</span>
+                    <button type="button" className="settings-restart-btn" onClick={relaunchApp}>
+                      Restart now
+                    </button>
+                  </div>
+                )}
 
-                    <div className="settings-section">
-                      <label>Background Opacity</label>
-                      <div className="settings-volume-row">
-                        <input
-                          type="range"
-                          className="settings-volume-slider"
-                          min={10}
-                          max={100}
-                          value={appearanceSettings.transparencyOpacity}
-                          onChange={(e) =>
-                            updateAppearanceSettings({
-                              transparencyOpacity: Number(e.target.value)
-                            })
-                          }
-                        />
-                        <span className="settings-volume-value">
-                          {appearanceSettings.transparencyOpacity}%
-                        </span>
-                      </div>
+                {appearanceSettings.transparencyEnabled && (
+                  <div className="settings-section">
+                    <label>Background Opacity</label>
+                    <div className="settings-volume-row">
+                      <input
+                        type="range"
+                        className="settings-volume-slider"
+                        min={10}
+                        max={100}
+                        value={appearanceSettings.transparencyOpacity}
+                        onChange={(e) =>
+                          updateAppearanceSettings({
+                            transparencyOpacity: Number(e.target.value)
+                          })
+                        }
+                      />
+                      <span className="settings-volume-value">
+                        {appearanceSettings.transparencyOpacity}%
+                      </span>
                     </div>
-                  </>
+                  </div>
                 )}
 
                 <div className="settings-section settings-toggle-row">

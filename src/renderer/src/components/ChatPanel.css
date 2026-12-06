@@ -1262,6 +1262,15 @@ button.chat-reply-preview:focus-visible {
   font-size: var(--font-size-sm);
 }
 
+/* Background Transparency: fades with the opacity setting, like the composer below it. */
+html[data-transparency='true'] .chat-replying-bar {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) var(--transparency-opacity, 85%),
+    transparent
+  );
+}
+
 .chat-replying-text {
   flex: 1;
   min-width: 0;
@@ -1380,6 +1389,15 @@ button.chat-reply-preview:focus-visible {
 .chat-input-bar:focus-within {
   border-color: color-mix(in srgb, var(--color-primary) 55%, transparent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 12%, transparent);
+}
+
+/* Background Transparency: the composer's own alpha, scaled by the opacity setting. */
+html[data-transparency='true'] .chat-input-bar {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) calc(0.85 * var(--transparency-opacity, 85%)),
+    transparent
+  );
 }
 
 .chat-input-row {

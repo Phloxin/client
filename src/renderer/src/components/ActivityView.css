@@ -1,6 +1,8 @@
 /* The activity tab: a header with who is in the room and the room's controls, the activity's
    frame filling the rest, and a banner over the frame while reconnecting or once it is over. */
 
+/* Solid even under Background Transparency: a `player` bundle's page is see-through around
+   its video and shows this fill, and the activities are too interactive to sit over the desktop. */
 .activity-view {
   display: flex;
   flex-direction: column;
