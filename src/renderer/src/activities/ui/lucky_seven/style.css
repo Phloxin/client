@@ -689,6 +689,12 @@
 
 .pick:disabled {
   cursor: default;
+  opacity: 0.5;
+}
+
+.pick:disabled::before {
+  animation: none;
+  opacity: 0;
 }
 
 @keyframes l7-beckon {

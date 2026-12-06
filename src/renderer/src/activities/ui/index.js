@@ -55,6 +55,11 @@ import l7Css from './lucky_seven/style.css?raw'
 import l7FacesJs from './lucky_seven/faces.js?raw'
 import l7StepsJs from './lucky_seven/steps.js?raw'
 import l7Js from './lucky_seven/main.js?raw'
+import cwHtml from './codewords/index.html?raw'
+import cwCss from './codewords/style.css?raw'
+import cwUiJs from './codewords/ui.js?raw'
+import cwStepsJs from './codewords/steps.js?raw'
+import cwJs from './codewords/main.js?raw'
 
 // Every shared file a bundle may load; each bundle's index.html names the ones it uses.
 const SHARED = {
@@ -123,6 +128,17 @@ const BUNDLES = {
       'faces.js': l7FacesJs,
       'steps.js': l7StepsJs,
       'main.js': l7Js
+    },
+    capabilities: ['sound']
+  },
+  codewords: {
+    html: cwHtml,
+    files: {
+      ...SHARED,
+      'style.css': cwCss,
+      'ui.js': cwUiJs,
+      'steps.js': cwStepsJs,
+      'main.js': cwJs
     },
     capabilities: ['sound']
   }

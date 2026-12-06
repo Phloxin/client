@@ -9,6 +9,7 @@
   const TURN_MS = 30000
   const AWAY_TURN_MS = 3000
   const NEXT_ROUND_MS = 5000
+  const OPEN_SLACK_MS = 30
   const FLY_MS = 400
   // How long a card that is on its way out is shown before it goes.
   const LEAVE_MS = 520
@@ -57,6 +58,8 @@
     not_your_turn: 'Not your turn',
     not_your_choice: 'That card is not yours to play',
     bad_target: "You can't pick that player",
+    // A press that came a moment early is dropped without a word.
+    too_soon: '',
     not_leader: 'Only the leader can start',
     need_two_players: 'Two players are needed',
     not_seated: 'Take a seat first',
@@ -87,6 +90,13 @@
   const isAway = (view, id) => !!view.away?.some((c) => same(c, id))
   const choiceOf = (view) => (playing(view) ? (view.round.choice ?? null) : null)
   const waitingOn = (view) => (playing(view) ? (view.round.choice?.by ?? view.round.turn) : null)
+  // After every change the server takes no hit, stay or pick for a beat, so the change is seen
+  // before the next move: how long that still lasts, 0 once the table is open. A little is added
+  // for a local clock that runs ahead of the server's.
+  const shutFor = (view) =>
+    playing(view) && view.round.open_ms != null
+      ? Math.max(0, view.round.open_ms + OPEN_SLACK_MS - (Date.now() + room.clockOffsetMs))
+      : 0
   const who = (id) => (same(id, room.you) ? 'You' : room.nameOf(id))
 
   // The snapshot drawn last.
@@ -96,6 +106,8 @@
   // The result sheet the viewer closed, so it stays closed until another game ends.
   let dismissed = null
   let choosingKey = ''
+  // Draws the controls again when the table opens.
+  let openTimer = 0
 
   // ── Boards ────────────────────────────────────────────────────────────────
 
@@ -459,6 +471,11 @@
     const seated = seatedIn(view, me)
     const mine = inGame(view) ? playerOf(view, me) : null
     const act = room.canAct()
+    // Hit, Stay and the picks stay dead until the table opens, the H and S keys with them.
+    const shut = shutFor(view)
+    const move = act && shut === 0
+    clearTimeout(openTimer)
+    if (shut > 0) openTimer = setTimeout(drawControls, shut)
     const choice = choiceOf(view)
     const myChoice = !!choice && same(choice.by, me)
     const myTurn = playing(view) && !choice && same(view.round.turn, me)
@@ -478,9 +495,9 @@
     $('choosing').hidden = !myChoice
     $('idle').hidden = myTurn || myChoice
     $('idle').textContent = idleText(view, mine)
-    $('hit').disabled = $('stay').disabled = !act
+    $('hit').disabled = $('stay').disabled = !move
     $('stay-text').textContent = mine?.score ? `Stay on ${mine.score}` : 'Stay'
-    drawTargets(myChoice ? choice : null, act)
+    drawTargets(myChoice ? choice : null, move)
 
     const clock = myTurn || myChoice ? (view.round.until_ms ?? null) : null
     if ($('clock').dataset.until !== String(clock)) {
@@ -494,7 +511,7 @@
       const can = myChoice && choice.targets.some((id) => same(id, b.id))
       b.el.classList.toggle('can-pick', can)
       b.pick.hidden = !can
-      b.pick.disabled = !act
+      b.pick.disabled = !move
       if (can) {
         const verb = l7faces.kinds[choice.card.face].verb
         b.pick.firstElementChild.textContent = same(b.id, me) ? `${verb} myself` : verb
