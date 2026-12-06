@@ -1439,3 +1439,15 @@
     display: none;
   }
 }
+
+/* In a pane this narrow the leader's two buttons leave the status little room, so the shuffle
+   button says less and Watching gives way to it. */
+@media (max-width: 500px) {
+  #shuffle .roomy {
+    display: none;
+  }
+
+  .bar:has(#shuffle:not([hidden])) .watching {
+    display: none;
+  }
+}

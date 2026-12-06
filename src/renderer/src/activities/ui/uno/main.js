@@ -2,7 +2,7 @@
 // (cards.js): the other players around the table as fans of card backs, the deck and the pile in
 // the middle, the viewer's hand along the bottom (or, for a watcher, a hand a player shows), and
 // the moves the change from the snapshot before calls for, as steps.js works them out. Sends sit,
-// stand, start, play, draw and reveal.
+// stand, shuffle_seats, start, play, draw and reveal.
 /* global bridge, room, casino, unofaces, unosteps */
 ;(() => {
   const $ = (id) => document.getElementById(id)
@@ -10,6 +10,8 @@
   const AWAY_TURN_MS = 3000
   const FLY_MS = 360
   const DRAW_GAP_MS = 170
+  // How long a pod takes to its new place when the seats are shuffled.
+  const RESEAT_MS = 420
   // The most card backs a fan shows; the number beside it is the count.
   const FAN_MAX = 8
   const PILE_MAX = 5
@@ -50,7 +52,7 @@
   ]
 
   room.rejections({
-    not_leader: 'Only the leader can start',
+    not_leader: 'Only the leader can do that',
     does_not_match: "That card doesn't match",
     not_in_hand: "You don't have that card",
     bad_color: 'Pick a colour',
@@ -657,9 +659,9 @@
     for (const b of podsEl.querySelectorAll('.sit')) b.disabled = !act
 
     const leads = same(view.leader, me) && !playing(view)
-    $('start').hidden = !leads
+    $('start').hidden = $('shuffle').hidden = !leads
     $('start').textContent = kindOf(view) === 'over' ? 'Next round' : 'Start'
-    $('start').disabled = $('again').disabled = !act || seatCount(view) < 2
+    $('start').disabled = $('again').disabled = $('shuffle').disabled = !act || seatCount(view) < 2
 
     $('draw').hidden = !myTurn(view)
     $('draw').disabled = deck.disabled = !(turn && act)
@@ -743,10 +745,11 @@
   }
 
   // A word over the middle of the table, or with `above` a smaller one on the mat's upper edge.
-  function banner(text, kind, delay, ms, above = false) {
+  // `on` is what it goes on when the mat is covered.
+  function banner(text, kind, delay, ms, above = false, on = mat) {
     const el = span(`banner ${kind}${above ? ' note' : ''}`, text)
     const base = layer.getBoundingClientRect()
-    const mid = mat.getBoundingClientRect()
+    const mid = on.getBoundingClientRect()
     el.style.left = `${mid.left + mid.width / 2 - base.left}px`
     el.style.top = `${mid.top + (above ? 0 : mid.height / 2) - base.top}px`
     pop(layer, el, delay, ms)
@@ -1182,7 +1185,15 @@
       // The moves first: they measure where things lie, which a slide in progress would shift.
       moves(view, d, m)
     }
-    slide?.()
+    // A shuffle can leave every pod where it was, since they lie in the order of play after the
+    // viewer. So a word says it, and the pods that do move slide slower than usual.
+    const reseated = unosteps.reseated(a, view)
+    if (reseated) {
+      // An open sheet covers the mat, so the word goes on the sheet's upper edge.
+      const sheet = [$('rules'), $('results')].find((el) => !el.hidden)
+      banner('Seats shuffled', '', 0, 1300, true, sheet?.firstElementChild ?? mat)
+    }
+    slide?.(reseated ? { duration: RESEAT_MS } : {})
     prev = view
   }
 
@@ -1194,7 +1205,13 @@
 
   // ── Input ─────────────────────────────────────────────────────────────────
 
-  const sends = { leave: 'stand', sit: 'sit', start: 'start', again: 'start' }
+  const sends = {
+    leave: 'stand',
+    sit: 'sit',
+    shuffle: 'shuffle_seats',
+    start: 'start',
+    again: 'start'
+  }
   for (const [id, type] of Object.entries(sends)) {
     $(id).addEventListener('click', () => room.send({ type }))
   }
