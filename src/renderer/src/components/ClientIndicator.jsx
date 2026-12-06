@@ -255,6 +255,7 @@ function ClientIndicator({
     onSetPresence,
     onOpenStreamDebug,
     onWatchStream,
+    onCall,
     presences,
     isAdmin,
     onIssueResetCode
@@ -288,6 +289,7 @@ function ClientIndicator({
     // The menu edits our own presence; `presence` here is this row's client.
     presence,
     onOpenDm,
+    onCall,
     onPoke,
     onKick,
     onKickFromChannel,

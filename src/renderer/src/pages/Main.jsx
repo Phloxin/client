@@ -1918,6 +1918,27 @@ function Main() {
     voice.join(dm.id)
   }
 
+  // Call a client from their context menu: open our 1:1 DM with them (created on
+  // first use) and start its call, or join it if one is already running. The
+  // chat tab opens pinned, as starting a call from a preview tab pins it.
+  const handleCallUser = async (userId) => {
+    if (!userId || userId === client?.id) return
+    let id
+    try {
+      id = await ensureDmChannel(userId)
+    } catch (err) {
+      showError(`Failed to start the call: ${err.message}`, err)
+      return
+    }
+    if (id == null) return
+    dispatchTabs({ type: 'open', content: { kind: 'chat', ref: id }, pinned: true })
+    // Already in (or joining) this call: the open tab is all there is to do.
+    // While another switch is in flight the composer's call button is disabled
+    // too, since a second move would race it.
+    if (voice.channelId === id || voice.pendingChannelId != null) return
+    handleJoinDmCall({ id, type: 'dm', recipients: [client?.id, userId] })
+  }
+
   // Ring one participant who isn't in the DM's call (the call bar's Ring).
   const handleRingParticipant = async (dmId, userId) => {
     const name = clients.find((c) => c.id === userId)?.name || 'Someone'
@@ -4938,6 +4959,7 @@ function Main() {
     // instead of showing the snapshot it was opened with.
     clients,
     onOpenDm: handleOpenDm,
+    onCall: handleCallUser,
     onPoke: handlePoke,
     onKick: handleKickUser,
     onKickFromChannel: handleKickFromChannel,

@@ -20,6 +20,7 @@ import {
   IconPencil,
   IconMessage2,
   IconMessageCircleFilled,
+  IconPhoneCall,
   IconX,
   IconActivity
 } from '@tabler/icons-react'
@@ -43,6 +44,7 @@ function capabilities(client, o) {
   const canVolume = !isSelf && !rosterMode && !!o.volume
   const canPoke = !isSelf && !!o.onPoke
   const canOpenDm = !isSelf && !!o.onOpenDm
+  const canCall = !isSelf && !!o.onCall
   const canSetAvatar = isSelf && !!o.onSetAvatar
   const canSetNickname = isSelf && !!o.onSetNickname
   const canSetPresence = isSelf && !!o.onSetPresence
@@ -86,6 +88,7 @@ function capabilities(client, o) {
     : canVolume ||
       canPoke ||
       canOpenDm ||
+      canCall ||
       canSetAvatar ||
       canSetNickname ||
       canSetPresence ||
@@ -96,6 +99,7 @@ function capabilities(client, o) {
     canVolume,
     canPoke,
     canOpenDm,
+    canCall,
     canSetAvatar,
     canSetNickname,
     canSetPresence,
@@ -501,6 +505,19 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
             >
               <IconMessageCircleFilled size={16} />
               Direct Message
+            </button>
+          )}
+          {caps.canCall && (
+            <button
+              type="button"
+              className="client-context-menu-item"
+              onClick={() => {
+                opts.onCall?.(client.id)
+                onClose()
+              }}
+            >
+              <IconPhoneCall size={16} />
+              Call
             </button>
           )}
           {caps.canPoke &&
