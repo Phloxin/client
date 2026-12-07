@@ -13,6 +13,7 @@ let getConsumerTransport = () => null
 let getProducers = () => []
 let getShareContexts = () => []
 let getRemoteConsumers = () => new Map()
+let getVoiceUrl = () => null
 
 export function configureStreamDiagnostics(dependencies = {}) {
   if (dependencies.getProducerTransport) getProducerTransport = dependencies.getProducerTransport
@@ -20,6 +21,7 @@ export function configureStreamDiagnostics(dependencies = {}) {
   if (dependencies.getProducers) getProducers = dependencies.getProducers
   if (dependencies.getShareContexts) getShareContexts = dependencies.getShareContexts
   if (dependencies.getRemoteConsumers) getRemoteConsumers = dependencies.getRemoteConsumers
+  if (dependencies.getVoiceUrl) getVoiceUrl = dependencies.getVoiceUrl
 }
 
 // ─── Live per-stream debug stats (send + recv) ───────────────────
@@ -263,14 +265,27 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
   }
 }
 
-// ─── Voice connection health (sidebar indicator) ─────────────────
+// ─── Voice connection health (sidebar indicator, Connection Info) ─
+// The voice server's own address: the socket URL without the path and protocol
+// version we append to it, which say nothing about which server this is.
+function voiceServerUrl() {
+  const url = getVoiceUrl()
+  if (!url) return null
+  try {
+    return new URL(url).origin
+  } catch {
+    return url
+  }
+}
+
 // A much lighter poll than startStreamDebugStats: one transport-level getStats()
 // per transport per tick, reduced to the numbers the connection indicator shows.
 // Read-only like the per-stream poller, with its own delta state.
 //
-// onSample receives { ts, rttMs, inboundLoss, outboundLoss }. RTT prefers the
-// send transport's selected ICE pair (our mic is always on it) and falls back
-// to the receive transport's. Returns stop().
+// onSample receives { ts, serverUrl, rttMs, inboundLoss, outboundLoss }. RTT
+// prefers the send transport's selected ICE pair (our mic is always on it) and
+// falls back to the receive transport's. serverUrl is the voice server the
+// session's socket is on, null without a session. Returns stop().
 export function startVoiceConnectionStats(onSample, intervalMs = 2000) {
   const prevByLabel = new Map()
   let stopped = false
@@ -305,6 +320,7 @@ export function startVoiceConnectionStats(onSample, intervalMs = 2000) {
       if (stopped) return
       onSample?.({
         ts: Date.now(),
+        serverUrl: voiceServerUrl(),
         rttMs: send?.rttMs ?? recv?.rttMs ?? null,
         inboundLoss: recv?.inboundLoss ?? null,
         outboundLoss: send?.outboundLoss ?? null

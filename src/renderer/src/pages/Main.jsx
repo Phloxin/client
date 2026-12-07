@@ -4763,7 +4763,17 @@ function Main() {
           />
         ) : null
       case 'connection-info':
-        return <StreamDebugPanel clients={clients} selfId={client?.id} />
+        return (
+          <StreamDebugPanel
+            clients={clients}
+            selfId={client?.id}
+            mediaState={
+              voiceMediaRecovery.channelId === voice.channelId
+                ? voiceMediaRecovery.state
+                : undefined
+            }
+          />
+        )
       case 'activity': {
         const controller = activitySessions.get(tab.ref)
         const room = controller?.state.room ?? findRoom(rooms, tab.ref)

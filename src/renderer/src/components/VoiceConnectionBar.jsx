@@ -1,11 +1,9 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useSyncExternalStore } from 'react'
 import { IconDoorExit, IconLockFilled, IconShieldExclamation } from '@tabler/icons-react'
-import { startVoiceConnectionStats } from '../lib/soup'
 import { e2eeListeners, getE2eeStatus, subscribeE2ee } from '../lib/e2ee'
 import { voiceConnectionQuality } from '../lib/streamStats'
+import { pingLabel, useVoiceConnection } from '../lib/useVoiceConnection'
 import PylonSignalIcon from './PylonSignalIcon'
-
-const POLL_MS = 2000
 
 // Lit arc pairs on the pylon for each quality bucket.
 const QUALITY_LEVEL = {
@@ -39,9 +37,7 @@ export default function VoiceConnectionBar({
   onToggleConnectionInfo,
   onLeave
 }) {
-  const [sample, setSample] = useState(null)
-
-  useEffect(() => startVoiceConnectionStats(setSample, POLL_MS), [])
+  const { live } = useVoiceConnection(mediaState)
 
   // The call code itself lives in Connection Info, but a failed key exchange or
   // an unrecognised listener must stay visible without opening it.
@@ -56,8 +52,6 @@ export default function VoiceConnectionBar({
 
   const reconnecting = mediaState === 'reconnecting'
   const failed = mediaState === 'failed'
-  // Stale numbers from before a drop would read as a healthy link.
-  const live = reconnecting || failed ? null : sample
   const loss = Math.max(live?.inboundLoss ?? 0, live?.outboundLoss ?? 0)
   const quality = voiceConnectionQuality({ rttMs: live?.rttMs, lossFraction: loss })
 
@@ -78,7 +72,7 @@ export default function VoiceConnectionBar({
   // Hidden while voice is down, since there's no call to vouch for.
   const encrypted = !reconnecting && !failed && e2ee.status !== 'failed' && e2ee.callCode != null
 
-  const ping = live?.rttMs != null ? `${Math.round(live.rttMs)} ms` : null
+  const ping = pingLabel(live)
   const details = live
     ? [
         `Connection: ${QUALITY_LABEL[quality]}`,

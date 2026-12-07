@@ -263,7 +263,8 @@ configureStreamDiagnostics({
   getConsumerTransport: () => consumerTransport,
   getProducers: () => producers,
   getShareContexts,
-  getRemoteConsumers: () => remoteConsumers
+  getRemoteConsumers: () => remoteConsumers,
+  getVoiceUrl: () => signal?.url ?? null
 })
 configureTestHooks({
   getRemoteConsumers: () => remoteConsumers,

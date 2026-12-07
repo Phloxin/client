@@ -3,6 +3,7 @@ import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { startStreamDebugStats } from '../lib/soup'
 import { e2eeListeners, getE2eeStatus, subscribeE2ee } from '../lib/e2ee'
+import { pingLabel, useVoiceConnection } from '../lib/useVoiceConnection'
 import './StreamDebugPanel.css'
 
 // ── Tunables ────────────────────────────────────────────────────────────────
@@ -574,13 +575,26 @@ function EncryptionCard({ e2ee, clients, selfId }) {
   )
 }
 
-// The Connection Info tab's body: WebRTC stats per produced and consumed
-// stream, plus the call's encryption state, filling its pane.
+// The voice server this session is on, with the same ping readout as the voice
+// connection strip.
+function VoiceServerCard({ serverUrl, ping }) {
+  return (
+    <div className="sdp-card sdp-server">
+      <span className="sdp-server-url">{serverUrl}</span>
+      {ping && <span className="sdp-server-ping">{ping}</span>}
+    </div>
+  )
+}
+
+// The Connection Info tab's body: the voice server and the call's encryption
+// state, then WebRTC stats per produced and consumed stream, filling its pane.
+// mediaState is the voice session's media state ('reconnecting', 'failed', …).
 // Theme colors are snapshotted at mount (readTheme), so a theme switch shows on
 // the next activation.
 // Only an active tab renders, so an inactive one costs no polling and its ring
 // buffers restart when it is shown again.
-export default function StreamDebugPanel({ clients, selfId }) {
+export default function StreamDebugPanel({ clients, selfId, mediaState }) {
+  const { serverUrl, live } = useVoiceConnection(mediaState)
   const e2ee = useSyncExternalStore(subscribeE2ee, getE2eeStatus)
   const showEncryption = e2ee.status !== 'idle'
   // Theme colors snapshotted once at mount (see readTheme's known-limitation
@@ -700,6 +714,12 @@ export default function StreamDebugPanel({ clients, selfId }) {
       )}
 
       <div className="sdp-body">
+        {serverUrl && (
+          <>
+            <div className="sdp-section">Voice server</div>
+            <VoiceServerCard serverUrl={serverUrl} ping={pingLabel(live)} />
+          </>
+        )}
         {showEncryption && (
           <>
             <div className="sdp-section">Encryption</div>
