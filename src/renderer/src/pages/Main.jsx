@@ -39,7 +39,7 @@ import IdleAnimation from '../components/IdleAnimation'
 import { DmCallBarSlot } from '../components/DmCallBar'
 import IncomingCallOverlay from '../components/IncomingCallOverlay'
 import PaneLayout from '../components/PaneLayout'
-import ActivityView, { ActivityLeaveDialog } from '../components/ActivityView'
+import ActivityView, { ActivityEndDialog, ActivityLeaveDialog } from '../components/ActivityView'
 import ActivityHostLayer from '../components/ActivityHostLayer'
 import Settings from './Settings'
 import {
@@ -176,6 +176,7 @@ import {
   IconInfoCircle,
   IconLayoutColumns,
   IconLayoutRows,
+  IconPlayerStop,
   IconMessage,
   IconPhoneOff,
   IconPin,
@@ -1677,6 +1678,12 @@ function Main() {
   // Force closes a room. Success needs nothing here: the closed frame and
   // ActivityRoomClosed bring the banner.
   const handleEndActivity = (roomId) => endRoom(roomId).catch((err) => showError(err.message, err))
+  // The room whose End activity is waiting on its confirmation.
+  const [endingRoom, setEndingRoom] = useState(null)
+  const cancelEndActivity = useCallback(() => setEndingRoom(null), [])
+  // Whether the viewer may end a room: its creator, or a moderator of its channel (never a DM).
+  const canEndRoom = (room) =>
+    room != null && (String(room.creator) === String(client?.id) || canModerateIn(room.channel_id))
 
   // Tab closes go through here: one that would take the last tab of a room the
   // viewer is seated in mid-round asks first. The room's bundle says when that
@@ -4777,19 +4784,8 @@ function Main() {
       case 'activity': {
         const controller = activitySessions.get(tab.ref)
         const room = controller?.state.room ?? findRoom(rooms, tab.ref)
-        // The creator, or a moderator of the channel (never in a DM).
-        const isCreator = room != null && String(room.creator) === String(client?.id)
         return (
-          <ActivityView
-            controller={controller}
-            activityId={room?.activity_id}
-            activityName={activityNameOf(room)}
-            channelName={channelName(channelOf(room?.channel_id))}
-            roster={clients}
-            onLeave={() => guardedDispatchTabs({ type: 'close', tabId: tab.id })}
-            canEnd={room != null && (isCreator || canModerateIn(room.channel_id))}
-            onEnd={() => handleEndActivity(tab.ref)}
-          />
+          <ActivityView controller={controller} activityId={room?.activity_id} roster={clients} />
         )
       }
       default:
@@ -4818,6 +4814,8 @@ function Main() {
     let title = serverDisplayName
     let icon = glyph(tab.kind === 'server-summary' ? IconServer : IconUsersGroup)
     let call = null
+    let closeIcon = null
+    let closeTitle = null
     if (tab.kind === 'chat') {
       const ch = channelOf(tab.ref)
       title = channelName(ch)
@@ -4848,6 +4846,9 @@ function Main() {
     } else if (tab.kind === 'activity') {
       title = activityNameOf(activitySessions.get(tab.ref)?.state.room ?? findRoom(rooms, tab.ref))
       icon = glyph(speakerRooms.has(tab.ref) ? IconVolume : IconDeviceGamepad2)
+      // Closing an activity's tab leaves its room, so the tab says so.
+      closeIcon = <IconDoorExit size={16} stroke={2} />
+      closeTitle = 'Leave activity'
     }
     return {
       id: tab.id,
@@ -4862,7 +4863,9 @@ function Main() {
       // Streams extends its channel's tab rather than standing on its own.
       narrow: tab.kind === 'streams',
       closable: !group && !isHomeTab(layout, tab.id),
-      pinnable: !group && tab.kind !== 'activity'
+      pinnable: !group && tab.kind !== 'activity',
+      closeIcon,
+      closeTitle
     }
   }
 
@@ -4908,7 +4911,11 @@ function Main() {
                     ? item('unpin', 'Unpin', IconPinnedOff, act('unpin'))
                     : item('pin', 'Pin', IconPin, act('pin'))
                 ]),
-            ...(home ? [] : [item('close', 'Close', IconX, act('close'))])
+            ...(home
+              ? []
+              : tab.kind === 'activity'
+                ? [item('leave-activity', 'Leave activity', IconDoorExit, act('close'))]
+                : [item('close', 'Close', IconX, act('close'))])
           ]),
       item('close-others', 'Close Others', IconSquareX, act('closeOthers')),
       item('close-right', 'Close to the Right', IconArrowBarToRight, act('closeToRight')),
@@ -4931,6 +4938,13 @@ function Main() {
         : []),
       ...(tab.kind === 'streams'
         ? [item('popout', 'Pop Out', IconExternalLink, handlePopout)]
+        : []),
+      ...(tab.kind === 'activity' &&
+      canEndRoom(activitySessions.get(tab.ref)?.state.room ?? findRoom(rooms, tab.ref))
+        ? [
+            'divider',
+            item('end-activity', 'End activity', IconPlayerStop, () => setEndingRoom(tab.ref), true)
+          ]
         : []),
       ...(group && groupLeave
         ? ['divider', item('leave', groupLeave.title, LeaveIcon, groupLeave.onLeave, true)]
@@ -5211,6 +5225,18 @@ function Main() {
           )}
           {pendingTabClose && (
             <ActivityLeaveDialog onCancel={cancelTabClose} onLeave={confirmTabClose} />
+          )}
+          {endingRoom != null && (
+            <ActivityEndDialog
+              name={activityNameOf(
+                activitySessions.get(endingRoom)?.state.room ?? findRoom(rooms, endingRoom)
+              )}
+              onCancel={cancelEndActivity}
+              onEnd={() => {
+                setEndingRoom(null)
+                handleEndActivity(endingRoom)
+              }}
+            />
           )}
         </div>
       </VoiceSessionProvider>

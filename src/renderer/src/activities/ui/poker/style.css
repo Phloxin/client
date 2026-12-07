@@ -1,8 +1,8 @@
 /* Poker: the oval table with the board, the pot and the deck in the middle and nine pods around it
    (hole cards over a plate, the street bet and the dealer button in front). Wide, the pods sit on
    the rail of a lying oval; under 520 px the table stands up, with three pods down each side, two
-   at the top and the viewer's at the bottom. The dock holds the raise panel and the turn's
-   buttons. */
+   at the top and the viewer's at the bottom. The dock, on an apron at the table's foot, holds
+   the raise panel and the turn's buttons. */
 
 .table.pk {
   --cs-felt: #1f5f8b;
@@ -623,10 +623,10 @@
   height: 22px;
   margin: 0;
   padding: 0 8px;
-  border: 1px solid var(--color-border);
+  border: 1px solid color-mix(in srgb, var(--cs-brass) 52%, transparent);
   border-radius: 6px;
-  background: var(--color-background);
-  color: var(--color-text);
+  background: rgb(0 0 0 / 34%);
+  color: var(--cs-ink);
   font: inherit;
   font-weight: 600;
   font-size: 13px;
@@ -635,7 +635,7 @@
 }
 
 .raise-amount:focus {
-  border-color: var(--color-primary);
+  border-color: var(--cs-gold);
   outline: none;
 }
 
@@ -645,7 +645,7 @@
 
 /* Typed past the limits: the raise button shows the amount it was held to. */
 .raise-amount.out {
-  border-color: var(--color-danger);
+  border-color: var(--cs-lose);
 }
 
 /* As tall as the amount box, so the row keeps its height. */
@@ -686,7 +686,6 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  color: var(--color-text-secondary);
   font-size: 12px;
   cursor: pointer;
 }
@@ -697,7 +696,6 @@
 
 .reveal input {
   margin: 0;
-  accent-color: var(--color-primary);
 }
 
 @media (max-width: 519px) {

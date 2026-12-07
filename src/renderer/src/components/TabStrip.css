@@ -60,9 +60,11 @@
 }
 
 /* Lit like the canvas, overlapping the bar's bottom hairline so it joins the
-   view below. */
+   view below. The overhang is padded back, so a tab's contents sit at the same
+   height active or not: without it the taller box centres them a pixel lower. */
 .tab.active {
   margin-bottom: -1px;
+  padding-bottom: 1px;
   background: var(--color-background-soft);
   border-color: var(--hairline);
   color: var(--color-text);
@@ -216,6 +218,21 @@ html[data-anim-call-bar='on'] .tab-call.live svg {
 
 .tab-pin.on {
   color: var(--color-primary);
+}
+
+/* A tab whose close is a leave (an activity's): larger than the X, always on show rather than
+   on hover, and in the theme's danger colour, since it leaves the room rather than hiding it. */
+.tab-btn.leave {
+  display: flex;
+  width: 22px;
+  height: 22px;
+  color: var(--color-danger);
+  opacity: 1;
+}
+
+.tab-btn.leave:hover {
+  background: color-mix(in srgb, var(--color-danger) 16%, transparent);
+  color: var(--color-danger);
 }
 
 /* The connected group (Chat + Streams of the joined channel or call): one

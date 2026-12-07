@@ -58,6 +58,41 @@
                 <p class="hand-note" id="hand-note" hidden></p>
               </div>
             </div>
+            <footer class="dock">
+              <div class="bar">
+                <div class="bar-left">
+                  <button class="btn quiet" id="leave" type="button" hidden>
+                    Leave<span class="roomy"> seat</span>
+                  </button>
+                  <button class="btn quiet" id="sit" type="button" hidden>Sit</button>
+                  <button class="btn quiet" id="help" type="button">Rules</button>
+                </div>
+                <div class="status-row">
+                  <span class="status" id="status"></span>
+                  <span class="watching" id="watching" hidden>Watching</span>
+                </div>
+                <div class="bar-right">
+                  <button
+                    class="btn quiet"
+                    id="shuffle"
+                    type="button"
+                    title="Shuffle who sits where"
+                    hidden
+                  >
+                    Shuffle<span class="roomy"> seats</span>
+                  </button>
+                  <button class="btn primary" id="start" type="button" hidden>Start</button>
+                  <button class="btn" id="draw" type="button" hidden>
+                    Draw <kbd aria-hidden="true">D</kbd>
+                  </button>
+                </div>
+              </div>
+              <p class="notice" id="notice" role="status"></p>
+              <label class="reveal" id="reveal-row" hidden>
+                <input type="checkbox" id="reveal" />
+                <span>Show my hand to spectators</span>
+              </label>
+            </footer>
           </div>
           <div class="colors" id="colors" role="group" aria-label="Pick a colour" hidden></div>
           <div class="fx" id="fx"></div>
@@ -110,41 +145,6 @@
           </div>
         </div>
       </section>
-      <footer class="dock">
-        <div class="bar">
-          <div class="bar-left">
-            <button class="btn quiet" id="leave" type="button" hidden>
-              Leave<span class="roomy"> seat</span>
-            </button>
-            <button class="btn quiet" id="sit" type="button" hidden>Sit</button>
-            <button class="btn quiet" id="help" type="button">Rules</button>
-          </div>
-          <div class="status-row">
-            <span class="status" id="status"></span>
-            <span class="watching" id="watching" hidden>Watching</span>
-          </div>
-          <div class="bar-right">
-            <button
-              class="btn quiet"
-              id="shuffle"
-              type="button"
-              title="Shuffle who sits where"
-              hidden
-            >
-              Shuffle<span class="roomy"> seats</span>
-            </button>
-            <button class="btn primary" id="start" type="button" hidden>Start</button>
-            <button class="btn" id="draw" type="button" hidden>
-              Draw <kbd aria-hidden="true">D</kbd>
-            </button>
-          </div>
-        </div>
-        <p class="notice" id="notice" role="status"></p>
-        <label class="reveal" id="reveal-row" hidden>
-          <input type="checkbox" id="reveal" />
-          <span>Show my hand to spectators</span>
-        </label>
-      </footer>
     </main>
     <script src="../shared/bridge.js"></script>
     <script src="../shared/room.js"></script>

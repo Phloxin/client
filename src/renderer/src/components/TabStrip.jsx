@@ -65,8 +65,11 @@ function TabMenu({ pos, items, onClose }) {
 // One pane's browser-style tab strip. Main describes each tab and supplies the
 // menu items; PaneLayout runs the drag and tells this how to show it.
 // tabs: [{ id, title, icon, active, preview, pinned, unread, call, group,
-// narrow, closable, pinnable }]; `call` is a DM's call: 'joined' (we're in it),
-// 'live' (it runs without us) or null.
+// narrow, closable, pinnable, closeIcon, closeTitle }]; `call` is a DM's call:
+// 'joined' (we're in it), 'live' (it runs without us) or null. `closeIcon` and
+// `closeTitle` replace the X on a tab whose close means something of its own,
+// such as an activity's, which closing leaves; that glyph is always on show,
+// in the theme's danger colour.
 // drag: while a tab is dragged anywhere, { tab, order }: the dragged tab's
 // description, and the tab ids to show in place of `tabs` (null keeps them),
 // which may include the dragged tab from the other pane.
@@ -189,16 +192,16 @@ function TabStrip({
       {tab.closable && (
         <button
           type="button"
-          className="tab-btn tab-close"
-          title="Close tab"
-          aria-label="Close tab"
+          className={`tab-btn tab-close${tab.closeIcon ? ' leave' : ''}`}
+          title={tab.closeTitle ?? 'Close tab'}
+          aria-label={tab.closeTitle ?? 'Close tab'}
           onClick={(e) => {
             e.stopPropagation()
             onClose(tab.id)
           }}
           onDoubleClick={(e) => e.stopPropagation()}
         >
-          <IconX size={14} />
+          {tab.closeIcon ?? <IconX size={14} />}
         </button>
       )}
     </motion.div>

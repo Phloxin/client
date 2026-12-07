@@ -1,8 +1,8 @@
 /* Shared by the casino bundles (blackjack, poker), on top of base.css: the table (rail and felt),
    cards, chips, the seat plate with its timer ring, the labels that lie on the felt, the layer the
-   moves are played on, the dock under the table and the tiles floating over the game. The table
-   and what lies on it keep their own
-   colours on every theme; the dock uses the theme variables. Each bundle's style.css sets the
+   moves are played on, the dock at the foot of the table and the tiles floating over the game.
+   The table and what lies on it, the dock included, keep their own
+   colours on every theme. Each bundle's style.css sets the
    table's size variables (--tw, --th, --u and the sizes built on --u) and places the seats. */
 
 :root {
@@ -647,6 +647,115 @@
 }
 
 /* ── Dock ────────────────────────────────────────────────────────────────── */
+
+/* The dock belongs to the table, not to the pane under it, so the game has the pane's full
+   height. A table whose cloth reaches its own edge (uno, lucky seven) takes the dock into its
+   layout; a curved one (blackjack, poker) has no cloth to spare at the foot, so it gets `.cloth`
+   around what lies on the felt and the dock sits on an apron of the table's own rail below it. */
+.cloth {
+  position: relative;
+  width: 100%;
+  /* The cap the bundle set on the table, now the cloth's: the dock has the rest. */
+  height: min(var(--th), 100%);
+}
+
+.table:has(> .cloth) {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  align-items: center;
+  height: 100%;
+}
+
+.dock.apron {
+  max-width: none;
+  padding: calc(var(--u) * 1.1) calc(var(--u) * 2) calc(var(--u) * 1.4);
+  border-radius: calc(var(--u) * 2.4);
+  background: linear-gradient(
+    180deg,
+    var(--cs-rail-light),
+    var(--cs-rail) 42%,
+    var(--cs-rail-dark)
+  );
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 24%),
+    inset 0 0 0 max(1px, calc(var(--u) * 0.12)) rgb(0 0 0 / 30%),
+    0 calc(var(--u) * 0.5) calc(var(--u) * 1.6) rgb(0 0 0 / 34%);
+}
+
+/* The apron spans the table; what stands on it keeps the dock's own width. */
+.dock.apron > * {
+  width: 100%;
+  max-width: 620px;
+  margin-inline: auto;
+}
+
+/* ── The controls on the table ───────────────────────────────────────────── */
+
+/* On the table the dock takes the table's colours, not the client's theme: the cloth is the same
+   on every theme, and a theme's own button on it reads as a piece of the app that fell onto the
+   game. */
+.table .dock .btn {
+  border-color: color-mix(in srgb, var(--cs-brass) 52%, transparent);
+  background: rgb(0 0 0 / 26%);
+  color: var(--cs-ink);
+}
+
+.table .dock .btn:hover:not(:disabled) {
+  border-color: var(--cs-brass);
+  background: rgb(0 0 0 / 14%);
+}
+
+.table .dock .btn.primary {
+  border-color: var(--cs-brass);
+  background: linear-gradient(180deg, var(--cs-gold), color-mix(in srgb, var(--cs-gold) 74%, #000));
+  color: #2a1f06;
+}
+
+.table .dock .btn.primary:hover:not(:disabled) {
+  border-color: var(--cs-ink);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--cs-gold) 80%, #fff), var(--cs-gold));
+}
+
+/* Quiet on the cloth, but still 12 px type on wood or felt: brighter than --cs-ink-soft. */
+.table .dock {
+  --dock-quiet: color-mix(in srgb, var(--cs-ink) 84%, transparent);
+}
+
+.table .dock .btn.quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--dock-quiet);
+}
+
+.table .dock .btn.quiet:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--cs-brass) 52%, transparent);
+  background: rgb(0 0 0 / 20%);
+  color: var(--cs-ink);
+}
+
+.table .dock .btn.act.fold {
+  border-color: color-mix(in srgb, var(--cs-lose) 70%, transparent);
+  color: color-mix(in srgb, var(--cs-lose) 50%, var(--cs-ink));
+}
+
+.table .dock .btn:focus-visible {
+  outline-color: var(--cs-gold);
+}
+
+.table .dock .watching {
+  border-color: color-mix(in srgb, var(--cs-brass) 45%, transparent);
+  color: var(--dock-quiet);
+}
+
+.table .dock .reveal,
+.table .dock .broke,
+.table .dock .idle {
+  color: var(--dock-quiet);
+}
+
+.table .dock input {
+  accent-color: var(--cs-gold);
+}
 
 .dock {
   position: relative;

@@ -62,11 +62,8 @@
     return current.position_ms + (Math.max(0, now - current.at_ms) * rateOf(current)) / 100
   }
 
+  // The hold before a video's scheduled start, so every room starts it together.
   const inLeadIn = (current, now) => !!current && current.playing && now < current.at_ms
-
-  // The countdown's number: 3, 2, 1, or 0 outside the lead-in.
-  const leadInSeconds = (current, now) =>
-    inLeadIn(current, now) ? Math.ceil((current.at_ms - now) / 1000) : 0
 
   // The local player's position now, extrapolated from its last status while it plays.
   function playerMs(status, statusAt, local) {
@@ -246,7 +243,6 @@
     parseVideoLink,
     targetMs,
     inLeadIn,
-    leadInSeconds,
     playerMs,
     initialMemory,
     reconcile,

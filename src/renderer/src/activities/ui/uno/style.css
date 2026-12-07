@@ -2,7 +2,7 @@
    the order of play), the deck and the discard pile in the middle on a mat ringed in the colour in
    play, and the viewer's hand along the bottom. main.js places the players and the middle and lays
    the hand out in rows; this sizes everything on the scale it sets. The table and what lies on it
-   keep their own colours on every theme; the dock uses the theme variables. */
+   keep their own colours on every theme, the dock on the felt with them. */
 
 .table.uno {
   --cs-felt: #3a3d9f;
@@ -1398,6 +1398,11 @@
 
 /* ── Dock ────────────────────────────────────────────────────────────────── */
 
+/* The dock lies on the felt under the hand, not below the table; casino.css colours it. */
+.uno .dock {
+  max-width: min(620px, 100%);
+}
+
 .dock kbd {
   margin-left: 4px;
   padding: 0 4px;
@@ -1414,7 +1419,6 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  color: var(--color-text-secondary);
   font-size: 12px;
   cursor: pointer;
 }
@@ -1425,7 +1429,6 @@
 
 .reveal input {
   margin: 0;
-  accent-color: var(--color-primary);
 }
 
 @media (max-width: 420px), (pointer: coarse) {

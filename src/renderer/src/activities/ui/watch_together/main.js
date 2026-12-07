@@ -13,7 +13,7 @@
   const S = theatreScene
   const ANCHORS = new Map(S.seats.map((a) => [a.seat, a]))
   const FULL_VIEW = { x: 0, y: 0, width: S.width, height: S.height }
-  // Under this house width the scene is cropped to its middle.
+  // Under this house width the standing row's label is the short one.
   const CROP_UNDER = 560
   // Under this house width the bar is one row, with a "more" popover.
   const NARROW_UNDER = 480
@@ -39,7 +39,6 @@
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
   const BAR_HIDE_MS = 3000
   const KEY_SEEK_MS = 5000
-  const COLUMN_MIN_WIDTH = 720
   const MAX_STANDING_AVATARS = 5
   const CONTROL_LOCKED = 'Only the leader can control playback'
 
@@ -65,7 +64,6 @@
   let viewMode = 'theatre'
   let beforeFullscreen = 'theatre'
   let queueOpen = false
-  let columnHidden = false
   let historyOpen = false
   let speedOpen = false
   let reactOpen = false
@@ -178,36 +176,22 @@
   // The scene's markup, once. Its lights and curtains switch by class on its root.
   $('scene-host').innerHTML = S.svg
   const sceneSvg = $('scene-host').querySelector('svg')
-  const NS = 'http://www.w3.org/2000/svg'
-  // The count over the scene's closed curtains.
-  const countText = document.createElementNS(NS, 'text')
-  for (const [k, v] of Object.entries({
-    x: S.screen.x + S.screen.width / 2,
-    y: S.screen.y + S.screen.height / 2 + 10,
-    'text-anchor': 'middle',
-    'dominant-baseline': 'central',
-    'font-family': 'Noto Serif, Georgia, serif',
-    'font-weight': '900',
-    'font-size': '300',
-    fill: '#f2c14e',
-    stroke: '#3a1606',
-    'stroke-width': '10',
-    'paint-order': 'stroke',
-    style: 'filter:drop-shadow(0 8px 10px rgba(0,0,0,.5))'
-  }))
-    countText.setAttribute(k, String(v))
-  sceneSvg.querySelector('#wt-overlay').append(countText)
   // The pause glyph on the scrim.
   $('scrim').append(icon('player-pause-filled'))
 
   const cropped = () => !expanded() && houseEl.clientWidth < CROP_UNDER
   const narrow = () => !expanded() && houseEl.clientWidth < NARROW_UNDER
-  const viewBoxNow = () => (cropped() ? S.crop : FULL_VIEW)
-  // A seat is on show when the scene has its anchor and the crop does not leave it out.
-  const drawn = (seat) => {
-    const a = ANCHORS.get(seat)
-    return !!a && (!cropped() || a.section === 'orchestra')
+  // The scene is always as tall as the house: a house too narrow for the whole width takes the
+  // walls in from the sides instead of sitting letterboxed, down to S.crop, which still holds
+  // every seat. The scene is centred on the stage, so the crop is even on both sides.
+  const viewBoxNow = (standH) => {
+    const h = Math.max(1, houseEl.clientHeight - standH)
+    const want = (S.height * houseEl.clientWidth) / h
+    const width = Math.min(FULL_VIEW.width, Math.max(S.crop.width, want))
+    return { x: (S.width - width) / 2, y: 0, width, height: S.height }
   }
+  // A seat is on show when the scene has an anchor for it; the crop keeps every row whole.
+  const drawn = (seat) => ANCHORS.has(seat)
 
   // One hit target per anchor, laid over the scene; layout() places them.
   const chairs = $('chairs')
@@ -373,14 +357,11 @@
     }
     msg.hidden = !message
     screenEl.classList.toggle('opaque', opaque)
-    // The curtains are drawn across the screen through the lead-in: the scene's own in the
-    // theatre, the drapes in the expanded view.
-    const seconds = sync.leadInSeconds(cur, t)
-    const leadIn = seconds > 0 && !message
+    // The curtains are drawn across the screen through the lead-in, with no count on them: the
+    // scene's own in the theatre, the drapes in the expanded view.
+    const leadIn = sync.inLeadIn(cur, t) && !message
     screenEl.classList.toggle('closed', leadIn)
-    $('countdown').textContent = leadIn ? String(seconds) : ''
     sceneSvg.classList.toggle('wt-curtains-closed', leadIn)
-    countText.textContent = leadIn ? String(seconds) : ''
     // The house lights are down only while a video plays.
     sceneSvg.classList.toggle('wt-lights-dim', !!cur && cur.playing && !sync.inLeadIn(cur, t))
     // The pause scrim.
@@ -445,8 +426,7 @@
   const queueBtn = iconButton(
     'list',
     () => {
-      if (columnMode()) columnHidden = !columnHidden
-      else queueOpen = !queueOpen
+      queueOpen = !queueOpen
       render()
     },
     'Queue'
@@ -620,7 +600,7 @@
     moreMenu.hidden = !(moreOpen && more)
     moreBtn.classList.toggle('on', moreOpen && more)
     reactionsRow.hidden = expanded()
-    queueBtn.classList.toggle('on', columnMode() ? !columnHidden : queueOpen)
+    queueBtn.classList.toggle('on', queueOpen)
     setIcon(expandBtn, viewMode === 'theatre' ? 'arrows-maximize' : 'arrows-minimize')
     const expandTitle = viewMode === 'theatre' ? 'Expand' : 'Theatre'
     expandBtn.title = expandTitle
@@ -702,8 +682,6 @@
 
   // ── Layout ───────────────────────────────────────────────────────────────
 
-  const columnMode = () => viewMode === 'theatre' && innerWidth >= COLUMN_MIN_WIDTH
-
   const box = (e, x, y, w, h) =>
     Object.assign(e.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` })
 
@@ -725,8 +703,8 @@
       place()
       return
     }
-    const vb = viewBoxNow()
     const standH = standingEl.hidden ? 0 : STANDING_H
+    const vb = viewBoxNow(standH)
     let k = W / vb.width
     if (vb.height * k + standH > H) k = (H - standH) / vb.height
     const w = vb.width * k
@@ -831,12 +809,6 @@
     room.send({ type: 'set_adding', who: view().adding === 'leader' ? 'everyone' : 'leader' })
   })
   clearBtn.addEventListener('click', () => room.send({ type: 'clear' }))
-  const queueClose = $('queue-close')
-  setIcon(queueClose, 'x')
-  queueClose.addEventListener('click', () => {
-    queueOpen = false
-    render()
-  })
   // The Played toggle's chevron is the only part of it that changes.
   playedToggle.append(icon('chevron-right'), el('span', null, 'Played'), playedCount)
   let playedChevron = 'chevron-right'
@@ -1121,11 +1093,12 @@
         toggleCaptions()
         break
       case 'Escape':
-        if (seatCard || speedOpen || reactOpen || moreOpen) {
+        if (seatCard || speedOpen || reactOpen || moreOpen || queueOpen) {
           seatCard = null
           speedOpen = false
           reactOpen = false
           moreOpen = false
+          queueOpen = false
           render()
         } else if (viewMode === 'expanded') setView('theatre')
         break
@@ -1141,12 +1114,7 @@
   document.addEventListener('click', (e) => {
     if (seatCard && !e.target.closest('#seat-card')) closeSeatCard()
     // The drawer closes on a click outside it, except on the toggle that opened it.
-    if (
-      queueOpen &&
-      !columnMode() &&
-      !e.target.closest('#queue') &&
-      !e.target.closest('[aria-label="Queue"]')
-    ) {
+    if (queueOpen && !e.target.closest('#queue') && !e.target.closest('[aria-label="Queue"]')) {
       queueOpen = false
       render()
     }
@@ -1257,7 +1225,6 @@
     const v = view()
     if (!v) return
     app.hidden = false
-    app.classList.toggle('column', columnMode() && !columnHidden)
     app.classList.toggle('over', !live())
     renderSeats()
     renderScreen()

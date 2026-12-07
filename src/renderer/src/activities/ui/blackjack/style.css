@@ -1,7 +1,7 @@
 /* Blackjack: the half-round table with the dealer at the top, the shoe and the discard tray beside
    it, and seven spots (hands, bet circle, plate). Wide, the spots follow the table's curve; under
-   520 px they run down the two sides with the centre spot at the bottom. The dock holds the chip
-   rack and the play buttons. */
+   520 px they run down the two sides with the centre spot at the bottom. The dock, on an apron at
+   the table's foot, holds the chip rack and the play buttons. */
 
 .table.bj {
   --th: min(100cqh, 60cqw);
@@ -666,7 +666,6 @@
   align-items: center;
   justify-content: center;
   gap: 12px;
-  color: var(--color-text-secondary);
 }
 
 @media (max-width: 519px) {
