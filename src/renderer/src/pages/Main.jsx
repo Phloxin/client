@@ -1,3 +1,4 @@
+// #region ─── Imports ───────────────────────────────────────────────
 import {
   useState,
   useEffect,
@@ -190,7 +191,9 @@ import {
   IconX
 } from '@tabler/icons-react'
 
-//Various Timing Definitions
+// #endregion
+
+// #region ─── Constants and timing ──────────────────────────────────
 const MAX_LOG_ENTRIES = 500
 const HISTORY_LIMIT = 50
 // Used until op 15 names the server's interval.
@@ -235,6 +238,9 @@ const ROOM_OPEN_ERRORS = new Map([
 // The tab actions that can take a room's last tab with them.
 const CLOSE_ACTIONS = new Set(['close', 'closeOthers', 'closeToRight', 'closePane'])
 
+// #endregion
+
+// #region ─── Module helpers (pure) ─────────────────────────────────
 // Room ids with a tab in `layout`.
 function activityRefs(layout) {
   const refs = new Set()
@@ -495,8 +501,10 @@ function withOsName(version) {
   return labeled.length <= MAX_CLIENT_VERSION_CHARS ? labeled : version
 }
 
+// #endregion
+
 function Main() {
-  //Server Connection State Hooks
+  // #region ─── State: session, roster and presence ───────────────────
   const { token, applyAuthResponse, clearAuth, client } = useAuth()
   const [channels, setChannels] = useState([])
   const [clients, setClients] = useState([])
@@ -527,6 +535,9 @@ function Main() {
       ].slice(0, MAX_LOG_ENTRIES)
     )
   }, [])
+  // #endregion
+
+  // #region ─── State: chat feed, tabs and panes ──────────────────────
   const [feed, setFeed] = useState([])
   // The canvas's tabs (lib/tabs): chats, the joined channel's Chat + Streams
   // group, summaries, traffic, files and bans.
@@ -547,6 +558,9 @@ function Main() {
   // A stream was asked for before the connected group existed; land the group
   // on Streams when it does.
   const streamsFocusPendingRef = useRef(false)
+  // #endregion
+
+  // #region ─── State: servers, roles, vanity and activities ──────────
   const [servers, setServers] = useState([])
   // The server's roles minus @everyone, whose permissions every member holds.
   const [roles, setRoles] = useState([])
@@ -564,6 +578,9 @@ function Main() {
   // Rooms whose player plays with sound while their tab is not shown.
   const [speakerRooms, setSpeakerRooms] = useState(() => new Set())
 
+  // #endregion
+
+  // #region ─── Derived: permissions and visible channels ─────────────
   // Our effective permissions: the OR of every role we hold (explicit role_ids
   // plus the implicit @everyone). ADMINISTRATOR implies all. Computed from the
   // live roster entry so it tracks role changes via ClientModified.
@@ -599,6 +616,9 @@ function Main() {
       (ch) => viewChannelOverride(ch.overwrites, { roleIds, userId: client?.id }) !== false
     )
   }, [channels, isAdmin, clients, client])
+  // #endregion
+
+  // #region ─── State: panels, viewers and connected server ───────────
   // 'Roles and Groups' popup, opened from a client context menu.
   const [rolesGroupsOpen, setRolesGroupsOpen] = useState(false)
   const [bans, setBans] = useState([])
@@ -626,6 +646,9 @@ function Main() {
   // Ids of the messages a desktop notification was considered for, so a replay
   // never pops up twice (rememberNotified keeps the newest 200).
   const osNotifiedIdsRef = useRef(new Set())
+  // #endregion
+
+  // #region ─── State: connection status and toasts ───────────────────
   // Overall health, including voice recovery: 'reconnecting' while either the
   // events link is down or voice is rebuilding after an outage.
   const [connectionStatus, setConnectionStatus] = useState('connected')
@@ -640,6 +663,9 @@ function Main() {
   // True while a connect attempt is in flight (login → token), so the idle view
   // can say so. Cleared on success (we leave the idle view) or failure.
   const [connecting, setConnecting] = useState(false)
+  // #endregion
+
+  // #region ─── Toasts and error reporting ────────────────────────────
   // Raise a toast, unless it belongs to a soundpack notification whose banner the
   // user turned off in Settings → Notifications. `soundId` is that notification's
   // sound id (see TOAST_SOUNDS in lib/sounds); omit it for toasts with no
@@ -675,6 +701,9 @@ function Main() {
   )
   const dismissToast = useCallback(() => setToast(null), [])
 
+  // #endregion
+
+  // #region ─── State: streams, watch intent and voice self-state ─────
   //Client UI Hooks
   // Logical stream intent is keyed by tile id (client + source, lib/streamTiles).
   // A codec downgrade creates a new producer/consumer id for the same stream;
@@ -703,6 +732,9 @@ function Main() {
   useEffect(() => {
     deafenedRef.current = deafened
   }, [deafened])
+  // #endregion
+
+  // #region ─── Mic mute / deafen toggles ─────────────────────────────
   const toggleMic = useCallback(() => {
     const next = !micMutedRef.current
     micMutedRef.current = next
@@ -729,12 +761,17 @@ function Main() {
     setSoundsDeafened(deafened)
   }, [deafened])
 
+  // #endregion
+
+  // #region ─── State: notifications, read state and typing ───────────
   const [notifications, setNotifications] = useState([])
   const [dmNotifications, setDmNotifications] = useState([])
   const [readStates, setReadStates] = useState({})
   const [typingEntries, setTypingEntries] = useState([])
 
-  //Broad Server Ref Hooks
+  // #endregion
+
+  // #region ─── Refs: sockets, roster and stream mirrors ──────────────
   const eventsWsRef = useRef(null)
   const channelsRef = useRef([])
   const clientsRef = useRef([])
@@ -759,6 +796,9 @@ function Main() {
   const streamViewersRef = useRef(new Map())
   const watchedTileIdsRef = useRef(new Set())
 
+  // #endregion
+
+  // #region ─── Refs: voice session and recovery ──────────────────────
   // Channel id -> when we last told the server we were typing there.
   const lastTypingSentRef = useRef(new Map())
   const lastEventSeqRef = useRef(null)
@@ -816,6 +856,9 @@ function Main() {
   // would never re-evaluate when the rejoin times out — leaving the UI claiming
   // we're in a channel the server says we left. This is that wake-up signal.
   const [recoveryEpoch, setRecoveryEpoch] = useState(0)
+  // #endregion
+
+  // #region ─── Voice recovery ────────────────────────────────────────
   const [voiceMediaRecovery, setVoiceMediaRecovery] = useState({
     channelId: null,
     state: 'idle'
@@ -911,6 +954,9 @@ function Main() {
     },
     [failRecovery]
   )
+  // #endregion
+
+  // #region ─── Refs: chat and stream sounds ──────────────────────────
   // Mirrors of chatChannelIds, visibleChatChannelIds and visibleFilesChannelIds
   // for the socket handler.
   const chatChannelIdsRef = useRef(new Set())
@@ -923,6 +969,9 @@ function Main() {
   const prevStreamIdsRef = useRef(new Set())
   const streamSoundsArmedRef = useRef(false)
 
+  // #endregion
+
+  // #region ─── Voice session: join, declare, reset ───────────────────
   // Single source of truth for our outbound voice state. The server's
   // VoiceStateUpdate (op 5) is partial: an omitted field is left unchanged and
   // `channel_id: null` leaves voice. So we send only the fields that changed,
@@ -988,6 +1037,9 @@ function Main() {
   const speakingClients = voice.speakingClients
   const resetVoice = voice.reset
 
+  // #endregion
+
+  // #region ─── Theatre mode and share control ────────────────────────
   // Theatre mode: the stream view fills the window with the voice-channel
   // participant icons and mic/deafen controls overlaid. It's a property of the
   // stream view, so the effect below clears it whenever that view goes away
@@ -1027,6 +1079,9 @@ function Main() {
     window.electron?.ipcRenderer?.send('tray:voice-state', state)
   }, [micMuted, deafened, voice.selfSpeaking])
 
+  // #endregion
+
+  // #region ─── DM calls, rings and missed calls ──────────────────────
   // Who is screen streaming in each channel (channel id -> owner ids), for the
   // DM call bar. SideBar keeps its own copy for its rows.
   const [liveStreams, setLiveStreams] = useState(() => new Map())
@@ -1124,6 +1179,9 @@ function Main() {
   useEffect(() => {
     channelsRef.current = channels
   }, [channels])
+  // #endregion
+
+  // #region ─── Ref mirrors and small sync effects ────────────────────
   const rolesRef = useRef([])
   useEffect(() => {
     rolesRef.current = roles
@@ -1201,6 +1259,9 @@ function Main() {
     setWatchedProducers(watchedProducerKey ? watchedProducerKey.split(',') : [])
   }, [watchedProducerKey])
 
+  // #endregion
+
+  // #region ─── Streams: watch, focus, tiles and popout ───────────────
   // Toggle whether a stream is watched (consumed); shared with the popout.
   const handleSetStreamWatched = (tileId, watched) =>
     setWatchedTileIds((prev) => {
@@ -1400,6 +1461,9 @@ function Main() {
     return () => clearInterval(id)
   }, [poppedOut])
 
+  // #endregion
+
+  // #region ─── Derived: self channel, chat channels, moderation reach ───
   // The channel the local client currently has joined (chat is scoped to it)
   const selfChannelId = clients.find((c) => c.id === client?.id)?.channel_id ?? null
 
@@ -1441,6 +1505,9 @@ function Main() {
   useEffect(() => {
     selfChannelIdRef.current = selfChannelId
   }, [selfChannelId])
+  // #endregion
+
+  // #region ─── Read state, unread and notifications ──────────────────
   // A recovered roster is necessary but not sufficient: only finish after soup
   // has authenticated and rebuilt a live local mic producer for that same
   // channel. This prevents the especially confusing "connected, but nobody can
@@ -1578,6 +1645,9 @@ function Main() {
     prevStreamIdsRef.current = curIds
   }, [allVideoStreams])
 
+  // #endregion
+
+  // #region ─── Activities and rooms ──────────────────────────────────
   // Sidebar clicks, notifications and the header shortcuts open their view in
   // the active pane's preview tab; content already open there is activated.
   const openTab = (kind, ref = null) => dispatchTabs({ type: 'open', content: { kind, ref } })
@@ -1685,6 +1755,9 @@ function Main() {
   const canEndRoom = (room) =>
     room != null && (String(room.creator) === String(client?.id) || canModerateIn(room.channel_id))
 
+  // #endregion
+
+  // #region ─── Tab close guard and navigation ────────────────────────
   // Tab closes go through here: one that would take the last tab of a room the
   // viewer is seated in mid-round asks first. The room's bundle says when that
   // is (its `status` message), since the shell does not read the view.
@@ -1801,6 +1874,9 @@ function Main() {
     dispatchTabs({ type: 'setConnected', channelId: selfChannelId, focus })
   }, [selfChannelId, recoveryEpoch, isReconnectRecovering])
 
+  // #endregion
+
+  // #region ─── Tab persistence ───────────────────────────────────────
   // Restore this server's saved tabs on connect; a disconnect starts over.
   // `tabsHost` holds saving back until the restored layout is in place.
   const [tabsHost, setTabsHost] = useState(null)
@@ -1835,6 +1911,9 @@ function Main() {
     setFilesViewerFile(keep)
   }, [shownFilesSources])
 
+  // #endregion
+
+  // #region ─── DMs: open, poke, call, decline ────────────────────────
   // Get-or-create the 1:1 DM channel with another user and make it known to
   // `channels`, returning its id. Used by handleOpenDm. Idempotent
   // server-side.
@@ -1991,26 +2070,9 @@ function Main() {
     }
   }
 
-  // Admin moderation. The backend designates the first user to enter a server as
-  // admin and enforces these; non-admins just get an error toast. The kicked/
-  // banned user leaving is broadcast back as a normal roster removal.
-  const handleKickUser = useCallback(
-    async (userId, reason) => {
-      if (!userId || userId === client?.id) return
-      try {
-        const res = await authFetch(`${apiBase()}/clients/${userId}/kick`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reason ? { reason } : {})
-        })
-        await throwIfError(res)
-      } catch (err) {
-        showError(`Failed to kick user: ${err.message}`, err)
-      }
-    },
-    [client, token, showError]
-  )
+  // #endregion
 
+  // #region ─── Roster upkeep effects ─────────────────────────────────
   // Load the server's role list once per connection. It feeds both the Assign
   // Role menu and our own permission computation (which gates kick/ban below).
   // The list includes @everyone, which every member holds: its permissions are
@@ -2066,6 +2128,9 @@ function Main() {
     activitySessions.syncRooms(rooms)
   }, [rooms])
 
+  // #endregion
+
+  // #region ─── Derived: moderation permissions ───────────────────────
   const canKickMembers = isAdmin || (myPermissions & PERM_KICK_MEMBERS) !== 0n
   const canBanMembers = isAdmin || (myPermissions & PERM_BAN_MEMBERS) !== 0n
   const canMuteMembers = isAdmin || (myPermissions & PERM_MUTE_MEMBERS) !== 0n
@@ -2077,44 +2142,6 @@ function Main() {
   // MANAGE_ROLES (or admin). The server is authoritative; this only gates the UI.
   const canManageChannels =
     isAdmin || (myPermissions & (PERM_MANAGE_CHANNELS | PERM_MANAGE_ROLES)) !== 0n
-
-  // The current ban list (BanApiObject[] = { reason, user }). Banned users are
-  // surfaced in the Users roster so they can be unbanned; refreshed after our
-  // own ban/unban actions since those change the list. Gated on canBanMembers —
-  // the server 403s the fetch for anyone else, so don't fire a guaranteed-
-  // forbidden request on every join (it re-runs if our roles later allow it).
-  const refreshBans = useCallback(() => {
-    if (!token || !canBanMembers) {
-      setBans([])
-      return
-    }
-    authFetch(`${apiBase()}/bans`)
-      .then((res) => res.json())
-      .then((data) => setBans(Array.isArray(data) ? data : []))
-      .catch((err) => console.error('Failed to load bans:', err))
-  }, [token, canBanMembers])
-
-  useEffect(() => {
-    refreshBans()
-  }, [refreshBans])
-
-  // Bans with each user's avatar resolved against the active host, for the Ban
-  // List popup.
-  const resolvedBans = useMemo(
-    () => bans.map((b) => ({ ...b, user: { ...b.user, avatar: assetUrl(b.user.avatar) } })),
-    [bans]
-  )
-
-  // Banned users, shaped like roster clients (resolved avatar) so ClientIndicator
-  // can render them. Marked via the returned id set below.
-  const bannedUsers = useMemo(() => resolvedBans.map((b) => b.user), [resolvedBans])
-
-  // Open the Ban List, refetching so it reflects bans made by other moderators
-  // (only our own ban/unban actions and ClientBanned events update it otherwise).
-  const handleOpenBanList = useCallback(() => {
-    refreshBans()
-    dispatchTabs({ type: 'open', content: { kind: 'bans' } })
-  }, [refreshBans])
 
   const handleOpenServerAdmin = useCallback(() => {
     dispatchTabs({ type: 'open', content: { kind: 'server-admin' } })
@@ -2139,6 +2166,9 @@ function Main() {
     dispatchTabs({ type: 'pruneBy', predicate: gone, fallback })
   }, [rosterReady, visibleChannels, clients, rolesLoaded, canBanMembers, canManageServer])
 
+  // #endregion
+
+  // #region ─── Moderation: roles and vanity ──────────────────────────
   // Assign / remove a role. role_ids is updated on success (not optimistically),
   // so a server rejection — e.g. missing MANAGE_ROLES — doesn't leave a stale
   // checkmark in the menu. The server may also broadcast ClientModified with
@@ -2251,6 +2281,67 @@ function Main() {
     [token, vanity, clients, showError, showSuccess]
   )
 
+  // #endregion
+
+  // #region ─── Moderation: kick, ban, unban ──────────────────────────
+  // Admin moderation. The backend designates the first user to enter a server as
+  // admin and enforces these; non-admins just get an error toast. The kicked/
+  // banned user leaving is broadcast back as a normal roster removal.
+  const handleKickUser = useCallback(
+    async (userId, reason) => {
+      if (!userId || userId === client?.id) return
+      try {
+        const res = await authFetch(`${apiBase()}/clients/${userId}/kick`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(reason ? { reason } : {})
+        })
+        await throwIfError(res)
+      } catch (err) {
+        showError(`Failed to kick user: ${err.message}`, err)
+      }
+    },
+    [client, token, showError]
+  )
+
+  // The current ban list (BanApiObject[] = { reason, user }). Banned users are
+  // surfaced in the Users roster so they can be unbanned; refreshed after our
+  // own ban/unban actions since those change the list. Gated on canBanMembers —
+  // the server 403s the fetch for anyone else, so don't fire a guaranteed-
+  // forbidden request on every join (it re-runs if our roles later allow it).
+  const refreshBans = useCallback(() => {
+    if (!token || !canBanMembers) {
+      setBans([])
+      return
+    }
+    authFetch(`${apiBase()}/bans`)
+      .then((res) => res.json())
+      .then((data) => setBans(Array.isArray(data) ? data : []))
+      .catch((err) => console.error('Failed to load bans:', err))
+  }, [token, canBanMembers])
+
+  useEffect(() => {
+    refreshBans()
+  }, [refreshBans])
+
+  // Bans with each user's avatar resolved against the active host, for the Ban
+  // List popup.
+  const resolvedBans = useMemo(
+    () => bans.map((b) => ({ ...b, user: { ...b.user, avatar: assetUrl(b.user.avatar) } })),
+    [bans]
+  )
+
+  // Banned users, shaped like roster clients (resolved avatar) so ClientIndicator
+  // can render them. Marked via the returned id set below.
+  const bannedUsers = useMemo(() => resolvedBans.map((b) => b.user), [resolvedBans])
+
+  // Open the Ban List, refetching so it reflects bans made by other moderators
+  // (only our own ban/unban actions and ClientBanned events update it otherwise).
+  const handleOpenBanList = useCallback(() => {
+    refreshBans()
+    dispatchTabs({ type: 'open', content: { kind: 'bans' } })
+  }, [refreshBans])
+
   // durationSeconds 0 = permanent (server default); reason optional. The API takes ms.
   const handleBanUser = useCallback(
     async (userId, { durationSeconds = 0, reason } = {}) => {
@@ -2291,6 +2382,9 @@ function Main() {
     [token, showError, refreshBans]
   )
 
+  // #endregion
+
+  // #region ─── Own profile (avatar, nickname) ────────────────────────
   // Edit our own profile: PATCH /clients/self //Update locally -> Server broadcasts ClientModified to others.
   // `patch` is { avatar } and/or { nickname }; `local` is how it maps onto our
   // client row (the server calls it nickname, the roster renders it as `name`).
@@ -2331,6 +2425,9 @@ function Main() {
     [patchSelf]
   )
 
+  // #endregion
+
+  // #region ─── Chat history ──────────────────────────────────────────
   // Fetch a channel's recent history and replace that channel's feed entries with it.
   // `shouldApply` bails if the result is stale (user switched channels before it
   // arrived).
@@ -2416,6 +2513,9 @@ function Main() {
     })
   }, [])
 
+  // #endregion
+
+  // #region ─── Saved servers and invite links ────────────────────────
   // Persist a server list change and keep local state in sync
   const saveServers = (list) => {
     setServers(list)
@@ -2455,6 +2555,9 @@ function Main() {
   }, [])
   const handleJoinConsumed = useCallback(() => setJoinRequest(null), [])
 
+  // #endregion
+
+  // #region ─── Channel administration ────────────────────────────────
   // Open the suppression window just before a self channel action, so the echoed
   // ChannelUpdated (which can arrive before the HTTP response resolves) doesn't
   // also fire the "your current channel was edited" cue.
@@ -2654,6 +2757,9 @@ function Main() {
     [token, showError]
   )
 
+  // #endregion
+
+  // #region ─── Connect / disconnect lifecycle ────────────────────────
   // The steps before login, shared by connect and password recovery. Returns GET
   // /server's answer and throws when the server cannot give one.
   const prepareConnect = async (server) => {
@@ -2849,6 +2955,9 @@ function Main() {
     return () => setTalkingWhileMutedHandler(null)
   }, [showWarning])
 
+  // #endregion
+
+  // #region ─── Event socket: transport and dispatch ──────────────────
   // Fetch channels/clients and set up WebSocket + IPC listeners on mount
   useEffect(() => {
     if (!token) return
@@ -3938,6 +4047,9 @@ function Main() {
     noteMissedCall
   ])
 
+  // #endregion
+
+  // #region ─── Messages: typing, send, edit, react, files ────────────
   // Drop typing entries as they expire. Re-scheduled to the soonest expiry each
   // time the set changes (no always-on interval); a fresh TypingStarted bumps an
   // entry's expiry and re-runs this.
@@ -4253,6 +4365,9 @@ function Main() {
     }
   }
 
+  // #endregion
+
+  // #region ─── Presence and auto-idle ────────────────────────────────
   // Broadcast our mic-mute / deafen status, keeping our current channel.
   const sendStatus = (selfMute, selfDeaf) =>
     sendVoiceState({ self_mute: selfMute, self_deaf: selfDeaf })
@@ -4372,6 +4487,9 @@ function Main() {
     refreshPresencesRef.current = refreshPresences
   }, [refreshPresences])
 
+  // #endregion
+
+  // #region ─── Settings overlay and app shortcuts ────────────────────
   const [showSettings, setShowSettings] = useState(false)
   // Exit animation is handled by AnimatePresence in the JSX below, so open/
   // close are plain state flips — closing never blocks on a timer.
@@ -4431,6 +4549,9 @@ function Main() {
     poppedOut
   ])
 
+  // #endregion
+
+  // #region ─── Tab navigation helpers ────────────────────────────────
   // In-app tab shortcuts (Settings → Keybinds), off while Settings is open so
   // nothing changes behind it.
   const { appShortcutSettings } = useSettings()
@@ -4469,6 +4590,9 @@ function Main() {
     !!token && !showSettings
   )
 
+  // #endregion
+
+  // #region ─── Display helpers: names, icons, call bar ───────────────
   const connected = !!token
   const serverDisplayName = serverName ?? connectedServer?.nickname ?? 'Connected'
   const titleText = connectedServer
@@ -4627,6 +4751,9 @@ function Main() {
     if (popoutWindowRef.current && !popoutWindowRef.current.closed) popoutWindowRef.current.focus()
   }
 
+  // #endregion
+
+  // #region ─── Tab chrome: render, describe, menus ───────────────────
   // A pane's view of its active tab; with no tab, the home view (the server
   // traffic log). A chat or Files view works on its own tab's channel.
   const renderTab = (tab) => {
@@ -4976,6 +5103,9 @@ function Main() {
       })
     : null
 
+  // #endregion
+
+  // #region ─── Client actions (context value) ────────────────────────
   // Handed to ClientActionsProvider so a client context menu can be opened from
   // anywhere (currently the sidebar roster and chat message authors).
   const clientActions = {
@@ -5010,6 +5140,9 @@ function Main() {
     onIssueResetCode: handleIssueResetCode
   }
 
+  // #endregion
+
+  // #region ─── Render ────────────────────────────────────────────────
   return (
     <ClientActionsProvider value={clientActions}>
       <VoiceSessionProvider value={voice}>
@@ -5242,6 +5375,7 @@ function Main() {
       </VoiceSessionProvider>
     </ClientActionsProvider>
   )
+  // #endregion
 }
 
 export default Main
