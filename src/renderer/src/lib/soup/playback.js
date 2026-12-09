@@ -41,6 +41,10 @@ const DEFAULT_AUDIO_STATE = { volume: 1, muted: false }
 // Stream-audio state is shown in the UI (the stream view's sliders and mute
 // badges), so changes and per-host reloads are broadcast to subscribers.
 const streamAudioListeners = new Set()
+// A client's mic level has more than one control (the sidebar row's menu, the
+// profile page), so its changes are broadcast too. A reload for a new server
+// host is not: no control for a client outlives the connection to its server.
+const clientAudioListeners = new Set()
 const clientAudioOverrides = createAudioOverrideStore(CLIENT_AUDIO_OVERRIDES_KEY)
 const streamAudioOverrides = createAudioOverrideStore(
   STREAM_AUDIO_OVERRIDES_KEY,
@@ -575,9 +579,10 @@ function createAudioOverrideStore(storageKey, onReload) {
   }
 }
 
-// Called by the sidebar's per-client right-click controls to locally
-// lower the volume of, or fully mute, a specific client's mic audio. The new
-// value is persisted per server so it survives app restarts.
+// Called by the per-client volume controls (the sidebar row's right-click menu,
+// the profile page) to locally lower the volume of, or fully mute, a specific
+// client's mic audio. The new value is persisted per server so it survives app
+// restarts.
 export function setClientAudioState(clientId, { volume, muted } = {}) {
   const current = clientAudioOverrides.get(clientId) || DEFAULT_AUDIO_STATE
   clientAudioOverrides.set(clientId, {
@@ -585,10 +590,30 @@ export function setClientAudioState(clientId, { volume, muted } = {}) {
     muted: muted != null ? muted : current.muted
   })
   applyAllAudioState()
+  notifyClientAudioListeners()
 }
 
 export function getClientAudioState(clientId) {
   return clientAudioOverrides.get(clientId) || { volume: 1, muted: false }
+}
+
+// `cb()` runs after any change to a client's mic volume or mute. Returns the
+// unsubscribe function.
+export function subscribeClientAudio(cb) {
+  clientAudioListeners.add(cb)
+  return () => {
+    clientAudioListeners.delete(cb)
+  }
+}
+
+function notifyClientAudioListeners() {
+  for (const cb of clientAudioListeners) {
+    try {
+      cb()
+    } catch (err) {
+      console.error('[Soup] client audio listener failed:', err)
+    }
+  }
 }
 
 // Called by the stream view's per-stream controls (the bottom bar's volume and

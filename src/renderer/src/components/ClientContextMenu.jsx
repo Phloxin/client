@@ -16,7 +16,6 @@ import {
   IconCheck,
   IconUserCheck,
   IconUsersGroup,
-  IconPlus,
   IconPencil,
   IconMessage2,
   IconMessageCircleFilled,
@@ -26,7 +25,7 @@ import {
 } from '@tabler/icons-react'
 import { STATUSES, STATUS_MESSAGE_MAX, statusOf, statusLabel } from '../lib/presence'
 import { fileToAvatarDataUrl } from '../lib/avatarFile'
-import { RoleIcon } from '../lib/roleIcon'
+import { GroupChoices, RoleChoices } from './RoleGroupChoices'
 import { useMenuPosition } from '../lib/menuPosition'
 import { useWheelSlider } from '../lib/useWheelSlider'
 import { useClientActions } from '../context/ClientActionsContext'
@@ -38,13 +37,14 @@ import { useClientActions } from '../context/ClientActionsContext'
 // Which actions this menu can offer for `client`. Computed up front so callers
 // can skip opening a menu that would be empty.
 function capabilities(client, o) {
-  const { isSelf, rosterMode, isBanned } = o
+  const { isSelf, rosterMode, profileMode, isBanned, hasVisibleVoice, isConnected } = o
   // Volume + poke for others, avatar for ourselves. (rosterMode entries aren't
-  // voice participants, so no volume there.)
-  const canVolume = !isSelf && !rosterMode && !!o.volume
-  const canPoke = !isSelf && !!o.onPoke
-  const canOpenDm = !isSelf && !!o.onOpenDm
-  const canCall = !isSelf && !!o.onCall
+  // voice participants, so no volume there. profileMode hides actions the
+  // profile page already puts directly on the page.)
+  const canVolume = !isSelf && !rosterMode && !profileMode && !!o.volume
+  const canPoke = !isSelf && !profileMode && !!o.onPoke
+  const canOpenDm = !isSelf && !profileMode && !!o.onOpenDm
+  const canCall = !isSelf && !profileMode && !!o.onCall
   const canSetAvatar = isSelf && !!o.onSetAvatar
   const canSetNickname = isSelf && !!o.onSetNickname
   const canSetPresence = isSelf && !!o.onSetPresence
@@ -54,14 +54,19 @@ function capabilities(client, o) {
   const canStreamDebug = isSelf && !!o.onOpenStreamDebug
   // Moderation on another user, permission-gated by our own role permissions
   // (the server enforces them too). Kick only boots a live session, so it's
-  // channel-view only; ban + roles also work from the Users roster.
-  const canKick = !isSelf && !rosterMode && o.canKickMembers
+  // channel-view only (or profile view when they are connected); ban + roles
+  // also work from the Users roster.
+  const canKick =
+    !isSelf && (!rosterMode || (!!profileMode && isConnected !== false)) && o.canKickMembers
   // Kick from channel just clears their channel (PATCH channel_id: null) — a much
   // lighter action than a server kick, so it's not gated on canKickMembers; the
   // server enforces MOVE_MEMBERS (incl. per-channel overwrites). Channel-view only
-  // and only when they're actually in a channel.
+  // (or profile view when they're in a visible channel).
   const canKickFromChannel =
-    !isSelf && !rosterMode && !!o.onKickFromChannel && client.channel_id != null
+    !isSelf &&
+    (!rosterMode || !!profileMode) &&
+    !!o.onKickFromChannel &&
+    (profileMode ? !!hasVisibleVoice : client.channel_id != null)
   const canBan = !isSelf && o.canBanMembers
   const canUnban = !isSelf && o.canBanMembers && isBanned
   // Gag = server-wide mute (PATCH /client { server_mute }), gated on MUTE_MEMBERS.
@@ -69,10 +74,10 @@ function capabilities(client, o) {
   const canGag = !isSelf && !!o.onGag && o.canMuteMembers
   // The server also refuses anyone who outranks us, such as an admin resetting the owner.
   const canIssueResetCode = !isSelf && !!o.isAdmin && !!o.onIssueResetCode
-  const canAssignRole = !isSelf
+  const canAssignRole = !isSelf && !profileMode
   // Groups are cosmetic, so unlike roles they're also assignable to ourselves —
   // our own menu shows the picker below Set Avatar instead of under moderation.
-  const canAssignGroup = !!o.onToggleVanity
+  const canAssignGroup = !profileMode && !!o.onToggleVanity
   const canModerate =
     canAssignRole ||
     (!isSelf && canAssignGroup) ||
@@ -81,20 +86,19 @@ function capabilities(client, o) {
     canGag ||
     canBan ||
     canIssueResetCode
+  const hasPrimary =
+    canSetPresence ||
+    canSetNickname ||
+    canSetAvatar ||
+    (isSelf && canAssignGroup) ||
+    canStreamDebug ||
+    canVolume ||
+    canOpenDm ||
+    canCall ||
+    canPoke
   // A banned user's menu collapses to just Unban; otherwise it offers the normal
   // set. Don't open at all when nothing would be actionable.
-  const canOpen = isBanned
-    ? canUnban
-    : canVolume ||
-      canPoke ||
-      canOpenDm ||
-      canCall ||
-      canSetAvatar ||
-      canSetNickname ||
-      canSetPresence ||
-      canStreamDebug ||
-      canAssignGroup ||
-      canModerate
+  const canOpen = isBanned ? canUnban : hasPrimary || canModerate
   return {
     canVolume,
     canPoke,
@@ -110,8 +114,10 @@ function capabilities(client, o) {
     canUnban,
     canGag,
     canIssueResetCode,
+    canAssignRole,
     canAssignGroup,
     canModerate,
+    hasPrimary,
     canOpen
   }
 }
@@ -240,36 +246,15 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
       </button>
       {submenu === 'group' && (
         <Submenu>
-          <button
-            type="button"
-            className="client-context-menu-item"
-            onClick={() => {
+          <GroupChoices
+            client={client}
+            vanity={vanity}
+            onToggleVanity={opts.onToggleVanity}
+            onCreateGroup={() => {
               onClose()
               opts.onOpenRolesGroups?.()
             }}
-          >
-            <IconPlus size={16} />
-            Create Group
-          </button>
-          {vanity.map((g) => {
-            const has = (client.vanity_ids || []).includes(g.id)
-            return (
-              <button
-                key={g.id}
-                type="button"
-                className="client-context-menu-item"
-                onClick={() => opts.onToggleVanity?.(client.id, g.id, !has)}
-              >
-                <IconCheck size={16} style={{ visibility: has ? 'visible' : 'hidden' }} />
-                {g.avatar ? (
-                  <img src={g.avatar} alt="" className="client-group-icon" />
-                ) : (
-                  <IconUsersGroup size={16} />
-                )}
-                {g.name}
-              </button>
-            )
-          })}
+          />
         </Submenu>
       )}
     </div>
@@ -464,7 +449,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
               }}
             >
               <IconActivity size={16} />
-                Connection Info
+              Connection Info
             </button>
           )}
           {caps.canVolume && (
@@ -560,7 +545,9 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
             ))}
           {caps.canModerate && (
             <>
-              <div className="client-context-menu-divider" aria-hidden="true" />
+              {caps.hasPrimary && (
+                <div className="client-context-menu-divider" aria-hidden="true" />
+              )}
               {modAction ? (
                 <div className="client-mod-composer">
                   <input
@@ -623,46 +610,28 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                 </div>
               ) : (
                 <>
-                  <div className="client-submenu">
-                    <button
-                      type="button"
-                      className="client-context-menu-item"
-                      onClick={() => setSubmenu((v) => (v === 'role' ? null : 'role'))}
-                    >
-                      <IconUserShield size={16} />
-                      Assign Role
-                    </button>
-                    {submenu === 'role' && (
-                      <Submenu>
-                        {assignableRoles.length === 0 ? (
-                          <div className="client-role-empty">No roles</div>
-                        ) : (
-                          assignableRoles.map((role) => {
-                            const has = (client.role_ids || []).includes(role.id)
-                            return (
-                              <button
-                                key={role.id}
-                                type="button"
-                                className="client-context-menu-item"
-                                onClick={() =>
-                                  has
-                                    ? opts.onRemoveRole?.(client.id, role.id)
-                                    : opts.onAssignRole?.(client.id, role.id)
-                                }
-                              >
-                                <IconCheck
-                                  size={16}
-                                  style={{ visibility: has ? 'visible' : 'hidden' }}
-                                />
-                                <RoleIcon role={role} size={16} />
-                                {role.name}
-                              </button>
-                            )
-                          })
-                        )}
-                      </Submenu>
-                    )}
-                  </div>
+                  {caps.canAssignRole && (
+                    <div className="client-submenu">
+                      <button
+                        type="button"
+                        className="client-context-menu-item"
+                        onClick={() => setSubmenu((v) => (v === 'role' ? null : 'role'))}
+                      >
+                        <IconUserShield size={16} />
+                        Assign Role
+                      </button>
+                      {submenu === 'role' && (
+                        <Submenu>
+                          <RoleChoices
+                            client={client}
+                            roles={assignableRoles}
+                            onAssignRole={opts.onAssignRole}
+                            onRemoveRole={opts.onRemoveRole}
+                          />
+                        </Submenu>
+                      )}
+                    </div>
+                  )}
                   {caps.canAssignGroup && groupPicker}
                   {caps.canKickFromChannel && (
                     <button
@@ -747,9 +716,11 @@ export function useClientMenu(opts) {
   // render so role/group toggles show up in the picker without reopening.
   const { clients } = useClientActions()
 
+  const canOpen = (client, extraOpts) =>
+    !!client && capabilities(client, { ...opts, ...extraOpts }).canOpen
+
   const openMenu = (e, client, extraOpts) => {
-    if (!client) return
-    if (!capabilities(client, { ...opts, ...extraOpts }).canOpen) return
+    if (!canOpen(client, extraOpts)) return
     e.preventDefault()
     e.stopPropagation()
     setTarget({ client, extra: extraOpts, pos: { x: e.clientX, y: e.clientY } })
@@ -758,9 +729,7 @@ export function useClientMenu(opts) {
   // Only the per-client extras are captured at open time; `opts` is re-read every
   // render so live values (the volume slider's position) stay current.
   const merged = target ? { ...opts, ...target.extra } : null
-  const live = target
-    ? (clients?.find((c) => c.id === target.client.id) ?? target.client)
-    : null
+  const live = target ? (clients?.find((c) => c.id === target.client.id) ?? target.client) : null
   const menu = target ? (
     <ClientContextMenu
       key={`${target.client.id}:${target.pos.x},${target.pos.y}`}
@@ -772,5 +741,5 @@ export function useClientMenu(opts) {
     />
   ) : null
 
-  return { menu, openMenu, open: target != null }
+  return { menu, openMenu, canOpen, open: target != null }
 }

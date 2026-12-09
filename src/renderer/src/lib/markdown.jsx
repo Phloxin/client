@@ -192,9 +192,10 @@ function renderNode(node, key) {
 // Parse a message string into React nodes. Soft (single) newlines are preserved
 // by the .chat-message-text { white-space: pre-wrap } styling; blank lines split
 // paragraphs.
-export function renderMarkdown(source, resolveMention, onImageClick) {
+// `diagrams: false` shows a ```mermaid fence as plain code instead of drawing it.
+export function renderMarkdown(source, resolveMention, onImageClick, { diagrams = true } = {}) {
   if (!source) return null
-  return renderNodes(parseMarkdown(source, { resolveMention, onImageClick }))
+  return renderNodes(parseMarkdown(source, { resolveMention, onImageClick, diagrams }))
 }
 
 // Same rules, inline only: links (bare or `[text](url)`), emphasis and code,

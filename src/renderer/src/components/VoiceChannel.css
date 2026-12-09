@@ -642,8 +642,22 @@
   background: var(--color-warning, #faa81a);
 }
 
+/* Do Not Disturb: red disc with a horizontal cutout dash in the middle.
+   Callers on other surfaces override `--presence-cutout` to match their
+   background so the bar reads as punched straight through. */
 .presence-do_not_disturb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: var(--color-danger, #ed4245);
+}
+
+.presence-do_not_disturb::after {
+  content: '';
+  width: 58%;
+  height: max(2px, 20%);
+  border-radius: 999px;
+  background: var(--presence-cutout, var(--color-background));
 }
 
 /* Offline and invisible are deliberately identical — a hollow ring. */
@@ -661,6 +675,11 @@
   margin: 0 3px;
   box-shadow: none;
   flex-shrink: 0;
+  --presence-cutout: var(--color-background-soft);
+}
+
+.client-context-menu-item:hover .presence-dot {
+  --presence-cutout: var(--color-surface);
 }
 
 /* Pushes the "current status" checkmark to the right edge of its row. */

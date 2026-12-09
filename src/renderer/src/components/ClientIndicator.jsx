@@ -10,7 +10,7 @@ import {
   IconUsersGroup,
   IconMessageCircleFilled
 } from '@tabler/icons-react'
-import { setClientAudioState, getClientAudioState } from '../lib/soup'
+import { useClientVolume } from '../lib/useClientVolume'
 import { useClientMenu } from './ClientContextMenu'
 import { useSettings } from '../context/SettingsContext'
 import { useClientActions } from '../context/ClientActionsContext'
@@ -70,9 +70,11 @@ function ClientIndicator({
     return () => clearTimeout(fadeTimerRef.current)
   }, [speaking])
 
-  const initialAudioState = getClientAudioState(client.id)
-  const [volume, setVolume] = useState(Math.round(initialAudioState.volume * 100))
-  const [localMuted, setLocalMuted] = useState(initialAudioState.muted)
+  // Our own volume and mute for this client, shared with every other control
+  // for them. Only an in-channel row of someone else offers the controls (see
+  // the menu's capabilities); a roster row or our own only reads the level.
+  const volume = useClientVolume(client.id)
+  const localMuted = volume.muted
 
   // TeamSpeak-style group decorations: tag names after the client name, icon
   // badges right-aligned. When the row runs out of space the tags give way
@@ -199,14 +201,6 @@ function ClientIndicator({
     return () => ro.disconnect()
   }, [groupCount, showTags, showIcons])
 
-  // Apply this client's local volume/mute override whenever it changes. Skipped
-  // in rosterMode — those entries don't control playback (and shouldn't clobber
-  // the volume the in-channel indicator manages for the same client).
-  useEffect(() => {
-    if (isSelf || rosterMode) return
-    setClientAudioState(client.id, { volume: volume / 100, muted: localMuted })
-  }, [client.id, volume, localMuted, isSelf, rosterMode])
-
   const gagged = !!client.server_mute
 
   // Single-click opens this client's summary at once; double-click opens a DM.
@@ -229,21 +223,6 @@ function ClientIndicator({
   const handleDragStart = (e) => {
     e.dataTransfer.setData('application/x-client-id', String(client.id))
     e.dataTransfer.effectAllowed = 'move'
-  }
-
-  const toggleLocalMute = () => setLocalMuted((prev) => !prev)
-
-  const handleVolumeChange = (e) => {
-    const next = Number(e.target.value)
-    setVolume(next)
-    if (next > 0 && localMuted) setLocalMuted(false)
-    if (next === 0 && !localMuted) setLocalMuted(true)
-  }
-
-  // Snap back to the 100% baseline (the center marker)
-  const resetVolume = () => {
-    setVolume(100)
-    setLocalMuted(false)
   }
 
   const {
@@ -304,13 +283,7 @@ function ClientIndicator({
     canMuteMembers,
     isAdmin,
     onIssueResetCode,
-    volume: {
-      value: volume,
-      muted: localMuted,
-      onChange: handleVolumeChange,
-      onToggleMute: toggleLocalMute,
-      onReset: resetVolume
-    }
+    volume
   })
 
   // Drag this entry onto a channel header to move the client there. The id rides

@@ -103,6 +103,7 @@ export {
   setOutputDevice,
   setStreamAttenuation,
   setStreamAudioState,
+  subscribeClientAudio,
   subscribeStreamAudio
 } from './playback'
 export {

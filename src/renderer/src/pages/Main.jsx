@@ -69,6 +69,7 @@ import {
 } from '../lib/soup'
 import { resolveStreamFocus } from '../lib/streamView'
 import { preferredTileOf } from '../lib/streamTiles'
+import { JOIN_WATCH_TIMEOUT_MS, pendingWatchStep } from '../lib/clientProfile'
 import { selfScreenTileSeen, selfScreenTileWatched } from '../lib/selfPreviewPlayback'
 import { usePreviewWindow } from '../lib/useSelfPreviewWindow'
 import { playUiSound, isToastEnabled, setSoundsDeafened } from '../lib/sounds'
@@ -636,6 +637,8 @@ function Main() {
   // The server's own name (GET /server), distinct from the list entry's local
   // nickname. Shown in the title bar and lurking header once connected.
   const [serverName, setServerName] = useState(null)
+  // The version label this app last identified with, for our own profile.
+  const [identifiedVersion, setIdentifiedVersion] = useState(null)
   // The server's name in desktop notifications (kicked, banned, connection lost),
   // read inside the socket handler: serverDisplayName without its "Connected"
   // placeholder, which the notification text replaces with "the server".
@@ -2025,6 +2028,46 @@ function Main() {
     handleJoinDmCall({ id, type: 'dm', recipients: [client?.id, userId] })
   }
 
+  // Watch someone's screen share from outside its channel (their profile's
+  // "Join and watch"). The tile only exists inside the channel, so this joins
+  // it, as the sidebar's double-click or a DM's call button would, and the
+  // effect below focuses the tile once the session is there and has it. The
+  // wait ends early when the session heads anywhere else or the stream ends
+  // (pendingWatchStep), and after JOIN_WATCH_TIMEOUT_MS at the latest.
+  const pendingWatchRef = useRef(null)
+  const dropPendingWatch = () => {
+    clearTimeout(pendingWatchRef.current?.timer)
+    pendingWatchRef.current = null
+  }
+  const handleJoinAndWatch = (channelId, clientId) => {
+    const channel = visibleChannels.find((c) => c.id === channelId)
+    if (!channel) return
+    dropPendingWatch()
+    pendingWatchRef.current = {
+      channelId,
+      clientId,
+      timer: setTimeout(dropPendingWatch, JOIN_WATCH_TIMEOUT_MS)
+    }
+    if (channel.type === 'dm') handleJoinDmCall(channel)
+    else voice.join(channelId)
+  }
+  useEffect(() => {
+    const pending = pendingWatchRef.current
+    if (!pending) return
+    const step = pendingWatchStep(pending, {
+      sessionChannelId: voice.pendingChannelId ?? voice.channelId,
+      connectedChannelId: layout.connected?.channelId ?? null,
+      liveStreams,
+      streams: allVideoStreams
+    })
+    if (step === 'wait') return
+    dropPendingWatch()
+    if (step !== 'drop') focusTile(step.tileId)
+    // Re-checked when what the wait depends on moves; focusTile is a fresh
+    // closure every render and would re-run this on each one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voice.channelId, voice.pendingChannelId, layout, liveStreams, allVideoStreams])
+
   // Ring one participant who isn't in the DM's call (the call bar's Ring).
   const handleRingParticipant = async (dmId, userId) => {
     const name = clients.find((c) => c.id === userId)?.name || 'Someone'
@@ -2134,6 +2177,8 @@ function Main() {
   const canKickMembers = isAdmin || (myPermissions & PERM_KICK_MEMBERS) !== 0n
   const canBanMembers = isAdmin || (myPermissions & PERM_BAN_MEMBERS) !== 0n
   const canMuteMembers = isAdmin || (myPermissions & PERM_MUTE_MEMBERS) !== 0n
+  // Giving and taking roles and server groups both need MANAGE_ROLES.
+  const canManageRoles = isAdmin || (myPermissions & PERM_MANAGE_ROLES) !== 0n
   const canCreateInvites = isAdmin || (myPermissions & PERM_CREATE_INVITES) !== 0n
   // The Server settings tab: its registration section needs ADMINISTRATOR, its
   // invites CREATE_INVITES.
@@ -2386,8 +2431,9 @@ function Main() {
 
   // #region ─── Own profile (avatar, nickname) ────────────────────────
   // Edit our own profile: PATCH /clients/self //Update locally -> Server broadcasts ClientModified to others.
-  // `patch` is { avatar } and/or { nickname }; `local` is how it maps onto our
-  // client row (the server calls it nickname, the roster renders it as `name`).
+  // `patch` is { avatar }, { nickname } and/or { about }; `local` is how it maps
+  // onto our client row (the server calls it nickname, the roster renders it as
+  // `name`).
   const patchSelf = useCallback(
     async (patch, local, label) => {
       const selfId = client?.id
@@ -2421,6 +2467,15 @@ function Main() {
       const name = nickname.trim()
       if (!name) return
       patchSelf({ nickname: name }, { name }, 'nickname')
+    },
+    [patchSelf]
+  )
+
+  // The About me on our profile: its text, or null to remove it.
+  const handleSetAbout = useCallback(
+    (about) => {
+      if (about === undefined) return
+      patchSelf({ about }, { about }, 'about')
     },
     [patchSelf]
   )
@@ -3448,10 +3503,11 @@ function Main() {
             })
           }
         }
-        // ClientModified also carries profile changes (avatar / nickname). Merge
-        // whatever fields are present so we don't clobber the others; `in` guards
-        // keep an event that omits a field from wiping it. Voice state is never
-        // in it (VoiceStateUpdate).
+        // ClientModified also carries profile changes (avatar / nickname / about
+        // me). Merge whatever fields are present so we don't clobber the others;
+        // `in` guards keep an event that omits a field from wiping it. The about
+        // me is always sent, null when they have none. Voice state is never in
+        // it (VoiceStateUpdate).
         setClients((prev) =>
           prev.map((c) => {
             if (c.id !== data.id) return c
@@ -3459,6 +3515,7 @@ function Main() {
             if ('role_ids' in data) next.role_ids = data.role_ids
             if ('vanity' in data) next.vanity_ids = (data.vanity || []).map((v) => v.id)
             if ('avatar' in data) next.avatar = assetUrl(data.avatar)
+            next.about = data.about
             if (data.nickname != null) next.name = data.nickname
             if (data.name != null) next.name = data.name
             return next
@@ -3807,6 +3864,7 @@ function Main() {
         await window.electron?.ipcRenderer?.invoke('get-app-version').catch(() => null)
       )
       if (closedByUs) return
+      setIdentifiedVersion(appVersion ?? null)
       ws = new WebSocket(eventSocketUrl())
       eventsWsRef.current = ws
       // True between sending a heartbeat (op 2) and receiving its ack (op 4). If a
@@ -4839,6 +4897,20 @@ function Main() {
             vanity={vanity}
             isSelf={shown?.id === client?.id}
             onSetAvatar={handleSetAvatar}
+            onSetAbout={handleSetAbout}
+            appVersion={identifiedVersion}
+            selfId={client?.id}
+            selfChannelId={selfChannelId}
+            channels={visibleChannels}
+            rooms={rooms}
+            roomTabs={activityTabRefs}
+            liveStreams={liveStreams}
+            activityNameOf={activityNameOf}
+            onJoinChannel={voice.join}
+            onJoinDmCall={handleJoinDmCall}
+            onJoinAndWatch={handleJoinAndWatch}
+            onJoinRoom={handleJoinRoom}
+            onOpenChannel={handlePreviewChannel}
           />
         )
       }
@@ -5136,6 +5208,7 @@ function Main() {
     canKickMembers,
     canBanMembers,
     canMuteMembers,
+    canManageRoles,
     isAdmin,
     onIssueResetCode: handleIssueResetCode
   }

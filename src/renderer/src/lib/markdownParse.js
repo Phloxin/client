@@ -150,9 +150,20 @@ export function normalizeBlocks(source) {
 // simple-markdown's block grammar expects.
 const blockInput = (source) => `${normalizeBlocks(source)}\n\n`
 
-// The parse tree of a message, as it renders.
-export function parseMarkdown(source, { resolveMention, onImageClick } = {}) {
-  return parser(blockInput(source), { inline: false, resolveMention, onImageClick })
+// The parse tree of a message, as it renders. With `diagrams: false` a
+// ```mermaid fence is an ordinary code block, for places where drawing a
+// diagram costs more than it is worth.
+export function parseMarkdown(source, { resolveMention, onImageClick, diagrams = true } = {}) {
+  const tree = parser(blockInput(source), { inline: false, resolveMention, onImageClick })
+  return diagrams ? tree : withoutDiagrams(tree)
+}
+
+function withoutDiagrams(nodes) {
+  for (const node of nodes) {
+    if (node.type === 'codeBlock' && node.lang?.toLowerCase() === 'mermaid') node.lang = undefined
+    else if (Array.isArray(node.content)) withoutDiagrams(node.content)
+  }
+  return nodes
 }
 
 // Same rules, inline only (no headings, code blocks, quotes or tables).
