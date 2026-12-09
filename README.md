@@ -10,6 +10,11 @@ logins and saved servers encrypted via the OS keychain, and can target any numbe
 of saved servers. A native Rust module captures screen-share audio per-app or
 system-wide (WASAPI process loopback on Windows, PipeWire on Linux).
 
+> **Deep documentation:** this file is the tour. For the full engineering
+> write-up — goals and history, system architecture, every wire protocol, the
+> media and E2EE pipelines, client internals, and the build/release system — see
+> [`docs/technical/`](docs/technical/README.md).
+
 ---
 
 ## Tech Stack
