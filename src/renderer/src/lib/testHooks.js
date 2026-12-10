@@ -20,11 +20,13 @@ export function configureTestHooks(dependencies = {}) {
   if (dependencies.dropVoiceSocket) dropVoiceSocket = dependencies.dropVoiceSocket
 }
 
+const ownerOf = (entry) => (entry.clientId == null ? null : String(entry.clientId))
+
 function consumers() {
   return [...getRemoteConsumers().values()].map((entry) => ({
     consumerId: entry.consumerId,
     kind: entry.kind,
-    owner: entry.clientId == null ? null : String(entry.clientId),
+    owner: ownerOf(entry),
     sourceKind: entry.consumer?.appData?.source?.kind ?? null,
     sinkNode: entry.sinkNode
   }))
@@ -46,11 +48,7 @@ const interFrameBefore = new Map()
 const NO_FRAMES = { totalInterFrameDelay: 0, totalSquaredInterFrameDelay: 0, framesDecoded: 0 }
 
 async function consumerStats(entry) {
-  const base = {
-    consumerId: entry.consumerId,
-    kind: entry.kind,
-    owner: entry.clientId == null ? null : String(entry.clientId)
-  }
+  const base = { consumerId: entry.consumerId, kind: entry.kind, owner: ownerOf(entry) }
   try {
     const report = await entry.consumer.getStats()
     for (const s of report.values()) {

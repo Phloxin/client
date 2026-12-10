@@ -493,11 +493,6 @@
   color: #fff;
 }
 
-.flash.gold {
-  background: linear-gradient(#ffe391, #e8b22c);
-  color: #3a2903;
-}
-
 /* ── The middle: the deck, the pile on its mat, the colour in play ───────── */
 
 .centre {
@@ -594,26 +589,6 @@
 
 .deck.open .deck-cue {
   opacity: 1;
-}
-
-.pile-n {
-  position: absolute;
-  bottom: -0.55em;
-  left: 50%;
-  padding: 0 0.5em;
-  border-radius: 999px;
-  background: rgb(8 9 30 / 88%);
-  box-shadow: 0 0 0 1px rgb(255 255 255 / 16%);
-  color: var(--cs-ink);
-  font-weight: 700;
-  font-size: var(--fs-tiny);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.5;
-  translate: -50% 0;
-}
-
-.pile-n:empty {
-  display: none;
 }
 
 .mat {
@@ -1099,49 +1074,11 @@
   border-radius: var(--felt-radius);
 }
 
-.banner {
-  position: absolute;
-  left: 50%;
-  padding: 0.15em 1em;
-  border-radius: 999px;
-  background: rgb(8 9 30 / 90%);
-  box-shadow:
-    0 0 0 2px var(--cs-gold),
-    0 6px 24px rgb(0 0 0 / 55%);
-  color: var(--cs-gold);
-  font-style: italic;
-  font-weight: 900;
-  font-size: clamp(15px, calc(var(--u) * 2.8), 32px);
-  letter-spacing: 0.08em;
-  white-space: nowrap;
-  text-transform: uppercase;
-  transform: translate(-50%, -50%);
-}
-
-.banner.gold {
-  background: linear-gradient(#ffe391, #e8b22c);
-  box-shadow: 0 6px 24px rgb(0 0 0 / 55%);
-  color: #3a2903;
-}
-
 .banner.note {
   box-shadow:
     0 0 0 1.5px var(--cs-gold),
     0 4px 14px rgb(0 0 0 / 55%);
   font-size: clamp(11px, calc(var(--u) * 1.7), 18px);
-}
-
-.bit {
-  position: absolute;
-  width: 7px;
-  height: 11px;
-  border-radius: 2px;
-}
-
-.bit.round {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
 }
 
 /* The colour in play going out from the mat when it changes. */
@@ -1182,48 +1119,12 @@
   background: rgb(6 7 24 / 66%);
 }
 
-.sheet[hidden] {
-  display: none;
-}
-
-.sheet-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  width: min(100%, 360px);
-  max-height: 100%;
-  padding: 16px 18px;
-  border-radius: 14px;
-  background: #14163d;
-  box-shadow:
-    0 0 0 1px rgb(255 255 255 / 15%),
-    0 14px 44px rgb(0 0 0 / 60%);
-  color: var(--cs-ink);
-  font-size: 13px;
-}
-
-.sheet-title {
-  margin: 0;
-  font-weight: 800;
-  font-size: 19px;
-  text-align: center;
-}
-
 .trophy {
   display: grid;
   flex: none;
   width: 46px;
   height: 46px;
   color: var(--cs-gold);
-}
-
-.trophy svg {
-  fill: currentColor;
-}
-
-.trophy[hidden] {
-  display: none;
 }
 
 .standings {
@@ -1250,26 +1151,6 @@
   background: rgb(255 255 255 / 6%);
 }
 
-.standings li.first {
-  background: linear-gradient(90deg, rgb(243 197 82 / 30%), rgb(243 197 82 / 8%));
-  box-shadow: inset 0 0 0 1px rgb(243 197 82 / 55%);
-}
-
-.standings .avatar {
-  width: 24px;
-  height: 24px;
-  background: #2c3165;
-  color: #dadcf6;
-  font-size: 11px;
-}
-
-.standings .who {
-  overflow: hidden;
-  font-weight: 600;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 .standings .left {
   color: var(--cs-ink-soft);
   font-size: 12px;
@@ -1292,17 +1173,6 @@
   fill: currentColor;
 }
 
-.sheet-note {
-  margin: 0;
-  color: var(--cs-ink-soft);
-  font-size: 12px;
-  text-align: center;
-}
-
-.sheet-note:empty {
-  display: none;
-}
-
 .sheet-actions {
   display: flex;
   flex: none;
@@ -1315,30 +1185,11 @@
   white-space: nowrap;
 }
 
-.sheet .btn:not(.primary) {
-  border-color: rgb(255 255 255 / 22%);
-  background: rgb(255 255 255 / 8%);
-  color: var(--cs-ink);
-}
-
-.rules .sheet-card {
-  align-items: stretch;
-  width: min(100%, 470px);
-}
-
 .rules-body {
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: rgb(255 255 255 / 28%) transparent;
-}
-
-.rules-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  margin: 0 0 12px;
-  padding-left: 1.2em;
 }
 
 .shapes {
@@ -1412,23 +1263,6 @@
   font-weight: 600;
   font-size: 10.5px;
   opacity: 0.6;
-}
-
-.reveal {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.reveal[hidden] {
-  display: none;
-}
-
-.reveal input {
-  margin: 0;
 }
 
 @media (max-width: 420px), (pointer: coarse) {

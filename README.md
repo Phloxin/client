@@ -107,7 +107,7 @@ system-wide (WASAPI process loopback on Windows, PipeWire on Linux).
 - Ten themes: Studio (default), Daylight, Midnight, Aurora, Terra, Rosé Pine, Catppuccin Frappé, Catppuccin Mocha, Dracula, Gruvbox.
 - Appearance settings: background transparency (Acrylic on Windows 11 / compositor blur on Linux), surface gradients, shadows, interface font, cozy/compact messages, and per-category animation toggles (respects OS reduced-motion).
 - Configurable UI sound effects (join/leave, message, stream start/stop) with per-category toggles.
-- System tray (Windows) with a live mic indicator — idle / talking / muted / deafened — an Open/Mute/Deafen/Quit menu, and close-to-tray.
+- System tray (Windows) with a live mic indicator — idle / talking / muted / deafened — and an Open/Mute/Deafen/Quit menu.
 - General settings: app version + update controls, launch on startup, and window size/position retention (Windows).
 - Advanced settings: hardware-acceleration toggle (a Chromium startup flag, so it needs a relaunch), keep-system-awake blocker (Windows/Linux), and the stream codec badge.
 
@@ -132,7 +132,7 @@ pylon/
 │   │   ├── keybinds.js             # Global passive keyboard hook (uiohook-napi / Wayland portal)
 │   │   ├── audioCapture.js         # Bridges renderer ↔ native audio-capture host
 │   │   ├── audioCaptureHost.js     # Child-process host for the native capture module
-│   │   ├── tray.js                 # Windows tray icon (live mic state) + close-to-tray
+│   │   ├── tray.js                 # Windows tray icon (live mic state) + menu
 │   │   └── updater.js              # electron-updater flow (check / download / install)
 │   ├── preload/
 │   │   └── index.js                # Context-isolated bridge (window.electron + window.api)

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef } from 'react'
 import {
   IconAdjustmentsHorizontal,
   IconBug,
@@ -18,10 +18,21 @@ import {
   IconVideo,
   IconVideoOff
 } from '@tabler/icons-react'
-import { RESOLUTIONS } from '../lib/captureOptions'
+import { FPS_OPTIONS, RESOLUTIONS, RESOLUTION_OPTIONS } from '../lib/captureOptions'
 import { useMenuPosition } from '../lib/menuPosition'
 import { useWheelSlider } from '../lib/useWheelSlider'
-import { Submenu } from './ClientContextMenu'
+import { MenuVolumeSlider, Submenu } from './ClientContextMenu'
+import PickerSegment from './PickerSegment'
+import { useMenuDismiss } from './useMenuDismiss'
+
+const OPTIMIZE_OPTIONS = [
+  { value: 'detail', label: 'Detail', title: 'Best for text and UI' },
+  { value: 'motion', label: 'Motion', title: 'Best for games and video' }
+]
+const AUDIO_OPTIONS = [
+  { value: 'On', label: 'On' },
+  { value: 'Off', label: 'Off' }
+]
 
 // The right-click menu for a stream tile (grid tile, thumbnail, or the focused
 // stream). Every per-stream action lives here: this stream's audio level,
@@ -72,25 +83,7 @@ function StreamContextMenu({
   )
   const [settingsOpen, setSettingsOpen] = useState(false)
 
-  // Close on outside click or Escape. Escape is marked handled so the app-level
-  // Escape (Main's cascade, the popout's unfocus) doesn't also act underneath.
-  useEffect(() => {
-    const close = (e) => {
-      if (menuRef.current && !menuRef.current.contains(e.target)) onClose()
-    }
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    document.addEventListener('mousedown', close)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', close)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [onClose])
+  useMenuDismiss(menuRef, onClose)
 
   // Run an action, then close the menu.
   const act = (fn) => () => {
@@ -154,9 +147,9 @@ function StreamContextMenu({
   )
 
   // Our own share's controls. Pausing restarts nothing: viewers keep the stream
-  // and see it paused until it resumes. The settings flyout carries the capture
-  // rows from the old in-bar popover; a camera share has none of those to
-  // retune, so it gets no flyout (only Pause/Resume and Change camera…).
+  // and see it paused until it resumes. The settings flyout holds the capture
+  // rows; a camera share has none of those to retune, so it gets no flyout
+  // (only Pause/Resume and Change camera…).
   const ownShareItems =
     isSelf && shareControl ? (
       <>
@@ -199,72 +192,42 @@ function StreamContextMenu({
                 <div className="stream-settings-panel">
                   <div className="stream-settings-row">
                     <span>FPS</span>
-                    <div className="picker-segment">
-                      {[30, 60].map((val) => (
-                        <button
-                          key={val}
-                          type="button"
-                          className={`picker-segment-btn${shareOptions.fps === val ? ' active' : ''}`}
-                          onClick={() => applyAndClose({ fps: val })}
-                        >
-                          {val}
-                        </button>
-                      ))}
-                    </div>
+                    <PickerSegment
+                      options={FPS_OPTIONS}
+                      value={shareOptions.fps}
+                      onChange={(fps) => applyAndClose({ fps })}
+                    />
                   </div>
                   <div className="stream-settings-row">
                     <span>Resolution</span>
-                    <div className="picker-segment">
-                      {RESOLUTIONS.map(({ label: resLabel, width, height }) => (
-                        <button
-                          key={resLabel}
-                          type="button"
-                          className={`picker-segment-btn${shareOptions.height === height ? ' active' : ''}`}
-                          onClick={() => applyAndClose({ width, height })}
-                        >
-                          {resLabel}
-                        </button>
-                      ))}
-                    </div>
+                    <PickerSegment
+                      options={RESOLUTION_OPTIONS}
+                      value={RESOLUTIONS.find((r) => r.height === shareOptions.height)?.label}
+                      onChange={(label) => {
+                        const { width, height } = RESOLUTIONS.find((r) => r.label === label)
+                        applyAndClose({ width, height })
+                      }}
+                    />
                   </div>
                   <div className="stream-settings-row">
                     <span>Optimize</span>
-                    <div className="picker-segment">
-                      {[
-                        { value: 'detail', label: 'Detail' },
-                        { value: 'motion', label: 'Motion' }
-                      ].map(({ value, label: optLabel }) => (
-                        <button
-                          key={value}
-                          type="button"
-                          className={`picker-segment-btn${shareOptions.optimizeFor === value ? ' active' : ''}`}
-                          onClick={() => applyAndClose({ optimizeFor: value })}
-                          title={
-                            value === 'motion' ? 'Best for games and video' : 'Best for text and UI'
-                          }
-                        >
-                          {optLabel}
-                        </button>
-                      ))}
-                    </div>
+                    <PickerSegment
+                      options={OPTIMIZE_OPTIONS}
+                      value={shareOptions.optimizeFor}
+                      onChange={(optimizeFor) => applyAndClose({ optimizeFor })}
+                    />
                   </div>
                   <div className="stream-settings-row">
                     <span>Audio</span>
-                    <div className="picker-segment">
-                      {[
-                        { on: true, label: 'On' },
-                        { on: false, label: 'Off' }
-                      ].map(({ on, label: audioLabel }) => (
-                        <button
-                          key={audioLabel}
-                          type="button"
-                          className={`picker-segment-btn${(shareOptions.audioMode !== 'none' && shareOptions.audioMode != null) === on ? ' active' : ''}`}
-                          onClick={() => applyAndClose({ audio: on })}
-                        >
-                          {audioLabel}
-                        </button>
-                      ))}
-                    </div>
+                    <PickerSegment
+                      options={AUDIO_OPTIONS}
+                      value={
+                        shareOptions.audioMode !== 'none' && shareOptions.audioMode != null
+                          ? 'On'
+                          : 'Off'
+                      }
+                      onChange={(choice) => applyAndClose({ audio: choice === 'On' })}
+                    />
                   </div>
                   <div className="stream-settings-note">Other changes restart your stream.</div>
                 </div>
@@ -306,21 +269,12 @@ function StreamContextMenu({
             >
               {audio.icon}
             </button>
-            <div className="client-volume-slider-wrap">
-              <span className="client-volume-center-tick" aria-hidden="true" />
-              <input
-                ref={volumeWheelRef}
-                type="range"
-                className="client-volume-slider"
-                min={0}
-                max={200}
-                value={audio.value}
-                onChange={audio.onChange}
-                onDoubleClick={audio.onReset}
-                title="Volume — 100% is normal, drag right to boost (double-click to reset)"
-              />
-            </div>
-            <span className="client-volume-value">{audio.value}%</span>
+            <MenuVolumeSlider
+              wheelRef={volumeWheelRef}
+              value={audio.value}
+              onChange={audio.onChange}
+              onReset={audio.onReset}
+            />
           </div>
           <div className="client-context-menu-divider" aria-hidden="true" />
         </>

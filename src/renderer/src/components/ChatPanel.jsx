@@ -58,6 +58,12 @@ import './ChatPanel.css'
 const FOLLOW_SLACK_PX = 80
 const PILL_SLACK_PX = 160
 
+const scrollMetrics = (el) => ({
+  scrollTop: el.scrollTop,
+  scrollHeight: el.scrollHeight,
+  clientHeight: el.clientHeight
+})
+
 // Consecutive messages from the same author within this window are grouped under
 // one header (avatar + name + time), like Discord.
 const GROUP_WINDOW_MS = 7 * 60 * 1000
@@ -124,10 +130,9 @@ function emojiOnlySizeClass(text) {
   return null // 0 (unreachable) or 4+ → normal size
 }
 
-// Renders a message body as Discord-style markdown (links, bold/italic, inline
-// and fenced code, etc.). Memoized so the parse only re-runs when the text
+// A message body as markdown. Memoized so the parse only re-runs when the text
 // changes, not on every feed re-render. Emoji-only messages get a jumbo/medium
-// size class (see emojiOnlySizeClass).
+// size class.
 // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
 const MessageText = memo(function MessageText({ text, resolveMention, onImageClick }) {
   const sizeClass = emojiOnlySizeClass(text)
@@ -581,7 +586,7 @@ function ChatPanel({
   // What's pending a delete confirmation (drives the in-app dialog), or null:
   // { kind: 'message', id } or { kind: 'file', messageId, fileId, name }.
   const [pendingDelete, setPendingDelete] = useState(null)
-  // Right-click menu on own messages: { id, x, y } while open, else null.
+  // Right-click menu on a message: { id, x, y } while open, else null.
   // Opened from an attachment it also carries `attachment` (the feed attachment
   // plus `canManage`), which adds the per-file actions.
   const [msgMenu, setMsgMenu] = useState(null)
@@ -653,11 +658,7 @@ function ChatPanel({
       setNewBelow(true)
     }
     lastMsgIdRef.current = lastId
-    metricsRef.current = {
-      scrollTop: el.scrollTop,
-      scrollHeight: el.scrollHeight,
-      clientHeight: el.clientHeight
-    }
+    metricsRef.current = scrollMetrics(el)
   }, [feedPresence, channelKey])
 
   // Images, videos, embeds, and late font layout can make an already-rendered
@@ -670,11 +671,7 @@ function ChatPanel({
     const observer = new ResizeObserver(() => {
       if (!followRef.current) return
       pinBottom(el)
-      metricsRef.current = {
-        scrollTop: el.scrollTop,
-        scrollHeight: el.scrollHeight,
-        clientHeight: el.clientHeight
-      }
+      metricsRef.current = scrollMetrics(el)
     })
     observer.observe(el)
     for (const row of el.querySelectorAll(':scope > [data-anim-status]')) observer.observe(row)
@@ -696,11 +693,7 @@ function ChatPanel({
     // position tells the two apart: a real scroll always changes scrollTop.
     const echo = followRef.current && el.scrollTop === pinnedTopRef.current
     if (echo) pinBottom(el)
-    metricsRef.current = {
-      scrollTop: el.scrollTop,
-      scrollHeight: el.scrollHeight,
-      clientHeight: el.clientHeight
-    }
+    metricsRef.current = scrollMetrics(el)
     if (echo) return
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     followRef.current = distance < FOLLOW_SLACK_PX
@@ -723,11 +716,7 @@ function ChatPanel({
     const list = listRef.current
     if (!list || !followRef.current) return
     pinBottom(list)
-    metricsRef.current = {
-      scrollTop: list.scrollTop,
-      scrollHeight: list.scrollHeight,
-      clientHeight: list.clientHeight
-    }
+    metricsRef.current = scrollMetrics(list)
     setScrolledUp(false)
     setNewBelow(false)
   }, [text])
@@ -907,7 +896,6 @@ function ChatPanel({
   const handleSend = () => {
     const editor = composerRef.current
     if (disabled || !editor) return true
-    // Nothing to send when the text trims to nothing.
     if (editor.isBlank() && !attachments.length) return true
     const wire = editor.getWire().trim()
     // The server would reject it, and the box is cleared before that answer
@@ -972,8 +960,11 @@ function ChatPanel({
     addFiles(files)
   }
 
-  const resolveName = (entry) =>
-    clients?.find((c) => c.id === entry.authorId)?.name || entry.author || 'Unknown'
+  // The message author's roster entry, or undefined if they've since left — in
+  // which case their name/avatar stay inert (no summary link, no menu).
+  const resolveClient = (entry) => clients?.find((c) => c.id === entry.authorId)
+
+  const resolveName = (entry) => resolveClient(entry)?.name || entry.author || 'Unknown'
 
   // Stable per clients-roster so the memoized MessageText only re-parses when
   // the roster actually changes. Snowflake ids compare as strings — the token
@@ -982,8 +973,6 @@ function ChatPanel({
     () => (id) => clients?.find((c) => String(c.id) === id)?.name,
     [clients]
   )
-
-  const resolveAvatar = (entry) => clients?.find((c) => c.id === entry.authorId)?.avatar
 
   const lookupClient = useMemo(() => clientLookup(clients), [clients])
 
@@ -1048,17 +1037,12 @@ function ChatPanel({
     return `${list} reacted with ${r.emoji}`
   }
 
-  // The message author's roster entry, or undefined if they've since left — in
-  // which case their name/avatar stay inert (no summary link, no menu).
-  const resolveClient = (entry) => clients?.find((c) => c.id === entry.authorId)
-
   // One shared context menu for the whole feed (only one can be open at a time),
   // opened by right-clicking any message's author name or avatar. Same menu the
   // sidebar roster shows, minus the voice-only volume control.
   const clientActions = useClientActions()
   const { menu: authorMenu, openMenu: openAuthorMenu } = useClientMenu(clientActions)
-  const authorProps = (entry) => {
-    const c = resolveClient(entry)
+  const authorProps = (c) => {
     if (!c) return {}
     return {
       onContextMenu: (e) => openAuthorMenu(e, c, { isSelf: c.id === selfId, rosterMode: true }),
@@ -1153,7 +1137,6 @@ function ChatPanel({
       >
         {feedPresence.map(({ item: entry, status }, i) => {
           const prev = feedPresence[i - 1]?.item
-          // A divider marking the start of a new calendar day.
           const dayDivider =
             entry.ts &&
             (!prev ||
@@ -1201,10 +1184,12 @@ function ChatPanel({
           }
           const visibleAttachments = (entry.attachments || []).filter((a) => !embedUrls.has(a.url))
           const isEditing = editingId === entry.id
+          const author = resolveClient(entry)
+          const authorName = resolveName(entry)
           // Only the author may edit, and only a plain message; the author or a
           // moderator (canModerate: MANAGE_MESSAGES outside DMs) may delete,
-          // except a call or activity message, which nobody can. The server enforces both;
-          // hide the controls while that row is in edit mode.
+          // except a call or activity message, which nobody can. The server
+          // enforces both; hide the controls while that row is in edit mode.
           const isOwn = selfId != null && entry.authorId === selfId
           const canEdit = isOwn && entry.kind === 'default' && !disabled && !isEditing
           const canDelete = !callEntry && (isOwn || canModerate) && !disabled && !isEditing
@@ -1297,14 +1282,14 @@ function ChatPanel({
                   // aria-hidden: the avatar duplicates the author name beside it,
                   // which carries the accessible link/menu affordance.
                   <span
-                    className={`chat-avatar${resolveClient(entry) ? ' chat-avatar-actionable' : ''}`}
+                    className={`chat-avatar${author ? ' chat-avatar-actionable' : ''}`}
                     aria-hidden="true"
-                    {...authorProps(entry)}
+                    {...authorProps(author)}
                   >
-                    {resolveAvatar(entry) ? (
-                      <img className="chat-avatar-img" src={resolveAvatar(entry)} alt="" />
+                    {author?.avatar ? (
+                      <img className="chat-avatar-img" src={author.avatar} alt="" />
                     ) : (
-                      resolveName(entry).charAt(0).toUpperCase()
+                      authorName.charAt(0).toUpperCase()
                     )}
                   </span>
                 )}
@@ -1337,24 +1322,24 @@ function ChatPanel({
                     ))}
                   {!grouped && !callEntry && (
                     <div className="chat-message-header">
-                      {resolveClient(entry) ? (
+                      {author ? (
                         <span
                           className="chat-message-author chat-message-author-link"
                           role="button"
                           tabIndex={0}
-                          title={`View ${resolveName(entry)}'s profile`}
+                          title={`View ${authorName}'s profile`}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault()
                               clientActions.onShowClientSummary?.(entry.authorId)
                             }
                           }}
-                          {...authorProps(entry)}
+                          {...authorProps(author)}
                         >
-                          {resolveName(entry)}
+                          {authorName}
                         </span>
                       ) : (
-                        <span className="chat-message-author">{resolveName(entry)}</span>
+                        <span className="chat-message-author">{authorName}</span>
                       )}
                       <span className="chat-message-time">{formatTime(entry.ts)}</span>
                       {edited && <span className="chat-message-edited">(edited)</span>}
@@ -1405,11 +1390,7 @@ function ChatPanel({
                       {entry.kind === 'poke' && (
                         <div className="chat-poke">
                           <IconHandFinger size={13} stroke={2} />
-                          <span>
-                            {isOwn
-                              ? `You poked${pokeTargetName ? ` ${pokeTargetName}` : ''}`
-                              : `${resolveName(entry)} poked you`}
-                          </span>
+                          <span>{kindLabel(entry)}</span>
                         </div>
                       )}
                       {entry.text ? (

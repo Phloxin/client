@@ -1,5 +1,5 @@
-// End-to-end encryption of every media frame (server/backend/.voice_rewrite/PLAN-e2ee.md). The
-// SFU only ever forwards ciphertext. E2EE is mandatory: there's no way to join voice without it.
+// End-to-end encryption of every media frame. The SFU only ever forwards ciphertext. E2EE is
+// mandatory: there's no way to join voice without it.
 //
 // Every producer and consumer gets an RTCRtpScriptTransform attached through mediasoup-client's
 // onRtpSender / onRtpReceiver hooks. Those run right after the transceiver is created and before
@@ -97,10 +97,14 @@ function onWorkerMessage({ data }) {
   }
 }
 
-function askWorker(message) {
+// `onReply` runs as the reply comes in, before any later worker message is handled.
+function askWorker(message, onReply) {
   const request = nextWorkerRequest++
   return new Promise((resolve) => {
-    workerRequests.set(request, resolve)
+    workerRequests.set(request, (data) => {
+      onReply?.(data)
+      resolve(data)
+    })
     ensureWorker().postMessage({ ...message, request })
   })
 }
@@ -159,7 +163,7 @@ export function setE2eeSelf(id) {
 //                          the session took it, rejects (VoiceRequestError) when it refused it
 //   onFatal(reason)        'update-required' or 'e2ee-failed': the call can't be encrypted
 //   onKeyFrame(sinkNode)   a video sink decrypts again after failures; ask for a keyframe
-//   onMediaReadyChange(ready) video sinks may (or may no longer) be resumed (plan 5.5)
+//   onMediaReadyChange(ready) video sinks may (or may no longer) be resumed
 export function setE2eeHandlers(next) {
   handlers = { ...next }
 }
@@ -204,29 +208,23 @@ export function e2eeGroupEvent(event) {
 }
 
 // Whether video sinks may be resumed: false between joining a channel and the first Execute
-// that includes us, so the first keyframe a sink asks for is one we can decrypt (plan 5.5).
+// that includes us, so the first keyframe a sink asks for is one we can decrypt.
 export function e2eeMediaReady() {
   return status.mediaReady
 }
 
 // ─── Native encoders ─────────────────────────────────────────────
-// A native encoder seals this client's frames with its own sender key and a kid of its own.
-// The key is secret: it goes to the encoder and
-// nowhere else, never into a log or an error.
+// A native encoder seals this client's frames with its own sender key and a kid of its own. The
+// key is secret: it goes to the encoder and nowhere else, never into a log or an error.
 
 // Registers an engine with the worker. Resolves with { engine, format, epoch, key, kid, counter }
 // (`key` base64), or rejects when the worker isn't sending under a key or has no kid left.
 // `onChange` hears of every later change: { type: 'engine-key-changed', format, epoch, key },
 // or { type: 'engine-key-lost' } once the worker sends under no key at all.
 export async function e2eeEngineKey(onChange) {
-  const request = nextWorkerRequest++
-  const reply = await new Promise((resolve) => {
-    workerRequests.set(request, (data) => {
-      // Registered before anything else runs, so no change can come in between.
-      if (data.ok) engineListeners.set(data.engine, onChange)
-      resolve(data)
-    })
-    ensureWorker().postMessage({ type: 'engine-key', request })
+  const reply = await askWorker({ type: 'engine-key' }, (data) => {
+    // Registered before anything else runs, so no change can come in between.
+    if (data.ok) engineListeners.set(data.engine, onChange)
   })
   if (!reply.ok) {
     const error = new Error(`No key for a native encoder (${reply.reason})`)
@@ -248,7 +246,7 @@ export function e2eeReleaseEngineKey(engine) {
 // ─── UI ──────────────────────────────────────────────────────────
 
 // { status: 'idle' | 'joining' | 'keyed' | 'ready' | 'failed', fatal, epoch, callCode, roster,
-//   mediaReady }. `roster` is every client id that can decrypt the call (plan 5.7).
+//   mediaReady }. `roster` is every client id that can decrypt the call.
 export function getE2eeStatus() {
   return status
 }
@@ -259,7 +257,7 @@ export function subscribeE2ee(listener) {
 }
 
 // The roster resolved against the live client list: who can decrypt the call, and which of them
-// aren't anyone we know (a listener the server added behind the channel's back, plan 5.7).
+// aren't anyone we know (a listener the server added behind the channel's back).
 export function e2eeListeners(e2ee, clients, selfId) {
   const names = new Map(clients.map((client) => [String(client.id), client.name]))
   const self = selfId == null ? null : String(selfId)
@@ -300,8 +298,8 @@ async function tracked(create, id) {
   }
 }
 
-// The AAD source tag of each source type (plan 3.4). A frame only decrypts for the source it was
-// sent from, so the node can't play one of a sender's sources into another's sink.
+// The AAD source tag of each source type. A frame only decrypts for the source it was sent from,
+// so the node can't play one of a sender's sources into another's sink.
 const SOURCE_TAG = {
   [SourceType.Microphone]: 1,
   [SourceType.Webcam]: 2,

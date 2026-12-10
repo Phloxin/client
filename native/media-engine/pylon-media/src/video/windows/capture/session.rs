@@ -122,8 +122,8 @@ pub fn make_dpi_aware() {
 }
 
 /// Keeps the process's multithreaded apartment, and with it the Windows Runtime, for the life of
-/// the process. Once, whoever calls first; never undone. Call it when a process that
-/// will capture starts.
+/// the process. Once, whoever calls first; never undone. Call it when a process that will capture
+/// starts.
 ///
 /// Without it the apartment lived only as long as the threads that had entered it: the capture's
 /// own thread and Windows Graphics Capture's frame thread. When the last of them left, COM
@@ -227,8 +227,8 @@ impl Drop for Returned {
 
 /// The frames out of the pool. The pool is closed only once they are back: closing it while the
 /// pipeline still held a frame, or while the encoder was being torn down on the same device, ended
-/// the process with an access violation after a resize. The pipeline drops
-/// its encoder before its kept frame, so waiting for the frames also waits for the encoder.
+/// the process with an access violation after a resize. The pipeline drops its encoder before its
+/// kept frame, so waiting for the frames also waits for the encoder.
 #[derive(Default)]
 struct Outstanding {
     count: Mutex<usize>,
@@ -305,12 +305,12 @@ impl Started {
 /// The capture's thread: starts it, then waits until it is stopped or the item went away.
 pub(super) fn run(resolved: Resolved, max_fps: Option<u32>, shared: Arc<Shared>, events: Events) {
     // No apartment of its own: the thread is in the process's multithreaded apartment, which
-    // `init_runtime` keeps for the life of the process. This thread ending must not end
-    // it, or Windows unloads GraphicsCapture.dll while the capture's frame thread still runs in it.
+    // `init_runtime` keeps for the life of the process. This thread ending must not end it, or
+    // Windows unloads GraphicsCapture.dll while the capture's frame thread still runs in it.
     init_runtime();
     // The item's closed event comes through the thread that made the item, which needs a
-    // dispatcher queue and must pump its messages: without them it never came.
-    // Frames come on the pool's own threads either way.
+    // dispatcher queue and must pump its messages: without them it never came. Frames come on the
+    // pool's own threads either way.
     let options = DispatcherQueueOptions {
         dwSize: size_of::<DispatcherQueueOptions>() as u32,
         threadType: DQTYPE_THREAD_CURRENT,
@@ -348,8 +348,6 @@ pub(super) fn run(resolved: Resolved, max_fps: Option<u32>, shared: Arc<Shared>,
         tracing::warn!(after_ms = FRAMES_BACK.as_millis() as u64, "capture frames still held, the pool closes anyway");
     }
     started.close_pool();
-    // The frames untimed by the compositor's clock with the capture's end, and the
-    // gaps between frames.
     if let Ok(state) = shared.state.lock() {
         tracing::info!(
             delivered = state.delivered,
@@ -472,8 +470,7 @@ fn start(resolved: Resolved, max_fps: Option<u32>, shared: &Arc<Shared>, events:
     }
 }
 
-/// The capture's clock and the gaps between the pool's frames, owned by
-/// the frame handler.
+/// The capture's clock and the gaps between the pool's frames, owned by the frame handler.
 #[derive(Default)]
 struct Clock {
     times: CaptureClock,
@@ -528,9 +525,9 @@ fn clock_of(frame: &Direct3D11CaptureFrame) -> Result<(i64, i64), String> {
     Ok((composed, now))
 }
 
-/// The compositor's time for the frame as an `Instant`: `arrived` plus how far the
-/// compositor's time is ahead of the counter now (it can be the time the frame is
-/// shown, 5 to 12 ms ahead), or minus how far it is behind, with that difference in ms.
+/// The compositor's time for the frame as an `Instant`: `arrived` plus how far the compositor's
+/// time is ahead of the counter now (it can be the time the frame is shown, 5 to 12 ms ahead), or
+/// minus how far it is behind, with that difference in ms.
 fn composed_at(arrived: Instant, composed: i64, now: i64) -> Result<(Instant, f64), String> {
     let ahead = composed - now;
     let span = Duration::from_nanos(ahead.unsigned_abs().saturating_mul(100));
@@ -643,8 +640,7 @@ mod tests {
 
     #[test]
     fn the_least_update_interval_follows_the_variable() {
-        // Unset and `frame` are one frame time, a number is milliseconds, `off` sets
-        // nothing.
+        // Unset and `frame` are one frame time, a number is milliseconds, `off` sets nothing.
         assert_eq!(MinUpdate::from_text(None), Some(MinUpdate::FrameTime));
         assert_eq!(MinUpdate::from_text(None).and_then(|m| m.interval(Some(60))), Some(166_666));
         assert_eq!(MinUpdate::from_text(Some("frame")), Some(MinUpdate::FrameTime));

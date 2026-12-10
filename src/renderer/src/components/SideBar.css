@@ -415,7 +415,6 @@ html[data-transparency='true'] .control-dock {
   transform: translateY(-1px);
 }
 
-/* Tactile press feedback. */
 .control-btn:active:not(:disabled) {
   transform: scale(0.92);
 }

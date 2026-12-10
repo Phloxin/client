@@ -40,15 +40,15 @@ const STREAM_AUDIO_OVERRIDES_KEY = 'streamAudioOverrides'
 const DEFAULT_AUDIO_STATE = { volume: 1, muted: false }
 // Stream-audio state is shown in the UI (the stream view's sliders and mute
 // badges), so changes and per-host reloads are broadcast to subscribers.
-const streamAudioListeners = new Set()
+const streamAudioListeners = createListeners('stream audio')
 // A client's mic level has more than one control (the sidebar row's menu, the
 // profile page), so its changes are broadcast too. A reload for a new server
 // host is not: no control for a client outlives the connection to its server.
-const clientAudioListeners = new Set()
+const clientAudioListeners = createListeners('client audio')
 const clientAudioOverrides = createAudioOverrideStore(CLIENT_AUDIO_OVERRIDES_KEY)
 const streamAudioOverrides = createAudioOverrideStore(
   STREAM_AUDIO_OVERRIDES_KEY,
-  notifyStreamAudioListeners
+  streamAudioListeners.notify
 )
 
 // ─── Rebuildable remote-audio Web Audio graph ────────────────────
@@ -66,7 +66,7 @@ export function buildAudioGraph(entry) {
   const ctx = getPlaybackContext()
   const srcNode = ctx.createMediaStreamSource(entry.stream)
   const gainNode = ctx.createGain()
-  gainNode.gain.value = 0 // start silent; applyAllAudioState() sets the real value
+  gainNode.gain.value = 0
   srcNode.connect(gainNode)
   gainNode.connect(entry.producedType === 'ScreenShareAudio' ? streamBusFor(ctx) : ctx.destination)
 
@@ -294,7 +294,7 @@ export function setMasterVolume(volume) {
   applyAllAudioState()
 }
 
-// Mutes/unmutes playback of all remote audio (deafen).
+// Deafen. Mutes remote mic audio only; stream audio keeps its own level (applyAllAudioState).
 export function setSoundMuted(muted) {
   soundMuted = muted
   applyAllAudioState()
@@ -514,7 +514,6 @@ function createAudioOverrideStore(storageKey, onReload) {
   // Undefined (not null) until the first ensure(), so that one always loads.
   let loadedHost
 
-  // Read the full persisted blob.
   function readPersisted() {
     try {
       return JSON.parse(localStorage.getItem(storageKey) || '{}') || {}
@@ -590,7 +589,7 @@ export function setClientAudioState(clientId, { volume, muted } = {}) {
     muted: muted != null ? muted : current.muted
   })
   applyAllAudioState()
-  notifyClientAudioListeners()
+  clientAudioListeners.notify()
 }
 
 export function getClientAudioState(clientId) {
@@ -600,20 +599,7 @@ export function getClientAudioState(clientId) {
 // `cb()` runs after any change to a client's mic volume or mute. Returns the
 // unsubscribe function.
 export function subscribeClientAudio(cb) {
-  clientAudioListeners.add(cb)
-  return () => {
-    clientAudioListeners.delete(cb)
-  }
-}
-
-function notifyClientAudioListeners() {
-  for (const cb of clientAudioListeners) {
-    try {
-      cb()
-    } catch (err) {
-      console.error('[Soup] client audio listener failed:', err)
-    }
-  }
+  return clientAudioListeners.subscribe(cb)
 }
 
 // Called by the stream view's per-stream controls (the bottom bar's volume and
@@ -635,7 +621,7 @@ export function setStreamAudioState(clientId, { volume, muted } = {}) {
     playbackContext.resume().catch(() => {})
   }
   applyAllAudioState()
-  notifyStreamAudioListeners()
+  streamAudioListeners.notify()
 }
 
 export function getStreamAudioState(clientId) {
@@ -656,18 +642,27 @@ export function getAllStreamAudioState() {
 // `cb()` runs after any stream-audio change and after the overrides reload for
 // a new server host. Returns the unsubscribe function.
 export function subscribeStreamAudio(cb) {
-  streamAudioListeners.add(cb)
-  return () => {
-    streamAudioListeners.delete(cb)
-  }
+  return streamAudioListeners.subscribe(cb)
 }
 
-function notifyStreamAudioListeners() {
-  for (const cb of streamAudioListeners) {
-    try {
-      cb()
-    } catch (err) {
-      console.error('[Soup] stream audio listener failed:', err)
+// Callbacks run in turn on notify(); one that throws is logged and the rest still run.
+function createListeners(label) {
+  const listeners = new Set()
+  return {
+    subscribe(cb) {
+      listeners.add(cb)
+      return () => {
+        listeners.delete(cb)
+      }
+    },
+    notify() {
+      for (const cb of listeners) {
+        try {
+          cb()
+        } catch (err) {
+          console.error(`[Soup] ${label} listener failed:`, err)
+        }
+      }
     }
   }
 }

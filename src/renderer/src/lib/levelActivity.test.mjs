@@ -139,7 +139,7 @@ test('level activity holds through the hysteresis band and drops after the hold'
   assert.equal(activity.isActive(), false)
 })
 
-test('level activity without hysteresis lets a level under the threshold close it (F2 latch)', () => {
+test('level activity without hysteresis lets a level just under the threshold close it', () => {
   const activity = createLevelActivity({ holdMs: 200, hysteresis: 0 })
   let now = 0
   const step = (level) => {
@@ -223,7 +223,7 @@ test('speaking activity on a quiet mic keeps the fixed 12 on and 9 release', () 
   assert.equal(activity.isSpeaking(), false)
 })
 
-test('speaking activity does not latch on noise after speech (F1)', () => {
+test('speaking activity does not latch on noise after speech', () => {
   for (const noiseLevel of [10, 12, 20, 30]) {
     const noise = createNoise(0x9e3779b9 ^ noiseLevel)
     const sim = createDetectorSim()
@@ -336,7 +336,7 @@ test('gate controller reports each open and close once, and release reports clos
   for (let i = 0; i < 10; i++) assert.deepEqual(tick(), { level: 50, open: true })
   assert.deepEqual(events, [true], 'opening is reported once')
 
-  // The F2 latch: a level just under the marker must not hold the gate open.
+  // A level just under the marker must not latch the gate open.
   level = 13
   for (let i = 0; i < 25; i++) tick()
   assert.equal(controller.isOpen(), false, 'a level 2 under the marker closes it')

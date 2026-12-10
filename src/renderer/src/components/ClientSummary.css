@@ -46,8 +46,9 @@
   box-shadow: inset 0 0 0 1px var(--hairline);
 }
 
-/* Channel details: the avatar doubles as the icon set/remove button. A dark
-   scrim with a trash (icon set) or photo-up (no icon) glyph fades in on hover. */
+/* Channel details: the avatar doubles as the icon's button (view it, or pick
+   one when none is set). A dark scrim with a zoom (icon set) or photo-up (no
+   icon) glyph fades in on hover. */
 .channel-summary-avatar-btn {
   position: relative;
   border: none;
@@ -104,12 +105,6 @@
 /* Presence dot notched into the avatar's bottom-right. Borrows the .presence-*
    colour classes from VoiceChannel.css; the ring matches the page background so
    it reads as cut out of the avatar. */
-.client-summary-avatar-wrap {
-  position: relative;
-  flex-shrink: 0;
-  line-height: 0;
-}
-
 .client-summary-avatar-dot {
   position: absolute;
   right: 2px;
@@ -120,19 +115,6 @@
   box-shadow: 0 0 0 3px var(--color-background);
   /* Fill/border come from the .presence-* class (VoiceChannel.css) — don't set
      background here or its later source order overrides the status colour. */
-}
-
-/* Custom status message, shown beside the name only when set. Filled with the
-   page background so it reads as its own chip over the banner gradient. */
-.client-summary-status-box {
-  padding: 6px 12px;
-  border-radius: var(--radius-md);
-  background: var(--color-background);
-  border: 1px solid var(--hairline);
-  color: var(--color-text-secondary, var(--color-text));
-  font-size: var(--font-size-sm);
-  max-width: 340px;
-  overflow-wrap: anywhere;
 }
 
 .client-summary-value {
@@ -230,13 +212,4 @@
   background: var(--color-surface);
   color: var(--color-text);
   font-size: var(--font-size-sm);
-}
-
-/* Server-group icon inside a group chip. */
-.client-summary-group-icon {
-  width: 14px;
-  height: 14px;
-  border-radius: var(--radius-sm);
-  object-fit: cover;
-  flex-shrink: 0;
 }

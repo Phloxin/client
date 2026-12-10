@@ -2,6 +2,12 @@ import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
 import { showMinMaxButtons } from '../main/desktopSession'
 
+// Subscribes `handler` to main's messages on `channel`; returns the unsubscribe.
+function listen(channel, handler) {
+  ipcRenderer.on(channel, handler)
+  return () => ipcRenderer.removeListener(channel, handler)
+}
+
 // MessagePorts can't cross the contextBridge, so the PCM port from main is
 // relayed into the page world via window.postMessage (the page listens for
 // 'audiocapture:port' messages - see renderer/src/lib/screenAudio.js).
@@ -54,11 +60,7 @@ const notifications = {
   close: (key) => ipcRenderer.send('notifications:close', key),
   // cb(target) when a popup is clicked; target is null when it only brings Pylon
   // forward. Returns the unsubscribe.
-  onActivate: (cb) => {
-    const handler = (_e, target) => cb(target)
-    ipcRenderer.on('notifications:activate', handler)
-    return () => ipcRenderer.removeListener('notifications:activate', handler)
-  }
+  onActivate: (cb) => listen('notifications:activate', (_e, target) => cb(target))
 }
 // With PYLON_TEST=1 main records popups instead of showing them (window.pylonTest.osNotify).
 if (isTestHarness) {
@@ -67,7 +69,6 @@ if (isTestHarness) {
     ipcRenderer.invoke('notifications:test-assume-unfocused', value === true)
 }
 
-// Custom APIs for renderer
 const api = {
   platform: process.platform,
   // Read here rather than over IPC so the title bar knows on its first render
@@ -113,22 +114,14 @@ const api = {
     // events: { width, height, jpeg (base64) }; with mode 'stream' the encoded share comes as
     // `preview_frame` events: { codec, key, t_ms, data (base64) }.
     preview: (pid, request) => ipcRenderer.invoke('mediaengine:preview', pid, request),
-    onEvent: (cb) => {
-      const handler = (_e, event) => cb(event)
-      ipcRenderer.on('mediaengine:event', handler)
-      return () => ipcRenderer.removeListener('mediaengine:event', handler)
-    }
+    onEvent: (cb) => listen('mediaengine:event', (_e, event) => cb(event))
   },
   screenAudio: {
     getCapabilities: () => ipcRenderer.invoke('audiocapture:get-capabilities'),
     listApps: () => ipcRenderer.invoke('audiocapture:list-apps'),
     start: (options) => ipcRenderer.invoke('audiocapture:start', options),
     stop: () => ipcRenderer.invoke('audiocapture:stop'),
-    onError: (cb) => {
-      const handler = (_e, payload) => cb(payload)
-      ipcRenderer.on('audiocapture:error', handler)
-      return () => ipcRenderer.removeListener('audiocapture:error', handler)
-    }
+    onError: (cb) => listen('audiocapture:error', (_e, payload) => cb(payload))
   },
   // The session lives in main (src/main/session.js); see renderer/src/lib/auth.js.
   session: {
@@ -136,29 +129,19 @@ const api = {
     clear: () => ipcRenderer.invoke('session:clear'),
     getToken: (opts) => ipcRenderer.invoke('session:get-token', opts),
     refresh: () => ipcRenderer.invoke('session:refresh'),
-    onExpired: (cb) => {
-      const handler = () => cb()
-      ipcRenderer.on('session:expired', handler)
-      return () => ipcRenderer.removeListener('session:expired', handler)
-    },
-    onUpdateRequired: (cb) => {
-      const handler = () => cb()
-      ipcRenderer.on('session:update-required', handler)
-      return () => ipcRenderer.removeListener('session:update-required', handler)
-    }
+    onExpired: (cb) => listen('session:expired', () => cb()),
+    onUpdateRequired: (cb) => listen('session:update-required', () => cb())
   },
   // pylon://join links the OS opened Pylon with. Both take the one pending link, so a link is
   // handled once: getPending() on mount, onJoin(cb) for links that arrive later.
   deepLink: {
     getPending: () => ipcRenderer.invoke('deep-link:take'),
-    onJoin: (cb) => {
-      const handler = () =>
+    onJoin: (cb) =>
+      listen('deep-link:join', () =>
         ipcRenderer.invoke('deep-link:take').then((url) => {
           if (url) cb(url)
         })
-      ipcRenderer.on('deep-link:join', handler)
-      return () => ipcRenderer.removeListener('deep-link:join', handler)
-    }
+      )
   },
   diagnostics: {
     isAvailable: () => ipcRenderer.invoke('diagnostics:is-available'),
@@ -167,9 +150,6 @@ const api = {
   }
 }
 
-// Use `contextBridge` APIs to expose Electron APIs to
-// renderer only if context isolation is enabled, otherwise
-// just add to the DOM global.
 if (process.contextIsolated) {
   try {
     contextBridge.exposeInMainWorld('electron', electronAPI)

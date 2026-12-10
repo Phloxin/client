@@ -5,6 +5,7 @@ import { useAnimatedPresence } from '../lib/animation'
 import { collapseSection, avatarStack, avatarStackItem, spring } from '../lib/motionPresets'
 import { assetUrl } from '../lib/serverConfig'
 import { useMenuPosition } from '../lib/menuPosition'
+import { CLIENT_DND_TYPE } from '../lib/dragTypes'
 import ClientIndicator from './ClientIndicator'
 import './VoiceChannel.css'
 import {
@@ -101,9 +102,12 @@ function VoiceChannel({
     setMenuPos({ x: e.clientX, y: e.clientY })
   }
 
-  // Client entries carry their id under a custom MIME type so this only reacts to
-  // a client drag, never the channel-reorder drag (which uses text/plain).
-  const CLIENT_DND_TYPE = 'application/x-client-id'
+  // A menu entry's click: close the menu, then run the action for this channel.
+  const menuAction = (action) => () => {
+    setMenuPos(null)
+    action?.(channel.id)
+  }
+
   const handleClientDragOver = (e) => {
     if (!onMoveClient || !e.dataTransfer.types.includes(CLIENT_DND_TYPE)) return
     e.preventDefault()
@@ -256,40 +260,24 @@ function VoiceChannel({
           <button
             type="button"
             className="channel-context-item"
-            onClick={() => {
-              setMenuPos(null)
-              onShowChannelSummary?.(channel.id)
-            }}
+            onClick={menuAction(onShowChannelSummary)}
           >
             <IconInfoCircle size={16} /> Channel Details
           </button>
-          <button
-            type="button"
-            className="channel-context-item"
-            onClick={() => {
-              setMenuPos(null)
-              onOpenFiles?.(channel.id)
-            }}
-          >
+          <button type="button" className="channel-context-item" onClick={menuAction(onOpenFiles)}>
             <IconFiles size={16} /> Files
           </button>
           <button
             type="button"
             className="channel-context-item"
-            onClick={() => {
-              setMenuPos(null)
-              onRequestCreateChannel?.(channel.id)
-            }}
+            onClick={menuAction(onRequestCreateChannel)}
           >
             <IconPlus size={16} /> Add Channel
           </button>
           <button
             type="button"
             className="channel-context-item danger"
-            onClick={() => {
-              setMenuPos(null)
-              onDeleteChannel?.(channel.id)
-            }}
+            onClick={menuAction(onDeleteChannel)}
           >
             <IconTrash size={16} /> Delete Channel
           </button>

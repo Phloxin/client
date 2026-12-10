@@ -316,22 +316,20 @@ pub struct FileSource {
     fps: u32,
 }
 
+fn read(path: &Path) -> Result<Vec<u8>, Error> {
+    std::fs::read(path).map_err(|e| Error::io(&path.display().to_string(), e))
+}
+
 impl FileSource {
     pub fn open(path: impl AsRef<Path>, fps: u32) -> Result<Self, Error> {
-        let path = path.as_ref();
-        let stream = std::fs::read(path).map_err(|e| Error::io(&path.display().to_string(), e))?;
-        Self::from_annex_b(&stream, fps)
+        Self::from_annex_b(&read(path.as_ref())?, fps)
     }
 
     /// A file of the session's codec: Annex-B for H264 (either profile), IVF for AV1.
     pub fn open_for(path: impl AsRef<Path>, fps: u32, codec: VideoCodec) -> Result<Self, Error> {
         match codec {
             VideoCodec::H264 | VideoCodec::H264High => Self::open(path, fps),
-            VideoCodec::Av1 => {
-                let path = path.as_ref();
-                let file = std::fs::read(path).map_err(|e| Error::io(&path.display().to_string(), e))?;
-                Self::from_ivf(&file, fps)
-            }
+            VideoCodec::Av1 => Self::from_ivf(&read(path.as_ref())?, fps),
         }
     }
 

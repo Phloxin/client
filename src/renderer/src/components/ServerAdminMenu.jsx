@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { IconCopy, IconLink, IconPlus, IconTicket, IconTrash } from '@tabler/icons-react'
 import { authFetch } from '../lib/auth'
+import { jsonInit } from '../lib/http'
 import { apiBase, throwIfError } from '../lib/serverConfig'
 import { inviteLink } from '../lib/invite'
 import './ServerAdminMenu.css'
@@ -27,7 +28,7 @@ const EXPIRY_OPTIONS = [
   [30 * DAY, '30 days']
 ]
 
-const formatTime = (ms) =>
+const formatDateTime = (ms) =>
   new Date(ms).toLocaleString([], {
     month: 'short',
     day: 'numeric',
@@ -84,11 +85,7 @@ function ServerAdminMenu({ isAdmin, canCreateInvites, host, clients = [], onErro
     if (mode === registration || busy) return
     setBusy(true)
     try {
-      const settings = await request('/server/settings', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ registration: mode })
-      })
+      const settings = await request('/server/settings', jsonInit('PATCH', { registration: mode }))
       setRegistration(settings?.registration ?? mode)
       onSuccess?.(mode === 'invite' ? 'Registration is now invite only' : 'Registration is open')
     } catch (err) {
@@ -102,11 +99,7 @@ function ServerAdminMenu({ isAdmin, canCreateInvites, host, clients = [], onErro
     if (busy) return
     setBusy(true)
     try {
-      const invite = await request('/invites', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      })
+      const invite = await request('/invites', jsonInit('POST', body))
       setInvites((prev) => [invite, ...prev])
     } catch (err) {
       onError?.(`Failed to create invite: ${err.message}`, err)
@@ -237,7 +230,7 @@ function ServerAdminMenu({ isAdmin, canCreateInvites, host, clients = [], onErro
                       </span>
                       <span className="sa-meta">
                         {status} · {invite.uses}/{invite.max_uses ?? '∞'} uses · expires{' '}
-                        {formatTime(invite.expires_at)} · by {creatorName(invite.created_by)}
+                        {formatDateTime(invite.expires_at)} · by {creatorName(invite.created_by)}
                       </span>
                     </div>
                     <button

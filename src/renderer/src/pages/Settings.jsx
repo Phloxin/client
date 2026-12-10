@@ -24,6 +24,7 @@ import KeybindsSettings from '../components/KeybindsSettings'
 import AdvancedSettings from '../components/AdvancedSettings'
 import GeneralSettings from '../components/GeneralSettings'
 import AccountSettings from '../components/AccountSettings'
+import SettingsToggleRow from '../components/SettingsToggleRow'
 import {
   SOUND_SECTIONS,
   SOUND_DEFAULTS,
@@ -227,31 +228,22 @@ function Settings({ account }) {
                   </select>
                 </div>
 
-                <div className="settings-section settings-toggle-row">
-                  <div className="settings-toggle-copy">
-                    <label htmlFor="transparency-toggle">Background Transparency</label>
-                    <p className="settings-section-desc">
-                      {isLinux
-                        ? 'Let the desktop show through a semi-transparent window background. ' +
-                          'Needs a compositing window manager. Any blur comes from the ' +
-                          'compositor: Hyprland blurs by default, KDE and GNOME need a blur ' +
-                          'effect or extension. Restarts the app.'
-                        : 'Show a blurred, semi-transparent window background. Uses Acrylic ' +
-                          'on Windows 11.'}
-                    </p>
-                  </div>
-                  <label className="toggle-switch">
-                    <input
-                      type="checkbox"
-                      id="transparency-toggle"
-                      checked={appearanceSettings.transparencyEnabled}
-                      onChange={(e) =>
-                        updateAppearanceSettings({ transparencyEnabled: e.target.checked })
-                      }
-                    />
-                    <span className="toggle-slider" />
-                  </label>
-                </div>
+                <SettingsToggleRow
+                  id="transparency-toggle"
+                  label="Background Transparency"
+                  checked={appearanceSettings.transparencyEnabled}
+                  onChange={(checked) => updateAppearanceSettings({ transparencyEnabled: checked })}
+                >
+                  <p className="settings-section-desc">
+                    {isLinux
+                      ? 'Let the desktop show through a semi-transparent window background. ' +
+                        'Needs a compositing window manager. Any blur comes from the ' +
+                        'compositor: Hyprland blurs by default, KDE and GNOME need a blur ' +
+                        'effect or extension. Restarts the app.'
+                      : 'Show a blurred, semi-transparent window background. Uses Acrylic ' +
+                        'on Windows 11.'}
+                  </p>
+                </SettingsToggleRow>
 
                 {isLinux && appearanceSettings.transparencyEnabled !== windowTransparent && (
                   <div className="settings-section settings-restart-notice">
@@ -286,88 +278,52 @@ function Settings({ account }) {
                   </div>
                 )}
 
-                <div className="settings-section settings-toggle-row">
-                  <div className="settings-toggle-copy">
-                    <label htmlFor="gradients-toggle">Surface Gradients</label>
-                    <p className="settings-section-desc">
-                      Add soft gradient shading to backgrounds, panels, and buttons for extra depth.
-                      Turn off for flat, solid surfaces.
-                    </p>
-                  </div>
-                  <label className="toggle-switch">
-                    <input
-                      type="checkbox"
-                      id="gradients-toggle"
-                      checked={appearanceSettings.gradientsEnabled}
-                      onChange={(e) =>
-                        updateAppearanceSettings({ gradientsEnabled: e.target.checked })
-                      }
-                    />
-                    <span className="toggle-slider" />
-                  </label>
-                </div>
+                <SettingsToggleRow
+                  id="gradients-toggle"
+                  label="Surface Gradients"
+                  checked={appearanceSettings.gradientsEnabled}
+                  onChange={(checked) => updateAppearanceSettings({ gradientsEnabled: checked })}
+                >
+                  <p className="settings-section-desc">
+                    Add soft gradient shading to backgrounds, panels, and buttons for extra depth.
+                    Turn off for flat, solid surfaces.
+                  </p>
+                </SettingsToggleRow>
 
-                <div className="settings-section settings-toggle-row">
-                  <div className="settings-toggle-copy">
-                    <label htmlFor="shadows-toggle">Shadows</label>
-                    <p className="settings-section-desc">
-                      Add soft drop shadows to raised surfaces like panels, popovers, and dialogs
-                      for a sense of depth. Turn off for a flatter look.
-                    </p>
-                  </div>
-                  <label className="toggle-switch">
-                    <input
-                      type="checkbox"
-                      id="shadows-toggle"
-                      checked={appearanceSettings.shadowsEnabled}
-                      onChange={(e) =>
-                        updateAppearanceSettings({ shadowsEnabled: e.target.checked })
-                      }
-                    />
-                    <span className="toggle-slider" />
-                  </label>
-                </div>
+                <SettingsToggleRow
+                  id="shadows-toggle"
+                  label="Shadows"
+                  checked={appearanceSettings.shadowsEnabled}
+                  onChange={(checked) => updateAppearanceSettings({ shadowsEnabled: checked })}
+                >
+                  <p className="settings-section-desc">
+                    Add soft drop shadows to raised surfaces like panels, popovers, and dialogs for
+                    a sense of depth. Turn off for a flatter look.
+                  </p>
+                </SettingsToggleRow>
 
-                <div className="settings-section settings-toggle-row">
-                  <div className="settings-toggle-copy">
-                    <label htmlFor="group-tags-toggle">Server Group Tags</label>
-                    <p className="settings-section-desc">
-                      Show each user&apos;s server group names as small pills next to their name in
-                      channel and user lists.
-                    </p>
-                  </div>
-                  <label className="toggle-switch">
-                    <input
-                      type="checkbox"
-                      id="group-tags-toggle"
-                      checked={appearanceSettings.showGroupTags}
-                      onChange={(e) =>
-                        updateAppearanceSettings({ showGroupTags: e.target.checked })
-                      }
-                    />
-                    <span className="toggle-slider" />
-                  </label>
-                </div>
+                <SettingsToggleRow
+                  id="group-tags-toggle"
+                  label="Server Group Tags"
+                  checked={appearanceSettings.showGroupTags}
+                  onChange={(checked) => updateAppearanceSettings({ showGroupTags: checked })}
+                >
+                  <p className="settings-section-desc">
+                    Show each user&apos;s server group names as small pills next to their name in
+                    channel and user lists.
+                  </p>
+                </SettingsToggleRow>
 
-                <div className="settings-section settings-toggle-row">
-                  <div className="settings-toggle-copy">
-                    <label htmlFor="group-icons-toggle">Server Group Icons</label>
-                    <p className="settings-section-desc">
-                      Show server group icon badges on the right side of client rows.
-                    </p>
-                  </div>
-                  <label className="toggle-switch">
-                    <input
-                      type="checkbox"
-                      id="group-icons-toggle"
-                      checked={appearanceSettings.showGroupIcons}
-                      onChange={(e) =>
-                        updateAppearanceSettings({ showGroupIcons: e.target.checked })
-                      }
-                    />
-                    <span className="toggle-slider" />
-                  </label>
-                </div>
+                <SettingsToggleRow
+                  id="group-icons-toggle"
+                  label="Server Group Icons"
+                  checked={appearanceSettings.showGroupIcons}
+                  onChange={(checked) => updateAppearanceSettings({ showGroupIcons: checked })}
+                >
+                  <p className="settings-section-desc">
+                    Show server group icon badges on the right side of client rows.
+                  </p>
+                </SettingsToggleRow>
 
                 <div className="settings-section">
                   <label htmlFor="interface-font">Interface Font</label>
@@ -443,24 +399,16 @@ function Settings({ account }) {
               </div>
 
               <div className="settings-panel-group">
-                <div className="settings-section settings-toggle-row">
-                  <div className="settings-toggle-copy">
-                    <label htmlFor="animations-toggle">Animations</label>
-                    <p className="settings-section-desc">
-                      Subtle motion for loading/joining channels and switching between channel
-                      views.
-                    </p>
-                  </div>
-                  <label className="toggle-switch">
-                    <input
-                      type="checkbox"
-                      id="animations-toggle"
-                      checked={animationSettings.enabled}
-                      onChange={(e) => updateAnimationSettings({ enabled: e.target.checked })}
-                    />
-                    <span className="toggle-slider" />
-                  </label>
-                </div>
+                <SettingsToggleRow
+                  id="animations-toggle"
+                  label="Animations"
+                  checked={animationSettings.enabled}
+                  onChange={(checked) => updateAnimationSettings({ enabled: checked })}
+                >
+                  <p className="settings-section-desc">
+                    Subtle motion for loading/joining channels and switching between channel views.
+                  </p>
+                </SettingsToggleRow>
 
                 {animationSettings.enabled &&
                   [
@@ -473,22 +421,15 @@ function Settings({ account }) {
                     { key: 'tabs', label: 'Tab Dragging', on: 'on' },
                     { key: 'callBar', label: 'Call Bar', on: 'on' }
                   ].map(({ key, label, on }) => (
-                    <div key={key} className="settings-section settings-toggle-row">
-                      <div className="settings-toggle-copy">
-                        <label htmlFor={`anim-${key}`}>{label}</label>
-                      </div>
-                      <label className="toggle-switch">
-                        <input
-                          type="checkbox"
-                          id={`anim-${key}`}
-                          checked={animationSettings[key] !== 'off'}
-                          onChange={(e) =>
-                            updateAnimationSettings({ [key]: e.target.checked ? on : 'off' })
-                          }
-                        />
-                        <span className="toggle-slider" />
-                      </label>
-                    </div>
+                    <SettingsToggleRow
+                      key={key}
+                      id={`anim-${key}`}
+                      label={label}
+                      checked={animationSettings[key] !== 'off'}
+                      onChange={(checked) =>
+                        updateAnimationSettings({ [key]: checked ? on : 'off' })
+                      }
+                    />
                   ))}
               </div>
             </div>

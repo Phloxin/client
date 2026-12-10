@@ -7,6 +7,7 @@
 ;(() => {
   const $ = (id) => document.getElementById(id)
   const { same, kindOf, playable, sorted } = unosteps
+  const { TROPHY, span } = casino
   const AWAY_TURN_MS = 3000
   const FLY_MS = 360
   const DRAW_GAP_MS = 170
@@ -21,8 +22,6 @@
   const POD_GAP = 6
   const DECK = 108
   const BITS = ['#f3c552', '#dc3b35', '#2f9f57', '#2b72e0', '#f2bb22', '#ffffff']
-  const TROPHY =
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10v2h3v3a4 4 0 0 1-3.4 3.95A5 5 0 0 1 13 14.9V18h3v3H8v-3h3v-3.1a5 5 0 0 1-3.6-2.95A4 4 0 0 1 4 8V5h3zm0 4H6v1a2 2 0 0 0 1 1.73zm10 0v2.73A2 2 0 0 0 18 8V7z"/></svg>'
   const LEGEND = [
     [
       [
@@ -69,6 +68,7 @@
   const table = $('table')
   const layer = $('fx')
   const fx = casino.stage(layer)
+  const { cue, settle, pop, bits, confetti } = casino.effects(fx, layer, BITS)
   const around = $('around')
   const podsEl = $('pods')
   const centre = $('centre')
@@ -78,12 +78,6 @@
   const mineEl = $('mine')
   const handEl = $('hand')
   const colors = $('colors')
-  const span = (className, text) => {
-    const el = document.createElement('span')
-    el.className = className
-    if (text != null) el.textContent = text
-    return el
-  }
 
   // ── Reading a snapshot ────────────────────────────────────────────────────
 
@@ -231,9 +225,7 @@
       wrap.prepend(room.avatarEl(id))
     }
     // The crown sits on the avatar and the wins hang from it, so the name keeps the plate.
-    const crown = wrap.querySelector('.crown')
-    if (same(view.leader, id) && !crown) wrap.appendChild(casino.crown())
-    if (!same(view.leader, id)) crown?.remove()
+    casino.setCrown(wrap, same(view.leader, id))
     const wins = view.wins?.[String(id)] ?? 0
     seat.wins.hidden = wins === 0
     seat.wins.lastElementChild.textContent = String(wins)
@@ -697,46 +689,6 @@
 
   // ── Moves ─────────────────────────────────────────────────────────────────
 
-  // Ends every move, the ones a move's end started included.
-  function settle() {
-    for (const id of cues) clearTimeout(id)
-    cues.clear()
-    for (let i = 0; i < 8 && fx.busy; i++) fx.snap()
-  }
-
-  // Sounds go by the clock alone, so moves that are cut short play none of what was left.
-  const cues = new Set()
-  function cue(name, delay = 0) {
-    const id = setTimeout(() => {
-      cues.delete(id)
-      bridge.sound(name)
-    }, delay)
-    cues.add(id)
-  }
-
-  const POP = [
-    { opacity: 0, transform: 'translate(-50%, -50%) scale(0.5)' },
-    { opacity: 1, transform: 'translate(-50%, -50%) scale(1.12)', offset: 0.16 },
-    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.26 },
-    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.8 },
-    { opacity: 0, transform: 'translate(-50%, -75%) scale(1)' }
-  ]
-  const BLINK = [
-    { opacity: 0 },
-    { opacity: 1, offset: 0.15 },
-    { opacity: 1, offset: 0.8 },
-    { opacity: 0 }
-  ]
-
-  // Shows `el` in `parent` for `ms` from `delay`, then takes it out.
-  function pop(parent, el, delay, ms) {
-    fx.at(delay, () => {
-      parent.appendChild(el)
-      el.animate(casino.motion.reduced ? BLINK : POP, { duration: ms, fill: 'both' })
-      fx.at(ms, () => el.remove())
-    })
-  }
-
   // A word over a seat.
   function flash(seat, text, kind, delay = 0) {
     if (!seat) return
@@ -753,32 +705,6 @@
     el.style.left = `${mid.left + mid.width / 2 - base.left}px`
     el.style.top = `${mid.top + (above ? 0 : mid.height / 2) - base.top}px`
     pop(layer, el, delay, ms)
-  }
-
-  // Small pieces thrown over the table; make(i, base) gives each its start and its frames.
-  function bits(n, make) {
-    if (casino.motion.reduced) return
-    const base = layer.getBoundingClientRect()
-    const els = []
-    let longest = 0
-    for (let i = 0; i < n; i++) {
-      const { x, y, frames, duration, delay = 0 } = make(i, base)
-      const el = document.createElement('i')
-      el.className = i % 3 === 0 ? 'bit round' : 'bit'
-      el.style.left = `${x - base.left}px`
-      el.style.top = `${y - base.top}px`
-      el.style.background = BITS[i % BITS.length]
-      layer.appendChild(el)
-      el.animate(frames, {
-        duration,
-        delay,
-        fill: 'both',
-        easing: 'cubic-bezier(0.15, 0.7, 0.3, 1)'
-      })
-      els.push(el)
-      longest = Math.max(longest, duration + delay)
-    }
-    fx.at(longest, () => els.forEach((el) => el.remove()))
   }
 
   function sparkle(target) {
@@ -805,25 +731,6 @@
             transform: `translate(calc(-50% + ${dx * 1.08}px), calc(-50% + ${dy * 1.08 + 16}px)) rotate(${spin}deg)`,
             opacity: 0
           }
-        ]
-      }
-    })
-  }
-
-  function confetti() {
-    bits(80, (_i, base) => {
-      const fall = base.height * (0.65 + Math.random() * 0.4)
-      const drift = Math.round((Math.random() - 0.5) * 140)
-      const spin = Math.round((Math.random() - 0.5) * 1080)
-      return {
-        x: base.left + Math.random() * base.width,
-        y: base.top - 12,
-        delay: Math.random() * 600,
-        duration: 1700 + Math.random() * 1300,
-        frames: [
-          { transform: 'translate(0, 0) rotate(0deg)', opacity: 1 },
-          { opacity: 1, offset: 0.8 },
-          { transform: `translate(${drift}px, ${fall}px) rotate(${spin}deg)`, opacity: 0 }
         ]
       }
     })
@@ -1290,13 +1197,12 @@
   })
 
   for (const [cards, name, text] of LEGEND) {
-    const dt = document.createElement('dt')
-    dt.append(...cards.map((c) => unofaces.card(c)))
-    const dd = document.createElement('dd')
-    const b = document.createElement('b')
-    b.textContent = name
-    dd.append(b, text)
-    $('legend').append(dt, dd)
+    casino.legendEntry(
+      $('legend'),
+      cards.map((c) => unofaces.card(c)),
+      name,
+      text
+    )
   }
   for (const color of unofaces.COLORS) {
     const chip = span(`shape ${color}`)

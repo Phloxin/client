@@ -908,6 +908,8 @@
     PAPERS,
     PATTERN_LABELS,
     css,
+    clamp,
+    fontOf,
     toolOf,
     paperOf,
     patternOf,

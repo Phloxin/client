@@ -34,10 +34,6 @@ export function configureStreamDiagnostics(dependencies = {}) {
 // previous-sample maps are separate, so the two pollers never corrupt each
 // other's deltas.
 
-// Start a periodic per-stream stats poll for a diagnostics UI. onSample is called
-// once per tick with { ts, streams:[...] } (see the stream shape below). Returns a
-// stop() that clears the interval and drops this call's delta state. Each call
-// owns its closure state, so independent calls never corrupt one another.
 // The send transport's aggregate bandwidth estimate. availableOutgoingBitrate is
 // exposed ONLY on the ICE candidate-pair report, which RTCRtpSender.getStats()
 // never includes (it returns just the sender-relevant subset: outbound-rtp,
@@ -63,6 +59,9 @@ async function readOutgoingBitrate() {
   }
 }
 
+// onSample is called once per tick with { ts, streams: [...] }. Returns a stop() that clears
+// the interval and drops this call's delta state. Each call owns its closure state, so
+// independent calls never corrupt one another.
 export function startStreamDebugStats(onSample, intervalMs = 1000) {
   // send/video only: key -> the per-producer previousByOutboundId map that
   // computeOutboundVideoSample() mutates. Never shared across streams or with the
@@ -86,10 +85,9 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
       // read (only ever stamped onto send-video rows) is skipped otherwise.
       let hasSendVideo = false
 
-      // Module state is read LIVE here: producers is reassigned on reset and
-      // the share contexts / remoteConsumers churn constantly, so a captured reference
-      // would go stale. Referencing the module bindings each tick always sees the
-      // current media state (a mid-tick resetMediaState just yields fewer streams).
+      // The getters are called each tick: producers is reassigned on reset and the share
+      // contexts and remoteConsumers churn constantly, so a captured reference would go
+      // stale (a mid-tick resetMediaState just yields fewer streams).
       // A native screen share has no RTCRtpSender: its numbers are the engine's
       // latest statistics, read synchronously off the producer.
       const pushNativeSend = (producer, producedType) => {
@@ -137,8 +135,6 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
             try {
               const report = await sender.getStats()
               if (kind === 'video') {
-                // One previousByOutboundId map per stream key (created on first use);
-                // computeOutboundVideoSample owns/mutates it.
                 let perStreamMap = outboundPrevByKey.get(key)
                 if (!perStreamMap) {
                   perStreamMap = new Map()
@@ -214,7 +210,6 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
           pushSend(ctx.audioProducer, 'audio', 'ScreenShareAudio')
         }
       }
-      // Consumed remote streams.
       for (const [producerId, entry] of getRemoteConsumers()) {
         if (entry.consumer?.closed) continue
         pushRecv(producerId, entry)

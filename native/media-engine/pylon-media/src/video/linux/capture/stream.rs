@@ -146,7 +146,7 @@ fn buffer_pods(dmabuf: bool) -> Result<Vec<Vec<u8>>, String> {
     let buffers = serialize(Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
-        properties: vec![property(spa_sys::SPA_PARAM_BUFFERS_dataType, Value::Int(types as i32))],
+        properties: vec![property(spa_sys::SPA_PARAM_BUFFERS_dataType, Value::Int(types))],
     })?;
     let header = serialize(Object {
         type_: SpaTypes::ObjectParamMeta.as_raw(),
@@ -203,15 +203,15 @@ struct Local {
     format_at: Option<Instant>,
     /// What the capture ended with, once it has.
     over: Option<CaptureEvent>,
-    /// The frames' capture times, DMA-BUF and memory frames alike, and
-    /// whether the first frame said which clock it is timed by.
+    /// The frames' capture times, DMA-BUF and memory frames alike, and whether the first frame
+    /// said which clock it is timed by.
     clock: CaptureClock,
     clock_logged: bool,
 }
 
-/// How long before `now` (both CLOCK_MONOTONIC, in nanoseconds) the compositor composed a
-/// frame whose header says `pts`, negative for a `pts` after `now`: the capture
-/// clock's window decides whether it is trusted. `None` for a `pts` of 0 or less.
+/// How long before `now` (both CLOCK_MONOTONIC, in nanoseconds) the compositor composed a frame
+/// whose header says `pts`, negative for a `pts` after `now`: the capture clock's window decides
+/// whether it is trusted. `None` for a `pts` of 0 or less.
 fn frame_age(pts: i64, now: u64) -> Option<i64> {
     let now = i64::try_from(now).ok()?;
     if pts <= 0 {

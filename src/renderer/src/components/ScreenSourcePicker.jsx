@@ -4,6 +4,7 @@ import { motion } from 'motion/react'
 import { useAnimationCategory } from '../context/SettingsContext'
 import { overlayPop } from '../lib/motionPresets'
 import SegmentedTabs from './SegmentedTabs'
+import PickerSegment from './PickerSegment'
 import './ScreenSourcePicker.css'
 import {
   IconDeviceDesktop,
@@ -15,7 +16,22 @@ import {
   IconChevronRight
 } from '@tabler/icons-react'
 import { getScreenAudioCapabilities, listScreenAudioApps } from '../lib/screenAudio'
-import { RESOLUTIONS, audioOptionsFor } from '../lib/captureOptions'
+import {
+  FPS_OPTIONS,
+  RESOLUTIONS,
+  RESOLUTION_OPTIONS,
+  audioOptionsFor
+} from '../lib/captureOptions'
+
+const OPTIMIZE_OPTIONS = [
+  { value: 'detail', label: 'Detail' },
+  { value: 'motion', label: 'Motion (games)' }
+]
+const CODEC_OPTIONS = [
+  { value: 'auto', label: 'Automatic' },
+  { value: 'h264', label: 'H.264' },
+  { value: 'av1', label: 'AV1' }
+]
 
 // Preselect audio apps whose name plausibly matches the shared window's title.
 function matchAppsToWindow(apps, windowName) {
@@ -110,7 +126,6 @@ function ScreenSourcePicker({ onSelect, onCancel, initialTab = 'screens' }) {
       .then((result) => {
         if (cancelled) return
         setSources(result)
-        // Pre-select the first screen for a sensible default
         const firstScreen = result.find((s) => s.isScreen) || result[0]
         if (firstScreen && !openedOnDevices) {
           setSelectedId(firstScreen.id)
@@ -204,8 +219,7 @@ function ScreenSourcePicker({ onSelect, onCancel, initialTab = 'screens' }) {
     audioSelectionTouched.current = true
     setSelectedApps((prev) => {
       const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
+      if (!next.delete(id)) next.add(id)
       return next
     })
   }
@@ -436,51 +450,26 @@ function ScreenSourcePicker({ onSelect, onCancel, initialTab = 'screens' }) {
                     ))}
                   </select>
                 ) : (
-                  <div className="picker-segment">
-                    {audioOptions.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={`picker-segment-btn${effectiveAudioMode === opt.value ? ' active' : ''}`}
-                        onClick={() => selectAudioMode(opt.value)}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
+                  <PickerSegment
+                    options={audioOptions}
+                    value={effectiveAudioMode}
+                    onChange={selectAudioMode}
+                  />
                 )}
               </div>
 
               <div className="picker-quality-group">
                 <span className="picker-quality-label">FPS</span>
-                <div className="picker-segment">
-                  {[30, 60].map((val) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className={`picker-segment-btn${fps === val ? ' active' : ''}`}
-                      onClick={() => setFps(val)}
-                    >
-                      {val}
-                    </button>
-                  ))}
-                </div>
+                <PickerSegment options={FPS_OPTIONS} value={fps} onChange={setFps} />
               </div>
 
               <div className="picker-quality-group">
                 <span className="picker-quality-label">Resolution</span>
-                <div className="picker-segment">
-                  {RESOLUTIONS.map(({ label }) => (
-                    <button
-                      key={label}
-                      type="button"
-                      className={`picker-segment-btn${resolution === label ? ' active' : ''}`}
-                      onClick={() => setResolution(label)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
+                <PickerSegment
+                  options={RESOLUTION_OPTIONS}
+                  value={resolution}
+                  onChange={setResolution}
+                />
               </div>
 
               <button
@@ -497,41 +486,20 @@ function ScreenSourcePicker({ onSelect, onCancel, initialTab = 'screens' }) {
                 <>
                   <div className="picker-quality-group">
                     <span className="picker-quality-label">Optimize</span>
-                    <div className="picker-segment">
-                      {[
-                        { value: 'detail', label: 'Detail' },
-                        { value: 'motion', label: 'Motion (games)' }
-                      ].map(({ value, label }) => (
-                        <button
-                          key={value}
-                          type="button"
-                          className={`picker-segment-btn${optimizeFor === value ? ' active' : ''}`}
-                          onClick={() => setOptimizeFor(value)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
+                    <PickerSegment
+                      options={OPTIMIZE_OPTIONS}
+                      value={optimizeFor}
+                      onChange={setOptimizeFor}
+                    />
                   </div>
 
                   <div className="picker-quality-group">
                     <span className="picker-quality-label">Preferred Codec</span>
-                    <div className="picker-segment">
-                      {[
-                        { value: 'auto', label: 'Automatic' },
-                        { value: 'h264', label: 'H.264' },
-                        { value: 'av1', label: 'AV1' }
-                      ].map(({ value, label }) => (
-                        <button
-                          key={value}
-                          type="button"
-                          className={`picker-segment-btn${codecPref === value ? ' active' : ''}`}
-                          onClick={() => setCodecPref(value)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
+                    <PickerSegment
+                      options={CODEC_OPTIONS}
+                      value={codecPref}
+                      onChange={setCodecPref}
+                    />
                   </div>
                 </>
               )}

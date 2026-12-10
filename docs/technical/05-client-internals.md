@@ -9,7 +9,7 @@ and the activities sandbox are built.
 
 ## 5.1 Electron main process
 
-[`src/main/`](../../src/main/) — 19 modules plus their self-checks. `index.js` is the wiring; almost
+[`src/main/`](../../src/main/) — 20 modules plus their self-checks. `index.js` is the wiring; almost
 everything with a decision in it is a separate, Electron-free module with a
 self-check beside it.
 
@@ -22,11 +22,11 @@ self-check beside it.
 | [`audioCapture.js`](../../src/main/audioCapture.js) + [`audioCaptureHost.js`](../../src/main/audioCaptureHost.js) | Native screen-share audio: capability probe, app list, start/stop, PCM `MessagePort` plumbing, out-of-process host |
 | [`captureTarget.js`](../../src/main/captureTarget.js), [`screenSourceMatch.js`](../../src/main/screenSourceMatch.js), [`windowFollow.js`](../../src/main/windowFollow.js) | Which window/screen a share is actually on, and when a share should follow a replaced window |
 | [`keybinds.js`](../../src/main/keybinds.js) | The passive OS key hook (`uiohook-napi`) and the Wayland portal path |
-| [`tray.js`](../../src/main/tray.js) | Windows tray icon with live mic state, menu, close-to-tray |
+| [`tray.js`](../../src/main/tray.js) | Windows tray icon with live mic state and a menu |
 | [`osNotifications.js`](../../src/main/osNotifications.js) | Desktop notifications, click routing, and a record-instead-of-show mode for the test harness |
 | [`updater.js`](../../src/main/updater.js) | `electron-updater`: check → download → install, with progress broadcast to all windows |
 | [`diagnostics.js`](../../src/main/diagnostics.js) | A warning/error log ring on disk plus an export-to-file dialog |
-| [`desktopSession.js`](../../src/main/desktopSession.js) | Desktop-environment detection, which decides whether the custom title bar shows minimise/maximise |
+| [`desktopSession.js`](../../src/main/desktopSession.js), [`platform.js`](../../src/main/platform.js) | Desktop-environment detection, which decides whether the custom title bar shows minimise/maximise; `isWayland`, which sends capture and global shortcuts through the portals |
 
 ### Window creation
 
@@ -309,7 +309,7 @@ a game follows the app's theme without being able to read the page.
 | ------- | -------------- | -------------- |
 | Frameless chrome | `TitleBar.jsx` + `window-*` IPC, resolved from the *calling* window so any frameless window works | Minimise/maximise are hidden on bare window managers — tiling WMs (sway, Hyprland, niri, i3, dwm) have no use for them. An allowlist of known desktop environments decides, because the list of window managers is open-ended; `PYLON_WINDOW_BUTTONS=show\|hide` overrides |
 | Global hotkeys | `uiohook-napi`, **passive** (observes without consuming) | X11, Windows, macOS. Wayland forbids passive observation, so Electron registers each action through the XDG Global Shortcuts portal. Capturing a binding always uses focused renderer key events |
-| Tray | `tray.js` with four generated icons: idle / talking / muted / deafened, plus Open/Mute/Deafen/Quit and close-to-tray | Windows; no-op elsewhere |
+| Tray | `tray.js` with four generated icons: idle / talking / muted / deafened, plus an Open/Mute/Deafen/Quit menu | Windows; no-op elsewhere |
 | OS notifications | `osNotifications.js`; the renderer decides *whether* an event deserves a popup, main decides *how* to show it, and clicks route back to the right view | Returns `shown` / `focused` / `unsupported` / `invalid` / `recorded` so the caller knows what happened |
 | Keep awake | `powerSaveBlocker` via `set-idle-inhibitor` | Windows, Linux |
 | Launch on startup | Electron login-item settings, **read back from the OS registry** rather than from app settings | So the UI cannot disagree with reality |

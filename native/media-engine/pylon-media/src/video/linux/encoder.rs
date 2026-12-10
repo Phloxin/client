@@ -6,14 +6,14 @@ use std::{ffi::CString, ptr, sync::Arc, time::Instant};
 use ffmpeg_sys_next as ff;
 
 use super::{
-    DmaBufFrame,
+    DmaBufFrame, fourcc_text,
     preview::{PreviewFrame, VaapiPreview},
     va,
 };
 use crate::{
     Error, VideoCodec,
     video::{
-        EncoderConfig, FrameEncoder, Packet, Preview,
+        EncoderConfig, FrameEncoder, Packet, Preview, buffer_bits,
         ffi::{self, Buffer, Codec, Frame, Graph, Options, check},
         preview::PreviewWorker,
         sizing::{EncodeLimits, Resizes, encoded_size},
@@ -43,10 +43,6 @@ const IMPORT: usize = 1;
 const CONVERT: usize = 2;
 const SEND: usize = 3;
 const RECEIVE: usize = 4;
-
-fn fourcc_text(fourcc: u32) -> String {
-    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
-}
 
 /// A DRM frame descriptor for `frame` with duplicates of its file descriptors, in a buffer that
 /// closes them. Nothing is left open when it fails.
@@ -105,6 +101,16 @@ fn encoder_name(codec: VideoCodec) -> &'static std::ffi::CStr {
     }
 }
 
+/// An error when this FFmpeg has no encoder for `codec`.
+pub(super) fn check_encoder(codec: VideoCodec) -> Result<(), Error> {
+    let name = encoder_name(codec);
+    // SAFETY: a lookup by name.
+    if unsafe { ff::avcodec_find_encoder_by_name(name.as_ptr()) }.is_null() {
+        return Err(Error::Media(format!("this FFmpeg has no {} encoder", name.to_string_lossy())));
+    }
+    Ok(())
+}
+
 /// AV1's level, 5.1 as `seq_level_idx` 13, the router's `level-idx`. Unset, `av1_vaapi`
 /// guesses one from size, rate and bitrate (4.1 at 1080p60).
 const AV1_LEVEL: i32 = 13;
@@ -112,17 +118,11 @@ const AV1_LEVEL: i32 = 13;
 /// An open h264_vaapi or av1_vaapi encoder.
 struct Open {
     codec: Codec,
-    /// The size it encodes at.
     size: (u32, u32),
     bitrate: u64,
     divisor: u32,
     /// Nothing encoded yet: the first frame is a key frame.
     fresh: bool,
-}
-
-/// The rate control buffer, 250 ms of the configured bitrate. It bounds a key frame.
-fn buffer_bits(bitrate: u64) -> i32 {
-    (bitrate / 4).min(i32::MAX as u64) as i32
 }
 
 /// libavcodec's `h264_vaapi` (or `av1_vaapi`) fed with DMA-BUFs.
@@ -149,7 +149,6 @@ pub struct VaapiEncoder {
     open: Option<Open>,
     packet: ffi::Packet,
     pts: i64,
-    /// The stage times, when they are measured.
     stages: StageLog,
     /// The codec changed: the next opening is at the bitrate asked for then, not the share's
     /// start.
@@ -177,11 +176,7 @@ impl VaapiEncoder {
         ffi::quiet_logs();
         let va = ffi::device(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, va::RENDER_NODE)?;
         let drm = ffi::device(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_DRM, va::RENDER_NODE)?;
-        let name = encoder_name(codec);
-        // SAFETY: a lookup by name.
-        if unsafe { ff::avcodec_find_encoder_by_name(name.as_ptr()) }.is_null() {
-            return Err(Error::Media(format!("this FFmpeg has no {} encoder", name.to_string_lossy())));
-        }
+        check_encoder(codec)?;
         let limits = va::encode_limits(&va, codec)?;
         tracing::debug!(min = ?limits.min, max = ?limits.max, codec = codec.name(), "encode sizes of the driver");
         let vendor = va::vendor_string(&va);
@@ -379,9 +374,9 @@ impl VaapiEncoder {
         }
         let (width, height) = (import.out_width, import.out_height);
         let fps = self.config.fps as i32;
-        // SAFETY: the context is owned by a guard, the frames context is a new reference.
         let name = encoder_name(self.codec);
         let name_text = name.to_string_lossy();
+        // SAFETY: the context is owned by a guard, the frames context is a new reference.
         unsafe {
             let codec = ff::avcodec_find_encoder_by_name(name.as_ptr());
             let context = Codec(ff::avcodec_alloc_context3(codec));
@@ -566,11 +561,7 @@ impl FrameEncoder for VaapiEncoder {
     }
 
     fn set_codec(&mut self, codec: VideoCodec) -> Result<(), Error> {
-        let name = encoder_name(codec);
-        // SAFETY: a lookup by name.
-        if unsafe { ff::avcodec_find_encoder_by_name(name.as_ptr()) }.is_null() {
-            return Err(Error::Media(format!("this FFmpeg has no {} encoder", name.to_string_lossy())));
-        }
+        check_encoder(codec)?;
         let limits = va::encode_limits(&self.va, codec)?;
         // The running encoder goes before the next one opens, at the next frame: one encoder at
         // a time. The import and the kept frame stay, so a still screen's kept frame is the new

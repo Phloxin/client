@@ -15,6 +15,7 @@ import { useClientMenu } from './ClientContextMenu'
 import { useSettings } from '../context/SettingsContext'
 import { useClientActions } from '../context/ClientActionsContext'
 import { statusOf, statusLabel } from '../lib/presence'
+import { CLIENT_DND_TYPE } from '../lib/dragTypes'
 
 // rosterMode renders a presence-only entry (the sidebar's Users tab): no mic/
 // status indicator and no right-click volume control, since those entries aren't
@@ -221,7 +222,7 @@ function ClientIndicator({
   }
 
   const handleDragStart = (e) => {
-    e.dataTransfer.setData('application/x-client-id', String(client.id))
+    e.dataTransfer.setData(CLIENT_DND_TYPE, String(client.id))
     e.dataTransfer.effectAllowed = 'move'
   }
 
@@ -384,10 +385,10 @@ function ClientIndicator({
       )}
       {streaming &&
         (streamWatchable && onWatchStream ? (
-          // Click to jump to this client's stream in the Streams view. stopPropagation
-          // + clearing the row's deferred single-click keeps it off the summary/DM
-          // handlers on the enclosing row. Only streams with a tile in our joined
-          // channel are clickable; ones elsewhere just show the glyph.
+          // Click to jump to this client's stream in the Streams view.
+          // stopPropagation keeps it off the summary/DM handlers on the enclosing
+          // row. Only streams with a tile in our joined channel are clickable;
+          // ones elsewhere just show the glyph.
           <button
             type="button"
             className="client-streaming-btn"

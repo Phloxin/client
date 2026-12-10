@@ -14,7 +14,7 @@ use super::{
 use crate::{
     Error, VideoCodec,
     video::{
-        EncoderConfig, FrameEncoder, Packet, Preview,
+        EncoderConfig, FrameEncoder, Packet, Preview, buffer_bits,
         ffi::{self, Buffer, Codec, Frame, Options, check},
         preview::PreviewWorker,
         sizing::{EncodeLimits, Resizes, encoded_size},
@@ -72,11 +72,6 @@ impl Backend {
     }
 }
 
-/// NVENC's rate control buffer, 250 ms of the bitrate, following it (as on Linux).
-fn buffer_bits(bitrate: u64) -> i32 {
-    (bitrate / 4).min(i32::MAX as u64) as i32
-}
-
 /// The least Quick Sync's buffer is opened with.
 const QUICK_SYNC_LEAST_BUFFER: u64 = 2_000_000;
 
@@ -103,7 +98,6 @@ struct Import {
 /// An open encoder.
 struct Open {
     codec: Codec,
-    /// The size it encodes at.
     size: (u32, u32),
     /// The bitrate in its context: the bitrate asked for times the frame rate divisor.
     bitrate: u64,
@@ -137,7 +131,6 @@ pub struct D3d11Encoder {
     open: Option<Open>,
     packet: ffi::Packet,
     pts: i64,
-    /// The stage times, when they are measured.
     stages: StageLog,
     /// Quick Sync is asked for its fixed-function encoder (`low_power`): for a share that asked for
     /// motion over detail (`prefer_speed`), until an opening with it failed.

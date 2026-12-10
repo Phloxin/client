@@ -1,54 +1,15 @@
 // Main-process host for pylon-media-host, the native media engine's sidecar
-// (native/media-engine/PROTOCOL.md). Each sidecar is a child process driven
-// with the protocol's JSON lines on its stdin and stdout; its stderr goes to
-// this process's log, line by line. The renderer reaches it over mediaengine:*
-// IPC (the preload's window.api.mediaEngine):
-//   available()     { available, codecs, source, pattern, settingShown, preview, maxBitrateMbps }:
-//                   whether a native share is configured (PYLON_NATIVE_SHARE, else the
-//                   "Native screen share" setting in app-settings.json: nativeShareSource.js)
-//                   and the sidecar binary is there, the codecs the last sidecar's hello
-//                   listed (null while
-//                   none has said hello in this app's life), the configured source's kind
-//                   ('screen', 'file', 'pattern' or null), the pattern's size and rate for
-//                   'pattern', and whether the setting's row is shown (Windows or Wayland,
-//                   and a sidecar binary), and in development PYLON_NATIVE_PREVIEW's preview
-//                   size and rate (previewRequest.js, else null), and the "Native share bitrate
-//                   limit" setting as stored (nativeShareMaxBitrateMbps, else null: the
-//                   renderer's lib/nativeShareBitrate.js makes sense of it). Read anew on each
-//                   call, so a change of either setting takes effect at the next share
-//   capture({ maxFps, id })  for the screen source only: starts a sidecar,
-//                   says hello, sends `capture` (at most maxFps frames a second)
-//                   and waits for capture_ready: on Wayland as long as the person
-//                   takes in the portal's dialog, on Windows for the source the
-//                   app's picker chose (what main holds for this share, see
-//                   setupMediaEngine). Resolves with capture_ready's fields and the
-//                   sidecar's hello.codecs as `codecs`, or
-//                   { cancelled: true } (the sidecar is then closed), or rejects
-//   cancelCapture(id)  closes capture id's sidecar while it is still pending
-//   open(params)    sends `open` to the sidecar capture() started, or starts one
-//                   and says hello first; resolves with `opened` (and the pid) or
-//                   rejects. Its `source` is this process's own reading of the
-//                   configured source, and only the fields `open` has are passed on.
-//                   Its video.codec ('H264' when absent, 'H264High' or 'AV1') goes to the sidecar
-//                   only when that sidecar's hello listed it, else the open fails. With
-//                   video.codecs instead (the renderer's ordered list, sent while it knows no
-//                   sidecar's codecs) the first that sidecar's hello lists goes, and the
-//                   answer's `codec` says which (openRequest.js)
-//   setCodec(pid, codec)   `set_codec` (H264High, H264 or AV1) to that sidecar: resolves with
-//                   codec_set's { codec, rtp_parameters }, rejects when the sidecar refused it
-//   start(pid), setKey(pid, key), close(pid)   the protocol's messages, for the
-//                   sidecar with that pid only
-//   preview(pid, { fps, max_width, max_height, mode })   asks that sidecar for the sharer's
-//                   preview: JPEG pictures, or with mode 'stream' the encoded share itself;
-//                   refused (false) outside the protocol's limits
-// and gets 'mediaengine:event' messages: ice_state, connected, stats, error,
-// capture_changed, preview, preview_frame, encoder_failed, closed, and exit once the process is
-// gone. One sidecar per window at a time.
+// (native/media-engine/PROTOCOL.md). Each sidecar is a child process driven with the
+// protocol's JSON lines on its stdin and stdout; its stderr goes to this process's log, line
+// by line. One sidecar per window at a time. The renderer reaches it over mediaengine:* IPC
+// (the preload's window.api.mediaEngine, which documents each call) and hears its EVENTS,
+// and `exit` once the process is gone, as 'mediaengine:event' messages.
 //
-// `open` and `key` carry the frame key, so nothing written to a sidecar is ever
-// logged. `preview` and `preview_frame` messages are the sharer's screen: they go only to the window that
-// owns the sidecar and are never logged, nor their size. The portal's restore token stays here, in memory for the life of the
-// app, and is not logged either (Wayland only: Windows has none).
+// `open` and `key` carry the frame key, so nothing written to a sidecar is ever logged.
+// `preview` and `preview_frame` messages are the sharer's screen: they go only to the window
+// that owns the sidecar and are never logged, nor their size. The portal's restore token stays
+// here, in memory for the life of the app, and is not logged either (Wayland only: Windows
+// has none).
 import { app, ipcMain } from 'electron'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -108,10 +69,8 @@ let helloCodecs = null
 // webContents id -> the capture being started for it: { id, cancelled, engine }
 const captures = new Map()
 
-// The configured source: { file } for an Annex-B H264 file, { pattern: { width, height,
-// fps } }, { screen: true } on Wayland or Windows, or null. PYLON_NATIVE_SHARE when it is
-// set (`off` turns it off), else the setting, which means the screen
-// (nativeShareSource.js). The one place that decides: the renderer is told the kind.
+// The configured source (nativeShareSource.js). The one place that decides: the renderer is
+// only told its kind.
 function configuredSource() {
   let setting = false
   try {
@@ -129,10 +88,6 @@ function configuredSource() {
     setting,
     isAbsolute
   })
-}
-
-function nativeShareConfigured() {
-  return configuredSource() != null
 }
 
 const isIntegerIn = (value, min, max) => Number.isInteger(value) && value >= min && value <= max
@@ -154,8 +109,7 @@ function openSource(configured, requested) {
   return { screen: { fps, max_width: maxWidth, max_height: maxHeight } }
 }
 
-// PYLON_MEDIA_HOST, else the app's resources when packaged, else beside the app when it is
-// there, else the workspace build under the app's root (mediaEngineHost.js).
+// Where the sidecar binary is, or is expected (mediaEngineHost.js).
 function hostBinary() {
   return mediaEngineHostPath({
     env: process.env.PYLON_MEDIA_HOST,
@@ -182,9 +136,8 @@ function settingShown() {
   return binary != null && existsSync(binary)
 }
 
-// What the renderer is told: available(), the codecs it decides with, the configured
-// source's kind (and the pattern's shape, which its maximum bitrate is worked out for),
-// whether the setting's row is shown, and the bitrate limit setting as stored.
+// The answer to available(). The pattern's shape is there because the renderer works out
+// its maximum bitrate from it.
 function status() {
   const source = configuredSource()
   return {
@@ -206,7 +159,7 @@ function devPreviewOverride() {
 }
 
 function available() {
-  if (!nativeShareConfigured()) return false
+  if (configuredSource() == null) return false
   const binary = hostBinary()
   if (binary && existsSync(binary)) return true
   if (!unavailableLogged) {
@@ -438,7 +391,7 @@ async function captureWith(engine, options, target) {
     const ready = waitFor(engine, 'capture_ready')
     const cancelled = waitFor(engine, 'capture_cancelled')
     const fps = Number(options?.maxFps)
-    const maxFps = Number.isInteger(fps) && fps >= 1 && fps <= 240 ? fps : null
+    const maxFps = isIntegerIn(fps, 1, 240) ? fps : null
     if (isWindows) {
       // No restore token on Windows. No target is left out: the primary monitor.
       const screen = target ? { target, max_fps: maxFps } : { max_fps: maxFps }
@@ -483,7 +436,8 @@ async function captureWith(engine, options, target) {
 async function open(sender, params) {
   const configured = configuredSource()
   if (!configured) throw new Error('The media engine is unavailable')
-  const body = openBody(params, openSource(configured, params?.source))
+  const source = openSource(configured, params?.source)
+  const body = openBody(params, source)
   const existing = await liveEngine(sender)
   const captured = existing && existing.captured && !existing.openSent
   if (existing && !captured) throw new Error('A media engine is already open for this window')
@@ -502,7 +456,7 @@ async function open(sender, params) {
         `media engine cannot send ${body.video.codec} here, its hello lists ${(engine.codecs ?? []).join(', ') || 'none'}`
       )
     }
-    const sent = openBody(params, openSource(configured, params?.source), codec)
+    const sent = openBody(params, source, codec)
     if (!write(engine, { open: sent })) throw new Error('media engine is gone')
     const opened = waitFor(engine, 'opened')
     const answer = await Promise.race([opened, timedOut])

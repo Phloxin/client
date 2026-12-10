@@ -25,8 +25,8 @@ import './ComposerEditor.css'
 // Props: initialWire, placeholder, disabled, roster (the clients list),
 // onChange(wire), onEnter(), onArrowUpEmpty(), onEscape() (each returns true
 // when it took the key), onPasteFiles(files), onPasteLongText(text),
-// onMentionState(state | null), onBlur. `ref` gets focus, insertText, setWire, getWire, isEmpty, isBlank,
-// clear.
+// onMentionState(state | null), onBlur. `ref` gets focus, insertText,
+// setWire, getWire, isEmpty, isBlank, clear.
 
 // A pill's text comes from the roster as it is now (a rename, a user who
 // appears), never from the node, so a pill is a node view that can be

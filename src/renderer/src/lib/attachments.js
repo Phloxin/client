@@ -32,14 +32,13 @@ export function formatBytes(bytes) {
 // attachments ({ file } entries) and the ones that would break a server limit.
 // Returns { accepted: File[], rejected: [{ file, reason }] }.
 export function fitAttachments(pending, files) {
-  if (!serverLimits) throw new Error('No server limits: not connected')
   const {
     attachment_bytes: maxAttachmentBytes,
     message_upload_bytes: maxMessageUploadBytes,
     attachments_per_message: maxAttachmentsPerMessage
-  } = serverLimits
+  } = requireServerLimits()
   let count = pending.length
-  let total = pending.reduce((sum, a) => sum + a.file.size, 0)
+  let total = pendingBytes(pending)
   const accepted = []
   const rejected = []
   for (const file of files) {
@@ -72,6 +71,8 @@ function requireServerLimits() {
   if (!limits) throw new Error('No server limits: not connected')
   return limits
 }
+
+const pendingBytes = (pending) => pending.reduce((sum, a) => sum + a.file.size, 0)
 
 // The server counts Unicode characters, not UTF-16 units, so an emoji is one.
 function charCount(text) {
@@ -110,7 +111,7 @@ export function attachmentUsage(pending) {
   return {
     count: pending.length,
     maxCount: limits.attachments_per_message,
-    bytes: pending.reduce((sum, a) => sum + a.file.size, 0),
+    bytes: pendingBytes(pending),
     maxBytes: limits.message_upload_bytes
   }
 }

@@ -1,6 +1,5 @@
-// The test pattern producer on Windows:
-// frames drawn on the CPU as BGRx and uploaded into a BGRA D3D11 texture on the shared device,
-// the way a capture will hand one over.
+// The test pattern producer on Windows: frames drawn on the CPU as BGRx and uploaded into a BGRA
+// D3D11 texture on the shared device, the way a capture hands one over.
 
 use std::{
     sync::Arc,
@@ -15,10 +14,10 @@ use ::windows::Win32::Graphics::{
 use super::{D3d11Frame, device::Device};
 use crate::{
     Error,
-    source::{SourceControl, check_fps, frame_time, wait_until},
+    source::{SourceControl, frame_time, wait_until},
     video::{
         FrameProducer, Produced,
-        pattern::{PatternDrawing, PatternKind},
+        pattern::{PatternDrawing, PatternKind, check_pattern},
     },
 };
 
@@ -40,10 +39,7 @@ pub struct PatternProducer {
 
 impl PatternProducer {
     pub(crate) fn new(device: Arc<Device>, width: u32, height: u32, fps: u32, still: bool, kind: PatternKind) -> Result<Self, Error> {
-        check_fps(fps)?;
-        if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) || width % 2 != 0 || height % 2 != 0 {
-            return Err(Error::invalid(format!("pattern size {width}x{height}: even, 16 to 4096")));
-        }
+        check_pattern(width, height, fps)?;
         let began = Instant::now();
         let drawing = PatternDrawing::new(width as usize, height as usize, fps, kind);
         tracing::info!(width, height, fps, still, ?kind, ms = began.elapsed().as_millis() as u64, "pattern producer");

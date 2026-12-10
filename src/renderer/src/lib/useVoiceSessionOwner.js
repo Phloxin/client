@@ -159,7 +159,6 @@ export function useVoiceSessionOwner({
   // newer one.
   const sessionRef = useRef(null)
 
-  // Keep joinedRef in sync with joined state
   useEffect(() => {
     joinedRef.current = joined
   }, [joined])
@@ -210,7 +209,6 @@ export function useVoiceSessionOwner({
       if (!!prev[clientId] === isSpeaking) return prev
       return { ...prev, [clientId]: isSpeaking }
     })
-    // Surface our own speaking state for the system-tray mic indicator.
     if (clientId === selfIdRef.current) setSelfSpeaking(isSpeaking)
   }
 
@@ -405,6 +403,17 @@ export function useVoiceSessionOwner({
     await publishMic()
   }
 
+  // Our shares, the stream tiles and who is speaking, all of which belong to
+  // one voice session.
+  const clearSessionMedia = () => {
+    activeShareRef.current = noShareHandles()
+    setShares(NO_SHARES)
+    setVideoStreams([])
+    setSpeakingClients({})
+    setSelfSpeaking(false)
+    setSelfTalking(false)
+  }
+
   // Fired on a teardown: our own leave (no argument), or soup giving up on
   // voice ({ failed, reason, leave }). Either way the session is over, so its
   // channel goes too.
@@ -421,12 +430,7 @@ export function useVoiceSessionOwner({
     setPendingChannel(null)
     cancelPublishRetries()
     setJoined(false)
-    activeShareRef.current = noShareHandles()
-    setShares(NO_SHARES)
-    setVideoStreams([])
-    setSpeakingClients({})
-    setSelfSpeaking(false)
-    setSelfTalking(false)
+    clearSessionMedia()
     onMediaStateRef.current(session.channelId, { state: 'idle' })
     if (info?.failed) {
       setError(info.reason)
@@ -445,14 +449,7 @@ export function useVoiceSessionOwner({
   // the new session's Channel snapshot, and the mic re-publishes. Screen share
   // is NOT auto-restored (re-capturing the screen requires a fresh user
   // gesture). A resumed session never gets here: its media carries on.
-  const handleReconnecting = () => {
-    activeShareRef.current = noShareHandles()
-    setShares(NO_SHARES)
-    setVideoStreams([])
-    setSpeakingClients({})
-    setSelfSpeaking(false)
-    setSelfTalking(false)
-  }
+  const handleReconnecting = clearSessionMedia
 
   // Apply changed mic settings to the live capture — at the cheapest tier that
   // actually applies them. updateMicSettings always hands us a new object, so
@@ -677,18 +674,17 @@ export function useVoiceSessionOwner({
   const setShareLive = (type, live) =>
     setShares((prev) => (prev[type] === live ? prev : { ...prev, [type]: live }))
 
-  // Remove one of our own share tiles after its share ends
+  // Without a consumerId, every one of our own tiles goes.
   const clearSelfStream = (consumerId = null) => {
     setVideoStreams((prev) =>
       prev.filter((item) => !item.isSelf || (consumerId !== null && item.consumerId !== consumerId))
     )
   }
 
-  // Capture and publish the chosen source after the user picks one
   // Encoder stats land ~3s after the share starts; tag the self tile with the live
   // codec + HW/SW so the sharer sees what's actually encoding (release builds have no
-  // console), including after an adaptive downgrade flips AV1 â†’ H264. Idempotent â€”
-  // bails when nothing changed so it stops re-rendering once settled.
+  // console), including after an adaptive downgrade flips AV1 → H264. Bails when
+  // nothing changed so it stops re-rendering once settled.
   const handleSelfEncoderStats = (consumerId, { codec, hardware }) => {
     if (hardware == null && codec == null) return
     setVideoStreams((prev) => {
@@ -794,7 +790,7 @@ export function useVoiceSessionOwner({
           {
             stream: screen.stream,
             consumerId: screen.id,
-            // Our own tile has no consumer â€” screen.id IS the producer id, which
+            // Our own tile has no consumer: screen.id IS the producer id, which
             // is what the viewer map is keyed by. This is the case that matters
             // most: "who is watching me".
             producerId: screen.id,

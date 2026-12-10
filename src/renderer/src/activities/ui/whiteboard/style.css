@@ -1464,11 +1464,6 @@ body {
   width: 290px;
 }
 
-.prompt-row {
-  display: flex;
-  gap: 6px;
-}
-
 .note,
 .loading {
   position: absolute;

@@ -102,7 +102,7 @@
   text-align: center;
 }
 
-/* The confirmation before leaving would forfeit the round. */
+/* The confirmations before ending a room, or leaving when that forfeits the round. */
 .activity-dialog-overlay {
   position: fixed;
   inset: 0;

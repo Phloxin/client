@@ -70,6 +70,8 @@ export function highlightCode(code, lang) {
   }
 }
 
+const alignStyle = (align) => (align ? { textAlign: align } : undefined)
+
 function renderNodes(nodes) {
   if (nodes == null) return null
   if (typeof nodes === 'string') return nodes
@@ -159,7 +161,7 @@ function renderNode(node, key) {
           <thead>
             <tr>
               {node.header.map((cell, ci) => (
-                <th key={ci} style={node.align[ci] ? { textAlign: node.align[ci] } : undefined}>
+                <th key={ci} style={alignStyle(node.align[ci])}>
                   {renderNodes(cell)}
                 </th>
               ))}
@@ -169,7 +171,7 @@ function renderNode(node, key) {
             {node.cells.map((row, ri) => (
               <tr key={ri}>
                 {row.map((cell, ci) => (
-                  <td key={ci} style={node.align[ci] ? { textAlign: node.align[ci] } : undefined}>
+                  <td key={ci} style={alignStyle(node.align[ci])}>
                     {renderNodes(cell)}
                   </td>
                 ))}

@@ -455,6 +455,15 @@ mod tests {
     const TEST_DROP_MEDIA: &str = r#"{"test_drop_media": {"count": 40}}"#;
     const CLOSE: &str = r#"{"close": {}}"#;
 
+    /// `open` as a line: the `open` it parses to, or why it does not.
+    fn parse_open(open: &Value) -> Result<Open, ParseError> {
+        match parse(&open.to_string()) {
+            Ok(Request::Open(open)) => Ok(open),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        }
+    }
+
     #[test]
     fn requests_parse() {
         assert_eq!(parse(HELLO), Ok(Request::Hello { protocol: 1 }));
@@ -486,11 +495,7 @@ mod tests {
     #[test]
     fn the_codec_is_h264_unless_another_is_said() {
         let mut open: Value = serde_json::from_str(OPEN).unwrap();
-        let parsed = |open: &Value| match parse(&open.to_string()) {
-            Ok(Request::Open(parsed)) => Ok(parsed.video.codec),
-            Ok(other) => panic!("{other:?}"),
-            Err(error) => Err(error),
-        };
+        let parsed = |open: &Value| parse_open(open).map(|parsed| parsed.video.codec);
         assert_eq!(parsed(&open), Ok(Codec::H264));
         open["open"]["video"]["codec"] = json!("H264");
         assert_eq!(parsed(&open), Ok(Codec::H264));
@@ -537,11 +542,7 @@ mod tests {
     #[test]
     fn the_frame_rate_gives_way_unless_size_is_said() {
         let mut open: Value = serde_json::from_str(OPEN).unwrap();
-        let parsed = |open: &Value| match parse(&open.to_string()) {
-            Ok(Request::Open(parsed)) => Ok(parsed.video.degrade),
-            Ok(other) => panic!("{other:?}"),
-            Err(error) => Err(error),
-        };
+        let parsed = |open: &Value| parse_open(open).map(|parsed| parsed.video.degrade);
         assert_eq!(parsed(&open), Ok(GiveWay::Rate));
         open["open"]["video"]["degrade"] = json!("rate");
         assert_eq!(parsed(&open), Ok(GiveWay::Rate));
@@ -561,9 +562,7 @@ mod tests {
         let mut open: Value = serde_json::from_str(OPEN).unwrap();
         open["open"]["e2ee"] = Value::Null;
         open["open"]["source"] = json!({ "synthetic": { "fps": 60 } });
-        let Ok(Request::Open(open)) = parse(&open.to_string()) else {
-            panic!("open did not parse");
-        };
+        let open = parse_open(&open).expect("open did not parse");
         assert_eq!(open.e2ee, None);
         assert_eq!(open.source, SourceSpec::Synthetic { fps: 60 });
     }
@@ -572,15 +571,11 @@ mod tests {
     fn pattern_open_parses() {
         let mut open: Value = serde_json::from_str(OPEN).unwrap();
         open["open"]["source"] = json!({ "pattern": { "width": 1920, "height": 1080, "fps": 60, "still": true, "kind": "stress" } });
-        let Ok(Request::Open(parsed)) = parse(&open.to_string()) else {
-            panic!("open did not parse");
-        };
+        let parsed = parse_open(&open).expect("open did not parse");
         assert_eq!(parsed.source, SourceSpec::Pattern(Pattern { width: 1920, height: 1080, fps: 60, still: true, kind: PatternKind::Stress }));
         // `still` may be left out.
         open["open"]["source"] = json!({ "pattern": { "width": 1280, "height": 720, "fps": 30 } });
-        let Ok(Request::Open(parsed)) = parse(&open.to_string()) else {
-            panic!("open did not parse");
-        };
+        let parsed = parse_open(&open).expect("open did not parse");
         assert_eq!(parsed.source, SourceSpec::Pattern(Pattern { width: 1280, height: 720, fps: 30, still: false, kind: PatternKind::Screen }));
     }
 
@@ -607,9 +602,7 @@ mod tests {
         assert!(matches!(parse(r#"{"capture": {"camera": {}}}"#), Err(ParseError::Invalid { .. })));
         let mut open: Value = serde_json::from_str(OPEN).unwrap();
         open["open"]["source"] = json!({ "screen": { "fps": 60, "max_width": 1920, "max_height": 1080 } });
-        let Ok(Request::Open(parsed)) = parse(&open.to_string()) else {
-            panic!("open did not parse");
-        };
+        let parsed = parse_open(&open).expect("open did not parse");
         assert_eq!(parsed.source, SourceSpec::Screen(Screen { fps: 60, max_width: 1920, max_height: 1080 }));
     }
 

@@ -20,10 +20,6 @@ import {
   IconScreenShare,
   IconTrash,
   IconUsersGroup,
-  IconVolume,
-  IconVolume2,
-  IconVolume4,
-  IconVolumeOff,
   IconX,
   IconZoomIn
 } from '@tabler/icons-react'
@@ -39,6 +35,7 @@ import { getServerLimits } from '../lib/attachments'
 import { activityType } from '../lib/activities/activityTypes'
 import { useWheelSlider } from '../lib/useWheelSlider'
 import { useClientVolume } from '../lib/useClientVolume'
+import { useNow } from '../lib/useNow'
 import {
   CLEARS_IN_REFRESH_MS,
   LAST_SEEN_REFRESH_MS,
@@ -62,7 +59,9 @@ import {
   volumeLevel
 } from '../lib/clientProfile'
 import { useClientMenu } from './ClientContextMenu'
+import { useMenuDismiss } from './useMenuDismiss'
 import { GroupChoices, RoleChoices } from './RoleGroupChoices'
+import { VOLUME_ICONS } from './volumeIcons'
 import ImageViewer from './ImageViewer'
 
 // The glyph on the voice row's chip, as the sidebar row draws the same states.
@@ -71,13 +70,6 @@ const CHIP_ICONS = {
   server_deaf: IconHeadphonesOff,
   self_deaf: IconHeadphonesOff,
   self_mute: IconMicrophoneOff
-}
-
-const VOLUME_ICONS = {
-  off: IconVolumeOff,
-  low: IconVolume4,
-  mid: IconVolume2,
-  full: IconVolume
 }
 
 // Where the tower stands along the banner, as a share of its width: right of
@@ -132,29 +124,11 @@ function BannerArt() {
 
 // A menu fixed to the window at `pos`: { x, y } for one opened at the pointer,
 // with `flipY` for one hung under its button. Closes on an outside press or
-// Escape. Escape is marked handled so the app-level Escape (Main.jsx) doesn't
-// also close the tab underneath.
+// Escape.
 function ProfileMenu({ className, pos, onClose, children }) {
   const ref = useRef(null)
   const style = useMenuPosition(ref, pos)
-
-  useEffect(() => {
-    const close = (e) => {
-      if (ref.current && !ref.current.contains(e.target)) onClose()
-    }
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    document.addEventListener('mousedown', close)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', close)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [onClose])
+  useMenuDismiss(ref, onClose)
 
   return (
     <div className={className} ref={ref} style={style}>
@@ -163,19 +137,9 @@ function ProfileMenu({ className, pos, onClose, children }) {
   )
 }
 
-// The time now, read again every `intervalMs` while mounted. It is held by the
-// small components that word a server time against it, so a tick re-renders
-// only them. Each is keyed by the time it words, so a new one is worded against
-// a fresh reading rather than one up to an interval old. The clock is this
-// machine's, uncorrected.
-function useNow(intervalMs) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), intervalMs)
-    return () => clearInterval(timer)
-  }, [intervalMs])
-  return now
-}
+// LastSeen and ClearsIn hold the clock (useNow) themselves, so a tick
+// re-renders only them. Each is keyed by the time it words, so a new one is
+// worded against a fresh reading rather than one up to an interval old.
 
 // "Last seen 3 h ago" on the presence line of someone offline.
 function LastSeen({ at }) {

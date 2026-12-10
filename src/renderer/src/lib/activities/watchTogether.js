@@ -1,6 +1,6 @@
 // "Watch together" on a YouTube embed in chat: the one place the shell writes an activity's
-// action. It attaches to the room's controller, waits for `joined`, sends `add`, and detaches when the reply
-// comes.
+// action. It attaches to the room's controller, waits for `joined`, sends `add`, and detaches
+// when the reply comes.
 
 export const WATCH_TOGETHER = 'watch_together'
 export const JOIN_WAIT_MS = 10_000

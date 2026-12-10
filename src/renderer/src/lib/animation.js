@@ -12,7 +12,6 @@ function sameEntries(a, b) {
   return true
 }
 
-// True when the OS prefers reduced motion.
 export function prefersReducedMotion() {
   return (
     typeof window !== 'undefined' &&
@@ -85,7 +84,6 @@ export function useAnimatedPresence(items, getKey, { enabled = true, enterDurati
     setRendered(next)
   }, [items, enabled, enterDuration])
 
-  // Clear any pending timers on unmount.
   useLayoutEffect(
     () => () => {
       for (const id of enterTimersRef.current.values()) clearTimeout(id)

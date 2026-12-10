@@ -18,6 +18,7 @@ use serde_json::Value;
 use str0m::{
     Candidate, Event as RtcEvent, Input, Output, Rtc, IceConnectionState,
     bwe::{Bitrate, BweKind},
+    change::DirectApi,
     config::Fingerprint,
     format::{Codec as RtpCodec, CodecConfig, FormatParams},
     ice::IceCreds,
@@ -106,7 +107,6 @@ impl Sustain {
     }
 }
 
-/// The ICE connection state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IceState {
@@ -117,7 +117,6 @@ pub enum IceState {
     Disconnected,
 }
 
-/// What kind of key frame request came in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyFrameKind {
@@ -269,7 +268,6 @@ impl StreamPreview {
         StreamPreview { tap, waiting_for_key: true, asked: None }
     }
 
-    /// Whether a frame (a key frame or not) is to be handed over.
     fn wants(&self, key: bool) -> bool {
         key || !self.waiting_for_key
     }
@@ -348,7 +346,7 @@ fn random_u32() -> Result<u32, Error> {
     Ok(u32::from_be_bytes(bytes))
 }
 
-/// SSRCs, first sequence number and timestamp base for one session.
+/// SSRCs, first sequence number and timestamp base for one stream.
 struct Numbers {
     ssrc: u32,
     rtx_ssrc: u32,
@@ -379,6 +377,14 @@ impl Numbers {
             rtp_base: random_u32()?,
         })
     }
+}
+
+/// Declares the video media on `mid` and its stream with `numbers`' SSRCs. Returns the media's
+/// CNAME: str0m makes a random one per media and sends it in SDES, so that is the one signalled.
+fn declare_stream(api: &mut DirectApi<'_>, mid: Mid, numbers: &Numbers) -> String {
+    let cname = api.declare_media(mid, MediaKind::Video).cname().to_owned();
+    api.declare_stream_tx(Ssrc::from(numbers.ssrc), Some(Ssrc::from(numbers.rtx_ssrc)), mid, None);
+    cname
 }
 
 /// Registers `wire`'s codec and its RTX with str0m.
@@ -497,10 +503,7 @@ impl Engine {
             });
             api.start_dtls(true).map_err(|e| Error::invalid(format!("start DTLS: {e}")))?;
 
-            let mid: Mid = MID.into();
-            // str0m makes a random CNAME per media and sends it in SDES, so that is the one signalled.
-            let cname = api.declare_media(mid, MediaKind::Video).cname().to_owned();
-            api.declare_stream_tx(Ssrc::from(numbers.ssrc), Some(Ssrc::from(numbers.rtx_ssrc)), mid, None);
+            let cname = declare_stream(&mut api, MID.into(), &numbers);
 
             let fingerprint = api.local_dtls_fingerprint();
             (wire::dtls_parameters(&fingerprint.hash_func, &fingerprint.bytes), cname)
@@ -512,6 +515,7 @@ impl Engine {
             rtp_parameters: wire.rtp_parameters(MID, numbers.ssrc, numbers.rtx_ssrc, &cname),
         };
 
+        let encrypted = encryption.is_some();
         tracing::info!(
             local = %local,
             remote = %remote.candidate,
@@ -520,7 +524,7 @@ impl Engine {
             ssrc = numbers.ssrc,
             rtx_ssrc = numbers.rtx_ssrc,
             first_seq = numbers.seq,
-            encrypted = encryption.is_some(),
+            encrypted,
             start_bps = start.as_u64(),
             max_bps = max.as_u64(),
             codec = wire.codec.name(),
@@ -529,7 +533,6 @@ impl Engine {
 
         let (commands, command_rx) = mpsc::channel();
         let (events, event_rx) = mpsc::channel();
-        let encrypted = encryption.is_some();
         let control = Arc::new(SourceControl::default());
         control.set_target_bitrate(target(start.as_u64(), max.as_u64()));
         // The ladder steps up only to sizes the maximum carries.
@@ -761,14 +764,18 @@ fn queue_ms(bytes: u64, bps: u64) -> u64 {
     bytes.saturating_mul(8000) / bps
 }
 
+/// Milliseconds to three decimals, whole microseconds.
+fn round_ms(ms: f64) -> f64 {
+    (ms * 1000.0).round() / 1000.0
+}
+
 /// Median and largest of `values`.
 fn median_max(values: &mut [f64]) -> (Option<f64>, Option<f64>) {
     if values.is_empty() {
         return (None, None);
     }
     values.sort_by(f64::total_cmp);
-    let round = |v: f64| (v * 1000.0).round() / 1000.0;
-    (Some(round(values[values.len() / 2])), Some(round(values[values.len() - 1])))
+    (Some(round_ms(values[values.len() / 2])), Some(round_ms(values[values.len() - 1])))
 }
 
 /// Median, 95th percentile (nearest rank) and largest of `intervals`, `None` with fewer than
@@ -779,9 +786,8 @@ fn interval_summary(intervals: &mut [f64]) -> Option<(f64, f64, f64)> {
         return None;
     }
     intervals.sort_by(f64::total_cmp);
-    let round = |v: f64| (v * 1000.0).round() / 1000.0;
     let p95 = intervals[(n * 95).div_ceil(100) - 1];
-    Some((round(intervals[n / 2]), round(p95), round(intervals[n - 1])))
+    Some((round_ms(intervals[n / 2]), round_ms(p95), round_ms(intervals[n - 1])))
 }
 
 impl Transport {
@@ -915,7 +921,6 @@ impl Transport {
                 tracing::info!(bps, "max bitrate");
             }
             Command::DropMedia(count) => self.drop_media = self.drop_media.saturating_add(count),
-            // Each time it is turned on it waits for a key frame and asks for one.
             Command::StreamPreview(tap) => {
                 self.stream_preview = tap.map(|tap| StreamPreview::on(tap, &self.control));
                 tracing::info!(on = self.stream_preview.is_some(), "stream preview");
@@ -936,9 +941,7 @@ impl Transport {
         let cname = {
             let mut api = self.rtc.direct_api();
             api.remove_media(self.mid);
-            let cname = api.declare_media(mid, MediaKind::Video).cname().to_owned();
-            api.declare_stream_tx(Ssrc::from(numbers.ssrc), Some(Ssrc::from(numbers.rtx_ssrc)), mid, None);
-            cname
+            declare_stream(&mut api, mid, &numbers)
         };
         let rtp_parameters = wire.rtp_parameters(&mid_text, numbers.ssrc, numbers.rtx_ssrc, &cname);
         tracing::info!(
@@ -1119,9 +1122,8 @@ impl Transport {
     }
 
     fn emit_stats(&mut self) {
-        let report = self.control.take_report();
-        let mut encode_ms = report.encode_ms;
-        let (encode_ms_median, encode_ms_max) = median_max(&mut encode_ms);
+        let mut report = self.control.take_report();
+        let (encode_ms_median, encode_ms_max) = median_max(&mut report.encode_ms);
         let mut stats = self.stats.clone();
         stats.codec = self.wire.codec.name();
         stats.ms_since_open = self.ms_since_open();
@@ -1148,8 +1150,7 @@ impl Transport {
         stats.key_frames_forced = report.key_frames_forced;
         stats.key_frames_repeated = report.key_frames_repeated;
         if let Some(capture) = &report.capture {
-            let mut delays = report.capture_delay_ms.clone();
-            let (median, max) = median_max(&mut delays);
+            let (median, max) = median_max(&mut report.capture_delay_ms);
             stats.capture_frames_delivered = Some(capture.frames_delivered);
             stats.capture_frames_taken = Some(capture.frames_taken);
             stats.capture_frames_dropped_rate = Some(capture.frames_dropped_rate);
@@ -1158,8 +1159,7 @@ impl Transport {
             stats.capture_delay_ms_max = max;
             stats.capture_frames_untimed = Some(capture.frames_untimed);
         }
-        let mut intervals = report.frame_interval_ms;
-        let frame = interval_summary(&mut intervals);
+        let frame = interval_summary(&mut report.frame_interval_ms);
         stats.frame_interval_ms_median = frame.map(|(median, _, _)| median);
         stats.frame_interval_ms_p95 = frame.map(|(_, p95, _)| p95);
         stats.frame_interval_ms_max = frame.map(|(_, _, max)| max);
@@ -1172,13 +1172,12 @@ impl Transport {
         self.emit(Event::Stats(stats));
     }
 
-    /// Hands a frame to the stream preview.
     fn preview_frame(&mut self, data: Vec<u8>, key: bool, capture_time: Instant) {
         let Some(preview) = &mut self.stream_preview else {
             return;
         };
         let t_ms = capture_time.saturating_duration_since(self.opened_at).as_secs_f64() * 1000.0;
-        let frame = PreviewFrame { codec: self.wire.codec, key, t_ms: (t_ms * 1000.0).round() / 1000.0, data };
+        let frame = PreviewFrame { codec: self.wire.codec, key, t_ms: round_ms(t_ms), data };
         preview.hand(frame, &self.control, Instant::now());
     }
 
@@ -1329,15 +1328,7 @@ mod tests {
             panic!("opened without a High entry");
         };
         assert!(error.to_string().contains("H264High"), "{error}");
-        // The node's list: Baseline, its RTX, High, its RTX.
-        let codecs = high.router_rtp_capabilities["codecs"].as_array_mut().unwrap();
-        let mut entry = codecs[0].clone();
-        entry["parameters"]["profile-level-id"] = json!("640034");
-        entry["preferredPayloadType"] = json!(102);
-        let mut rtx = codecs[1].clone();
-        rtx["parameters"]["apt"] = json!(102);
-        rtx["preferredPayloadType"] = json!(103);
-        codecs.extend([entry, rtx]);
+        high.router_rtp_capabilities = router_with_high();
         let (mut engine, opened, events) = Engine::open(high).unwrap();
         let rtp = &opened.rtp_parameters;
         assert_eq!(rtp["codecs"][0]["mimeType"], "video/H264");
@@ -1351,7 +1342,7 @@ mod tests {
 
     /// The node's router: the test data's Baseline entry (100, its RTX 101), then High (102, 103).
     fn router_with_high() -> Value {
-        let mut caps: Value = serde_json::from_str(include_str!("../testdata/router_rtp_capabilities.json")).unwrap();
+        let mut caps = params().router_rtp_capabilities;
         let codecs = caps["codecs"].as_array_mut().unwrap();
         let mut entry = codecs[0].clone();
         entry["parameters"]["profile-level-id"] = json!("640034");
@@ -1666,7 +1657,7 @@ mod tests {
 
     #[test]
     fn the_stream_preview_waits_for_a_key_frame_and_a_drop_asks_for_one() {
-        use std::sync::{Mutex, atomic::AtomicBool};
+        use std::sync::Mutex;
         let control = SourceControl::default();
         let handed = Arc::new(Mutex::new(Vec::new()));
         let takes = Arc::new(AtomicBool::new(true));

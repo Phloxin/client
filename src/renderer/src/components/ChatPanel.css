@@ -556,8 +556,8 @@
   margin-left: 6px;
 }
 
-/* Right-click menu on own messages. Shell/item styling comes from the shared
-   client-context-menu classes (VoiceChannel.css); just size it for two items. */
+/* Right-click menu on a message. Shell/item styling comes from the shared
+   client-context-menu classes (VoiceChannel.css); this only sizes it. */
 .client-context-menu.chat-message-menu {
   min-width: 170px;
   padding: var(--spacing-xs);
@@ -1081,7 +1081,6 @@ a.chat-embed-title:hover {
   filter: brightness(1.08);
 }
 
-/* YouTube click-to-play facade. */
 /* Watch together on a YouTube embed, in the look of an activity card's Join. */
 .chat-embed-watch {
   display: block;
@@ -1112,6 +1111,7 @@ a.chat-embed-title:hover {
   opacity: 0.5;
 }
 
+/* YouTube click-to-play facade. */
 .chat-embed-play {
   position: relative;
   display: block;

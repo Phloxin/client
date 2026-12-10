@@ -40,7 +40,7 @@ function trigger(action) {
   getWindow()?.webContents.send('keybinds:trigger', action)
 }
 
-// win32 only — the tray + close-to-tray behaviour is scoped to Windows for now.
+// The tray is Windows-only for now.
 export function setupTray({ getWindow: windowGetter, quit }) {
   if (process.platform !== 'win32' || tray) return
   getWindow = windowGetter

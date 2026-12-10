@@ -1,7 +1,7 @@
 // The YouTube embed the shell drives for a bundle with the `player` capability, spoken to over
-// the embed's own postMessage protocol: `listening` until it answers, then `command` messages. What comes back
-// (`initialDelivery`, `infoDelivery`, `apiInfoDelivery`, `onStateChange`, `onError`) is folded
-// into the bridge's `status` and `error`. Pure.
+// the embed's own postMessage protocol: `listening` until it answers, then `command` messages.
+// What comes back (`initialDelivery`, `infoDelivery`, `apiInfoDelivery`, `onStateChange`,
+// `onError`) is folded into the bridge's `status` and `error`. Pure.
 
 export const EMBED_ORIGIN = 'https://www.youtube-nocookie.com'
 
@@ -176,13 +176,12 @@ export function captionCommands(player, on, uiLang) {
 // Whether the embed shows subtitles, as it last said.
 export const captionsShowing = (player) => isLanguage(player.captions?.track?.languageCode)
 
-// The oEmbed request for a video, and what its answer means.
 export const oembedUrl = (videoId) =>
   `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`
 
-// What an oEmbed answer means for a video: `status` is the HTTP status,
-// null when the request failed or timed out, and `body` the parsed JSON of a 200. Any 4xx is a
-// video that cannot be played here; a 5xx or a failure is taken as playable, with no title.
+// What an oEmbed answer means for a video: `status` is the HTTP status, null when the request
+// failed or timed out, and `body` the parsed JSON of a 200. Any 4xx is a video that cannot be
+// played here; a 5xx or a failure is taken as playable, with no title.
 export function describedFrom(status, body) {
   if (status === 200) {
     const title = typeof body?.title === 'string' && body.title ? body.title : null

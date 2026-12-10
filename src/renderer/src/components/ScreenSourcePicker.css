@@ -1,7 +1,6 @@
 /* ============================================================================
    SCREEN SOURCE PICKER — modal for choosing a screen/window/camera to share.
-   Tabs are the shared SegmentedTabs control; the toggle switch styles come
-   from Settings.css (bundled globally).
+   Tabs are the shared SegmentedTabs control.
    ============================================================================ */
 
 .source-picker-overlay {

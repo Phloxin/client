@@ -170,9 +170,7 @@ impl Options {
     pub(crate) fn new(pairs: &[(&str, String)]) -> Options {
         let mut options = Options(ptr::null_mut());
         for (key, value) in pairs {
-            let (key, value) = (CString::new(*key).unwrap_or_default(), CString::new(value.as_str()).unwrap_or_default());
-            // SAFETY: both strings are copied by av_dict_set.
-            unsafe { ff::av_dict_set(&mut options.0, key.as_ptr(), value.as_ptr(), 0) };
+            options.set(key, value);
         }
         options
     }

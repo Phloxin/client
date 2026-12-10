@@ -24,7 +24,6 @@ function ImageViewer({ src, name, onClose }) {
     setOffset({ x: 0, y: 0 })
   }, [])
 
-  // Close on Escape
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === 'Escape') onClose?.()

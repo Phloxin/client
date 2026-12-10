@@ -4,7 +4,7 @@ import { useAnimationCategory } from '../context/SettingsContext'
 import { overlayPop, scrimFade } from '../lib/motionPresets'
 import SegmentedTabs from './SegmentedTabs'
 import './ServerMenu.css'
-import { httpFetch } from '../lib/http'
+import { httpFetch, jsonInit } from '../lib/http'
 import { apiBaseForHost } from '../lib/serverConfig'
 import { parseInviteInput } from '../lib/invite'
 import { useMenuPosition } from '../lib/menuPosition'
@@ -24,7 +24,6 @@ import {
   IconSettings
 } from '@tabler/icons-react'
 
-// Initial state for the add-server form
 const EMPTY_FORM = {
   nickname: '',
   host: '',
@@ -47,6 +46,17 @@ const MAX_USERNAME_LEN = 64
 
 // Sent as the LoginRequest.device_name on register, matching the connect path.
 const DEVICE_NAME = 'Pylon Desktop'
+
+const pendingProbe = (host) => ({ host, status: 'checking', name: null, mode: null })
+
+// The rules Register and Reset Password both hold a new password to.
+function newPasswordError(password, confirmPassword) {
+  if (password.length < MIN_PASSWORD_LEN) {
+    return `Password must be at least ${MIN_PASSWORD_LEN} characters.`
+  }
+  if (password !== confirmPassword) return 'Passwords do not match.'
+  return null
+}
 
 // Sidebar server control. Connected: an identity row with a disconnect button.
 // Disconnected: the same row plus the saved-server list rendered inline, filling
@@ -83,7 +93,7 @@ function ServerMenu({
   const [mode, setMode] = useState('register')
   const [form, setForm] = useState(EMPTY_FORM)
   const [formError, setFormError] = useState(null)
-  // True while the register request is in flight (disables the button).
+  // True while a register or reset request is in flight (disables the button).
   const [registering, setRegistering] = useState(false)
   // Reveal the password field (eye toggle). Reset whenever the modal closes so a
   // reopened form never starts with the password already visible.
@@ -98,7 +108,6 @@ function ServerMenu({
   // address blur, on a tab change, when Edit opens, and when a join link fills the address.
   const [probe, setProbe] = useState(null)
   const probeRef = useRef(null)
-  const pendingProbe = (host) => ({ host, status: 'checking', name: null, mode: null })
   // Asks GET /server for a host already marked pending in probeRef. State only changes once the
   // request settles, so an effect may call it.
   const askServer = useCallback(async (host) => {
@@ -125,7 +134,8 @@ function ServerMenu({
   const checkServer = (rawHost, { force = false } = {}) => {
     const host = rawHost.trim()
     const current = probeRef.current
-    // Already answered or still asking for this host. A 'down' host is asked again, it may be up now.
+    // Already answered or still asking for this host. A 'down' host is asked
+    // again: it may be up now.
     if (!force && host && current?.host === host && current.status !== 'down') return
     const pending = host ? pendingProbe(host) : null
     probeRef.current = pending
@@ -149,14 +159,6 @@ function ServerMenu({
     document.addEventListener('mousedown', onClick)
     return () => document.removeEventListener('mousedown', onClick)
   }, [ctxPos])
-
-  const handleConnect = (server) => {
-    onConnect(server)
-  }
-
-  const handleDisconnect = () => {
-    onDisconnect()
-  }
 
   // New server defaults to Register (the flow for a brand-new account).
   const openAddModal = () => {
@@ -259,11 +261,23 @@ function ServerMenu({
     if (!editingId && mode === 'login') onConnect(server)
   }
 
-  // Register: validate locally (passwords match + length limits), then POST to
-  // the server's /auth/register. Each failure point sets a specific inline error:
-  //   • unreachable host            → the fetch throws
-  //   • username already registered → the server rejects the POST
-  //   • passwords mismatch          → caught locally before any request
+  // POSTs the form to the address's auth API, holding the submit button while
+  // the request is in flight. Null, with the error shown, when nothing answers.
+  const postForm = async (host, path, body) => {
+    setFormError(null)
+    setRegistering(true)
+    try {
+      return await httpFetch(`${apiBaseForHost(host)}${path}`, jsonInit('POST', body))
+    } catch {
+      setFormError(`Could not reach a server at ${host}.`)
+      return null
+    } finally {
+      setRegistering(false)
+    }
+  }
+
+  // Register: validate locally, then POST /auth/register. Each failure sets its
+  // own inline error.
   const handleRegister = async () => {
     if (registering) return
     const nickname = form.nickname.trim()
@@ -279,12 +293,9 @@ function ServerMenu({
       setFormError(`Username must be ${MAX_USERNAME_LEN} characters or fewer.`)
       return
     }
-    if (password.length < MIN_PASSWORD_LEN) {
-      setFormError(`Password must be at least ${MIN_PASSWORD_LEN} characters.`)
-      return
-    }
-    if (password !== confirmPassword) {
-      setFormError('Passwords do not match.')
+    const passwordError = newPasswordError(password, confirmPassword)
+    if (passwordError) {
+      setFormError(passwordError)
       return
     }
     const inviteText = form.invite.trim()
@@ -295,26 +306,13 @@ function ServerMenu({
     // The server normalizes too. A code that does not parse is sent as typed for it to reject.
     const invite = inviteText ? (parseInviteInput(inviteText)?.code ?? inviteText) : null
 
-    setFormError(null)
-    setRegistering(true)
-    let res
-    try {
-      res = await httpFetch(`${apiBaseForHost(host)}/auth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username,
-          password,
-          device_name: DEVICE_NAME,
-          ...(invite ? { invite } : {})
-        })
-      })
-    } catch {
-      setRegistering(false)
-      setFormError(`Could not reach a server at ${host}.`)
-      return
-    }
-    setRegistering(false)
+    const res = await postForm(host, '/auth/register', {
+      username,
+      password,
+      device_name: DEVICE_NAME,
+      ...(invite ? { invite } : {})
+    })
+    if (!res) return
 
     if (!res.ok) {
       const body = await res.json().catch(() => null)
@@ -358,35 +356,19 @@ function ServerMenu({
       setFormError('All fields are required.')
       return
     }
-    if (password.length < MIN_PASSWORD_LEN) {
-      setFormError(`Password must be at least ${MIN_PASSWORD_LEN} characters.`)
-      return
-    }
-    if (password !== confirmPassword) {
-      setFormError('Passwords do not match.')
+    const passwordError = newPasswordError(password, confirmPassword)
+    if (passwordError) {
+      setFormError(passwordError)
       return
     }
 
-    setFormError(null)
-    setRegistering(true)
-    let res
-    try {
-      res = await httpFetch(`${apiBaseForHost(host)}/auth/recovery`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username,
-          code,
-          new_password: password,
-          device_name: DEVICE_NAME
-        })
-      })
-    } catch {
-      setRegistering(false)
-      setFormError(`Could not reach a server at ${host}.`)
-      return
-    }
-    setRegistering(false)
+    const res = await postForm(host, '/auth/recovery', {
+      username,
+      code,
+      new_password: password,
+      device_name: DEVICE_NAME
+    })
+    if (!res) return
 
     const body = await res.json().catch(() => null)
     if (!res.ok) {
@@ -441,7 +423,7 @@ function ServerMenu({
             onClick={(e) => {
               // Don't also trip the row's open-logs click.
               e.stopPropagation()
-              handleDisconnect()
+              onDisconnect()
             }}
           >
             <IconPlugConnectedX size={16} />
@@ -465,11 +447,7 @@ function ServerMenu({
           ) : (
             <div className="server-menu-list-scroll">
               {servers.map((server) => (
-                <div
-                  key={server.id}
-                  className="server-menu-item"
-                  onClick={() => handleConnect(server)}
-                >
+                <div key={server.id} className="server-menu-item" onClick={() => onConnect(server)}>
                   {/* Placeholder until the server sends its own icon on connect,
                       at which point server.icon carries the image URL. */}
                   <span className="server-menu-item-icon">
@@ -563,7 +541,7 @@ function ServerMenu({
             className="channel-context-item danger"
             onClick={() => {
               setCtxPos(null)
-              handleDisconnect()
+              onDisconnect()
             }}
           >
             <IconPlugConnectedX size={16} /> Disconnect

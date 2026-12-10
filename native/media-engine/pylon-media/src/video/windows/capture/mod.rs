@@ -1,7 +1,6 @@
-// Screen capture on Windows: Windows Graphics
-// Capture of the monitor or the window the host names (no dialog, the client's own picker chose),
-// its frames handed to the encoder as the capture's own BGRA textures on the encoder's D3D11
-// device, with no copy.
+// Screen capture on Windows: Windows Graphics Capture of the monitor or the window the host names
+// (no dialog, the client's own picker chose), its frames handed to the encoder as the capture's
+// own BGRA textures on the encoder's D3D11 device, with no copy.
 //
 // One thread of its own makes the item, the device, the frame pool and the session
 // (`session.rs`) and then waits for the stop. Frames arrive on the pool's own threads (it is free
@@ -23,7 +22,10 @@ use super::{D3d11Encoder, D3d11Frame, device::Device};
 use crate::{
     Error,
     source::{CaptureReport, SourceControl, check_fps},
-    video::{EncoderConfig, FrameProducer, Produced, VideoPipeline, bucket::TokenBucket},
+    video::{
+        EncoderConfig, FrameProducer, Produced, VideoPipeline,
+        bucket::{Pace, TokenBucket},
+    },
 };
 
 pub use session::{init_runtime, make_dpi_aware};
@@ -184,15 +186,11 @@ fn finish(shared: &Shared) {
     shared.changed.notify_all();
 }
 
-/// The longest a wait goes without looking at the stop flag.
-const WAIT_STEP: Duration = Duration::from_millis(20);
-
 /// The capture's frames for one pipeline: the newest wins, no more than `fps` a second (as on
 /// Linux).
 pub struct CaptureProducer {
     shared: Arc<Shared>,
     interval: Duration,
-    /// A token bucket that fills at `fps`.
     bucket: TokenBucket,
 }
 
@@ -224,26 +222,17 @@ impl FrameProducer for CaptureProducer {
             if self.stopped(control, &state) {
                 return Ok(Produced::End);
             }
-            let now = Instant::now();
-            self.bucket.refill(now);
-            if state.pending.is_some() && self.bucket.tokens >= 1.0 {
-                let frame = state.pending.take().expect("checked above");
-                state.taken += 1;
-                Self::report(&state, control);
-                drop(state);
-                self.bucket.tokens -= 1.0;
-                return Ok(Produced::Frame(frame));
-            }
-            let wake = if state.pending.is_some() {
-                // A frame waits for its token. Newer ones may replace it meanwhile.
-                now + Duration::from_secs_f64((1.0 - self.bucket.tokens) / self.bucket.fps)
-            } else {
-                if now >= until {
-                    return Ok(Produced::Idle);
+            let wait = match self.bucket.pace(Instant::now(), state.pending.is_some(), until) {
+                Pace::Take => {
+                    let frame = state.pending.take().expect("checked above");
+                    state.taken += 1;
+                    Self::report(&state, control);
+                    drop(state);
+                    return Ok(Produced::Frame(frame));
                 }
-                until
+                Pace::Idle => return Ok(Produced::Idle),
+                Pace::Wait(wait) => wait,
             };
-            let wait = wake.saturating_duration_since(now).min(WAIT_STEP).max(Duration::from_micros(100));
             state = shared
                 .changed
                 .wait_timeout(state, wait)

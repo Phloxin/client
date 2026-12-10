@@ -1901,7 +1901,7 @@ test('a Transport answer vouches for what was notified before its CreateTranspor
   assert.deepEqual(sent, [{ Sync: { callback: 2 } }, { Close: { node: 6 } }])
 })
 
-test('an EndStream refused as stream_not_found is a stream already gone, nothing else is (smooth P10)', () => {
+test('an EndStream refused as stream_not_found is a stream already gone, nothing else is', () => {
   assert.equal(
     isEndOfGoneStream({ op: 11, code: 'stream_not_found', message: 'Stream not found' }),
     true

@@ -1,23 +1,22 @@
-// A screen share whose video the native media engine sends: a pylon-media-host
-// sidecar the main process runs (main/mediaEngine.js), on a send transport of
-// its own on the session, sealed with this client's own sender key and a kid of
-// its own from the E2EE worker, in H264 (High or Baseline) or AV1 (soup/nativeCodec.js). On
-// with the "Native screen share" setting (Advanced settings, Wayland and Windows), or PYLON_NATIVE_SHARE, which
-// wins over it: `screen` as the setting does, `file:<H264 file, or IVF for AV1>` and the
-// picture comes from that file, `pattern:<width>x<height>@<fps>` and the sidecar draws its
-// test pattern and encodes it on the GPU, `off` for none. The main process decides
-// (main/nativeShareSource.js) and says which in its status. For the screen the sidecar
-// captures it (captureNativeScreen first): on Wayland through the desktop portal, on Windows
-// the source the app's picker chose, which the main process holds.
+// A screen share whose video the native media engine sends: a pylon-media-host sidecar the
+// main process runs (main/mediaEngine.js), on a send transport of its own on the session,
+// sealed with this client's own sender key and a kid of its own from the E2EE worker, in H264
+// (High or Baseline) or AV1 (soup/nativeCodec.js). On with the "Native screen share" setting
+// (Advanced settings, Wayland and Windows), or PYLON_NATIVE_SHARE, which wins over it: `screen`
+// as the setting does, `file:<H264 file, or IVF for AV1>` and the picture comes from that file,
+// `pattern:<width>x<height>@<fps>` and the sidecar draws its test pattern and encodes it on the
+// GPU, `off` for none. The main process decides (main/nativeShareSource.js) and says which in
+// its status. For the screen the sidecar captures it (captureNativeScreen first): on Wayland
+// through the desktop portal, on Windows the source the app's picker chose, which the main
+// process holds.
 //
-// startNativeShare resolves with a producer-like object that screenShare.js
-// keeps in the share context's `producer`, so stop, pause, the server ending
-// the share and replacement treat it like a Chromium producer. Closing it
-// closes the sidecar and its transport. A failure once it is live goes to onFailed,
-// and screenShare carries the share on through Chromium. Its changeCodec changes the codec
-// on the same capture and transport (the sidecar's set_codec): the new stream's source
-// replaces the old one on the node, so its `id` changes. An encoder that did not open goes to
-// onEncoderFailed, the sidecar going on and sending nothing.
+// startNativeShare resolves with a producer-like object that screenShare.js keeps in the share
+// context's `producer`, so stop, pause, the server ending the share and replacement treat it
+// like a Chromium producer. Closing it closes the sidecar and its transport. A failure once it
+// is live goes to onFailed, and screenShare carries the share on through Chromium. Its
+// changeCodec changes the codec on the same capture and transport (the sidecar's set_codec):
+// the new stream's source replaces the old one on the node, so its `id` changes. An encoder
+// that did not open goes to onEncoderFailed, the sidecar going on and sending nothing.
 //
 // The frame key never goes into a log, an error or the test hooks.
 import { e2eeEngineKey, e2eeReleaseEngineKey } from '../e2ee'
@@ -29,11 +28,10 @@ import {
   STREAM_PREVIEW_HOLD_MS,
   createPreviewGate,
   createPreviewPainter,
-  jpegBytes,
   previewFps,
   previewRequest
 } from './nativePreview'
-import { chooseStreamPreview, createStreamPreviewDecoder } from './nativeStreamPreview'
+import { base64Bytes, chooseStreamPreview, createStreamPreviewDecoder } from './nativeStreamPreview'
 import { SHARE_RATE_INTERVAL_MS, createShareRateLog, nativeRateSample } from './shareRate'
 
 // The file source's rate and the size its maximum bitrate is worked out for.
@@ -60,6 +58,8 @@ export class NativeCaptureEndedError extends Error {
   }
 }
 
+const failedBeforeLive = (reason) => new Error(`media engine failed before it was live (${reason})`)
+
 function mediaEngine() {
   return typeof window === 'undefined' ? null : (window.api?.mediaEngine ?? null)
 }
@@ -84,13 +84,12 @@ export function nativeShareSource(status) {
 
 let nextCapture = 1
 
-// For the screen source: starts the sidecar and asks it for the screen,
-// at most maxFps frames a second, waiting as long as the person takes in the
-// portal on Wayland (on Windows the picker chose already). Returns { result, cancel }.
-// `result` resolves with { width, height, format, dmabuf, pid, codecs } (codecs: the
-// sidecar's hello.codecs), or { cancelled: true }
-// when the person said no (the sidecar is closed then), and rejects when the portal or the
-// sidecar failed or `cancel` closed the capture while it was still pending.
+// For the screen source: starts the sidecar and asks it for the screen, at most maxFps frames
+// a second, waiting as long as the person takes in the portal on Wayland (on Windows the picker
+// chose already). Returns { result, cancel }. `result` resolves with { width, height, format,
+// dmabuf, pid, codecs } (codecs: the sidecar's hello.codecs), or { cancelled: true } when the
+// person said no (the sidecar is closed then), and rejects when the portal or the sidecar
+// failed or `cancel` closed the capture while it was still pending.
 export function captureNativeScreen({ maxFps } = {}) {
   const engine = mediaEngine()
   if (!engine?.capture) {
@@ -115,6 +114,8 @@ function fittedSize(width, height, maxWidth, maxHeight) {
   return { width: even(Math.round(width * scale)), height: even(Math.round(height * scale)) }
 }
 
+const SOURCE_KINDS = new Set(['screen', 'file', 'pattern'])
+
 // Whether the main process can run the sidecar at all, the codecs the last sidecar's hello
 // listed (null while none has said hello), the configured source's kind ('screen', 'file',
 // 'pattern' or null) with the pattern's { width, height, fps }, whether the setting's row is
@@ -122,8 +123,6 @@ function fittedSize(width, height, maxWidth, maxHeight) {
 // the bitrate limit setting as stored (else null; lib/nativeShareBitrate.js checks it):
 // { available, codecs, source, pattern, settingShown, preview, maxBitrateMbps }. Asked anew at
 // each share.
-const SOURCE_KINDS = new Set(['screen', 'file', 'pattern'])
-
 export async function nativeEngineStatus() {
   try {
     const status = await mediaEngine()?.available?.()
@@ -174,26 +173,18 @@ function placeholderStream() {
   return { stream: canvas.captureStream(), canvas }
 }
 
-// Puts a decoded preview picture on the canvas, which takes the picture's size.
-function drawPreviewPicture(canvas, image) {
-  if (canvas.width !== image.width || canvas.height !== image.height) {
-    canvas.width = image.width
-    canvas.height = image.height
+// Puts a decoded preview picture (an ImageBitmap) or stream preview frame (a VideoFrame) on the
+// canvas, which takes its size.
+function drawOnCanvas(canvas, image, width, height) {
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width
+    canvas.height = height
   }
   canvas.getContext('2d').drawImage(image, 0, 0)
 }
 
-// Puts a decoded frame of the stream preview on the canvas, which takes the frame's size.
-function drawPreviewFrame(canvas, frame) {
-  if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-    canvas.width = frame.displayWidth
-    canvas.height = frame.displayHeight
-  }
-  canvas.getContext('2d').drawImage(frame, 0, 0)
-}
-
 function decodePreviewPicture(picture) {
-  const bytes = jpegBytes(picture?.jpeg)
+  const bytes = base64Bytes(picture?.jpeg)
   if (!bytes) return Promise.reject(new Error('preview picture is not base64'))
   return createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }))
 }
@@ -332,39 +323,45 @@ export async function startNativeShare({
   let changing = false
   let earlyEncoderFailure = null
 
+  const closeEngine = () => {
+    if (!engineOpen) return
+    engineOpen = false
+    engine.close(pid).catch(() => {})
+  }
+  const stopTimers = () => {
+    clearTimeout(disconnectedTimer)
+    clearTimeout(statsTimer)
+    clearInterval(rateTimer)
+    rateTimer = null
+  }
+  const stopPreview = () => {
+    previewGate?.close()
+    streamDecoder?.close()
+    streamDecoder = null
+  }
+
   const failure = (reason) => {
     if (closed || failed) return
     note('failed', { reason })
     if (!live) {
       startFailure ??= reason
-      waitConnected?.reject(new Error(`media engine failed before it was live (${reason})`))
+      waitConnected?.reject(failedBeforeLive(reason))
       return
     }
     failed = true
-    previewGate?.close()
-    streamDecoder?.close()
-    streamDecoder = null
+    stopPreview()
     if (tally) tally.failedAt = Date.now()
-    clearTimeout(disconnectedTimer)
-    clearTimeout(statsTimer)
-    clearInterval(rateTimer)
-    rateTimer = null
+    stopTimers()
     // The capture ended by itself: the share ends, Chromium would only ask again.
     if (reason === CAPTURE_ENDED) {
       console.log('[Soup] Native screen share: the capture ended')
-      if (engineOpen) {
-        engineOpen = false
-        engine.close(pid).catch(() => {})
-      }
+      closeEngine()
       onEnded?.('capture-ended')
       return
     }
     console.warn(`[Soup] Native screen share failed: ${reason}`)
     // The source stays until its replacement takes over from it.
-    if (engineOpen) {
-      engineOpen = false
-      engine.close(pid).catch(() => {})
-    }
+    closeEngine()
     onFailed?.(reason)
   }
 
@@ -374,6 +371,11 @@ export async function startNativeShare({
       statsTimer = null
       failure('engine-stalled')
     }, STATS_STALL_MS)
+  }
+  // A new interval from the latest stats, if any, for the codec sent now.
+  const startRateLog = () => {
+    rateLog = createShareRateLog({ path: 'native', codec: nativeCodecLabel(codec) })
+    if (lastStats) rateLog.offer(nativeRateSample(lastStats, sentSize))
   }
 
   const onEvent = (event) => {
@@ -492,18 +494,12 @@ export async function startNativeShare({
   const undo = ({ ownSource = false } = {}) => {
     if (closed) return
     closed = true
-    clearTimeout(disconnectedTimer)
-    clearTimeout(statsTimer)
-    clearInterval(rateTimer)
-    rateTimer = null
+    stopTimers()
     unsubscribe()
-    previewGate?.close()
-    streamDecoder?.close()
-    streamDecoder = null
+    stopPreview()
     if (keyEngine != null) e2eeReleaseEngineKey(keyEngine)
     keyEngine = null
-    if (engineOpen) engine.close(pid).catch(() => {})
-    engineOpen = false
+    closeEngine()
     // Before the transport's close takes it down on the node, so its Closed is no surprise.
     if (ownSource && sourceId != null) auxHandle?.closeSource(sourceId)
     auxHandle?.close().catch((err) => {
@@ -518,16 +514,20 @@ export async function startNativeShare({
   }
 
   // The sharer's own picture (soup/nativePreview.js): once live, and while the sharer's own
-  // screen tile is seen, the sidecar
-  // is asked for preview pictures (fps 0 stops them while it is not), drawn on the preview
-  // stream's canvas while the share is ours and the
-  // placeholder track is still that stream's (a fallback swaps in Chromium's capture track).
-  // A sidecar without pictures answers with a non-fatal error, and the grey card stays.
+  // screen tile is seen, the sidecar is asked for preview pictures (fps 0 stops them while it
+  // is not), drawn on the preview stream's canvas while the share is ours and the placeholder
+  // track is still that stream's (a fallback swaps in Chromium's capture track). A sidecar
+  // without pictures answers with a non-fatal error, and the grey card stays.
   const previewDrawable = () =>
     !closed &&
     !failed &&
     placeholderTrack?.readyState === 'live' &&
     preview?.getVideoTracks().includes(placeholderTrack) === true
+  const drawPreview = (image, width, height) => {
+    drawOnCanvas(previewCanvas, image, width, height)
+    tally.canvas = { width: previewCanvas.width, height: previewCanvas.height }
+    tally.lastDrawnAt = Date.now()
+  }
   // A JPEG request has no mode in it; the stream's says so.
   const requestPreview = (fps) => {
     if (closed || failed || !engineOpen || pid == null || !engine.preview) return
@@ -569,11 +569,7 @@ export async function startNativeShare({
           VideoDecoder: globalThis.VideoDecoder,
           EncodedVideoChunk: globalThis.EncodedVideoChunk,
           hardwareAcceleration: choice.hardwareAcceleration,
-          draw: (frame) => {
-            drawPreviewFrame(previewCanvas, frame)
-            tally.canvas = { width: previewCanvas.width, height: previewCanvas.height }
-            tally.lastDrawnAt = Date.now()
-          },
+          draw: (frame) => drawPreview(frame, frame.displayWidth, frame.displayHeight),
           canDraw: previewDrawable,
           askKeyFrame: askPreviewKeyFrame,
           onFallback: streamPreviewFailed,
@@ -616,11 +612,7 @@ export async function startNativeShare({
     }
     painter = createPreviewPainter({
       decode: decodePreviewPicture,
-      draw: (image) => {
-        drawPreviewPicture(previewCanvas, image)
-        tally.canvas = { width: previewCanvas.width, height: previewCanvas.height }
-        tally.lastDrawnAt = Date.now()
-      },
+      draw: (image) => drawPreview(image, image.width, image.height),
       release: (image) => image?.close?.(),
       canDraw: previewDrawable
     })
@@ -645,7 +637,7 @@ export async function startNativeShare({
 
   const step = (name) => {
     if (!isActive()) throw superseded()
-    if (startFailure) throw new Error(`media engine failed before it was live (${startFailure})`)
+    if (startFailure) throw failedBeforeLive(startFailure)
     note(name)
   }
 
@@ -728,7 +720,7 @@ export async function startNativeShare({
     if (!connected) {
       await new Promise((resolve, reject) => {
         if (startFailure) {
-          reject(new Error(`media engine failed before it was live (${startFailure})`))
+          reject(failedBeforeLive(startFailure))
           return
         }
         const timer = setTimeout(
@@ -755,8 +747,7 @@ export async function startNativeShare({
     previewCanvas = placeholder.canvas
     placeholderTrack = preview.getVideoTracks()[0] ?? null
     console.log(`[Soup] Native screen share live: source ${sourceId}, engine pid ${pid}, ${codec}`)
-    rateLog = createShareRateLog({ path: 'native', codec: nativeCodecLabel(codec) })
-    if (lastStats) rateLog.offer(nativeRateSample(lastStats, sentSize))
+    startRateLog()
     rateTimer = setInterval(() => {
       if (closed || failed || !lastStats) return
       rateLog.offer(nativeRateSample(lastStats, sentSize))
@@ -809,8 +800,7 @@ export async function startNativeShare({
       note('codec-set', { codec, sourceId })
       if ((await engine.start(pid)) !== true) throw new Error('media engine is gone')
       // The frame rate line names the codec it measures.
-      rateLog = createShareRateLog({ path: 'native', codec: nativeCodecLabel(codec) })
-      if (lastStats) rateLog.offer(nativeRateSample(lastStats, sentSize))
+      startRateLog()
       console.log(`[Soup] Native screen share now ${codec}: source ${sourceId} (was ${previousId})`)
       return { previousId, id: sourceId, codec }
     } finally {

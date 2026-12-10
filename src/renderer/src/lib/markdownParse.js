@@ -3,7 +3,7 @@ import SimpleMarkdown from 'simple-markdown'
 // Discord-flavoured restricted markdown, built on simple-markdown (the same
 // engine Discord's chat markdown uses). We keep only chat-appropriate rules —
 // headings, bold/italic/underline/strike, inline code, fenced code blocks,
-// blockquotes, and links — deliberately excluding images, tables, and raw HTML.
+// blockquotes, links and tables — deliberately excluding images and raw HTML.
 //
 // This module is the dialect's one definition and has no JSX, CSS or
 // highlighting, so node can load it. lib/markdown.jsx renders sent messages

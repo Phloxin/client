@@ -10,7 +10,7 @@ mod protocol;
 use std::{
     io::{BufRead, Write},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -318,26 +318,11 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                 }
             }
             Request::SetCodec { codec } => self.set_codec(codec.to_engine()),
-            Request::Key(key) => {
-                let Some(engine) = self.engine.as_ref() else {
-                    return self.error("key before opened");
-                };
-                let result = protocol::decode_key(&key.key)
-                    .and_then(|bytes| engine.set_key(key.format, key.epoch, bytes).map_err(|e| e.to_string()));
-                match result {
-                    Ok(()) => Next::Continue,
-                    Err(e) => self.error(format!("key: {e}")),
-                }
-            }
-            Request::SetMaxBitrate { bps } => {
-                let Some(engine) = self.engine.as_ref() else {
-                    return self.error("set_max_bitrate before opened");
-                };
-                match engine.set_max_bitrate(bps) {
-                    Ok(()) => Next::Continue,
-                    Err(e) => self.error(format!("set_max_bitrate: {e}")),
-                }
-            }
+            Request::Key(key) => self.with_engine("key", |engine| {
+                let bytes = protocol::decode_key(&key.key)?;
+                engine.set_key(key.format, key.epoch, bytes).map_err(|e| e.to_string())
+            }),
+            Request::SetMaxBitrate { bps } => self.with_engine("set_max_bitrate", |engine| engine.set_max_bitrate(bps)),
             Request::Preview(asked) => {
                 if self.engine.is_none() {
                     return self.error("preview before opened");
@@ -360,15 +345,21 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                 if !self.flags.test_hooks {
                     return self.error("test_drop_media is refused without --test-hooks");
                 }
-                let Some(engine) = self.engine.as_ref() else {
-                    return self.error("test_drop_media before opened");
-                };
-                match engine.drop_media_packets(count) {
-                    Ok(()) => Next::Continue,
-                    Err(e) => self.error(format!("test_drop_media: {e}")),
-                }
+                self.with_engine("test_drop_media", |engine| engine.drop_media_packets(count))
             }
             Request::Close {} => self.finish("close", 0),
+        }
+    }
+
+    /// Runs request `name` on the opened engine. Before `opened`, or when `call` fails, an error
+    /// that is not fatal.
+    fn with_engine<E: std::fmt::Display>(&mut self, name: &str, call: impl FnOnce(&Engine) -> Result<(), E>) -> Next {
+        let Some(engine) = self.engine.as_ref() else {
+            return self.error(format!("{name} before opened"));
+        };
+        match call(engine) {
+            Ok(()) => Next::Continue,
+            Err(e) => self.error(format!("{name}: {e}")),
         }
     }
 
@@ -555,7 +546,6 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         Ok(())
     }
 
-    /// Stops the JPEG preview if it is on.
     fn stop_jpeg_preview(&mut self) -> Result<(), String> {
         if self.jpeg_preview_on
             && let Some(preview) = &self.preview
@@ -634,7 +624,7 @@ fn pattern_source(_pattern: &protocol::Pattern, _max_bitrate: u64, _codec: Video
 /// ignored on Linux: the portal's dialog chooses.
 #[cfg(all(feature = "capture", target_os = "linux"))]
 fn start_capture(screen: protocol::ScreenCapture, inputs: Sender<Input>) -> Result<ScreenCapture, String> {
-    let inputs = std::sync::Mutex::new(inputs);
+    let send = callback_sender(inputs);
     ScreenCapture::start(screen.restore_token, screen.max_fps, move |event| {
         let news = match event {
             CaptureEvent::Ready(info) => CaptureNews::Ready(Reply::CaptureReady {
@@ -650,9 +640,7 @@ fn start_capture(screen: protocol::ScreenCapture, inputs: Sender<Input>) -> Resu
             CaptureEvent::Changed { width, height } => CaptureNews::Changed { width, height },
             CaptureEvent::Ended => CaptureNews::Ended,
         };
-        if let Ok(inputs) = inputs.lock() {
-            let _ = inputs.send(Input::Capture(news));
-        }
+        send(Input::Capture(news));
     })
     .map_err(|e| e.to_string())
 }
@@ -666,7 +654,7 @@ fn start_capture(screen: protocol::ScreenCapture, inputs: Sender<Input>) -> Resu
         protocol::CaptureTarget::Window(handle) => CaptureTarget::Window(handle),
         protocol::CaptureTarget::Monitor { x, y } => CaptureTarget::Monitor { x, y },
     });
-    let inputs = std::sync::Mutex::new(inputs);
+    let send = callback_sender(inputs);
     ScreenCapture::start(target, screen.max_fps, move |event| {
         let news = match event {
             CaptureEvent::Ready(info) => CaptureNews::Ready(Reply::CaptureReady {
@@ -681,9 +669,7 @@ fn start_capture(screen: protocol::ScreenCapture, inputs: Sender<Input>) -> Resu
             CaptureEvent::Changed { width, height } => CaptureNews::Changed { width, height },
             CaptureEvent::Ended => CaptureNews::Ended,
         };
-        if let Ok(inputs) = inputs.lock() {
-            let _ = inputs.send(Input::Capture(news));
-        }
+        send(Input::Capture(news));
     })
     .map_err(|e| e.to_string())
 }
@@ -714,7 +700,7 @@ fn screen_source(_capture: &ScreenCapture, _screen: &protocol::Screen, _max_bitr
 /// A preview whose pictures (as base64, made on the preview's own thread) and failures go into
 /// the main loop, and from there only to stdout.
 fn preview(inputs: Sender<Input>) -> Arc<Preview> {
-    let inputs = Mutex::new(inputs);
+    let send = callback_sender(inputs);
     Preview::new(move |event| {
         let news = match event {
             PreviewEvent::Picture(picture) => PreviewNews::Picture {
@@ -724,10 +710,15 @@ fn preview(inputs: Sender<Input>) -> Arc<Preview> {
             },
             PreviewEvent::Failed(message) => PreviewNews::Failed(message),
         };
-        if let Ok(inputs) = inputs.lock() {
-            let _ = inputs.send(Input::Preview(news));
-        }
+        send(Input::Preview(news));
     })
+}
+
+/// Sends into the main loop from a callback that must be `Sync`. A send that fails is dropped.
+fn callback_sender(inputs: Sender<Input>) -> impl Fn(Input) + Send + Sync + 'static {
+    move |input| {
+        let _ = inputs.send(input);
+    }
 }
 
 /// The stream preview's tap: frames go into the main loop, and from there only to
@@ -893,8 +884,14 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn make(flags: Flags) -> (Host<impl FnMut(&str) -> bool>, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
-        let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    /// The lines the host wrote, parsed.
+    type Lines = std::rc::Rc<std::cell::RefCell<Vec<Value>>>;
+
+    const HELLO: &str = r#"{"hello": {"protocol": 1}}"#;
+    const BOTH_FLAGS: Flags = Flags { insecure_plain: true, test_hooks: true };
+
+    fn make(flags: Flags) -> (Host<impl FnMut(&str) -> bool>, Lines) {
+        let lines = Lines::default();
         let sink = lines.clone();
         let write = move |line: &str| {
             sink.borrow_mut().push(serde_json::from_str(line).unwrap());
@@ -902,6 +899,36 @@ mod tests {
         };
         let (inputs, _) = mpsc::channel();
         (Host::new(flags, write, inputs), lines)
+    }
+
+    /// A host that has answered `hello`, which is `lines[0]`.
+    fn greeted(flags: Flags) -> (Host<impl FnMut(&str) -> bool>, Lines) {
+        let (mut host, lines) = make(flags);
+        host.line(HELLO);
+        (host, lines)
+    }
+
+    fn testdata_caps() -> Value {
+        serde_json::from_str(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap()
+    }
+
+    /// An `open` of `source` on `caps` and the test data's transport, sent in the clear in the
+    /// default codec.
+    fn open_clear(caps: &Value, source: Value) -> Value {
+        json!({ "open": {
+            "router_rtp_capabilities": caps,
+            "transport": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/transport.json")).unwrap(),
+            "e2ee": null,
+            "source": source,
+            "video": { "start_bitrate": 1_500_000, "max_bitrate": 8_000_000 },
+        }})
+    }
+
+    /// An Annex-B file of one IDR slice in the temporary directory, for a file source.
+    fn idr_file(stem: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("pylon-media-host-{stem}-{}.h264", std::process::id()));
+        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
+        path
     }
 
     fn open(e2ee: Value, source: Value) -> String {
@@ -932,7 +959,7 @@ mod tests {
         let (mut host, lines) = make(Flags::default());
         assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
         assert_eq!(lines.borrow()[0]["error"]["fatal"], false);
-        assert_eq!(exit_code(host.line(r#"{"hello": {"protocol": 1}}"#)), None);
+        assert_eq!(exit_code(host.line(HELLO)), None);
         let sources = if cfg!(all(feature = "capture", any(target_os = "linux", target_os = "windows"))) {
             json!(["file", "pattern", "screen"])
         } else if cfg!(all(feature = "encode", any(target_os = "linux", target_os = "windows"))) {
@@ -956,21 +983,16 @@ mod tests {
             assert_eq!(codecs, ["H264"]);
         }
 
-        let (mut host, lines) = host_with_hooks();
+        let (mut host, lines) = make(Flags { insecure_plain: false, test_hooks: true });
         assert_eq!(exit_code(host.line(r#"{"hello": {"protocol": 2}}"#)), Some(1));
         assert_eq!(lines.borrow()[0]["error"]["fatal"], true);
         assert_eq!(lines.borrow()[1]["closed"]["reason"], "error");
     }
 
-    fn host_with_hooks() -> (Host<impl FnMut(&str) -> bool>, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
-        make(Flags { insecure_plain: false, test_hooks: true })
-    }
-
     #[test]
     fn plain_refused_without_flag() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags { insecure_plain: false, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags { insecure_plain: false, test_hooks: true });
         assert_eq!(exit_code(host.line(&open(Value::Null, json!({ "synthetic": { "fps": 30 } })))), Some(1));
         let lines = lines.borrow();
         assert_eq!(lines[1]["error"]["fatal"], true);
@@ -981,8 +1003,7 @@ mod tests {
     #[test]
     fn synthetic_refused_without_flag() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: false });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags { insecure_plain: true, test_hooks: false });
         assert_eq!(exit_code(host.line(&open(Value::Null, json!({ "synthetic": { "fps": 30 } })))), Some(1));
         let lines = lines.borrow();
         assert!(lines[1]["error"]["message"].as_str().unwrap().contains("--test-hooks"));
@@ -993,8 +1014,7 @@ mod tests {
     #[test]
     fn pattern_refused_without_the_feature() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(BOTH_FLAGS);
         assert_eq!(lines.borrow()[0]["hello"]["sources"], json!(["file", "synthetic"]));
         let source = json!({ "pattern": { "width": 1920, "height": 1080, "fps": 60 } });
         assert_eq!(exit_code(host.line(&open(Value::Null, source))), Some(1));
@@ -1008,8 +1028,7 @@ mod tests {
     #[test]
     fn capture_refused_without_the_feature() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags::default());
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags::default());
         assert!(!lines.borrow()[0]["hello"]["sources"].as_array().unwrap().contains(&json!("screen")));
         assert_eq!(exit_code(host.line(r#"{"capture": {"screen": {"restore_token": null}}}"#)), Some(1));
         let lines = lines.borrow();
@@ -1022,15 +1041,13 @@ mod tests {
     #[test]
     fn screen_needs_a_ready_capture_and_capture_comes_first() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags::default());
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags::default());
         let source = json!({ "screen": { "fps": 60, "max_width": 1920, "max_height": 1080 } });
         assert_eq!(exit_code(host.line(&open(e2ee(), source))), Some(1));
         assert!(lines.borrow()[1]["error"]["message"].as_str().unwrap().contains("capture_ready first"), "{}", lines.borrow()[1]);
 
         // After an open, capture is refused but not fatal.
-        let (mut host, lines) = make(Flags::default());
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags::default());
         host.open_tried = true;
         assert_eq!(exit_code(host.line(r#"{"capture": {"screen": {}}}"#)), None);
         assert_eq!(lines.borrow()[1]["error"]["message"], "capture must come before open");
@@ -1040,8 +1057,7 @@ mod tests {
     #[test]
     fn capture_news_is_reported() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags::default());
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags::default());
         let ready = Reply::CaptureReady {
             width: 1920,
             height: 1080,
@@ -1061,8 +1077,7 @@ mod tests {
         assert!(lines[3].get("capture_cancelled").is_some());
         assert_eq!(lines[4]["closed"]["reason"], "capture_ended");
 
-        let (mut host, lines) = make(Flags::default());
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags::default());
         assert_eq!(exit_code(host.capture_news(CaptureNews::Failed("no portal".into()))), Some(1));
         assert_eq!(lines.borrow()[1]["error"]["fatal"], true);
         assert_eq!(lines.borrow()[1]["error"]["message"], "capture: no portal");
@@ -1072,8 +1087,7 @@ mod tests {
     fn av1_opens_are_checked() {
         let _serial = serial();
         // The synthetic source stays H264.
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(BOTH_FLAGS);
         let mut line: Value = serde_json::from_str(&open(Value::Null, json!({ "synthetic": { "fps": 30 } }))).unwrap();
         line["open"]["video"]["codec"] = json!("AV1");
         assert_eq!(exit_code(host.line(&line.to_string())), Some(1));
@@ -1081,15 +1095,13 @@ mod tests {
         assert!(lines.borrow()[1]["error"]["message"].as_str().unwrap().contains(wanted), "{}", lines.borrow()[1]);
 
         // A codec the protocol does not know is a failed open.
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(BOTH_FLAGS);
         line["open"]["video"]["codec"] = json!("VP9");
         assert_eq!(exit_code(host.line(&line.to_string())), Some(1));
         assert_eq!(lines.borrow()[1]["error"]["message"], "open: the fields do not fit the message");
 
         // An AV1 file source reads IVF: an Annex-B file is refused.
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(BOTH_FLAGS);
         let path = std::env::temp_dir().join(format!("pylon-media-host-test-{}.ivf", std::process::id()));
         std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
         let mut line: Value = serde_json::from_str(&open(e2ee(), json!({ "file": { "path": path, "fps": 30 } }))).unwrap();
@@ -1104,38 +1116,16 @@ mod tests {
     #[test]
     fn h264_high_opens_take_the_routers_high_entry() {
         let _serial = serial();
-        let path = std::env::temp_dir().join(format!("pylon-media-host-high-{}.h264", std::process::id()));
-        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
-        let caps: Value = serde_json::from_str(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap();
-        let open = |caps: &Value| {
-            json!({ "open": {
-                "router_rtp_capabilities": caps,
-                "transport": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/transport.json")).unwrap(),
-                "e2ee": null,
-                "source": { "file": { "path": path, "fps": 30 } },
-                "video": { "start_bitrate": 1_500_000, "max_bitrate": 8_000_000, "codec": "H264High" },
-            }})
-            .to_string()
-        };
+        let path = idr_file("high");
 
         // A router with Baseline only: a fatal error that says what is missing.
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
-        assert_eq!(exit_code(host.line(&open(&caps))), Some(1));
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        assert_eq!(exit_code(host.line(&open_file(&path, "H264High", &testdata_caps()))), Some(1));
         assert!(lines.borrow()[1]["error"]["message"].as_str().unwrap().contains("router has no H264High"), "{}", lines.borrow()[1]);
 
         // The node's list, High after Baseline: High's entry and RTX, on Windows too.
-        let mut both = caps.clone();
-        let codecs = both["codecs"].as_array_mut().unwrap();
-        let (mut high, mut rtx) = (codecs[0].clone(), codecs[1].clone());
-        high["parameters"]["profile-level-id"] = json!("640034");
-        high["preferredPayloadType"] = json!(102);
-        rtx["parameters"]["apt"] = json!(102);
-        rtx["preferredPayloadType"] = json!(103);
-        codecs.extend([high, rtx]);
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
-        let next = host.line(&open(&both));
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        let next = host.line(&open_file(&path, "H264High", &router_with_high()));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
         let rtp = lines.borrow()[1]["opened"]["rtp_parameters"].clone();
@@ -1148,7 +1138,7 @@ mod tests {
 
     /// The node's router: the test data's Baseline entry (100, its RTX 101), then High (102, 103).
     fn router_with_high() -> Value {
-        let mut caps: Value = serde_json::from_str(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap();
+        let mut caps = testdata_caps();
         let codecs = caps["codecs"].as_array_mut().unwrap();
         let (mut high, mut rtx) = (codecs[0].clone(), codecs[1].clone());
         high["parameters"]["profile-level-id"] = json!("640034");
@@ -1161,21 +1151,15 @@ mod tests {
 
     /// An `open` of a file source in `codec` on `caps`, sent in the clear.
     fn open_file(path: &std::path::Path, codec: &str, caps: &Value) -> String {
-        json!({ "open": {
-            "router_rtp_capabilities": caps,
-            "transport": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/transport.json")).unwrap(),
-            "e2ee": null,
-            "source": { "file": { "path": path, "fps": 30 } },
-            "video": { "start_bitrate": 1_500_000, "max_bitrate": 8_000_000, "codec": codec },
-        }})
-        .to_string()
+        let mut open = open_clear(caps, json!({ "file": { "path": path, "fps": 30 } }));
+        open["open"]["video"]["codec"] = json!(codec);
+        open.to_string()
     }
 
     #[test]
     fn set_codec_before_opened_or_unparsed_is_refused_and_not_fatal() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(BOTH_FLAGS);
         assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "H264"}}"#)), None);
         assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "VP9"}}"#)), None);
         assert_eq!(exit_code(host.line(r#"{"set_codec": {}}"#)), None);
@@ -1189,10 +1173,8 @@ mod tests {
     #[test]
     fn a_codec_change_answers_the_next_streams_rtp_parameters_and_waits_for_start() {
         let _serial = serial();
-        let path = std::env::temp_dir().join(format!("pylon-media-host-set-codec-{}.h264", std::process::id()));
-        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let path = idr_file("set-codec");
+        let (mut host, lines) = greeted(BOTH_FLAGS);
         let next = host.line(&open_file(&path, "H264High", &router_with_high()));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
@@ -1236,12 +1218,9 @@ mod tests {
     #[test]
     fn a_codec_the_router_lacks_is_refused_and_the_session_goes_on() {
         let _serial = serial();
-        let path = std::env::temp_dir().join(format!("pylon-media-host-set-codec-lacks-{}.h264", std::process::id()));
-        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
-        let caps: Value = serde_json::from_str(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
-        let next = host.line(&open_file(&path, "H264", &caps));
+        let path = idr_file("set-codec-lacks");
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        let next = host.line(&open_file(&path, "H264", &testdata_caps()));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
         // Before `start`: the stream the source starts with.
@@ -1261,10 +1240,8 @@ mod tests {
     #[test]
     fn an_encoder_that_did_not_open_is_reported_and_a_codec_change_follows() {
         let _serial = serial();
-        let path = std::env::temp_dir().join(format!("pylon-media-host-encoder-failed-{}.h264", std::process::id()));
-        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let path = idr_file("encoder-failed");
+        let (mut host, lines) = greeted(BOTH_FLAGS);
         let next = host.line(&open_file(&path, "H264High", &router_with_high()));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
@@ -1299,21 +1276,13 @@ mod tests {
     fn preview_is_refused_before_open_and_for_sources_without_a_picture() {
         let _serial = serial();
         const PREVIEW: &str = r#"{"preview": {"fps": 5, "max_width": 480, "max_height": 270}}"#;
-        let path = std::env::temp_dir().join(format!("pylon-media-host-preview-{}.h264", std::process::id()));
-        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
+        let path = idr_file("preview");
         for (source, name) in [(json!({ "synthetic": { "fps": 30 } }), "synthetic"), (json!({ "file": { "path": path, "fps": 30 } }), "file")] {
-            let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-            host.line(r#"{"hello": {"protocol": 1}}"#);
+            let (mut host, lines) = greeted(BOTH_FLAGS);
             assert_eq!(exit_code(host.line(PREVIEW)), None);
             assert_eq!(lines.borrow()[1]["error"]["message"], "preview before opened");
             assert_eq!(lines.borrow()[1]["error"]["fatal"], false);
-            let open = json!({ "open": {
-                "router_rtp_capabilities": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap(),
-                "transport": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/transport.json")).unwrap(),
-                "e2ee": null,
-                "source": source,
-                "video": { "start_bitrate": 1_500_000, "max_bitrate": 8_000_000 },
-            }});
+            let open = open_clear(&testdata_caps(), source);
             assert_eq!(exit_code(host.line(&open.to_string())), None);
             assert!(lines.borrow()[2].get("opened").is_some(), "{}", lines.borrow()[2]);
             // Not fatal, and the session goes on.
@@ -1336,17 +1305,9 @@ mod tests {
     #[test]
     fn the_stream_preview_writes_frames_only_while_on_and_never_waits() {
         let _serial = serial();
-        let path = std::env::temp_dir().join(format!("pylon-media-host-stream-{}.h264", std::process::id()));
-        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
-        let open = json!({ "open": {
-            "router_rtp_capabilities": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap(),
-            "transport": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/transport.json")).unwrap(),
-            "e2ee": null,
-            "source": { "file": { "path": path, "fps": 30 } },
-            "video": { "start_bitrate": 1_500_000, "max_bitrate": 8_000_000 },
-        }});
+        let path = idr_file("stream");
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        let open = open_clear(&testdata_caps(), json!({ "file": { "path": path, "fps": 30 } }));
         assert_eq!(exit_code(host.line(&open.to_string())), None);
         std::fs::remove_file(&path).unwrap();
         // As if the source had a picture: a JPEG preview not attached to anything.
@@ -1414,17 +1375,9 @@ mod tests {
         // Off then on again, and a frame the transport handed to the old tap arrives
         // after both lines were handled.
         let _serial = serial();
-        let path = std::env::temp_dir().join(format!("pylon-media-host-generation-{}.h264", std::process::id()));
-        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
-        let open = json!({ "open": {
-            "router_rtp_capabilities": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/router_rtp_capabilities.json")).unwrap(),
-            "transport": serde_json::from_str::<Value>(include_str!("../../pylon-media/testdata/transport.json")).unwrap(),
-            "e2ee": null,
-            "source": { "file": { "path": path, "fps": 30 } },
-            "video": { "start_bitrate": 1_500_000, "max_bitrate": 8_000_000 },
-        }});
+        let path = idr_file("generation");
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        let open = open_clear(&testdata_caps(), json!({ "file": { "path": path, "fps": 30 } }));
         assert_eq!(exit_code(host.line(&open.to_string())), None);
         std::fs::remove_file(&path).unwrap();
         host.preview_refused = None;
@@ -1453,8 +1406,7 @@ mod tests {
     #[test]
     fn test_hook_refused_without_flag() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: false });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags { insecure_plain: true, test_hooks: false });
         assert_eq!(exit_code(host.line(r#"{"test_drop_media": {"count": 5}}"#)), None);
         let lines = lines.borrow();
         assert_eq!(lines[1]["error"]["fatal"], false);
@@ -1464,8 +1416,7 @@ mod tests {
     #[test]
     fn bad_open_is_fatal_and_bad_lines_are_not() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags { insecure_plain: true, test_hooks: true });
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(BOTH_FLAGS);
         assert_eq!(exit_code(host.line("not json")), None);
         assert_eq!(exit_code(host.line(r#"{"dance": {}}"#)), None);
         assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
@@ -1482,12 +1433,10 @@ mod tests {
     #[test]
     fn bad_key_length_is_fatal_at_open() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags::default());
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags::default());
         let mut bad = e2ee();
         bad["key"] = json!("AAECAwQFBgcICQoLDA0O");
-        let path = std::env::temp_dir().join(format!("pylon-media-host-test-{}.h264", std::process::id()));
-        std::fs::write(&path, [0, 0, 1, 0x65, 1]).unwrap();
+        let path = idr_file("test");
         let next = host.line(&open(bad, json!({ "file": { "path": path, "fps": 30 } })));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(exit_code(next), Some(1));
@@ -1536,15 +1485,13 @@ mod tests {
         let mut replies = Vec::new();
         let log = logged(|| {
             // A malformed key after an open that failed, then a malformed open.
-            let (mut host, lines) = make(Flags::default());
-            host.line(r#"{"hello": {"protocol": 1}}"#);
+            let (mut host, lines) = greeted(Flags::default());
             host.open_tried = true;
             host.line(&format!(r#"{{"key": {{"format": "{SECRET}", "epoch": 1, "key": "{SECRET}"}}}}"#));
             host.line(&format!(r#"{{"key": {{"format": 1, "epoch": 1, "key": "{SECRET}"}}, "close": {{}}}}"#));
             replies.extend(lines.borrow().iter().cloned());
 
-            let (mut host, lines) = make(Flags::default());
-            host.line(r#"{"hello": {"protocol": 1}}"#);
+            let (mut host, lines) = greeted(Flags::default());
             let mut bad = e2ee();
             bad["kid"] = json!(SECRET);
             assert_eq!(exit_code(host.line(&open(bad, json!({ "file": { "path": "/x.h264", "fps": 30 } })))), Some(1));
@@ -1604,8 +1551,7 @@ mod tests {
     #[test]
     fn close_and_end_of_input_exit_0() {
         let _serial = serial();
-        let (mut host, lines) = make(Flags::default());
-        host.line(r#"{"hello": {"protocol": 1}}"#);
+        let (mut host, lines) = greeted(Flags::default());
         assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
         assert_eq!(lines.borrow()[1]["closed"]["reason"], "close");
 

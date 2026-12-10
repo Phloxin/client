@@ -1,11 +1,9 @@
-// The video pipeline: a producer hands
-// raw frames over (DMA-BUFs on Linux, D3D11 textures on Windows), the encoder turns them into
-// H264, and the loops in between follow the target bitrate, key frame requests and the depth of
-// the send queue.
+// The video pipeline: a producer hands raw frames over (DMA-BUFs on Linux, D3D11 textures on
+// Windows), the encoder turns them into H264, and the loops in between follow the target bitrate,
+// key frame requests and the depth of the send queue.
 //
-// The portable parts are here and compile on any system with no features.
-// What is Linux's is in `linux/`, what is Windows'
-// in `windows/`.
+// The portable parts are here and compile on any system with no features. What is Linux's is in
+// `linux/`, what is Windows' in `windows/`.
 
 // Used by the Linux and Windows encoders, pattern producers and captures, elsewhere
 // only by their tests.
@@ -27,8 +25,7 @@ mod pattern;
 // The worker and its slot are used by the Linux and Windows encoders, elsewhere by their tests.
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
 mod preview;
-// The Windows preview's CPU half: portable, tested everywhere,
-// used by the Windows encoder only.
+// The Windows preview's CPU half: portable, tested everywhere, used by the Windows encoder only.
 #[cfg_attr(not(all(target_os = "windows", feature = "encode")), allow(dead_code))]
 mod preview_cpu;
 // Used by the Linux and Windows encoders (on Windows with fixed limits).
@@ -37,8 +34,8 @@ mod sizing;
 // The encode path's stage times, a measurement aid of the Linux and Windows encoders.
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
 mod stages;
-// The compositor's time for a frame: used by the Linux and Windows captures,
-// elsewhere only by its tests.
+// The compositor's time for a frame: used by the Linux and Windows captures, elsewhere only by
+// its tests.
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "capture")), allow(dead_code))]
 mod timing;
 #[cfg(all(target_os = "windows", feature = "encode"))]
@@ -99,7 +96,6 @@ pub enum Produced<F> {
 
 /// Where raw frames come from: the test pattern or a screen capture.
 pub trait FrameProducer: Send {
-    /// The frames it hands over.
     type Frame: RawFrame;
     /// Waits for the next frame, at most until `until` (a producer on a fixed clock may wait
     /// for its next frame instead).
@@ -141,7 +137,6 @@ pub struct EncoderConfig {
 
 /// What turns raw frames into H264.
 pub trait FrameEncoder: Send {
-    /// The frames it takes.
     type Frame;
     /// Encodes `frame` at `bitrate`, as a key frame when `key`, knowing that one frame in
     /// `divisor` of the producer's rate is encoded. One packet per frame.
@@ -170,8 +165,7 @@ pub trait FrameEncoder: Send {
     fn size_under(&self, _cap: Option<(u32, u32)>) -> Option<(u32, u32)> {
         None
     }
-    /// The codec's bits per pixel a size needs, `None` for an encoder without the
-    /// size ladder.
+    /// The codec's bits per pixel a size needs, `None` for an encoder without the size ladder.
     fn size_floor(&self) -> Option<f64> {
         None
     }
@@ -206,6 +200,12 @@ fn backlogged(queued_bytes: u64, target: u64) -> bool {
         return queued_bytes > 0;
     }
     (queued_bytes as u128) * 8 * 1000 > (target as u128) * BACKLOG_LIMIT.as_millis()
+}
+
+/// The encoders' rate control buffer in bits, 250 ms of `bitrate`. It bounds a key frame.
+#[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
+pub(crate) fn buffer_bits(bitrate: u64) -> i32 {
+    (bitrate / 4).min(i32::MAX as u64) as i32
 }
 
 /// When to make a key frame: the first frame, and the next frame after a request, but not
@@ -337,21 +337,20 @@ impl Cadence {
 
     /// Whether the next frame from the producer is one to encode.
     fn keep(&mut self) -> bool {
-        let keep = self.seen % self.divisor() as u64 == 0;
+        let keep = self.seen.is_multiple_of(u64::from(self.divisor()));
         self.seen += 1;
         keep
     }
 
     /// Steps N after an encoded frame, from the output over the last second and the scale the
-    /// encoder runs at (configured bitrate over target). The rule: `update_with` free to
-    /// slow, which the pipeline calls.
+    /// encoder runs at (configured bitrate over target): `update_with` free to slow.
     #[cfg(test)]
     fn update(&mut self, now: Instant, output: Option<u64>, target: u64, scale: f64) {
         self.update_with(now, output, target, scale, true);
     }
 
-    /// As `update`, with N stepping up only when `may_slow` (with the size ladder,
-    /// only on its lowest rung). Without it the time over the target is not counted.
+    /// As `update`, with N stepping up only when `may_slow` (with the size ladder, only on its
+    /// lowest rung). Without it the time over the target is not counted.
     fn update_with(&mut self, now: Instant, output: Option<u64>, target: u64, scale: f64, may_slow: bool) {
         let Some(output) = output else {
             return;
@@ -424,9 +423,9 @@ fn area(size: (u32, u32)) -> u64 {
     u64::from(size.0) * u64::from(size.1)
 }
 
-/// Gives way on the picture's size before the frame rate, for a share that asked for it.
-/// Pure: the pipeline hands it the sizes the content is encoded at under
-/// each rung and the loops' figures.
+/// Gives way on the picture's size before the frame rate, for a share that asked for it. Pure:
+/// the pipeline hands it the sizes the content is encoded at under each rung and the loops'
+/// figures.
 #[derive(Debug, Default)]
 struct SizeLadder {
     /// The share asked for the size to give way first.
@@ -476,8 +475,8 @@ impl SizeLadder {
         }
     }
 
-    /// The rate the transport is to sustain with padding toward the step up:
-    /// what the room check asks of the size of the rung above, 0 with no rung above or none that may be stepped up to.
+    /// The rate the transport is to sustain with padding toward the step up: what the room check
+    /// asks of the size of the rung above, 0 with no rung above or none that may be stepped up to.
     fn sustain(&self, sizes: &[(u32, u32); 3], fps: f64, floor: f64) -> u64 {
         self.above(sizes).and_then(|up| self.room(sizes[up], fps, floor)).map_or(0, |room| room.round() as u64)
     }
@@ -607,20 +606,17 @@ pub struct VideoPipeline<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> {
     last: Option<P::Frame>,
     /// `last` was skipped and is not encoded yet.
     last_skipped: bool,
-    /// When a frame was last encoded.
     last_encoded: Option<Instant>,
     /// The sharer's preview, when the host attached one.
     preview: Option<Arc<Preview>>,
     preview_rate: PreviewRate,
     /// A new picture came from the producer since the preview was last offered a frame.
     preview_new: bool,
-    /// The time between frames sent.
     intervals: FrameIntervals,
     /// The picture's size giving way first, when the share asked for it.
     ladder: SizeLadder,
     /// The size the encoder ran at after the frame encoded last.
     running: Option<(u32, u32)>,
-    /// The capture time of the frame sent last.
     sent_last: Option<Instant>,
     /// The rung and the sustain rate last handed to the transport.
     sustained: (usize, u64),
@@ -788,22 +784,19 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         }
         if self.encoder_failed {
             // Kept for the codec asked for next, whose first frame it becomes.
-            self.last = Some(frame);
-            self.last_skipped = true;
+            self.skip(frame);
             return Ok(true);
         }
         if !self.cadence.keep() {
             control.update_report(|r| r.frames_skipped_rate += 1);
-            self.last = Some(frame);
-            self.last_skipped = true;
+            self.skip(frame);
             return Ok(true);
         }
         let target = control.target_bitrate();
         if backlogged(control.queued_bytes(), target) {
             // A skipped frame is not an error. A pending key frame waits for the next one.
             control.update_report(|r| r.frames_skipped_backlog += 1);
-            self.last = Some(frame);
-            self.last_skipped = true;
+            self.skip(frame);
             return Ok(true);
         }
 
@@ -814,6 +807,12 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         }
         let capture_time = frame.capture_time();
         self.encode_frame(sink, control, frame, target, capture_time)
+    }
+
+    /// Keeps `frame` unencoded as the newest, to be encoded if nothing newer comes.
+    fn skip(&mut self, frame: P::Frame) {
+        self.last = Some(frame);
+        self.last_skipped = true;
     }
 
     /// Nothing new came: the newest frame if it was skipped or a new size is due, else a key
@@ -984,15 +983,13 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         let pushed = sink.push(frame);
         if pushed.is_ok() {
             self.sent_last = Some(capture_time);
-        }
-        if pushed.is_ok()
-            && let Some((ms, long)) = self.intervals.sent(capture_time, interval, in_force)
-        {
             // Only frames that went: one dropped on a full queue is a gap for the viewer.
-            control.update_report(|r| {
-                r.frame_interval_ms.push(ms);
-                r.frame_gaps_long += u64::from(long);
-            });
+            if let Some((ms, long)) = self.intervals.sent(capture_time, interval, in_force) {
+                control.update_report(|r| {
+                    r.frame_interval_ms.push(ms);
+                    r.frame_gaps_long += u64::from(long);
+                });
+            }
         }
         if !kept {
             // Once the frame is on its way, so the preview never holds it up.
@@ -1744,14 +1741,16 @@ mod tests {
         assert_eq!(again.frame_gaps_long, 1);
     }
 
+    type Cap = Option<(u32, u32)>;
+
     /// An encoder with the size ladder, for 1920x1080 content at a maximum of 1920x1080, whose
     /// packets are `bytes` long. A new cap is taken up on the next frame (the real encoders wait
     /// for the sizing rule), with a key frame. It records the caps it was given.
     struct Laddered {
-        cap: Option<(u32, u32)>,
+        cap: Cap,
         running: Option<(u32, u32)>,
         bytes: usize,
-        caps: Arc<Mutex<Vec<Option<(u32, u32)>>>>,
+        caps: Arc<Mutex<Vec<Cap>>>,
         /// The next frame is a key frame nobody asked for, at the running size.
         key_next: bool,
         /// What it was told about speed.

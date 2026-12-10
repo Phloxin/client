@@ -10,7 +10,7 @@ import {
   IconVideoFilled
 } from '@tabler/icons-react'
 import { useAnimationCategory } from '../context/SettingsContext'
-import { formatCallDuration } from '../lib/callMessages'
+import { useElapsed } from '../lib/activities/useElapsed'
 import { collapseSection, spring } from '../lib/motionPresets'
 import './DmCallBar.css'
 
@@ -44,14 +44,14 @@ const fadeIn = (enabled, delay = 0.06) =>
       }
     : { initial: false }
 
+// Its own component so each tick redraws only this text.
 function CallTimer({ startedAt }) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [])
-  return <span className="dcb-timer">{formatCallDuration(now - startedAt)}</span>
+  const elapsed = useElapsed(startedAt, true)
+  return <span className="dcb-timer">{elapsed}</span>
 }
+
+// What a participant out of the call shows in place of a Ring button.
+const absentStatus = (e) => (e.status === 'ringing' ? 'Ringing…' : 'Offline')
 
 // The tooltip of a participant: their name and what stands out about them.
 function describe(e) {
@@ -211,7 +211,7 @@ export function DmCallBar({
         Ring
       </button>
     ) : (
-      <span className="dcb-status">{e.status === 'ringing' ? 'Ringing…' : 'Offline'}</span>
+      <span className="dcb-status">{absentStatus(e)}</span>
     )
   }
 
@@ -368,9 +368,7 @@ export function DmCallBar({
                   (e.status === 'ring' ? (
                     <span className="dcb-ring">Ring</span>
                   ) : (
-                    <span className="dcb-status">
-                      {e.status === 'ringing' ? 'Ringing…' : 'Offline'}
-                    </span>
+                    <span className="dcb-status">{absentStatus(e)}</span>
                   ))}
               </span>
             </span>

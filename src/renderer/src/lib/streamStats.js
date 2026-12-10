@@ -13,6 +13,8 @@ export function codecLabel(rtpParameters) {
   return label && videoCodecOf(codec) === 'H264High' ? `${label} High` : label
 }
 
+const finiteOrNull = (value) => (Number.isFinite(value) ? value : null)
+
 // Windowed rate in kbps from a cumulative byte counter.
 function streamKbps(currentBytes, currentTimestamp, previous) {
   if (!previous) return null
@@ -217,7 +219,6 @@ export function extractNativeSendMetrics(stats, previous) {
   if (!stats) return { metrics: {}, snapshot: previous ?? null }
   const frames = counterDelta(stats.frames_sent, previous?.frames)
   const elapsedMs = counterDelta(stats.ms_since_open, previous?.ms)
-  const finiteOrNull = (value) => (Number.isFinite(value) ? value : null)
   const outputBps = finiteOrNull(stats.encoder_output_bps)
   const skipped =
     (Number.isFinite(stats.frames_skipped_backlog) ? stats.frames_skipped_backlog : 0) +

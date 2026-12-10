@@ -6,6 +6,7 @@
 //                  the renderer - carrying 10ms PCM frames as transferables.
 import { utilityProcess, MessageChannelMain, ipcMain } from 'electron'
 import { join } from 'path'
+import { isWayland } from './platform'
 
 let host = null
 let capabilitiesPromise = null
@@ -15,9 +16,18 @@ let stoppingHost = false
 // Single-flight resolvers for host replies, keyed by reply type
 const pending = new Map()
 
+function resolvePending(replyType, value) {
+  pending.get(replyType)?.resolve(value)
+  pending.delete(replyType)
+}
+
 function rejectPending(reason) {
   for (const [, { reject }] of pending) reject(new Error(reason))
   pending.clear()
+}
+
+function noCapture(reason) {
+  return { backend: 'none', perApp: false, excludeSelf: false, system: false, reason }
 }
 
 function notifyCaptureError(message) {
@@ -44,17 +54,14 @@ function ensureHost() {
   host.on('message', (msg) => {
     switch (msg?.type) {
       case 'capabilities':
-        pending.get('capabilities')?.resolve(msg.capabilities)
-        pending.delete('capabilities')
+        resolvePending('capabilities', msg.capabilities)
         break
       case 'apps':
         if (msg.error) console.warn('[audioCapture] Native app enumeration failed:', msg.error)
-        pending.get('apps')?.resolve(msg.apps)
-        pending.delete('apps')
+        resolvePending('apps', msg.apps)
         break
       case 'started':
-        pending.get('started')?.resolve(msg.backend)
-        pending.delete('started')
+        resolvePending('started', msg.backend)
         break
       case 'error':
         console.error('[audioCapture] Native capture host reported an error:', msg.message)
@@ -83,22 +90,14 @@ function ensureHost() {
 
   capabilitiesPromise = hostRequest('init', 'capabilities').catch((err) => {
     console.error('[audioCapture] host init failed:', err.message)
-    return {
-      backend: 'none',
-      perApp: false,
-      excludeSelf: false,
-      system: false,
-      reason: err.message
-    }
+    return noCapture(err.message)
   })
   return capabilitiesPromise
 }
 
-// Renderer needs the session type to branch its picker UX: on Wayland the OS
-// portal does the video picking, so the source grid is meaningless there.
-const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland'
-
 export function setupAudioCapture() {
+  // The renderer needs the session type to branch its picker UX: on Wayland the OS
+  // portal does the video picking, so the source grid is meaningless there.
   ipcMain.handle('audiocapture:get-capabilities', async () => {
     try {
       const caps = await ensureHost()
@@ -109,11 +108,7 @@ export function setupAudioCapture() {
     } catch (err) {
       console.error('[audioCapture] Failed to query native capture capabilities:', err)
       return {
-        backend: 'none',
-        perApp: false,
-        excludeSelf: false,
-        system: false,
-        reason: err?.message ?? 'audio capture host unavailable',
+        ...noCapture(err?.message ?? 'audio capture host unavailable'),
         wayland: isWayland,
         platform: process.platform
       }

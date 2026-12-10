@@ -104,7 +104,7 @@ const allowed = {
 
 // ─── The rows (sounds.js) ─────────────────────────────────────────
 
-test('the rows that can pop up and their defaults match the plan (D4)', () => {
+test('the rows that can pop up, and which of them do by default', () => {
   assert.deepEqual(OS_DEFAULTS, {
     connection_lost: false,
     dm_received: true,
@@ -230,11 +230,11 @@ test('the decision table', () => {
     [{ rowState: 'off' }, 'row-off'],
     [{ rowState: 'on' }, 'ok'],
     [{ rowState: 'pin' }, 'ok'],
-    // Deafen: Off stays off, Enabled is held back, Pinned gets through (D1).
+    // Deafen: Off stays off, Enabled is held back, Pinned gets through.
     [{ rowState: 'off', deafened: true }, 'row-off'],
     [{ rowState: 'on', deafened: true }, 'deafened'],
     [{ rowState: 'pin', deafened: true }, 'ok'],
-    // Pylon's Do Not Disturb beats Pinned (D2).
+    // Pylon's Do Not Disturb beats Pinned.
     [{ rowState: 'on', dnd: true }, 'dnd'],
     [{ rowState: 'pin', dnd: true }, 'dnd'],
     [{ rowState: 'pin', dnd: true, deafened: true }, 'dnd'],

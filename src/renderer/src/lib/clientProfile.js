@@ -12,6 +12,10 @@ import { STATUS_MESSAGE_MAX, statusLabel, statusOf } from './presence.js'
 const ID_EPOCH_MS = 1704067200000n
 const ID_TIMESTAMP_SHIFT = 22n
 
+const MINUTE_MS = 60_000
+const HOUR_MS = 60 * MINUTE_MS
+const DAY_MS = 24 * HOUR_MS
+
 // When the account was registered, in ms since the Unix epoch. Null for an id
 // that is not a snowflake.
 export function memberSinceMs(id) {
@@ -52,7 +56,7 @@ export function memberForText(ms, now = Date.now()) {
   const last = anniversary(joined.getFullYear() + years)
   const midnight = new Date(today.getFullYear(), today.getMonth(), today.getDate())
   // Rounded, so a daylight-saving hour between the two does not drop a day.
-  const days = Math.max(0, Math.round((midnight - last) / (24 * 60 * 60 * 1000)))
+  const days = Math.max(0, Math.round((midnight - last) / DAY_MS))
   const parts = []
   if (years > 0) parts.push(`${years} ${years === 1 ? 'year' : 'years'}`)
   if (days > 0) parts.push(`${days} ${days === 1 ? 'day' : 'days'}`)
@@ -81,10 +85,6 @@ export function presenceLine(presence, isSelf = false) {
   const status = statusOf(presence)
   return { status, label: statusLabel(status, isSelf) }
 }
-
-const MINUTE_MS = 60_000
-const HOUR_MS = 60 * MINUTE_MS
-const DAY_MS = 24 * HOUR_MS
 
 // When someone offline was last visibly online, in ms since the Unix epoch. The
 // server names it only while they are offline, and not at all for someone it

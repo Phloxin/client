@@ -1,6 +1,6 @@
 /* eslint-disable react/prop-types -- The renderer does not use runtime PropTypes. */
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
-import { activityCapabilities, activitySrcdoc } from '../activities/ui'
+import { activityCapabilities, activityHasPlayer, activitySrcdoc } from '../activities/ui'
 import { BUNDLE_SOUNDS, bridgeClients, readUiMessage, themeValues } from '../lib/activities/bridge'
 import { exportImage } from '../lib/activities/exportImage'
 import { playUiSound } from '../lib/sounds'
@@ -236,7 +236,7 @@ export function ActivityBody({ controller, activityId, roster, onAudible }) {
   const state = useSessionState(controller)
   const srcdoc = activitySrcdoc(activityId)
   const capabilities = activityCapabilities(activityId)
-  const hasPlayer = srcdoc != null && capabilities.includes('player')
+  const hasPlayer = activityHasPlayer(activityId)
   useBridge(frameRef, controller, roster, srcdoc, {
     ...(hasPlayer ? { player: playerRef, bodyRef } : {}),
     capabilities
@@ -283,10 +283,7 @@ export function ActivityBody({ controller, activityId, roster, onAudible }) {
 function ActivityView({ controller, activityId, roster }) {
   // A player bundle's body lives in the host layer, laid over the placeholder, so
   // it keeps playing while this tab is not shown.
-  const hosted =
-    controller != null &&
-    activitySrcdoc(activityId) != null &&
-    activityCapabilities(activityId).includes('player')
+  const hosted = controller != null && activityHasPlayer(activityId)
 
   return (
     <div className="activity-view">

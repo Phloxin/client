@@ -27,7 +27,6 @@ export function settleWaiter(engine, name, error, value) {
   else waiter.resolve(value)
 }
 
-// Fails every waiter of `engine` with `error`.
 export function failWaiters(engine, error) {
   for (const name of [...engine.waiting.keys()]) settleWaiter(engine, name, error)
 }

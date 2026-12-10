@@ -63,13 +63,15 @@ fn is_mime(codec: &Value, mime: &str) -> bool {
     codec["mimeType"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(mime))
 }
 
+/// An H264 entry's `profile-level-id`, a hex string.
+fn profile_level_id(codec: &Value) -> Option<u32> {
+    codec["parameters"]["profile-level-id"].as_str().and_then(|s| u32::from_str_radix(s, 16).ok())
+}
+
 /// Whether an H264 entry's `profile-level-id` is High: profile_idc 0x64, without the constraint
 /// flags 0x0c of Constrained High, which the node does not pair with High.
 fn is_h264_high(codec: &Value) -> bool {
-    codec["parameters"]["profile-level-id"]
-        .as_str()
-        .and_then(|s| u32::from_str_radix(s, 16).ok())
-        .is_some_and(|id| id >> 16 == 0x64 && (id >> 8) & 0x0c != 0x0c)
+    profile_level_id(codec).is_some_and(|id| id >> 16 == 0x64 && (id >> 8) & 0x0c != 0x0c)
 }
 
 impl Wire {
@@ -118,10 +120,7 @@ impl Wire {
         let parameters = &entry["parameters"];
         let format = match codec {
             VideoCodec::H264 | VideoCodec::H264High => Format::H264 {
-                profile_level_id: parameters["profile-level-id"]
-                    .as_str()
-                    .and_then(|s| u32::from_str_radix(s, 16).ok())
-                    .ok_or_else(|| Error::invalid("H264 has no usable profile-level-id"))?,
+                profile_level_id: profile_level_id(entry).ok_or_else(|| Error::invalid("H264 has no usable profile-level-id"))?,
             },
             VideoCodec::Av1 => Format::Av1 {
                 profile: av1_parameter(parameters, "profile", 0)?,

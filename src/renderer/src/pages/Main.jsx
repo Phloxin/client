@@ -114,7 +114,7 @@ import {
   classifyClose,
   isEndOfGoneStream
 } from '../lib/soup/protocol'
-import { httpFetch } from '../lib/http'
+import { httpFetch, jsonInit } from '../lib/http'
 import { setServerLimits, previewKind } from '../lib/attachments'
 import { isCallMessage } from '../lib/callMessages'
 import { activityAlertText, isActivityMessage } from '../lib/activities/cards'
@@ -370,10 +370,9 @@ function messageFromApi(msg) {
           message: msg.referenced_message ? messageFromApi(msg.referenced_message) : null
         }
       : null,
-    // Server timestamp is seconds since the UNIX epoch; JS Date wants ms.
+    // Milliseconds since the UNIX epoch, as is the last edit's (null if never
+    // edited), which drives the "(edited)" marker and is refreshed via MessageUpdated.
     ts: msg.timestamp,
-    // Milliseconds since the UNIX epoch of the last edit, or null if never
-    // edited. Drives the "(edited)" marker; set/refreshed via MessageUpdated.
     editedTs: msg.edited_timestamp ?? null
   }
 }
@@ -610,6 +609,8 @@ function Main() {
   }, [roles, everyonePermissions, clients, client])
 
   const isAdmin = (myPermissions & PERM_ADMINISTRATOR) !== 0n
+  // Whether we hold any of `bits`, or ADMINISTRATOR.
+  const hasPermission = (bits) => isAdmin || (myPermissions & bits) !== 0n
 
   // Channels minus the ones an overwrite explicitly denies us VIEW_CHANNEL on.
   // The server pushes a channel to a client the moment it becomes visible, but a
@@ -831,10 +832,6 @@ function Main() {
   // while our action's own specific cue still plays.
   const lastSelfChannelActionAtRef = useRef(0)
   const SELF_CHANNEL_ACTION_MS = 2000
-  // Timestamp of our last reconnect handshake. Channel changes that arrive right
-  // after (the server dropped us from voice during the outage, or the rejoin
-  // re-adds us) are recovery, not a live kick/move, so their self chimes are
-  // suppressed within this window.
   // The voice channel we were in when a drop began (or null). After the events
   // link is back we hold off declaring "connected" until we've actually rejoined
   // this channel — that's the moment the user is truly reconnected.
@@ -1498,9 +1495,7 @@ function Main() {
   // Asked per chat or Files tab, for its channel.
   const canModerateIn = (channelId) => {
     const type = channels.find((c) => c.id === channelId)?.type
-    return (
-      type != null && type !== 'dm' && (isAdmin || (myPermissions & PERM_MANAGE_MESSAGES) !== 0n)
-    )
+    return type != null && type !== 'dm' && hasPermission(PERM_MANAGE_MESSAGES)
   }
 
   // Do Not Disturb silences interruptions (notification/inbox toasts, the new
@@ -1582,11 +1577,10 @@ function Main() {
   const markChannelRead = useCallback(
     (channelId, messageId) => {
       if (!token || channelId == null) return
-      authFetch(`${apiBase()}/channels/${channelId}/read-state`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ last_acknowledged_message_id: messageId ?? null })
-      }).catch((err) => console.error('Failed to mark channel read:', err))
+      authFetch(
+        `${apiBase()}/channels/${channelId}/read-state`,
+        jsonInit('PUT', { last_acknowledged_message_id: messageId ?? null })
+      ).catch((err) => console.error('Failed to mark channel read:', err))
     },
     [token]
   )
@@ -1684,12 +1678,15 @@ function Main() {
   const activityAccessIn = (channelId) => {
     if (!roomsSupported) return 'unsupported'
     const dm = channels.find((c) => c.id === channelId)?.type === 'dm'
-    return dm || isAdmin || (myPermissions & PERM_CREATE_ACTIVITY) !== 0n ? 'ok' : 'forbidden'
+    return dm || hasPermission(PERM_CREATE_ACTIVITY) ? 'ok' : 'forbidden'
   }
 
   // The server's name for a room's activity, or its id when the catalog lacks it.
   const activityNameOf = (room) =>
     activityCatalog.find((a) => a.id === room?.activity_id)?.name ?? room?.activity_id ?? ''
+
+  // A room by id: our session's live copy when we are in it, else the room list's.
+  const roomOf = (roomId) => activitySessions.get(roomId)?.state.room ?? findRoom(rooms, roomId)
 
   // Opened pinned: a preview tab goes when another tab is chosen, and that
   // would leave the room.
@@ -1928,17 +1925,15 @@ function Main() {
 
   // #region ─── DMs: open, poke, call, decline ────────────────────────
   // Get-or-create the 1:1 DM channel with another user and make it known to
-  // `channels`, returning its id. Used by handleOpenDm. Idempotent
-  // server-side.
+  // `channels`, returning its id. Idempotent server-side.
   const ensureDmChannel = useCallback(
     async (userId) => {
-      const res = await authFetch(`${apiBase()}/channels/dm`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        // Array so the same endpoint creates a group chat later; today opening a
-        // DM only ever sends one recipient.
-        body: JSON.stringify({ recipient_ids: [userId] })
-      })
+      // Array so the same endpoint creates a group chat later; today opening a
+      // DM only ever sends one recipient.
+      const res = await authFetch(
+        `${apiBase()}/channels/dm`,
+        jsonInit('POST', { recipient_ids: [userId] })
+      )
       await throwIfError(res)
       const channel = await res.json()
       if (channel?.id == null) return null
@@ -1989,11 +1984,10 @@ function Main() {
     async (userId, message) => {
       if (!userId || userId === client?.id) return
       try {
-        const res = await authFetch(`${apiBase()}/clients/${userId}/poke`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content: (message || '').trim() || null })
-        })
+        const res = await authFetch(
+          `${apiBase()}/clients/${userId}/poke`,
+          jsonInit('POST', { content: (message || '').trim() || null })
+        )
         await throwIfError(res)
         const poke = await res.json()
         if (poke?.channel_id == null) return
@@ -2090,11 +2084,10 @@ function Main() {
   const handleRingParticipant = async (dmId, userId) => {
     const name = clients.find((c) => c.id === userId)?.name || 'Someone'
     try {
-      const res = await authFetch(`${apiBase()}/channels/${dmId}/call/ring`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ recipient_ids: [userId] })
-      })
+      const res = await authFetch(
+        `${apiBase()}/channels/${dmId}/call/ring`,
+        jsonInit('POST', { recipient_ids: [userId] })
+      )
       await throwIfError(res)
       const rung = (await res.json())?.rung || []
       if (rung.length) {
@@ -2192,19 +2185,18 @@ function Main() {
   // #endregion
 
   // #region ─── Derived: moderation permissions ───────────────────────
-  const canKickMembers = isAdmin || (myPermissions & PERM_KICK_MEMBERS) !== 0n
-  const canBanMembers = isAdmin || (myPermissions & PERM_BAN_MEMBERS) !== 0n
-  const canMuteMembers = isAdmin || (myPermissions & PERM_MUTE_MEMBERS) !== 0n
+  const canKickMembers = hasPermission(PERM_KICK_MEMBERS)
+  const canBanMembers = hasPermission(PERM_BAN_MEMBERS)
+  const canMuteMembers = hasPermission(PERM_MUTE_MEMBERS)
   // Giving and taking roles and server groups both need MANAGE_ROLES.
-  const canManageRoles = isAdmin || (myPermissions & PERM_MANAGE_ROLES) !== 0n
-  const canCreateInvites = isAdmin || (myPermissions & PERM_CREATE_INVITES) !== 0n
+  const canManageRoles = hasPermission(PERM_MANAGE_ROLES)
+  const canCreateInvites = hasPermission(PERM_CREATE_INVITES)
   // The Server settings tab: its registration section needs ADMINISTRATOR, its
   // invites CREATE_INVITES.
   const canManageServer = isAdmin || canCreateInvites
   // Editing a channel's permission overwrites needs MANAGE_CHANNELS or
   // MANAGE_ROLES (or admin). The server is authoritative; this only gates the UI.
-  const canManageChannels =
-    isAdmin || (myPermissions & (PERM_MANAGE_CHANNELS | PERM_MANAGE_ROLES)) !== 0n
+  const canManageChannels = hasPermission(PERM_MANAGE_CHANNELS | PERM_MANAGE_ROLES)
 
   const handleOpenServerAdmin = useCallback(() => {
     dispatchTabs({ type: 'open', content: { kind: 'server-admin' } })
@@ -2298,11 +2290,10 @@ function Main() {
   const handleCreateVanityGroup = useCallback(
     async (name, avatar) => {
       try {
-        const res = await authFetch(`${apiBase()}/vanity`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'group', name, ...(avatar ? { avatar } : {}) })
-        })
+        const res = await authFetch(
+          `${apiBase()}/vanity`,
+          jsonInit('POST', { type: 'group', name, ...(avatar ? { avatar } : {}) })
+        )
         await throwIfError(res)
         showSuccess(`Created group "${name}"`)
       } catch (err) {
@@ -2354,11 +2345,10 @@ function Main() {
     async (userId, reason) => {
       if (!userId || userId === client?.id) return
       try {
-        const res = await authFetch(`${apiBase()}/clients/${userId}/kick`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reason ? { reason } : {})
-        })
+        const res = await authFetch(
+          `${apiBase()}/clients/${userId}/kick`,
+          jsonInit('POST', reason ? { reason } : {})
+        )
         await throwIfError(res)
       } catch (err) {
         showError(`Failed to kick user: ${err.message}`, err)
@@ -2412,11 +2402,7 @@ function Main() {
       try {
         const body = { duration_ms: durationSeconds * 1000 }
         if (reason) body.reason = reason
-        const res = await authFetch(`${apiBase()}/bans/${userId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        })
+        const res = await authFetch(`${apiBase()}/bans/${userId}`, jsonInit('PUT', body))
         await throwIfError(res)
         refreshBans()
       } catch (err) {
@@ -2448,7 +2434,8 @@ function Main() {
   // #endregion
 
   // #region ─── Own profile (avatar, nickname) ────────────────────────
-  // Edit our own profile: PATCH /clients/self //Update locally -> Server broadcasts ClientModified to others.
+  // Edit our own profile: our row changes at once, then PATCH /clients/self, which
+  // the server broadcasts to everyone else as ClientModified.
   // `patch` is { avatar }, { nickname } and/or { about }; `local` is how it maps
   // onto our client row (the server calls it nickname, the roster renders it as
   // `name`).
@@ -2457,11 +2444,7 @@ function Main() {
       const selfId = client?.id
       setClients((prev) => prev.map((c) => (c.id === selfId ? { ...c, ...local } : c)))
       try {
-        const res = await authFetch(`${apiBase()}/clients/self`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch)
-        })
+        const res = await authFetch(`${apiBase()}/clients/self`, jsonInit('PATCH', patch))
         await throwIfError(res)
       } catch (err) {
         showError(`Failed to set ${label}: ${err.message}`, err)
@@ -2589,7 +2572,6 @@ function Main() {
   // #endregion
 
   // #region ─── Saved servers and invite links ────────────────────────
-  // Persist a server list change and keep local state in sync
   const saveServers = (list) => {
     setServers(list)
     window.electron.ipcRenderer.send('store-servers', list)
@@ -2631,12 +2613,25 @@ function Main() {
   // #endregion
 
   // #region ─── Channel administration ────────────────────────────────
-  // Open the suppression window just before a self channel action, so the echoed
-  // ChannelUpdated (which can arrive before the HTTP response resolves) doesn't
-  // also fire the "your current channel was edited" cue.
-  const markSelfChannelAction = () => {
+  // One of our edits to an existing channel, sent by `request`. The server
+  // broadcasts ChannelUpdated for every channel it changed, so nothing is applied
+  // locally; success plays `sound` and toasts `success` under it.
+  const editChannel = async (request, sound, success, failure) => {
+    // Open the suppression window before sending, so the echoed ChannelUpdated
+    // (which can arrive before the HTTP response resolves) doesn't also fire the
+    // "your current channel was edited" cue.
     lastSelfChannelActionAtRef.current = Date.now()
+    try {
+      await throwIfError(await request())
+      playUiSound(sound)
+      showSuccess(success, sound)
+    } catch (err) {
+      showError(`${failure}: ${err.message}`, err)
+    }
   }
+
+  const patchChannel = (id, fields) =>
+    authFetch(`${apiBase()}/channels/${id}`, jsonInit('PATCH', fields))
 
   // Create a channel on the server directly below the channel `after`, or last
   // when `after` is undefined (JSON.stringify drops it, which the server reads as
@@ -2647,11 +2642,10 @@ function Main() {
     if (!trimmed) return
 
     try {
-      const res = await authFetch(`${apiBase()}/channels`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: trimmed, user_limit, after })
-      })
+      const res = await authFetch(
+        `${apiBase()}/channels`,
+        jsonInit('POST', { name: trimmed, user_limit, after })
+      )
       await throwIfError(res)
       const created = await res.json().catch(() => null)
       if (created && created.id != null) {
@@ -2679,99 +2673,62 @@ function Main() {
   }
 
   // Move a channel directly below the channel `after` (null = top) for
-  // drag-to-reorder. The server reindexes the rest and broadcasts ChannelUpdated
-  // for the affected channels, so we don't mutate locally on success.
-  const handleReorderChannel = async (id, after) => {
-    markSelfChannelAction()
-    try {
-      const res = await authFetch(`${apiBase()}/channels/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ after })
-      })
-      await throwIfError(res)
-      playUiSound('channel_moved')
-      showSuccess('Channel moved', 'channel_moved')
-    } catch (err) {
-      showError(`Failed to reorder channel: ${err.message}`, err)
-    }
-  }
+  // drag-to-reorder. The server reindexes the rest.
+  const handleReorderChannel = (id, after) =>
+    editChannel(
+      () => patchChannel(id, { after }),
+      'channel_moved',
+      'Channel moved',
+      'Failed to reorder channel'
+    )
 
-  // Set a channel's description (edited from the Channel Details view). Like
-  // reorder, the server broadcasts ChannelUpdated, so we don't mutate locally on
-  // success.
-  const handleSetChannelDescription = async (id, description) => {
-    markSelfChannelAction()
-    try {
-      const res = await authFetch(`${apiBase()}/channels/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ description })
-      })
-      await throwIfError(res)
-      playUiSound('channel_edited')
-      showSuccess('Channel description updated', 'channel_edited')
-    } catch (err) {
-      showError(`Failed to update channel description: ${err.message}`, err)
-    }
-  }
+  // Set a channel's description (edited from the Channel Details view).
+  const handleSetChannelDescription = (id, description) =>
+    editChannel(
+      () => patchChannel(id, { description }),
+      'channel_edited',
+      'Channel description updated',
+      'Failed to update channel description'
+    )
 
   // Set a channel's icon (from the channel's right-click menu). channel_icon is
-  // a `data:image/...;base64,...` string, same pipeline as client avatars. The
-  // server broadcasts ChannelUpdated, so no local mutate here.
-  const handleSetChannelIcon = async (id, channel_icon) => {
-    markSelfChannelAction()
-    try {
-      const res = await authFetch(`${apiBase()}/channels/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel_icon })
-      })
-      await throwIfError(res)
-      playUiSound('channel_edited')
-      showSuccess(channel_icon ? 'Channel icon updated' : 'Channel icon removed', 'channel_edited')
-    } catch (err) {
-      showError(`Failed to set channel icon: ${err.message}`, err)
-    }
-  }
+  // a `data:image/...;base64,...` string, same pipeline as client avatars.
+  const handleSetChannelIcon = (id, channel_icon) =>
+    editChannel(
+      () => patchChannel(id, { channel_icon }),
+      'channel_edited',
+      channel_icon ? 'Channel icon updated' : 'Channel icon removed',
+      'Failed to set channel icon'
+    )
 
   // Upsert a channel permission overwrite for a role or user (allow/deny are
-  // decimal bitfield strings). Like description/reorder, the server broadcasts
-  // ChannelUpdated with the new overwrites, so we don't mutate locally
-  // on success.
-  const handleSetChannelOverwrite = async (channelId, targetId, targetType, allow, deny) => {
-    markSelfChannelAction()
-    try {
-      const res = await authFetch(`${apiBase()}/channels/${channelId}/permissions/${targetId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: targetType, allow, deny })
-      })
-      await throwIfError(res)
-      playUiSound('channel_edited')
-      showSuccess('Channel permissions updated', 'channel_edited')
-    } catch (err) {
-      showError(`Failed to update channel permissions: ${err.message}`, err)
-    }
-  }
+  // decimal bitfield strings).
+  const handleSetChannelOverwrite = (channelId, targetId, targetType, allow, deny) =>
+    editChannel(
+      () =>
+        authFetch(
+          `${apiBase()}/channels/${channelId}/permissions/${targetId}`,
+          jsonInit('PUT', { type: targetType, allow, deny })
+        ),
+      'channel_edited',
+      'Channel permissions updated',
+      'Failed to update channel permissions'
+    )
 
   // The server needs `?type=role|user` to resolve the target id (a bare id is
   // ambiguous); without it the Query extractor rejects the request with a 400.
-  const handleDeleteChannelOverwrite = async (channelId, targetId, targetType) => {
-    markSelfChannelAction()
-    try {
-      const query = new URLSearchParams({ type: targetType })
-      const res = await authFetch(
-        `${apiBase()}/channels/${channelId}/permissions/${targetId}?${query}`,
-        { method: 'DELETE' }
-      )
-      await throwIfError(res)
-      playUiSound('channel_edited')
-      showSuccess('Channel permission removed', 'channel_edited')
-    } catch (err) {
-      showError(`Failed to remove channel permission: ${err.message}`, err)
-    }
-  }
+  const handleDeleteChannelOverwrite = (channelId, targetId, targetType) =>
+    editChannel(
+      () => {
+        const query = new URLSearchParams({ type: targetType })
+        return authFetch(`${apiBase()}/channels/${channelId}/permissions/${targetId}?${query}`, {
+          method: 'DELETE'
+        })
+      },
+      'channel_edited',
+      'Channel permission removed',
+      'Failed to remove channel permission'
+    )
 
   // Move another client into a channel (drag their entry onto a channel header).
   // The server enforces permissions and broadcasts VoiceStateUpdate (the PATCH
@@ -2785,11 +2742,10 @@ function Main() {
       if (current && current.channel_id === channelId) return
 
       try {
-        const res = await authFetch(`${apiBase()}/voice-states/${userId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ channel_id: channelId })
-        })
+        const res = await authFetch(
+          `${apiBase()}/voice-states/${userId}`,
+          jsonInit('PATCH', { channel_id: channelId })
+        )
         await throwIfError(res)
         // Clearing their channel (channel_id null) is a kick from it. If they were
         // in our channel, that's "someone was kicked from your channel". Only we,
@@ -2817,11 +2773,10 @@ function Main() {
   const handleGagUser = useCallback(
     async (userId, gag) => {
       try {
-        const res = await authFetch(`${apiBase()}/voice-states/${userId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ server_mute: gag })
-        })
+        const res = await authFetch(
+          `${apiBase()}/voice-states/${userId}`,
+          jsonInit('PATCH', { server_mute: gag })
+        )
         await throwIfError(res)
       } catch (err) {
         showError(`Failed to ${gag ? 'gag' : 'ungag'} user: ${err.message}`, err)
@@ -2873,11 +2828,10 @@ function Main() {
       device_name: 'Pylon Desktop'
     }
     const login = () =>
-      httpFetch(`${apiBase()}/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(credentials)
-      }).then(async (res) => ({ response: res, data: await res.json().catch(() => ({})) }))
+      httpFetch(`${apiBase()}/auth/login`, jsonInit('POST', credentials)).then(async (res) => ({
+        response: res,
+        data: await res.json().catch(() => ({}))
+      }))
 
     try {
       const info = await prepareConnect(server)
@@ -2887,11 +2841,10 @@ function Main() {
       // Preserve the existing first-connect experience: an unauthorized login
       // may be a first-time account, so try registration and then retry login.
       if (result.response.status === 401) {
-        const registerResponse = await httpFetch(`${apiBase()}/auth/register`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(credentials)
-        })
+        const registerResponse = await httpFetch(
+          `${apiBase()}/auth/register`,
+          jsonInit('POST', credentials)
+        )
         if (registerResponse.ok) {
           result = await login()
           data = result.data
@@ -3018,8 +2971,7 @@ function Main() {
 
   // Warn when we speak while our mic is muted. soup detects this downstream of
   // noise reduction and the volume gate, so it only fires on audio peers would
-  // actually have received — quiet enough to chime for, unlike the old raw-stream
-  // detector. soup also throttles the callback, so no extra rate limiting here.
+  // actually have received, and throttles the callback, so no rate limiting here.
   useEffect(() => {
     setTalkingWhileMutedHandler(() => {
       showWarning('Your microphone is muted', 'stop_talking')
@@ -3031,7 +2983,8 @@ function Main() {
   // #endregion
 
   // #region ─── Event socket: transport and dispatch ──────────────────
-  // Fetch channels/clients and set up WebSocket + IPC listeners on mount
+  // The event socket of a session (one per token): handshake, heartbeat,
+  // reconnects, and every server event applied to state.
   useEffect(() => {
     if (!token) return
 
@@ -3273,11 +3226,36 @@ function Main() {
     const rosterChannelOf = (clientId) =>
       clientsRef.current.find((c) => c.id === clientId)?.channel_id ?? null
 
+    // Add a bell notification; the bell keeps the newest 50.
+    const pushNotification = (entry) => setNotifications((prev) => [entry, ...prev].slice(0, 50))
+
+    // Toast, chime and pop up a change someone else made to our roles or groups:
+    // the first id gained (`after` minus `before`), else the first one lost.
+    // `nameOf` may answer undefined; the texts supply their own fallback.
+    const announceOwnGroupChange = (before, after, nameOf, gainedText, lostText) => {
+      const added = [...after].find((id) => !before.has(id))
+      const removed = [...before].find((id) => !after.has(id))
+      if (added != null) {
+        showSuccess(gainedText(added), 'servergroup_assigned')
+        playUiSound('servergroup_assigned')
+        notifyOs('servergroup_assigned', {
+          key: 'roles',
+          title: roleTitle(nameOf(added), { given: true })
+        })
+      } else if (removed != null) {
+        showError(lostText(removed), { silent: true, soundId: 'servergroup_revoked' })
+        playUiSound('servergroup_revoked')
+        notifyOs('servergroup_revoked', {
+          key: 'roles',
+          title: roleTitle(nameOf(removed), { given: false })
+        })
+      }
+    }
+
     // Apply a dispatched event to local state.
     const handleEvent = (ev, data) => {
       // Initial snapshot pushed by the server right after a fresh, non-resuming
-      // auth. Replaces (not merges) the lists with the authoritative state — this
-      // is the websocket's equivalent of the old REST baseline fetch.
+      // auth. Replaces (not merges) the lists with the authoritative state.
       if (ev === 'Ready') {
         // Channel events still batched predate this snapshot.
         clearTimeout(channelFlushTimer)
@@ -3454,77 +3432,40 @@ function Main() {
         // the server (Ready already seeded everyone present at connect), so this
         // catches people lurking before they enter any channel.
         const now = Date.now()
-        setNotifications((prev) =>
-          [
-            {
-              id: `join-${data.id}-${now}`,
-              message: `${data.name || 'Someone'} joined the server.`,
-              timestamp: now
-            },
-            ...prev
-          ].slice(0, 50)
-        )
+        pushNotification({
+          id: `join-${data.id}-${now}`,
+          message: `${data.name || 'Someone'} joined the server.`,
+          timestamp: now
+        })
       } else if (ev === 'ClientModified') {
         // Someone changed OUR roles: diff old vs new ids and toast. When we
         // changed them ourselves, handleAssignRole/handleRemoveRole already
         // updated local state (and toasted), so the diff here is empty and
         // this stays silent — no double toast.
         if (data.id === selfIdRef.current && 'role_ids' in data) {
-          const before = new Set(clientsRef.current.find((c) => c.id === data.id)?.role_ids || [])
-          const after = new Set(data.role_ids || [])
           const roleNameOf = (id) => rolesRef.current.find((r) => r.id === id)?.name
-          const roleName = (id) => roleNameOf(id) ?? 'a role'
-          const added = [...after].find((id) => !before.has(id))
-          const removed = [...before].find((id) => !after.has(id))
-          if (added != null) {
-            showSuccess(`You were given the "${roleName(added)}" role`, 'servergroup_assigned')
-            playUiSound('servergroup_assigned')
-            notifyOs('servergroup_assigned', {
-              key: 'roles',
-              title: roleTitle(roleNameOf(added), { given: true })
-            })
-          } else if (removed != null) {
-            showError(`Your "${roleName(removed)}" role was revoked`, {
-              silent: true,
-              soundId: 'servergroup_revoked'
-            })
-            playUiSound('servergroup_revoked')
-            notifyOs('servergroup_revoked', {
-              key: 'roles',
-              title: roleTitle(roleNameOf(removed), { given: false })
-            })
-          }
+          announceOwnGroupChange(
+            new Set(clientsRef.current.find((c) => c.id === data.id)?.role_ids || []),
+            new Set(data.role_ids || []),
+            roleNameOf,
+            (id) => `You were given the "${roleNameOf(id) ?? 'a role'}" role`,
+            (id) => `Your "${roleNameOf(id) ?? 'a role'}" role was revoked`
+          )
         }
         // Same for OUR vanity groups: green when another user adds us to one,
         // red when they remove us. Our own toggles were already applied (and
         // toasted green) by handleToggleVanity, so the diff here stays empty.
         if (data.id === selfIdRef.current && 'vanity' in data) {
-          const before = new Set(clientsRef.current.find((c) => c.id === data.id)?.vanity_ids || [])
-          const after = new Set((data.vanity || []).map((v) => v.id))
           const groupNameOf = (id) =>
             (data.vanity || []).find((v) => v.id === id)?.name ??
             vanityRef.current.find((v) => v.id === id)?.name
-          const groupName = (id) => groupNameOf(id) ?? 'a group'
-          const added = [...after].find((id) => !before.has(id))
-          const removed = [...before].find((id) => !after.has(id))
-          if (added != null) {
-            showSuccess(`You were added to the "${groupName(added)}" group`, 'servergroup_assigned')
-            playUiSound('servergroup_assigned')
-            notifyOs('servergroup_assigned', {
-              key: 'roles',
-              title: roleTitle(groupNameOf(added), { given: true })
-            })
-          } else if (removed != null) {
-            showError(`You were removed from the "${groupName(removed)}" group`, {
-              silent: true,
-              soundId: 'servergroup_revoked'
-            })
-            playUiSound('servergroup_revoked')
-            notifyOs('servergroup_revoked', {
-              key: 'roles',
-              title: roleTitle(groupNameOf(removed), { given: false })
-            })
-          }
+          announceOwnGroupChange(
+            new Set(clientsRef.current.find((c) => c.id === data.id)?.vanity_ids || []),
+            new Set((data.vanity || []).map((v) => v.id)),
+            groupNameOf,
+            (id) => `You were added to the "${groupNameOf(id) ?? 'a group'}" group`,
+            (id) => `You were removed from the "${groupNameOf(id) ?? 'a group'}" group`
+          )
         }
         // ClientModified also carries profile changes (avatar / nickname / about
         // me). Merge whatever fields are present so we don't clobber the others;
@@ -3566,13 +3507,14 @@ function Main() {
         if (!callKind && !activityKind) {
           setTypingEntries((prev) => prev.filter((t) => t.clientId !== data.author))
         }
+        const fromOther = data.author !== selfIdRef.current
         // Chime for messages arriving in a live chat (on screen, or the joined
         // channel's while none is), from anyone but ourselves. A poke has its
         // own cue below.
         if (
           !callKind &&
           kind !== 'poke' &&
-          data.author !== selfIdRef.current &&
+          fromOther &&
           chatChannelIdsRef.current.has(data.channel_id) &&
           !dndRef.current
         ) {
@@ -3582,7 +3524,7 @@ function Main() {
         // does DND.
         if (
           kind === 'poke' &&
-          data.author !== selfIdRef.current &&
+          fromOther &&
           Math.abs(Date.now() - data.timestamp) <= 5000 &&
           !dndRef.current
         ) {
@@ -3591,26 +3533,21 @@ function Main() {
         // A DM message from someone else, while we're not reading it, raises a
         // clickable inbox alert (deduped to the latest message per DM channel).
         const readingHere = visibleChatChannelIdsRef.current.has(data.channel_id)
+        const knownChannel = channelsRef.current.find((c) => c.id === data.channel_id)
         // Being mentioned (directly or via @everyone) rings the bell — even
         // while viewing that channel. Snowflakes compared as strings since
         // JSON may carry them as numbers.
         const mentioned =
           data.mention_everyone ||
           (data.mentions || []).some((id) => String(id) === String(selfIdRef.current))
-        if (mentioned && data.author !== selfIdRef.current) {
-          const channel = channelsRef.current.find((c) => c.id === data.channel_id)
+        if (mentioned && fromOther) {
           const now = Date.now()
-          setNotifications((prev) =>
-            [
-              {
-                id: `mention-${data.id ?? now}`,
-                channelId: data.channel_id,
-                message: `You were mentioned in ${channel?.name || 'a channel'}`,
-                timestamp: now
-              },
-              ...prev
-            ].slice(0, 50)
-          )
+          pushNotification({
+            id: `mention-${data.id ?? now}`,
+            channelId: data.channel_id,
+            message: `You were mentioned in ${knownChannel?.name || 'a channel'}`,
+            timestamp: now
+          })
         }
         // A call that ended raises nothing, and one that started only while
         // we're not in it.
@@ -3620,10 +3557,8 @@ function Main() {
             : kind !== 'call_ended'
         // A channel still in the 150 ms ChannelCreated batch counts too, so the
         // first message of a brand-new DM is found.
-        const messageChannel =
-          channelsRef.current.find((c) => c.id === data.channel_id) ??
-          pendingChannelUpserts.get(data.channel_id)
-        if (data.author !== selfIdRef.current && !readingHere && alerts) {
+        const messageChannel = knownChannel ?? pendingChannelUpserts.get(data.channel_id)
+        if (fromOther && !readingHere && alerts) {
           if (messageChannel?.type === 'dm') {
             const name = clientsRef.current.find((c) => c.id === data.author)?.name || 'Someone'
             setDmNotifications((prev) => [
@@ -4219,11 +4154,10 @@ function Main() {
     if (channelId == null) return
 
     try {
-      const res = await authFetch(`${apiBase()}/channels/${channelId}/messages/${messageId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: trimmed })
-      })
+      const res = await authFetch(
+        `${apiBase()}/channels/${channelId}/messages/${messageId}`,
+        jsonInit('PATCH', { content: trimmed })
+      )
       await throwIfError(res)
       // The server broadcasts MessageUpdated back to us, patching the feed entry.
     } catch (err) {
@@ -4371,11 +4305,10 @@ function Main() {
   // FileApiObject, or null on failure.
   const handleSetFilePublic = async (channelId, fileId, isPublic) => {
     try {
-      const res = await authFetch(`${apiBase()}/channels/${channelId}/files/${fileId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ public: isPublic })
-      })
+      const res = await authFetch(
+        `${apiBase()}/channels/${channelId}/files/${fileId}`,
+        jsonInit('PATCH', { public: isPublic })
+      )
       await throwIfError(res)
       return await res.json()
     } catch (err) {
@@ -4399,8 +4332,6 @@ function Main() {
     }
   }
 
-  // Copy a file's share link: the absolute URL, which is what someone without
-  // a session needs.
   // A reset code is shown once, in a small modal with a Copy button.
   const [resetCode, setResetCode] = useState(null)
   const handleIssueResetCode = async (clientId) => {
@@ -4422,6 +4353,8 @@ function Main() {
       (err) => console.error('Copy reset code failed:', err)
     )
 
+  // Copy a file's share link: the absolute URL, which is what someone without
+  // a session needs.
   const handleCopyLink = (publicUrl) => {
     const url = assetUrl(publicUrl)
     if (!url) return
@@ -4449,7 +4382,6 @@ function Main() {
   const sendStatus = (selfMute, selfDeaf) =>
     sendVoiceState({ self_mute: selfMute, self_deaf: selfDeaf })
 
-  // Let other clients know our mic-mute / deafen status
   useEffect(() => {
     sendStatus(micMuted, deafened)
   }, [micMuted, deafened])
@@ -4973,8 +4905,8 @@ function Main() {
         ) : null
       }
       case 'bans':
-        // Gated like the old popup: nothing renders without BAN_MEMBERS (the
-        // tab is pruned once the roles say so).
+        // Nothing renders without BAN_MEMBERS (the tab is pruned once the roles
+        // say so).
         return canBanMembers ? <BanListMenu bans={resolvedBans} onUnban={handleUnbanUser} /> : null
       case 'server-admin':
         return canManageServer ? (
@@ -5062,7 +4994,7 @@ function Main() {
       title = 'Connection Info'
       icon = glyph(IconActivity)
     } else if (tab.kind === 'activity') {
-      title = activityNameOf(activitySessions.get(tab.ref)?.state.room ?? findRoom(rooms, tab.ref))
+      title = activityNameOf(roomOf(tab.ref))
       icon = glyph(speakerRooms.has(tab.ref) ? IconVolume : IconDeviceGamepad2)
       // Closing an activity's tab leaves its room, so the tab says so.
       closeIcon = <IconDoorExit size={16} stroke={2} />
@@ -5157,8 +5089,7 @@ function Main() {
       ...(tab.kind === 'streams'
         ? [item('popout', 'Pop Out', IconExternalLink, handlePopout)]
         : []),
-      ...(tab.kind === 'activity' &&
-      canEndRoom(activitySessions.get(tab.ref)?.state.room ?? findRoom(rooms, tab.ref))
+      ...(tab.kind === 'activity' && canEndRoom(roomOf(tab.ref))
         ? [
             'divider',
             item('end-activity', 'End activity', IconPlayerStop, () => setEndingRoom(tab.ref), true)
@@ -5351,7 +5282,6 @@ function Main() {
               onOpenServerAdmin={handleOpenServerAdmin}
               joinRequest={joinRequest}
               onJoinConsumed={handleJoinConsumed}
-              // provide a renderer-level openSettings hook
               onOpenSettings={openSettings}
               servers={servers}
               connectedServer={connectedServer}
@@ -5453,9 +5383,7 @@ function Main() {
           )}
           {endingRoom != null && (
             <ActivityEndDialog
-              name={activityNameOf(
-                activitySessions.get(endingRoom)?.state.room ?? findRoom(rooms, endingRoom)
-              )}
+              name={activityNameOf(roomOf(endingRoom))}
               onCancel={cancelEndActivity}
               onEnd={() => {
                 setEndingRoom(null)

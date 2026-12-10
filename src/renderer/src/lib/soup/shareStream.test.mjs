@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { releaseShareStream } from './shareStream.js'
+import { releaseShareStream, setShareStreamKey } from './shareStream.js'
 
 const recorder = () => {
   const released = []
@@ -38,9 +38,7 @@ test('no stream, nothing handed back', () => {
   assert.deepEqual(released, [])
 })
 
-import { setShareStreamKey } from './shareStream.js'
-
-test('a key issued again after it was handed back is handed back again (fix C6)', () => {
+test('a key issued again after it was handed back is handed back again', () => {
   const { released, release } = recorder()
   const ctx = {}
   setShareStreamKey(ctx, '1:7:abc')

@@ -1,8 +1,7 @@
 // The sharer's own picture of a native share as the share itself: the sidecar hands over the
-// frames its encoder made,
-// before they are encrypted (`preview_frame` messages, through main), and a WebCodecs
-// VideoDecoder here turns them back into pictures for the preview's canvas. Full size, full
-// frame rate, what viewers get. The frames are the sharer's screen: they are never logged, stored
+// frames its encoder made, before they are encrypted (`preview_frame` messages, through main),
+// and a WebCodecs VideoDecoder here turns them back into pictures for the preview's canvas. Full
+// size, full frame rate, what viewers get. The frames are the sharer's screen: they are never logged, stored
 // or sent anywhere but the decoder. The JPEG pictures of nativePreview.js stay the fallback.
 // Pure parts and a decoder that takes VideoDecoder from its caller, so it can be tested.
 
@@ -315,13 +314,16 @@ export function createStreamPreviewDecoder({
   let frameRequest = null
   let paintTimer = null
 
-  const stop = () => {
-    if (askTimer != null) clearTimer(askTimer)
-    askTimer = null
+  const cancelPaint = () => {
     if (frameRequest != null) cancelFrame(frameRequest)
     frameRequest = null
     if (paintTimer != null) clearTimer(paintTimer)
     paintTimer = null
+  }
+  const stop = () => {
+    if (askTimer != null) clearTimer(askTimer)
+    askTimer = null
+    cancelPaint()
     kept?.close()
     kept = null
     try {
@@ -338,10 +340,7 @@ export function createStreamPreviewDecoder({
   }
   // `byTimer`: the timer came first (an animation frame did not come in PAINT_TIMER_MS).
   const paint = (byTimer) => {
-    if (frameRequest != null) cancelFrame(frameRequest)
-    frameRequest = null
-    if (paintTimer != null) clearTimer(paintTimer)
-    paintTimer = null
+    cancelPaint()
     const frame = kept
     kept = null
     if (!frame) return

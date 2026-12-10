@@ -119,7 +119,6 @@
   transform: scale(0.8);
 }
 
-/* Custom channel icon; sized independently of the 17px volume icon it replaces. */
 .channel-icon-img {
   width: 25px;
   height: 25px;
@@ -198,7 +197,7 @@
   color: var(--color-text);
 }
 
-/* Rotating chevron (0° expanded, -90° collapsed) — Motion drives the angle. */
+/* Rotating chevron (0° expanded, 90° collapsed) — Motion drives the angle. */
 .channel-collapse-chevron {
   display: flex;
   align-items: center;

@@ -35,11 +35,13 @@ const TYPE_LABELS = {
   ScreenShareAudio: 'Screen Audio',
   Camera: 'Camera'
 }
+const typeLabel = (producedType) => TYPE_LABELS[producedType] || producedType
 
 // ── Small numeric guards — any metric may be null/undefined on any tick ───────
-const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
-const kbps = (v) => (typeof v === 'number' && Number.isFinite(v) ? v / 1000 : null)
-const pct = (v) => (typeof v === 'number' && Number.isFinite(v) ? v * 100 : null)
+// (Number.isFinite never coerces, so it also rejects non-numbers.)
+const num = (v) => (Number.isFinite(v) ? v : null)
+const kbps = (v) => (Number.isFinite(v) ? v / 1000 : null)
+const pct = (v) => (Number.isFinite(v) ? v * 100 : null)
 
 // Headline counters: show '—' rather than a bare 0-vs-missing ambiguity.
 const fmtInt = (v) => (v == null ? '—' : Math.round(v))
@@ -92,7 +94,7 @@ function clientLabel(clients, clientId) {
 // ('rtt 210ms'). Drives the red card badges and the filter chips' warning dots.
 function activeWarnings(meta) {
   const m = meta.metrics || {}
-  const over = (v, limit) => typeof v === 'number' && Number.isFinite(v) && v > limit
+  const over = (v, limit) => Number.isFinite(v) && v > limit
   const out = []
   if (meta.direction === 'send') {
     if (over(m.rttMs, LIMITS.rttMs)) out.push(`rtt ${Math.round(m.rttMs)}ms`)
@@ -139,9 +141,6 @@ function UplotChart({ title, data, series, theme, height = 70, unit, threshold }
   const wrapRef = useRef(null)
   const uRef = useRef(null)
 
-  // Create the uPlot instance exactly once. series/theme/height are constant for
-  // a given card instance, so we read them from the mount-time closure; only
-  // `data` changes per tick and is fed via setData (below), never a recreate.
   useLayoutEffect(() => {
     const el = wrapRef.current
     if (!el) return undefined
@@ -276,9 +275,7 @@ function SendCard({ buf, theme }) {
   return (
     <div className={`sdp-card${warns.length ? ' sdp-card-warn' : ''}`}>
       <div className="sdp-card-head">
-        <span className="sdp-card-title">
-          {TYPE_LABELS[meta.producedType] || meta.producedType}
-        </span>
+        <span className="sdp-card-title">{typeLabel(meta.producedType)}</span>
         {meta.codec ? <Badge tone="codec">{String(meta.codec).toUpperCase()}</Badge> : null}
         {isVideo && m.width != null && m.height != null ? (
           <Badge>
@@ -398,7 +395,7 @@ function RecvCard({ buf, theme, clients }) {
     <div className={`sdp-card${warns.length ? ' sdp-card-warn' : ''}`}>
       <div className="sdp-card-head">
         <span className="sdp-card-title">{name}</span>
-        <span className="sdp-card-sub">{TYPE_LABELS[meta.producedType] || meta.producedType}</span>
+        <span className="sdp-card-sub">{typeLabel(meta.producedType)}</span>
         {meta.codec ? <Badge tone="codec">{String(meta.codec).toUpperCase()}</Badge> : null}
         {isVideo && meta.paused === true ? <Badge tone="warn">paused</Badge> : null}
         {isVideo && meta.viewRole ? <Badge>{meta.viewRole}</Badge> : null}
@@ -409,15 +406,15 @@ function RecvCard({ buf, theme, clients }) {
         ))}
       </div>
 
+      <UplotChart
+        title="Bitrate"
+        unit="kbps"
+        theme={theme}
+        series={[{ label: 'recv', color: theme.primary }]}
+        data={buildData(buf, [(x) => num(x.recvKbps)])}
+      />
       {isVideo ? (
         <>
-          <UplotChart
-            title="Bitrate"
-            unit="kbps"
-            theme={theme}
-            series={[{ label: 'recv', color: theme.primary }]}
-            data={buildData(buf, [(x) => num(x.recvKbps)])}
-          />
           <UplotChart
             title="FPS"
             unit=""
@@ -465,13 +462,6 @@ function RecvCard({ buf, theme, clients }) {
         </>
       ) : (
         <>
-          <UplotChart
-            title="Bitrate"
-            unit="kbps"
-            theme={theme}
-            series={[{ label: 'recv', color: theme.primary }]}
-            data={buildData(buf, [(x) => num(x.recvKbps)])}
-          />
           {/* Two delays on one chart on purpose: 'buf' is latency inside NetEq,
               'playout' is latency after it (Web Audio FIFO + device buffer).
               Which line climbs during a lag spike says which one to fix. */}
@@ -526,9 +516,9 @@ function RecvCard({ buf, theme, clients }) {
   )
 }
 
-// The call's encryption (PLAN-e2ee.md 5.7). The call code is the same for everyone in the call:
-// comparing it out of band rules out a server in the middle. Everyone who can decrypt the call is
-// in the MLS roster; anyone in it we don't recognise is flagged.
+// The call's encryption. The call code is the same for everyone in the call: comparing it out of
+// band rules out a server in the middle. Everyone who can decrypt the call is in the MLS roster;
+// anyone in it we don't recognise is flagged.
 function EncryptionCard({ e2ee, clients, selfId }) {
   const failed = e2ee.status === 'failed'
   const { listeners, unknown } = e2eeListeners(e2ee, clients, selfId)
@@ -589,16 +579,13 @@ function VoiceServerCard({ serverUrl, ping }) {
 // The Connection Info tab's body: the voice server and the call's encryption
 // state, then WebRTC stats per produced and consumed stream, filling its pane.
 // mediaState is the voice session's media state ('reconnecting', 'failed', …).
-// Theme colors are snapshotted at mount (readTheme), so a theme switch shows on
-// the next activation.
 // Only an active tab renders, so an inactive one costs no polling and its ring
 // buffers restart when it is shown again.
 export default function StreamDebugPanel({ clients, selfId, mediaState }) {
   const { serverUrl, live } = useVoiceConnection(mediaState)
   const e2ee = useSyncExternalStore(subscribeE2ee, getE2eeStatus)
   const showEncryption = e2ee.status !== 'idle'
-  // Theme colors snapshotted once at mount (see readTheme's known-limitation
-  // note). Lazy initializer runs a single time.
+  // Snapshotted once at mount; see readTheme.
   const [theme] = useState(readTheme)
 
   // key -> { meta, ts:number[], samples:object[], missedTicks:number }. The ref

@@ -176,6 +176,9 @@
     if (role === 'operative' && view.you?.saw_key) return 'You have seen the key this game'
     return null
   }
+  // Everyone holding a seat, spymasters first; a free spymaster seat is null.
+  const seatedIds = (view) =>
+    TEAMS.flatMap((t) => [view.teams[t].spymaster, ...view.teams[t].operatives])
   // The seats a start still waits on, as text.
   function missing(view) {
     const out = []
@@ -233,16 +236,15 @@
     })
   }
 
+  const bannerGlyph = (team) => html('span', 'cw-banner-glyph', GLYPH[team])
+
   function bannerParts(view, p) {
     const { game, status } = view
     if (over(view)) {
       const loser = other(status.winner)
       return {
         team: status.winner,
-        main: [
-          html('span', 'cw-banner-glyph', GLYPH[status.winner]),
-          `${TEAM[status.winner]} wins`
-        ],
+        main: [bannerGlyph(status.winner), `${TEAM[status.winner]} wins`],
         sub: [
           status.reason === 'assassin'
             ? `${TEAM[loser]} picked the assassin`
@@ -258,17 +260,14 @@
       if (spy == null) {
         return {
           team: turn.team,
-          main: [
-            html('span', 'cw-banner-glyph', GLYPH[turn.team]),
-            `${TEAM[turn.team]} needs a spymaster`
-          ],
+          main: [bannerGlyph(turn.team), `${TEAM[turn.team]} needs a spymaster`],
           sub: ['The seat is open in the team list']
         }
       }
       if (isYou(spy)) {
         return {
           team: turn.team,
-          main: [html('span', 'cw-banner-glyph', GLYPH[turn.team]), 'Your move: give a clue'],
+          main: [bannerGlyph(turn.team), 'Your move: give a clue'],
           sub: ['One word and a number, in the bar below']
         }
       }
@@ -297,7 +296,7 @@
     }
     return {
       team: turn.team,
-      main: [html('span', 'cw-banner-glyph', GLYPH[turn.team]), clue, n],
+      main: [bannerGlyph(turn.team), clue, n],
       sub
     }
   }
@@ -485,6 +484,14 @@
 
   // ── The dock: who the viewer is, what they can do, the buttons for it ─────
 
+  // One choice of a radio group, keyed so a redraw keeps the keyboard on it.
+  function radio(key, checked) {
+    const b = button('', key)
+    b.setAttribute('role', 'radio')
+    b.setAttribute('aria-checked', String(checked))
+    return b
+  }
+
   function hintFor(view, p) {
     const { me, turn } = p
     if (over(view)) {
@@ -552,9 +559,7 @@
     redraw($('timer-seg'), sign(view.timer_s), () =>
       // A timer set by other means than these five still shows, as a sixth.
       [...new Set([...TIMERS, view.timer_s])].map((seconds) => {
-        const b = button('', `timer-${seconds}`)
-        b.setAttribute('role', 'radio')
-        b.setAttribute('aria-checked', String(seconds === view.timer_s))
+        const b = radio(`timer-${seconds}`, seconds === view.timer_s)
         b.dataset.seconds = String(seconds)
         b.textContent = seconds == null ? 'Off' : clockText(seconds)
         return b
@@ -598,9 +603,7 @@
   function drawCounts() {
     redraw($('clue-count'), sign(clueCount), () =>
       COUNTS.map((count) => {
-        const b = button('', `count-${count}`)
-        b.setAttribute('role', 'radio')
-        b.setAttribute('aria-checked', String(count === clueCount))
+        const b = radio(`count-${count}`, count === clueCount)
         b.setAttribute('aria-label', count == null ? 'No limit' : `${count}`)
         b.title = count == null ? 'No limit' : count === 0 ? 'Zero: none of ours, no limit' : ''
         b.dataset.count = String(count)
@@ -616,11 +619,11 @@
 
   // ── The side: the teams, then the log ─────────────────────────────────────
 
-  function personChip(view, id, on) {
+  // A client's face and name, the host's with the crown.
+  function chipOf(view, id) {
     const chip = el('span', 'cw-person')
     chip.title = nameOf(id)
     chip.classList.toggle('you', isYou(id))
-    chip.classList.toggle('on', on)
     const face = el('span', 'cw-face-wrap')
     face.appendChild(model.avatarEl(id))
     if (same(view.leader, id)) {
@@ -628,6 +631,13 @@
       face.appendChild(html('span', 'cw-crown', ICON.crown))
     }
     chip.append(face, el('span', 'cw-person-name', nameOf(id)))
+    return chip
+  }
+
+  // A seated client in the team list: `on` while it is their move; the viewer's own can stand.
+  function personChip(view, id, on) {
+    const chip = chipOf(view, id)
+    chip.classList.toggle('on', on)
     if (isYou(id)) {
       const x = button('cw-x', 'stand')
       x.dataset.stand = ''
@@ -660,7 +670,7 @@
 
   function drawRoster(view, p) {
     const turn = p.turn
-    const all = TEAMS.flatMap((t) => [view.teams[t].spymaster, ...view.teams[t].operatives])
+    const all = seatedIds(view)
     const signature = sign(
       view.teams,
       view.leader,
@@ -837,7 +847,7 @@
     )
 
   function drawLobby(view) {
-    const all = TEAMS.flatMap((t) => [view.teams[t].spymaster, ...view.teams[t].operatives])
+    const all = seatedIds(view)
     const signature = sign(view.teams, view.leader, model.you, view.you, view.wins)
     redraw($('panels'), signature + names(all.filter((id) => id != null)), () => {
       const panels = TEAMS.map((team) => {
@@ -888,25 +898,11 @@
 
   // The clients here now who hold no seat, the viewer first.
   function watchers(view) {
-    const seated = TEAMS.flatMap((t) => [view.teams[t].spymaster, ...view.teams[t].operatives])
+    const seated = seatedIds(view)
     const present = Array.isArray(model.present) ? model.present : []
     return present
       .filter((id) => id != null && !seated.some((s) => same(s, id)))
       .sort((a, b) => isYou(b) - isYou(a))
-  }
-
-  function watcherChip(view, id) {
-    const chip = el('span', 'cw-person')
-    chip.title = nameOf(id)
-    chip.classList.toggle('you', isYou(id))
-    const face = el('span', 'cw-face-wrap')
-    face.appendChild(model.avatarEl(id))
-    if (same(view.leader, id)) {
-      chip.title += ', host'
-      face.appendChild(html('span', 'cw-crown', ICON.crown))
-    }
-    chip.append(face, el('span', 'cw-person-name', nameOf(id)))
-    return chip
   }
 
   function drawWatching(view, lobby) {
@@ -921,7 +917,7 @@
       const head = el('header', 'cw-watch-head')
       head.append(el('h2', 'cw-label', 'Watching'), el('span', 'cw-watch-n', String(ids.length)))
       const row = el('div', 'cw-watch-row')
-      row.append(...shown.map((id) => watcherChip(view, id)))
+      row.append(...shown.map((id) => chipOf(view, id)))
       if (shown.length < ids.length) {
         row.appendChild(el('span', 'cw-person cw-watch-more', `+${ids.length - shown.length}`))
       }
@@ -1140,21 +1136,22 @@
   $('end-guessing').addEventListener('click', () => act({ type: 'end_guessing' }))
 
   // Ending a game for everyone takes a second press.
+  const endGame = $('end-game')
   const disarm = () => {
     clearTimeout(confirmTimer)
-    $('end-game').classList.remove('armed')
-    $('end-game').textContent = 'End game'
+    endGame.classList.remove('armed')
+    endGame.textContent = 'End game'
   }
-  $('end-game').addEventListener('click', () => {
-    if ($('end-game').classList.contains('armed')) {
+  endGame.addEventListener('click', () => {
+    if (endGame.classList.contains('armed')) {
       disarm()
       return act({ type: 'end_game' })
     }
-    $('end-game').classList.add('armed')
-    $('end-game').textContent = 'End it for everyone?'
+    endGame.classList.add('armed')
+    endGame.textContent = 'End it for everyone?'
     confirmTimer = setTimeout(disarm, CONFIRM_MS)
   })
-  $('end-game').addEventListener('blur', disarm)
+  endGame.addEventListener('blur', disarm)
 
   $('clue-count').addEventListener('click', (event) => {
     const b = event.target.closest('[data-count]')

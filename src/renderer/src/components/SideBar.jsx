@@ -168,6 +168,11 @@ function Sidebar({
     setShowCreateChannel(false)
   }
 
+  const handleCreateChannelKeyDown = (e) => {
+    if (e.key === 'Enter') submitCreateChannel()
+    else if (e.key === 'Escape') setShowCreateChannel(false)
+  }
+
   const channelAnimEnabled = useAnimationCategory('channelList')
   const overlayAnim = useAnimationCategory('overlays')
 
@@ -463,29 +468,28 @@ function Sidebar({
               { id: 'users', label: 'Users' }
             ]}
           />
-          {connectedServer &&
-            (sidebarView === 'users' ? (
-              <button
-                type="button"
-                className={`channel-add-btn${filterIds.size > 0 ? ' active' : ''}`}
-                title={filterIds.size > 0 ? `Filtering by ${filterIds.size}` : 'Filter users'}
-                // Keep the outside-click handler from closing on mousedown only for
-                // onClick to immediately toggle it back open.
-                onMouseDown={(e) => e.stopPropagation()}
-                onClick={() => setFilterOpen((v) => !v)}
-              >
-                <IconFilter size={16} stroke={2.2} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="channel-add-btn"
-                title="Add channel"
-                onClick={() => openCreateChannel()}
-              >
-                <IconPlus size={16} stroke={2.2} />
-              </button>
-            ))}
+          {sidebarView === 'users' ? (
+            <button
+              type="button"
+              className={`channel-add-btn${filterIds.size > 0 ? ' active' : ''}`}
+              title={filterIds.size > 0 ? `Filtering by ${filterIds.size}` : 'Filter users'}
+              // Keep the outside-click handler from closing on mousedown only for
+              // onClick to immediately toggle it back open.
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => setFilterOpen((v) => !v)}
+            >
+              <IconFilter size={16} stroke={2.2} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="channel-add-btn"
+              title="Add channel"
+              onClick={() => openCreateChannel()}
+            >
+              <IconPlus size={16} stroke={2.2} />
+            </button>
+          )}
           {filterOpen && sidebarView === 'users' && (
             <div className="client-context-menu user-filter-menu" ref={filterRef}>
               <div className="client-context-menu-header">Filter by</div>
@@ -783,10 +787,7 @@ function Sidebar({
                     value={channelName}
                     placeholder="New Channel"
                     onChange={(e) => setChannelName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') submitCreateChannel()
-                      else if (e.key === 'Escape') setShowCreateChannel(false)
-                    }}
+                    onKeyDown={handleCreateChannelKeyDown}
                     autoFocus
                   />
                 </label>
@@ -797,10 +798,7 @@ function Sidebar({
                     min={0}
                     value={channelLimit}
                     onChange={(e) => setChannelLimit(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') submitCreateChannel()
-                      else if (e.key === 'Escape') setShowCreateChannel(false)
-                    }}
+                    onKeyDown={handleCreateChannelKeyDown}
                   />
                 </label>
                 {channelError && <div className="add-server-error">{channelError}</div>}

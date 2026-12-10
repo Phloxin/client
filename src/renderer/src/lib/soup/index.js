@@ -24,7 +24,6 @@ import {
   buildAudioProcessor,
   createSpeakingDetector,
   onMicContextLost,
-  stopRawStream,
   suspendMicContext
 } from './localAudio'
 import {
@@ -47,6 +46,7 @@ import {
   stopScreenEncoderStats
 } from './screenShare'
 import { configureStreamDiagnostics } from './streamDiagnostics'
+import { stopStreamTracks } from './streamTracks'
 import { configureTestHooks } from '../testHooks'
 import {
   e2eeFormats,
@@ -156,9 +156,6 @@ const unsentSourcePauses = new Set() // LocalId
 // Native share transports whose CloseTransport was refused while the socket
 // was down; sent once the session is resumed (afterResume).
 const unsentTransportCloses = new Set() // LocalId
-// Stop function for the active local audio processing chain (mono fold plus
-// optional RNNoise / volume gate). Tears down its nodes and analysis loop; null
-// when no chain is active.
 let audioProcessorStop = null
 // The committed chain itself (what buildAudioProcessor returned), whose `sound`
 // and `talking` decisions are local speaking state. Null when no chain is
@@ -318,7 +315,7 @@ const VOICE_ESTABLISH_TIMEOUT_MS = 20000
 const VOICE_RESUME_TIMEOUT_MS = 10000
 const VOICE_REQUEST_TIMEOUT_MS = 15000
 // A join that never reaches READY is retried (each retry with a new ticket, op
-// 13) until this many attempts have failed, then reported.
+// 14) until this many attempts have failed, then reported.
 const INITIAL_CONNECT_ATTEMPTS = 3
 let reconnectAttempts = 0
 let reconnectTimer = null
@@ -385,6 +382,11 @@ function remoteAudioIsReady() {
   )
 }
 
+// How many of the channel's microphones we hold a sink of.
+function receivedMicCount() {
+  return [...remoteConsumers.keys()].filter((id) => knownAudioProducers.has(id)).length
+}
+
 function localAudioIsReady() {
   return (
     hasLiveAudioProducer() &&
@@ -420,8 +422,7 @@ function scheduleMediaReadyCheck(generation = mediaStateGeneration) {
     // them against its own roster.
     emitMediaState('ready', {
       knownAudioProducers: knownAudioProducers.size,
-      activeAudioConsumers: [...remoteConsumers.keys()].filter((id) => knownAudioProducers.has(id))
-        .length
+      activeAudioConsumers: receivedMicCount()
     })
   }, MEDIA_READY_SETTLE_MS)
 }
@@ -453,9 +454,7 @@ function armMediaWatchdog(generation, delay = MEDIA_WATCHDOG_DELAY_MS) {
       return
     }
     const expectedRemote = knownAudioProducers.size
-    const activeRemote = [...remoteConsumers.keys()].filter((id) =>
-      knownAudioProducers.has(id)
-    ).length
+    const activeRemote = receivedMicCount()
     const localReady = localAudioIsReady()
     const resolved = localReady && remoteAudioIsReady()
     console.warn(
@@ -657,9 +656,7 @@ export function receiveEventSocketError(error, nonce) {
 // resume doesn't replay them.
 export function eventSocketClosed() {
   streamRequests.reset()
-  const waiter = ticketWaiter
-  ticketWaiter = null
-  waiter?.()
+  wakeTicketWaiter()
 }
 
 // Ready.streams: every live stream in the channels we can see.
@@ -821,11 +818,16 @@ function publishStreamViewers() {
   }
   if (sameIdListMap(next, streamViewers)) return
   streamViewers = next
-  for (const cb of streamViewerListeners) {
+  notifyListeners(streamViewerListeners, next, 'Stream viewer')
+}
+
+// Calls each listener with `value`; one that throws is logged and the rest still run.
+function notifyListeners(listeners, value, label) {
+  for (const listener of listeners) {
     try {
-      cb(next)
+      listener(value)
     } catch (err) {
-      console.error('[Soup] Stream viewer listener failed:', err)
+      console.error(`[Soup] ${label} listener failed:`, err)
     }
   }
 }
@@ -870,13 +872,7 @@ function publishLiveStreams() {
   const next = streamDirectory.ownersByChannel()
   if (sameIdListMap(next, liveStreams)) return
   liveStreams = next
-  for (const cb of liveStreamListeners) {
-    try {
-      cb(next)
-    } catch (err) {
-      console.error('[Soup] Live stream listener failed:', err)
-    }
-  }
+  notifyListeners(liveStreamListeners, next, 'Live stream')
 }
 
 // ─── Remote sources ──────────────────────────────────────────────
@@ -1407,11 +1403,7 @@ function closeLocalSource(node) {
     // server. Release it and let the watchdog bring it back.
     const closed = producers.filter((producer) => producer.id === id)
     producers = producers.filter((producer) => producer.id !== id)
-    for (const producer of closed) {
-      const track = producer.track
-      producer.close()
-      track?.stop()
-    }
+    for (const producer of closed) closeMicProducer(producer)
     localProducerIds.delete(id)
     armMediaWatchdog(mediaStateGeneration, MEDIA_WATCHDOG_DEVICE_DELAY_MS)
     return
@@ -1461,10 +1453,7 @@ export async function connect(callbacks = {}) {
   clearGiveUpTimer()
   // Cancel any pending reconnect from a prior session so it can't fire alongside
   // this fresh connection.
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer)
-    reconnectTimer = null
-  }
+  clearReconnectTimer()
   // Watch OS connectivity. The node pings the voice socket, but the browser
   // never shows us those pings, so a silent network drop can leave the socket
   // looking open on our side; these kick recovery. addEventListener dedupes the
@@ -1545,6 +1534,11 @@ export function receiveVoiceTicket(ticket, voiceEndpoint) {
   if (typeof ticket !== 'string' || ticket === '') return
   console.log('[Soup] Voice ticket pushed by server')
   pushedTicket = { ticket, voiceEndpoint, receivedAt: Date.now() }
+  wakeTicketWaiter()
+}
+
+// Wakes a connect waiting on its ticket, which then takes whatever is stashed (or nothing).
+function wakeTicketWaiter() {
   const waiter = ticketWaiter
   ticketWaiter = null
   waiter?.()
@@ -2080,13 +2074,15 @@ function handleSessionDrop(current, action, close, error, { immediate = false } 
     default:
       // Replaced: another of our devices took voice over. Kicked: the backend
       // already took us out. Either way an op 5 leave would be wrong.
-      failVoice(
-        close.name === 'Replaced'
-          ? 'Voice was taken over by another device'
-          : `Voice disconnected: ${close.reason}`,
-        { leave: false }
-      )
+      failVoice(stoppedVoiceMessage(close), { leave: false })
   }
+}
+
+// What the person is told when a close ends voice with no way back (Replaced, Kicked, ...).
+function stoppedVoiceMessage(close) {
+  return close.name === 'Replaced'
+    ? 'Voice was taken over by another device'
+    : `Voice disconnected: ${close.reason}`
 }
 
 // What a close during setup means for the attempt: the close error, made
@@ -2105,12 +2101,7 @@ function closeOutcome(close, closeError) {
     case CloseAction.Update:
       return final(UPDATE_REQUIRED_MESSAGE)
     case CloseAction.Stop:
-      return final(
-        close.name === 'Replaced'
-          ? 'Voice was taken over by another device'
-          : `Voice disconnected: ${close.reason}`,
-        { leave: false }
-      )
+      return final(stoppedVoiceMessage(close), { leave: false })
     case CloseAction.IfInVoice:
       if (voiceServerHooks.inVoice?.() === false) {
         return Object.assign(ticketRefusal(VoiceTicketError.NotInVoice), {
@@ -2200,6 +2191,11 @@ function scheduleVoiceReconnect({ immediate = false } = {}) {
     reconnectTimer = null
     attemptReconnect()
   }, delay)
+}
+
+function clearReconnectTimer() {
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  reconnectTimer = null
 }
 
 // One reconnect attempt: Resume a detached session, or else ask for a ticket
@@ -2334,17 +2330,14 @@ function forceVoiceReconnect(reason, action = CloseAction.Resume) {
   }
   if (reconnectInFlight) return
   console.warn(`[Soup] ${reason} — retrying voice connection now`)
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer)
-    reconnectTimer = null
-  }
+  clearReconnectTimer()
   reconnectAttempts = 0
   attemptReconnect()
 }
 
 // The backend lost us (a fresh Ready that doesn't list us in voice):
 // drop the session and get back in. The new session's ticket comes from an op
-// 1 back into our channel (setVoiceServerHooks.requestTicket).
+// 5 back into our channel (setVoiceServerHooks.requestTicket).
 export function restartVoiceSession(reason) {
   console.warn(`[Soup] ${reason}; starting a new voice session`)
   forceVoiceReconnect(reason, CloseAction.Fresh)
@@ -2382,8 +2375,7 @@ export function notifyEventsSessionRestored() {
   // A socket that still exists owns its own teardown.
   if (voiceSocketRecoveryAction(ws?.readyState) !== 'retry') return
   console.warn('[Soup] Events session restored, retrying voice connection now')
-  clearTimeout(reconnectTimer)
-  reconnectTimer = null
+  clearReconnectTimer()
   reconnectAttempts = 0
   attemptReconnect()
 }
@@ -2479,18 +2471,13 @@ export function disconnect() {
   // Leaving voice drops the call's group and every key. A reconnect keeps them instead: its
   // rejoin replaces our leaf in the same group.
   e2eeLeave()
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer)
-    reconnectTimer = null
-  }
+  clearReconnectTimer()
   clearGiveUpTimer()
   reconnectAttempts = 0
   // A ticket minted for a join we're abandoning: drop it so a later connect
   // can't present it, and wake a connect still waiting for one.
   pushedTicket = null
-  const waiter = ticketWaiter
-  ticketWaiter = null
-  waiter?.()
+  wakeTicketWaiter()
   window.removeEventListener('offline', handleOffline)
   window.removeEventListener('online', handleOnline)
   // Let the (guarded) onclose handler run resetMediaState + onDisconnect and
@@ -2517,15 +2504,7 @@ function createSendTransport(loadedDevice, params, localId, generation) {
     generation === mediaStateGeneration && producerTransport === transport && !transport.closed
 
   watchTransportConnectivity(transport, 'Send', isCurrentTransport)
-  transport.on('connect', ({ dtlsParameters }, callback, errback) =>
-    connectTransport(
-      transport.appData.localId,
-      dtlsParameters,
-      isCurrentTransport,
-      callback,
-      errback
-    )
-  )
+  onTransportConnect(transport, isCurrentTransport)
   transport.on('produce', ({ rtpParameters, appData }, callback, errback) => {
     createSource(rtpParameters, appData, isCurrentTransport, transport.appData.localId)
       .then((node) => callback({ id: ownId(node) }))
@@ -2542,6 +2521,11 @@ function createRecvTransport(loadedDevice, params, localId, generation) {
     generation === mediaStateGeneration && consumerTransport === transport && !transport.closed
 
   watchTransportConnectivity(transport, 'Receive', isCurrentTransport)
+  onTransportConnect(transport, isCurrentTransport)
+  return transport
+}
+
+function onTransportConnect(transport, isCurrentTransport) {
   transport.on('connect', ({ dtlsParameters }, callback, errback) =>
     connectTransport(
       transport.appData.localId,
@@ -2551,7 +2535,6 @@ function createRecvTransport(loadedDevice, params, localId, generation) {
       errback
     )
   )
-  return transport
 }
 
 // mediasoup-client fires 'connect' on a transport's first produce/consume.
@@ -2589,12 +2572,10 @@ async function createSource(rtpParameters, appData, isCurrentTransport, transpor
   if (!isCurrentTransport()) throw mediaResetError()
   const type = sourceTypeForAppData(appData)
   if (!type) throw new Error(`No voice source type for producer "${appData?.produced}"`)
-  const streamKey =
-    type === SourceType.Stream || type === SourceType.StreamAudio
-      ? (appData?.streamKey ?? null)
-      : null
+  const inStream = type === SourceType.Stream || type === SourceType.StreamAudio
+  const streamKey = inStream ? (appData?.streamKey ?? null) : null
   // The server would refuse it (Denied) after waiting 2s for a lease.
-  if ((type === SourceType.Stream || type === SourceType.StreamAudio) && streamKey == null) {
+  if (inStream && streamKey == null) {
     throw new Error(`A ${type} source needs a stream key`)
   }
   // Screen rung validation must finish before the server sees the source.
@@ -2743,8 +2724,6 @@ function mediaResetError() {
   return error
 }
 
-// Stop the currently active audio processing chain (if any), releasing its
-// nodes, worklet, and level-check loop.
 function stopAudioProcessor() {
   const stop = audioProcessorStop
   stop?.()
@@ -2810,13 +2789,7 @@ function setRawMicStream(stream) {
         })
     })
   }
-  rawMicStreamListeners.forEach((listener) => {
-    try {
-      listener(stream)
-    } catch (err) {
-      console.error('[Soup] rawMicStream listener failed:', err)
-    }
-  })
+  notifyListeners(rawMicStreamListeners, stream, 'rawMicStream')
 }
 
 // The mic chain renders on its own context. If that fails (the output device
@@ -3051,7 +3024,7 @@ async function doPublish(micSettings, onStream, generation) {
   }
 
   if (!isCurrent()) {
-    stopRawStream(stream)
+    stopStreamTracks(stream)
     throw mediaResetError()
   }
 
@@ -3153,14 +3126,18 @@ function stopMicRepublishCandidate(stream, processedStream, processorStop) {
   for (const track of tracks) track.stop()
 }
 
+// Profile replacements are produced with stopTracks:false, so close() leaves their
+// track running: it is stopped here explicitly, whatever mode the producer was made in.
+function closeMicProducer(producer) {
+  const track = producer.track
+  producer.close()
+  track?.stop()
+}
+
 async function disposeMicProducers(producerList, { notifyServer = true } = {}) {
   const ids = []
   for (const producer of producerList) {
-    const track = producer.track
-    producer.close()
-    // Profile replacements use stopTracks:false; stopping explicitly also makes
-    // cleanup correct for a candidate produced with that ownership mode.
-    track?.stop()
+    closeMicProducer(producer)
     localProducerIds.delete(producer.id)
     ids.push(producer.id)
   }
@@ -3208,7 +3185,7 @@ const micRepublishRecoveryEnv = {
   // A rolled-back chain is wired like any other, so it drives local speaking
   // once committed.
   buildAudioProcessor: buildSpeakingAudioProcessor,
-  stopRawStream,
+  stopRawStream: stopStreamTracks,
   stopCandidate: stopMicRepublishCandidate,
   onPreviousStopped: releaseCommittedMicChain,
   onCommit: commitRepublishedMicProcessing,
@@ -3645,9 +3622,8 @@ async function doGraphOnlyRepublish({
 }
 
 // ─── Inbound audio health poll ───────────────────────────────────
-// Start the shared health interval if it isn't already running. Called whenever
-// an audio entry is registered; the tick stops itself once no audio entries
-// remain, so only ever a single interval spins.
+// Called whenever an audio entry is registered; the tick stops itself once no
+// audio entries remain, so only ever a single interval spins.
 function startAudioHealthMonitor() {
   if (audioHealthTimer != null) return
   audioHealthTimer = setInterval(runAudioHealthTick, AUDIO_HEALTH_INTERVAL_MS)
@@ -4018,6 +3994,12 @@ async function createSinkFor(id) {
     // element stays OUTSIDE the rebuildable graph (buildAudioGraph) — it must
     // keep pulling the track continuously, even across a health-driven rebuild.
     const audioEl = document.createElement('audio')
+    const releaseAudio = () => {
+      teardownAudioGraph(entry)
+      audioEl.pause()
+      audioEl.srcObject = null
+      audioEl.remove()
+    }
     try {
       audioEl.srcObject = stream
       audioEl.autoplay = true
@@ -4029,17 +4011,9 @@ async function createSinkFor(id) {
       // Rebuildable part: source -> gain -> destination.
       buildAudioGraph(entry)
 
-      entry.cleanup = () => {
-        teardownAudioGraph(entry)
-        audioEl.pause()
-        audioEl.srcObject = null
-        audioEl.remove()
-      }
+      entry.cleanup = releaseAudio
     } catch (err) {
-      teardownAudioGraph(entry)
-      audioEl.pause()
-      audioEl.srcObject = null
-      audioEl.remove()
+      releaseAudio()
       discard(consumer)
       throw err
     }
@@ -4067,7 +4041,6 @@ async function createSinkFor(id) {
   remoteConsumers.set(id, entry)
 
   if (kind === 'audio') {
-    // Lazily spin up the shared inbound-audio health poll (no-op if running).
     startAudioHealthMonitor()
     applyAllAudioState()
   } else {
@@ -4098,7 +4071,7 @@ export function setVideoStreamRoles({ focusedConsumerId = null, visibleConsumerI
 function applyViewRole(entry) {
   if (entry.kind !== 'video') return
   // Until the first Execute that includes us, a resumed sink would only bring frames (and a
-  // keyframe) we can't decrypt yet (plan 5.5).
+  // keyframe) we can't decrypt yet.
   const role = e2eeMediaReady() ? viewRoleFor(entry.consumerId, streamRoles) : ViewRole.Hidden
   const changes = sinkConfigChanges(
     entry.sinkConfig,
@@ -4143,11 +4116,7 @@ function resetMediaState() {
   // Some profile-replacement producers intentionally use stopTracks:false so
   // a failed produce can be cleaned up transactionally. Take explicit ownership
   // at reset as well; the transport alone cannot stop those tracks.
-  for (const producer of producers) {
-    const track = producer.track
-    producer.close()
-    track?.stop()
-  }
+  for (const producer of producers) closeMicProducer(producer)
   producerTransport?.close()
   producerTransport = null
   consumerTransport?.close()
@@ -4189,7 +4158,7 @@ function resetMediaState() {
   // producer references it anymore (nothing to keep the OS mic open for).
   const releasedRawMicStream = rawMicStream
   setRawMicStream(null)
-  stopRawStream(releasedRawMicStream)
+  stopStreamTracks(releasedRawMicStream)
   lastCommittedMicSettings = null
   lastCommittedAudioProfile = null
   // Idle the shared mic context between sessions; the next publish resumes it.

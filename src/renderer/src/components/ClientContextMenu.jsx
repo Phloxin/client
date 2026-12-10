@@ -1,8 +1,5 @@
-import { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
+import { useState, useRef, useLayoutEffect, useCallback } from 'react'
 import {
-  IconVolume,
-  IconVolume2,
-  IconVolume4,
   IconVolumeOff,
   IconHandFinger,
   IconPhotoUp,
@@ -25,8 +22,11 @@ import {
 } from '@tabler/icons-react'
 import { STATUSES, STATUS_MESSAGE_MAX, statusOf, statusLabel } from '../lib/presence'
 import { fileToAvatarDataUrl } from '../lib/avatarFile'
+import { volumeLevel } from '../lib/clientProfile'
 import { GroupChoices, RoleChoices } from './RoleGroupChoices'
+import { VOLUME_ICONS } from './volumeIcons'
 import { useMenuPosition } from '../lib/menuPosition'
+import { useMenuDismiss } from './useMenuDismiss'
 import { useWheelSlider } from '../lib/useWheelSlider'
 import { useClientActions } from '../context/ClientActionsContext'
 
@@ -142,6 +142,66 @@ export function Submenu({ children }) {
   )
 }
 
+// A volume row's slider (0..200, 100 at the centre tick) and its % readout.
+// `wheelRef` is the parent's useWheelSlider ref.
+// eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+export function MenuVolumeSlider({ wheelRef, value, onChange, onReset }) {
+  return (
+    <>
+      <div className="client-volume-slider-wrap">
+        <span className="client-volume-center-tick" aria-hidden="true" />
+        <input
+          ref={wheelRef}
+          type="range"
+          className="client-volume-slider"
+          min={0}
+          max={200}
+          value={value}
+          onChange={onChange}
+          onDoubleClick={onReset}
+          title="Volume — 100% is normal, drag right to boost (double-click to reset)"
+        />
+      </div>
+      <span className="client-volume-value">{value}%</span>
+    </>
+  )
+}
+
+// Keys of an inline editor: Enter submits, Escape backs out. Both are claimed,
+// so that Escape leaves the menu itself open.
+const enterOrEscape = (onEnter, onEscape) => (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    onEnter()
+  } else if (e.key === 'Escape') {
+    e.preventDefault()
+    onEscape()
+  }
+}
+
+// A text box swapped in for the item that opened it, with a button that does
+// what Enter does. Escape puts the item back.
+// eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+function InlineEntry({ value, onChange, placeholder, maxLength, onSubmit, onCancel, title, icon }) {
+  const Icon = icon
+  return (
+    <div className="client-poke-row">
+      <input
+        className="client-poke-input"
+        value={value}
+        autoFocus
+        maxLength={maxLength}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={enterOrEscape(onSubmit, onCancel)}
+      />
+      <button type="button" className="client-poke-send" onClick={onSubmit} title={title}>
+        <Icon size={16} />
+      </button>
+    </div>
+  )
+}
+
 function ClientContextMenu({ client, pos, onClose, opts, caps }) {
   // Poke composer state, scoped to the open menu.
   const [pokeOpen, setPokeOpen] = useState(false)
@@ -171,25 +231,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
   const volumeWheelRef = useWheelSlider(volume?.onChange)
   const myStatus = statusOf(opts.presence)
 
-  // Close on outside click or Escape. Escape is marked handled so the app-level
-  // Escape (Main.jsx) doesn't also close a view underneath.
-  useEffect(() => {
-    const close = (e) => {
-      if (menuRef.current && !menuRef.current.contains(e.target)) onClose()
-    }
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    document.addEventListener('mousedown', close)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', close)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [onClose])
+  useMenuDismiss(menuRef, onClose)
 
   const submitPoke = () => {
     opts.onPoke?.(client.id, pokeText)
@@ -260,14 +302,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
     </div>
   )
 
-  const VolumeIcon =
-    !volume || volume.muted || volume.value === 0
-      ? IconVolumeOff
-      : volume.value < 50
-        ? IconVolume4
-        : volume.value <= 99
-          ? IconVolume2
-          : IconVolume
+  const VolumeIcon = volume ? VOLUME_ICONS[volumeLevel(volume.value, volume.muted)] : IconVolumeOff
 
   return (
     <div
@@ -314,33 +349,16 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                 </button>
               ))}
               {msgOpen ? (
-                <div className="client-poke-row">
-                  <input
-                    className="client-poke-input"
-                    value={msgText}
-                    autoFocus
-                    maxLength={STATUS_MESSAGE_MAX * 2}
-                    placeholder="Status message"
-                    onChange={(e) => setMsgText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        submitStatusMessage()
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault()
-                        setMsgOpen(false)
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="client-poke-send"
-                    onClick={submitStatusMessage}
-                    title="Save status message"
-                  >
-                    <IconCheck size={16} />
-                  </button>
-                </div>
+                <InlineEntry
+                  value={msgText}
+                  onChange={setMsgText}
+                  placeholder="Status message"
+                  maxLength={STATUS_MESSAGE_MAX * 2}
+                  onSubmit={submitStatusMessage}
+                  onCancel={() => setMsgOpen(false)}
+                  title="Save status message"
+                  icon={IconCheck}
+                />
               ) : (
                 <button
                   type="button"
@@ -370,32 +388,15 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
           )}
           {caps.canSetNickname &&
             (nickOpen ? (
-              <div className="client-poke-row">
-                <input
-                  className="client-poke-input"
-                  value={nickText}
-                  autoFocus
-                  placeholder="Display name"
-                  onChange={(e) => setNickText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      submitNickname()
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault()
-                      setNickOpen(false)
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="client-poke-send"
-                  onClick={submitNickname}
-                  title="Save display name"
-                >
-                  <IconCheck size={16} />
-                </button>
-              </div>
+              <InlineEntry
+                value={nickText}
+                onChange={setNickText}
+                placeholder="Display name"
+                onSubmit={submitNickname}
+                onCancel={() => setNickOpen(false)}
+                title="Save display name"
+                icon={IconCheck}
+              />
             ) : (
               <button
                 type="button"
@@ -462,21 +463,12 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
               >
                 <VolumeIcon size={16} />
               </button>
-              <div className="client-volume-slider-wrap">
-                <span className="client-volume-center-tick" aria-hidden="true" />
-                <input
-                  ref={volumeWheelRef}
-                  type="range"
-                  className="client-volume-slider"
-                  min={0}
-                  max={200}
-                  value={volume.muted ? 0 : volume.value}
-                  onChange={volume.onChange}
-                  onDoubleClick={volume.onReset}
-                  title="Volume — 100% is normal, drag right to boost (double-click to reset)"
-                />
-              </div>
-              <span className="client-volume-value">{volume.muted ? 0 : volume.value}%</span>
+              <MenuVolumeSlider
+                wheelRef={volumeWheelRef}
+                value={volume.muted ? 0 : volume.value}
+                onChange={volume.onChange}
+                onReset={volume.onReset}
+              />
             </div>
           )}
           {caps.canOpenDm && (
@@ -507,32 +499,15 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
           )}
           {caps.canPoke &&
             (pokeOpen ? (
-              <div className="client-poke-row">
-                <input
-                  className="client-poke-input"
-                  value={pokeText}
-                  autoFocus
-                  placeholder="Add a message (optional)"
-                  onChange={(e) => setPokeText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      submitPoke()
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault()
-                      setPokeOpen(false)
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="client-poke-send"
-                  onClick={submitPoke}
-                  title="Send poke"
-                >
-                  <IconHandFinger size={16} />
-                </button>
-              </div>
+              <InlineEntry
+                value={pokeText}
+                onChange={setPokeText}
+                placeholder="Add a message (optional)"
+                onSubmit={submitPoke}
+                onCancel={() => setPokeOpen(false)}
+                title="Send poke"
+                icon={IconHandFinger}
+              />
             ) : (
               <button
                 type="button"
@@ -556,15 +531,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                     autoFocus
                     placeholder={`${modAction === 'ban' ? 'Ban' : 'Kick'} reason (optional)`}
                     onChange={(e) => setModReason(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        submitMod()
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault()
-                        setModAction(null)
-                      }
-                    }}
+                    onKeyDown={enterOrEscape(submitMod, () => setModAction(null))}
                   />
                   {modAction === 'ban' && (
                     <>

@@ -8,11 +8,11 @@ use ffmpeg_sys_next as ff;
 use super::{DmaBufFrame, va};
 use crate::{
     Error,
-    source::{SourceControl, check_fps, frame_time, wait_until},
+    source::{SourceControl, frame_time, wait_until},
     video::{
         FrameProducer, Produced,
         ffi::{self, Buffer, Frame, check},
-        pattern::{PatternDrawing, PatternKind},
+        pattern::{PatternDrawing, PatternKind, check_pattern},
     },
 };
 
@@ -38,10 +38,7 @@ unsafe impl Send for PatternProducer {}
 
 impl PatternProducer {
     pub fn new(width: u32, height: u32, fps: u32, still: bool, kind: PatternKind) -> Result<Self, Error> {
-        check_fps(fps)?;
-        if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) || width % 2 != 0 || height % 2 != 0 {
-            return Err(Error::invalid(format!("pattern size {width}x{height}: even, 16 to 4096")));
-        }
+        check_pattern(width, height, fps)?;
         ffi::quiet_logs();
         let display = ffi::device(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, va::RENDER_NODE)?;
         let surfaces = ffi::frames_context(

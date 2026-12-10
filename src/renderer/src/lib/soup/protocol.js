@@ -9,7 +9,7 @@
 // `node --test` (see protocol.test.mjs) and the soup layer stays a pure
 // mediasoup-client driver.
 //
-// Contract: .plans/HANDOFF-voice-protocol-v1.md. Server source of truth:
+// Server source of truth:
 // server/backend crates/pylon-voice/src/signal/proto/v2.rs (voice socket),
 // crates/pylon-sfu/src/session.rs and session/{message,pending,id_space}.rs
 // (what answers what), crates/pylon-sfu/src/node/ids.rs (ids), and
@@ -162,8 +162,8 @@ export const Request = Object.freeze({
 })
 
 // The server can't parse a LocalId that isn't a u32 or a NodeId that isn't a
-// string, and closes the socket for it (4004). Refuse one here, where the
-// caller is, rather than lose the session to it.
+// string, and closes the socket for it (4001 InvalidPayload). Refuse one here,
+// where the caller is, rather than lose the session to it.
 function seqNumber(name, value) {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new TypeError(`${name} must be a seq (an integer from 0), got ${value}`)
@@ -171,18 +171,19 @@ function seqNumber(name, value) {
   return value
 }
 
-function localId(name, value) {
+function u32(name, value, what) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-    throw new TypeError(`${name} must be a LocalId (a u32 this client picked), got ${value}`)
+    throw new TypeError(`${name} must be ${what}, got ${value}`)
   }
   return value
 }
 
+function localId(name, value) {
+  return u32(name, value, 'a LocalId (a u32 this client picked)')
+}
+
 function flagBits(name, value) {
-  if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-    throw new TypeError(`${name} must be flags (a u32), got ${value}`)
-  }
-  return value
+  return u32(name, value, 'flags (a u32)')
 }
 
 function nodeId(name, value) {
@@ -1415,7 +1416,7 @@ export function createStreamRequests({
 }) {
   const pending = new Map() // nonce -> { op, streamKey, promise, resolve, reject, timer }
 
-  // Take an entry out of the map. False if something else already did.
+  // Take an entry out of the map. Null if something else already did.
   const take = (nonce) => {
     const entry = pending.get(nonce)
     if (!entry) return null

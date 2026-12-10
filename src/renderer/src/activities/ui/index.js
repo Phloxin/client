@@ -164,3 +164,10 @@ export function activityCapabilities(activityId) {
   if (!Object.hasOwn(BUNDLES, activityId)) return NO_CAPABILITIES
   return BUNDLES[activityId].capabilities ?? NO_CAPABILITIES
 }
+
+// Whether the activity has a bundle that drives the video surface. Its body then lives in the
+// host layer rather than the tab, so it keeps playing while the tab is not shown; every place
+// that decides where a body is mounted asks this.
+export function activityHasPlayer(activityId) {
+  return activitySrcdoc(activityId) != null && activityCapabilities(activityId).includes('player')
+}

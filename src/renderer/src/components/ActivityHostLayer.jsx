@@ -1,17 +1,15 @@
 /* eslint-disable react/prop-types -- The renderer does not use runtime PropTypes. */
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { activityCapabilities, activitySrcdoc } from '../activities/ui'
+import { activityHasPlayer } from '../activities/ui'
 import { activitySessions } from '../lib/activities/sessionStore'
 import { ActivityBody } from './ActivityView'
 import './ActivityHostLayer.css'
 
 // A pane renders only its active tab, so the body of an activity whose bundle has the
-// `player` capability (its frame, surface and banner) lives here, mounted once at the app root, one per room with a controller, until the controller
-// is gone. The tab renders an ActivityPlaceholder; the body is laid over it while it is on
-// screen, and otherwise keeps its last size, hidden and taking no input, and keeps playing.
-
-const hosted = (activityId) =>
-  activitySrcdoc(activityId) != null && activityCapabilities(activityId).includes('player')
+// `player` capability (its frame, surface and banner) lives here, mounted once at the app root,
+// one per room with a controller, until the controller is gone. The tab renders an
+// ActivityPlaceholder; the body is laid over it while it is on screen, and otherwise keeps its
+// last size, hidden and taking no input, and keeps playing.
 
 // Room id -> the placeholder element on screen; room id -> whether its player plays with sound.
 const placeholders = new Map()
@@ -121,7 +119,7 @@ function ActivityHostLayer({ roster, layout, onSpeakers }) {
   const controllers = activitySessions
     .roomIds()
     .map((id) => activitySessions.get(id))
-    .filter((c) => c && hosted(c.state.room?.activity_id))
+    .filter((c) => c && activityHasPlayer(c.state.room?.activity_id))
 
   const sentRef = useRef('')
   useEffect(() => {

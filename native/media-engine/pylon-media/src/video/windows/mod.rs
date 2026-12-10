@@ -1,7 +1,6 @@
-// The video pipeline's Windows half: raw
-// frames as BGRA D3D11 textures on one device, our own D3D11 video processor, libavcodec's Quick
-// Sync or NVENC encoder, the pattern producer's upload, and with the `capture` feature Windows
-// Graphics Capture (`capture/`).
+// The video pipeline's Windows half: raw frames as BGRA D3D11 textures on one device, our own
+// D3D11 video processor, libavcodec's Quick Sync or NVENC encoder, the pattern producer's upload,
+// and with the `capture` feature Windows Graphics Capture (`capture/`).
 
 #[cfg(feature = "capture")]
 pub mod capture;
@@ -31,8 +30,7 @@ pub struct D3d11Frame {
     pub height: u32,
     pub capture_time: Instant,
     /// What must live as long as the frame: the capture's own frame object, whose buffer goes back
-    /// to the capture when this frame is dropped. `None` for the pattern. Held, never
-    /// read.
+    /// to the capture when this frame is dropped. `None` for the pattern. Held, never read.
     #[allow(dead_code)]
     pub(crate) hold: Option<Hold>,
 }

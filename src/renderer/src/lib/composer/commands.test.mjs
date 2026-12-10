@@ -16,12 +16,12 @@ import {
 import { mentionMatches } from './mentionQuery.js'
 import {
   applies,
+  backspaceChar,
   mentionIds,
   run,
   schema,
   show,
   stateFrom,
-  tick,
   type,
   undoOnce
 } from './testkit.mjs'
@@ -236,9 +236,6 @@ test('away from a mention the delete commands leave the key alone', () => {
   assert.equal(applies(stateFrom('«a <@1>»'), deleteMentionBackward), false)
   assert.equal(applies(stateFrom('«<@1> a»'), deleteMentionForward), false)
 })
-
-const backspaceChar = (state) =>
-  state.apply(state.tr.delete(state.selection.from - 1, state.selection.from).setTime(tick()))
 
 test('Backspace over the trailing space, then the mention: one undo brings both back', () => {
   const state = stateFrom('<@5> ‸', { undoable: true })

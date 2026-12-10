@@ -1,10 +1,11 @@
 /* eslint-disable react/prop-types -- The renderer does not use runtime PropTypes. */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'motion/react'
 import { IconPhone, IconPhoneFilled, IconPin, IconPinFilled, IconX } from '@tabler/icons-react'
 import { useAnimationCategory } from '../context/SettingsContext'
 import { menuPop, spring, tabCallPop } from '../lib/motionPresets'
 import { useMenuPosition } from '../lib/menuPosition'
+import { useMenuDismiss } from './useMenuDismiss'
 import './TabStrip.css'
 
 // Siblings sliding out of a dragged tab's way.
@@ -17,25 +18,7 @@ function TabMenu({ pos, items, onClose }) {
   const style = useMenuPosition(ref, pos)
   const anim = useAnimationCategory('overlays')
 
-  // Escape is marked handled so the app-level Escape doesn't also close the
-  // preview tab underneath.
-  useEffect(() => {
-    const onDown = (e) => {
-      if (ref.current && !ref.current.contains(e.target)) onClose()
-    }
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [onClose])
+  useMenuDismiss(ref, onClose)
 
   return (
     <motion.div className="tab-context-menu" role="menu" ref={ref} style={style} {...menuPop(anim)}>

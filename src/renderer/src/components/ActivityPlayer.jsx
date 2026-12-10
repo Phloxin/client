@@ -26,6 +26,14 @@ const DESCRIBE_TIMEOUT_MS = 5000
 const STATUS_GAP_MS = 250
 const LISTEN_EVERY_MS = 250
 
+function save(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    // Not kept; it still applies to this player.
+  }
+}
+
 function readVolume() {
   try {
     const saved = JSON.parse(localStorage.getItem(VOLUME_KEY))
@@ -38,28 +46,12 @@ function readVolume() {
   return { volume: 100, muted: false }
 }
 
-function saveVolume(value) {
-  try {
-    localStorage.setItem(VOLUME_KEY, JSON.stringify(value))
-  } catch {
-    // Not kept; it still applies to this player.
-  }
-}
-
 // Off unless the viewer turned them on.
 function readCaptions() {
   try {
     return JSON.parse(localStorage.getItem(CAPTIONS_KEY))?.on === true
   } catch {
     return false
-  }
-}
-
-function saveCaptions(on) {
-  try {
-    localStorage.setItem(CAPTIONS_KEY, JSON.stringify({ on }))
-  } catch {
-    // Not kept; it still applies to this player.
   }
 }
 
@@ -174,12 +166,12 @@ function createSurface() {
         case 'volume':
           volume = { volume: op.volume, muted: op.muted }
           tellAudible()
-          saveVolume(volume)
+          save(VOLUME_KEY, volume)
           send(commandsFor(op))
           return
         case 'captions':
           captions = op.on
-          saveCaptions(captions)
+          save(CAPTIONS_KEY, { on: captions })
           if (player.loaded) showCaptions()
           return
         case 'load': {
@@ -222,10 +214,11 @@ function createSurface() {
   }
 }
 
-// The surface a bundle with the `player` capability drives: one YouTube embed, placed at the bundle's rect under the
-// bundle's frame, taking no input of its own. `ref` gets { command(op), readyEvent(), reset() };
-// `onEvent` gets the shell-to-bundle `player` events, `onAudible(bool)` whether it plays with sound.
-// `active` false (the room is over) unloads and hides it.
+// The surface a bundle with the `player` capability drives: one YouTube embed, placed at the
+// bundle's rect under the bundle's frame, taking no input of its own. `ref` gets
+// { command(op), readyEvent(), reset() }; `onEvent` gets the shell-to-bundle `player` events,
+// `onAudible(bool)` whether it plays with sound. `active` false (the room is over) unloads and
+// hides it.
 function ActivityPlayer({ ref, active, onEvent, onAudible }) {
   const frameRef = useRef(null)
   // The embed element's video and a count that gives each new element its own key.

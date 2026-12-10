@@ -34,6 +34,7 @@ import {
 } from './protocol'
 import { SHARE_RATE_INTERVAL_MS, chromiumRateSample, createShareRateLog } from './shareRate'
 import { releaseShareStream, setShareStreamKey } from './shareStream'
+import { stopStreamTracks } from './streamTracks'
 
 let getDevice = () => null
 let getProducerTransport = () => null
@@ -86,10 +87,8 @@ onScreenAudioError(({ message }) => {
   const audioProducer = ctx.audioProducer
   ctx.audioProducer = null
   if (audioProducer) {
-    const audioProducerId = audioProducer.id
-    audioProducer.close()
-    localProducerIds.delete(audioProducerId)
-    void closeServerProducer(audioProducerId)
+    closeLocalProducer(audioProducer)
+    void closeServerProducer(audioProducer.id)
   }
 
   const nativeAudio = ctx.nativeAudio
@@ -465,6 +464,35 @@ function isActiveShare(ctx) {
   return shares[ctx.type] === ctx && !ctx.stopped
 }
 
+// Closes one of our producers here and forgets its id; the server's side is the caller's.
+function closeLocalProducer(producer) {
+  producer.close()
+  localProducerIds.delete(producer.id)
+}
+
+// Ends a capture's sidecar that no native share took over.
+function closeNativeCapture(pid) {
+  void window.api?.mediaEngine?.close?.(pid).catch(() => {})
+}
+
+// getDisplayMedia's video constraints for the share's requested size and rate.
+function displayVideoConstraints({ width, height, fps }) {
+  return {
+    frameRate: { ideal: fps, max: fps },
+    width: { ideal: width, max: width },
+    height: { ideal: height, max: height }
+  }
+}
+
+// The capture's own size and rate, else the ones asked for; the rate never above the one asked for.
+function applyCaptureSettings(ctx, track) {
+  const { width, height, fps } = ctx.requestedVideo
+  const settings = track.getSettings()
+  ctx.width = settings.width > 0 ? settings.width : width
+  ctx.height = settings.height > 0 ? settings.height : height
+  ctx.fps = settings.frameRate > 0 ? Math.min(settings.frameRate, fps) : fps
+}
+
 // A codec entry's identity among a share's candidates: its VideoCodec name, which
 // tells H.264 High from Baseline though both have one mime type.
 function screenCodecKey(codec) {
@@ -730,8 +758,7 @@ function adoptShareProducer(ctx, candidate, { applyState, scalabilityMode, onSta
   localProducerIds.add(candidate.producer.id)
 
   if (previous && previous !== candidate.producer) {
-    previous.close()
-    localProducerIds.delete(previous.id)
+    closeLocalProducer(previous)
     ctx.onProducerReplaced?.({
       previousProducerId: previous.id,
       producerId: candidate.producer.id,
@@ -853,15 +880,10 @@ async function stopShareContext(ctx, { notifyServer = true } = {}) {
   ctx.audioProducer = null
 
   const producerIds = []
-  if (videoProducer) {
-    videoProducer.close()
-    localProducerIds.delete(videoProducer.id)
-    producerIds.push(videoProducer.id)
-  }
-  if (audioProducer) {
-    audioProducer.close()
-    localProducerIds.delete(audioProducer.id)
-    producerIds.push(audioProducer.id)
+  for (const producer of [videoProducer, audioProducer]) {
+    if (!producer) continue
+    closeLocalProducer(producer)
+    producerIds.push(producer.id)
   }
 
   const ownedTracks = new Set(ctx.stream?.getTracks?.() ?? [])
@@ -1201,26 +1223,21 @@ async function attemptScreenRecovery(ctx, reason) {
   // picker dialog. Either way, let the caller stop the share.
   if (!resolved?.recoverable) throw unrecoverableSourceError()
 
-  const { width, height, fps } = ctx.requestedVideo
   // Only video is requested here. The audio producer keeps running
   // separately, so asking for loopback again would create a duplicate.
   const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: {
-      frameRate: { ideal: fps, max: fps },
-      width: { ideal: width, max: width },
-      height: { ideal: height, max: height }
-    },
+    video: displayVideoConstraints(ctx.requestedVideo),
     audio: false
   })
   const track = stream.getVideoTracks()[0]
   // The share may have been stopped or replaced while we were waiting on
   // the picker. Just release the tracks this attempt created.
   if (!isActiveShare(ctx) || !ctx.producer) {
-    stream.getTracks().forEach((ownedTrack) => ownedTrack.stop())
+    stopStreamTracks(stream)
     return true
   }
   if (!track) {
-    stream.getTracks().forEach((ownedTrack) => ownedTrack.stop())
+    stopStreamTracks(stream)
     throw new Error('The re-resolved source did not provide a video track')
   }
 
@@ -1504,16 +1521,12 @@ export async function shareScreen({
     if (native) return native
 
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        frameRate: { ideal: fps, max: fps },
-        width: { ideal: width, max: width },
-        height: { ideal: height, max: height }
-      },
+      video: displayVideoConstraints(ctx.requestedVideo),
       audio: audioMode === 'system-legacy'
     })
 
     if (!isActiveShare(ctx)) {
-      stream.getTracks().forEach((ownedTrack) => ownedTrack.stop())
+      stopStreamTracks(stream)
       throw shareSupersededError()
     }
     ctx.stream = stream
@@ -1530,11 +1543,7 @@ export async function shareScreen({
     watchScreenTrack(ctx, track)
     watchWindowFollow(ctx)
     track.contentHint = optimizeFor === 'motion' ? 'motion' : 'detail'
-
-    const settings = track.getSettings()
-    ctx.width = settings.width > 0 ? settings.width : width
-    ctx.height = settings.height > 0 ? settings.height : height
-    ctx.fps = settings.frameRate > 0 ? Math.min(settings.frameRate, fps) : fps
+    applyCaptureSettings(ctx, track)
 
     // The backend's go-ahead (op 8 → op 12). Asked for only once there is a
     // capture to publish: an OS picker can outlast the 30s the stream gives us
@@ -1612,6 +1621,22 @@ export function setSelfScreenPreviewSeen(seen, { stopAsked = false } = {}) {
 // the share and replacement work on it as on any producer. A failure before
 // it is live leaves the share to Chromium without a word to the user.
 
+// The codecs a native share may send, best first (soup/nativeCodec.js): H264 High, then
+// Baseline, AV1 before them when preferred, each where the channel allows it and the sidecar
+// has it. A preferred codec the sidecar has not got leaves the share native on the rest.
+// Before any sidecar's hello (sidecarCodecs null) every one is kept: main checks at `open`.
+// None left: the share goes to Chromium.
+function nativeScreenCodecNames(ctx, sidecarCodecs) {
+  return screenCodecOrder({
+    path: 'native',
+    codecPref: ctx.codecPref,
+    envCodec: ENV_SCREEN_CODEC,
+    allowed: videoCodecAllowed,
+    canSend: (name) =>
+      !Array.isArray(sidecarCodecs) || sidecarCodecs.includes(sidecarCodecName(name))
+  })
+}
+
 // Resolves with shareScreen's result for a live native share, or null when
 // the share should go through Chromium instead.
 async function startNativeScreenShare(ctx, audioMode, audioTargets) {
@@ -1619,23 +1644,9 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
   const status = await nativeEngineStatus()
   const configured = nativeShareSource(status)
   if (!status.available || !configured) return null
-  // The codecs the native share may send, best first (soup/nativeCodec.js): H264 High, then
-  // Baseline, AV1 before them when preferred, each where the channel allows it and the sidecar
-  // has it. A preferred codec the sidecar has not got leaves the share native on the rest.
-  // Before any sidecar's hello (sidecarCodecs null) every one is kept: main checks at `open`.
-  // None left: the share goes to Chromium.
-  const codecsFor = (sidecarCodecs) =>
-    screenCodecOrder({
-      path: 'native',
-      codecPref: ctx.codecPref,
-      envCodec: ENV_SCREEN_CODEC,
-      allowed: videoCodecAllowed,
-      canSend: (name) =>
-        !Array.isArray(sidecarCodecs) || sidecarCodecs.includes(sidecarCodecName(name))
-    })
   // The sidecar's codecs as far as known, which a codec change later is chosen from too.
   let sidecarCodecs = Array.isArray(status.codecs) ? status.codecs : null
-  let codecs = codecsFor(sidecarCodecs)
+  let codecs = nativeScreenCodecNames(ctx, sidecarCodecs)
   if (codecs.length === 0) return null
   if (!isActiveShare(ctx)) throw shareSupersededError()
 
@@ -1661,9 +1672,9 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
     }
     // The capture's sidecar said what it can send.
     sidecarCodecs = Array.isArray(capture?.codecs) ? capture.codecs : null
-    codecs = codecsFor(sidecarCodecs)
+    codecs = nativeScreenCodecNames(ctx, sidecarCodecs)
     if (codecs.length === 0) {
-      void window.api?.mediaEngine?.close?.(capture.pid).catch(() => {})
+      closeNativeCapture(capture.pid)
       if (!isActiveShare(ctx)) throw shareSupersededError()
       console.warn(
         '[Soup] The native engine has no codec this channel allows; sharing through Chromium'
@@ -1730,7 +1741,7 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
         )
         // The failed open ended that sidecar, and its capture with it.
         if (capture) {
-          void window.api?.mediaEngine?.close?.(capture.pid).catch(() => {})
+          closeNativeCapture(capture.pid)
           capture = await captureNativeScreenAgain(ctx)
         }
         codec = sidecarCodecName(next)
@@ -1738,7 +1749,7 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
     }
   } catch (error) {
     // A capture startNativeShare did not take over is closed here.
-    if (capture && !native) void window.api?.mediaEngine?.close?.(capture.pid).catch(() => {})
+    if (capture && !native) closeNativeCapture(capture.pid)
     // Chromium's path asks for a stream of its own. A stop meanwhile handed it back already,
     // then this is a no-op.
     releaseShareStream(ctx, releaseStream)
@@ -1795,7 +1806,7 @@ async function captureNativeScreenAgain(ctx) {
     ctx.cancelNativeCapture = null
   }
   if (!isActiveShare(ctx)) {
-    if (!capture?.cancelled) void window.api?.mediaEngine?.close?.(capture?.pid).catch(() => {})
+    if (!capture?.cancelled) closeNativeCapture(capture?.pid)
     throw shareSupersededError()
   }
   if (capture?.cancelled) throw new Error('The native screen capture was cancelled')
@@ -1881,17 +1892,12 @@ async function fallBackFromNativeShare(ctx, reason) {
       })
       if (!isActiveShare(ctx)) return
       if (!resolved?.recoverable) throw unrecoverableSourceError()
-      const { width, height, fps } = ctx.requestedVideo
       stream = await navigator.mediaDevices.getDisplayMedia({
-        video: {
-          frameRate: { ideal: fps, max: fps },
-          width: { ideal: width, max: width },
-          height: { ideal: height, max: height }
-        },
+        video: displayVideoConstraints(ctx.requestedVideo),
         audio: false
       })
       if (!isActiveShare(ctx) || ctx.producer !== native) {
-        stream.getTracks().forEach((ownedTrack) => ownedTrack.stop())
+        stopStreamTracks(stream)
         return
       }
       const track = stream.getVideoTracks()[0]
@@ -1901,10 +1907,7 @@ async function fallBackFromNativeShare(ctx, reason) {
       ctx.track = track
       stream = null
       ctx.sourceId = resolved.sourceId ?? ctx.sourceId
-      const settings = track.getSettings()
-      ctx.width = settings.width > 0 ? settings.width : width
-      ctx.height = settings.height > 0 ? settings.height : height
-      ctx.fps = settings.frameRate > 0 ? Math.min(settings.frameRate, fps) : fps
+      applyCaptureSettings(ctx, track)
       for (const placeholder of ctx.previewStream?.getVideoTracks() ?? []) {
         ctx.previewStream.removeTrack(placeholder)
       }
@@ -1923,7 +1926,7 @@ async function fallBackFromNativeShare(ctx, reason) {
           `${candidate.rung} [id:${candidate.producer.id}]`
       )
     } catch (error) {
-      stream?.getTracks().forEach((ownedTrack) => ownedTrack.stop())
+      stopStreamTracks(stream)
       if (isShareSupersededError(error) || !isActiveShare(ctx)) return
       console.warn('[Soup] Native share could not move to Chromium; ending the share:', error)
       await finalStopShare(ctx, reason)
@@ -2153,7 +2156,7 @@ export async function shareCamera(
       audio: false
     })
     if (!isActiveShare(ctx)) {
-      stream.getTracks().forEach((ownedTrack) => ownedTrack.stop())
+      stopStreamTracks(stream)
       throw shareSupersededError()
     }
     ctx.stream = stream
@@ -2204,15 +2207,7 @@ function applyChannelCodecsTo(ctx) {
   // to Chromium. A change under way looks again once it is done.
   if (ctx.producer.native) {
     if (ctx.nativeCodecChange || ctx.nativeFallback) return
-    const sidecarCodecs = ctx.nativeSidecarCodecs
-    const [next] = screenCodecOrder({
-      path: 'native',
-      codecPref: ctx.codecPref,
-      envCodec: ENV_SCREEN_CODEC,
-      allowed: videoCodecAllowed,
-      canSend: (name) =>
-        !Array.isArray(sidecarCodecs) || sidecarCodecs.includes(sidecarCodecName(name))
-    })
+    const [next] = nativeScreenCodecNames(ctx, ctx.nativeSidecarCodecs)
     if (!next) {
       void fallBackFromNativeShare(ctx, 'codec-not-allowed')
       return

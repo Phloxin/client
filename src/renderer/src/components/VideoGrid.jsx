@@ -48,13 +48,12 @@ import {
 import StreamContextMenu from './StreamContextMenu'
 import StreamDebugOverlay from './StreamDebugOverlay'
 
-// Stable empty default so the role effect doesn't churn when no watched set is
-// passed (e.g. the popout's first render before the bridge data arrives).
+// Stable empty defaults, so nothing keyed on these props churns while the popout
+// lacks them: the watched set and audio map until the bridge data arrives, the
+// theatre-mode props always.
 const EMPTY_WATCHED = new Set()
-// Same idea for the theatre-mode props the popout window never supplies.
 const EMPTY_LIST = []
 const EMPTY_SPEAKING = {}
-// ...and for the per-stream audio map before the bridge data arrives.
 const EMPTY_AUDIO = {}
 // A stream with no audio override plays at 100%, unmuted.
 const DEFAULT_STREAM_AUDIO = { volume: 1, muted: false }
@@ -72,6 +71,8 @@ const NO_ZOOM = { z: 1, x: 0, y: 0 }
 const TILE_TRANSITION = { layout: spring }
 
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v))
+
+const stopPropagation = (e) => e.stopPropagation()
 
 // Volume glyph for a 0..200 percentage (already 0 while muted).
 function volumeGlyph(percent, size) {
@@ -253,7 +254,7 @@ function VideoGrid({
   const swallowClickRef = useRef(false)
   // Overlay chrome (control bar, stream name, viewer count) rides the pointer:
   // shown while it's over the viewer and moving, gone once it's been still for
-  // IDLE_MS or has left entirely.
+  // CHROME_IDLE_MS or has left entirely.
   const [chromeAwake, setChromeAwake] = useState(false)
   const idleTimerRef = useRef(null)
   const wakeChrome = () => {
@@ -324,8 +325,7 @@ function VideoGrid({
   // up with that client's channel move. A camera tile says so; a screen
   // share's carries the name alone.
   const resolveLabel = (s) => {
-    const name =
-      clients?.find((c) => c.id === s.clientId)?.name || s.fallbackLabel || `Stream ${s.consumerId}`
+    const name = clientOf(s.clientId)?.name || s.fallbackLabel || `Stream ${s.consumerId}`
     return s.source === 'camera' ? `${name} · Camera` : name
   }
 
@@ -365,7 +365,7 @@ function VideoGrid({
   const focusedViewers = (streamViewers.get(focusedStream?.producerId) ?? [])
     .filter((id) => id !== focusedStream?.clientId)
     .map((id) => {
-      const viewer = clients?.find((c) => c.id === id)
+      const viewer = clientOf(id)
       return { id, name: viewer?.name || 'Unknown', avatar: viewer?.avatar }
     })
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -837,11 +837,7 @@ function VideoGrid({
             Shown only while zoomed and hovering (same hover gate as the
             other controls, via CSS). */}
         {zoomed && (
-          <div
-            className="zoom-minimap"
-            onClick={(e) => e.stopPropagation()}
-            onMouseDown={handleMapPanStart}
-          >
+          <div className="zoom-minimap" onClick={stopPropagation} onMouseDown={handleMapPanStart}>
             <StreamVideo
               stream={s.stream}
               isSelf={s.isSelf}
@@ -863,7 +859,7 @@ function VideoGrid({
         {debugInfo && !compact && !stopped && <StreamDebugOverlay store={debugStore} stream={s} />}
         {/* Top-right: the focused stream's viewer count (with the chrome), then
             start watching, or close the stream once we are (on hover). */}
-        <div className="stream-tile-actions" onClick={(e) => e.stopPropagation()}>
+        <div className="stream-tile-actions" onClick={stopPropagation}>
           {isFocused && (
             <div className="focus-viewers">
               <button
@@ -947,9 +943,8 @@ function VideoGrid({
     )
   }
 
-  // The theatre-mode toggle, shown in both the focus and grid control clusters.
-  // Only rendered when a toggle is supplied (the main window; never the popout,
-  // which is already its own window).
+  // The theatre-mode toggle, only when one is supplied: the main window, never
+  // the popout, which is already its own window.
   const theatreBtn = onToggleTheatre ? (
     <button
       type="button"
@@ -1009,18 +1004,14 @@ function VideoGrid({
   const theatreOverlays = theatre ? (
     <>
       {voiceClients.length > 0 && (
-        <div
-          className="theatre-rail"
-          onClick={(e) => e.stopPropagation()}
-          onMouseDown={(e) => e.stopPropagation()}
-        >
+        <div className="theatre-rail" onClick={stopPropagation} onMouseDown={stopPropagation}>
           {voiceClients.map(renderParticipant)}
         </div>
       )}
       <div
         className="theatre-voice-controls"
-        onClick={(e) => e.stopPropagation()}
-        onMouseDown={(e) => e.stopPropagation()}
+        onClick={stopPropagation}
+        onMouseDown={stopPropagation}
       >
         <button
           type="button"

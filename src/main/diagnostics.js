@@ -11,6 +11,7 @@ import {
 } from 'fs'
 import { basename, join, resolve } from 'path'
 import { inspect } from 'util'
+import { createRedactor } from '../shared/redact'
 
 // Production diagnostics deliberately capture warnings and errors, not the
 // normal console.log/debug stream. In particular, the recurring Soup health
@@ -26,6 +27,7 @@ const MAX_DEDUPE_SIGNATURES = 1000
 const originalConsoleWarn = console.warn.bind(console)
 const originalConsoleError = console.error.bind(console)
 const occurrenceCounts = new Map()
+const { redactString, redactValue } = createRedactor(MAX_LOG_MESSAGE_LENGTH)
 
 let logDirectory = null
 let loggingInstalled = false
@@ -43,46 +45,11 @@ function rotatedLogPath(index) {
   return join(logDirectory, `pylon.${index}.log`)
 }
 
-function redactString(value) {
-  return String(value)
-    .slice(0, MAX_LOG_MESSAGE_LENGTH)
-    .replace(/(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi, '$1[redacted]')
-    .replace(/(bearer\s+)[a-z0-9._~+/=-]+/gi, '$1[redacted]')
-    .replace(/([?&](?:access_?token|token|password|secret)=)[^&#\s]+/gi, '$1[redacted]')
-    .replace(/(["'](?:access_?token|token|password|secret)["']\s*:\s*["'])[^"']+/gi, '$1[redacted]')
-    .replace(/:\/\/([^/:\s]+):([^@/\s]+)@/g, '://$1:[redacted]@')
-}
-
-function serializableValue(value, seen = new WeakSet()) {
-  if (value instanceof Error) {
-    if (seen.has(value)) return '[Circular Error]'
-    seen.add(value)
-    return {
-      name: value.name,
-      message: redactString(value.message),
-      stack: value.stack ? redactString(value.stack) : undefined,
-      ...(value.cause ? { cause: serializableValue(value.cause, seen) } : {})
-    }
-  }
-  if (typeof value === 'string') return redactString(value)
-  if (value == null || typeof value !== 'object') return value
-  if (seen.has(value)) return '[Circular]'
-  seen.add(value)
-  if (Array.isArray(value)) return value.map((entry) => serializableValue(entry, seen))
-
-  const output = {}
-  for (const [key, entry] of Object.entries(value)) {
-    if (/token|password|secret|authorization|cookie/i.test(key)) output[key] = '[redacted]'
-    else output[key] = serializableValue(entry, seen)
-  }
-  return output
-}
-
 function formatValues(values) {
   return values
     .map((value) => {
       if (typeof value === 'string') return redactString(value)
-      return inspect(serializableValue(value), {
+      return inspect(redactValue(value), {
         breakLength: Infinity,
         compact: true,
         depth: 6,

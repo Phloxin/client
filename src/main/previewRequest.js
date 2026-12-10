@@ -1,7 +1,7 @@
 // The body of the sidecar's `preview` request (native/media-engine/PROTOCOL.md), from what
 // the renderer asked: only the protocol's three fields, each an integer in its range, and its
-// `mode` when one was given ('jpeg' or 'stream'), or null when one is not. Kept
-// apart from mediaEngine.js, which imports Electron, so it can be tested.
+// `mode` when one was given ('jpeg' or 'stream'), or null when one is not. Kept apart from
+// mediaEngine.js, which imports Electron, so it can be tested.
 export const PREVIEW_LIMITS = {
   fps: [0, 10],
   max_width: [16, 1280],
@@ -24,10 +24,10 @@ export function previewRequestBody(request) {
   return body
 }
 
-// PYLON_NATIVE_PREVIEW=<width>x<height>@<fps> (development only):
-// the size and rate the renderer asks for instead
-// of its own, as a `preview` request's { fps, max_width, max_height }, within the limits above
-// (a rate of 1 to 10: 0 would be no preview). Anything else is null, and ignored.
+// PYLON_NATIVE_PREVIEW=<width>x<height>@<fps> (development only): the size and rate the
+// renderer asks for instead of its own, as a `preview` request's { fps, max_width, max_height },
+// within the limits above (a rate of 1 to 10: 0 would be no preview). Anything else is null,
+// and ignored.
 export function previewOverride(raw) {
   const match = /^([1-9]\d*)x([1-9]\d*)@([1-9]\d*)$/.exec(typeof raw === 'string' ? raw.trim() : '')
   if (!match) return null
