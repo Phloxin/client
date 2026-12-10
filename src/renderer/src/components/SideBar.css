@@ -534,8 +534,10 @@ html[data-client-panel-position='right'] .sidebar-resize-handle {
   font-size: var(--font-size-base);
   line-height: 1;
   color: var(--color-text-secondary);
-  padding: 5px 8px 5px 26px;
-  margin: 1px 0;
+  /* Indent via margin, not padding: the hover highlight should start at the
+     mic indicator, not out in the channel's indent gutter. */
+  padding: 5px 8px 5px 4px;
+  margin: 1px 0 1px 22px;
   overflow: hidden;
   white-space: nowrap;
   min-width: 0;
@@ -668,5 +670,6 @@ html[data-client-panel-position='right'] .sidebar-resize-handle {
 /* Roster rows sit flush (no channel indent). */
 .sidebar-user-list .client-indicator {
   padding-left: 8px;
+  margin-left: 0;
   flex-shrink: 0;
 }
