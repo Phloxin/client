@@ -255,6 +255,24 @@ function drawUnreadDivider(list) {
   })
 }
 
+// The divider arriving in a chat already on screen: its line draws out from
+// the "New" tag as the tag settles in. Transform and opacity only, so the rows
+// around it hold still.
+function revealUnreadDivider(list) {
+  const divider = unreadDividerIn(list)
+  const timing = { duration: 350, easing: 'cubic-bezier(0.2, 0.9, 0.3, 1)' }
+  divider
+    ?.querySelector('.chat-unread-divider-line')
+    ?.animate([{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], timing)
+  divider?.querySelector('.chat-unread-divider-tag')?.animate(
+    [
+      { opacity: 0, transform: 'scale(0.85)' },
+      { opacity: 1, transform: 'scale(1)' }
+    ],
+    timing
+  )
+}
+
 // The jump pill rises into place, fades out quickly, and gives when pressed.
 const pillMotion = (enabled, busy = false) =>
   enabled
@@ -1203,10 +1221,19 @@ function ChatPanel({
   // Called with `landing.nonce` once the panel has landed on it.
   // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
   onLanded,
-  // { afterId }: the read cursor this chat was opened with, which the "New"
-  // divider goes after (lib/unreadMarker); null when there is none.
+  // { afterId, seen }: the read cursor this chat was opened with, which the
+  // "New" divider goes after, and whether that divider has been in view
+  // (lib/unreadMarker); null when there is none.
   // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
   unreadMarker = null,
+  // Called with `afterId` once the marker's divider has been in view, or the
+  // marker turns out to have none to show.
+  // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+  onUnreadSeen,
+  // Called with true or false when the list comes to or leaves the bottom of
+  // a window that reaches the present; false again on unmount.
+  // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+  onAtBottom,
   // The unread bar's jump when the first unread message is not held: fetch
   // the messages around the cursor (`afterId`) and land there.
   // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
@@ -1369,8 +1396,12 @@ function ChatPanel({
     onLoadOlder,
     onLoadNewer,
     rowsBehind: false,
-    unread: { key: null, startsAboveRows: false },
+    unread: { key: null, startsAboveRows: false, marker: null },
     noteUnread: null,
+    // What was last reported up: at the bottom of the present, and the marker
+    // whose divider was reported seen.
+    atBottom: false,
+    seenReported: null,
     // Back to the present asked for (the pill, a send) and not there yet.
     returning: false,
     returningStarted: false,
@@ -1397,22 +1428,41 @@ function ChatPanel({
     [unreadStartsAboveRows, feed, channelKey, unreadAfterId, selfId]
   )
   // The unread bar shows while the first unread message is above the view
-  // (`unreadAboveKey`: the marker that was measured so), until its divider has
-  // been in view once (`unreadSeenKey`). Both name the marker they were
-  // measured for, so a new marker or channel starts with neither.
+  // (`unreadAboveKey`: the marker that was measured so, so a new marker or
+  // channel starts without it), until the marker's divider has been in view
+  // once. That is kept on the marker, so a panel mounted later for the same
+  // marker does not show the bar again.
   const [unreadAboveKey, setUnreadAboveKey] = useState(null)
-  const [unreadSeenKey, setUnreadSeenKey] = useState(null)
-  const unreadBarShown =
-    unreadKey != null && unreadAboveKey === unreadKey && unreadSeenKey !== unreadKey
+  const unreadBarShown = unreadKey != null && unreadAboveKey === unreadKey && !unreadMarker?.seen
+  // Where the list is, for the unread bar and for Main, which acknowledges a
+  // chat as read only at the bottom of the present with the divider seen.
+  // Reported only when it changes.
   const noteUnread = () => {
     const el = listRef.current
     const s = scrollRef.current
     // Measured on the rows that belong to the window's flags, once no newest
     // page or jump is on its way to replace them.
-    if (!el || s.unread.key == null || s.rowsBehind || !windowSettled(s.window)) return
+    if (!el || s.rowsBehind) return
+    const settled = windowSettled(s.window)
+    const atBottom =
+      settled &&
+      s.window.atLatest &&
+      el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_SLACK_PX
+    if (atBottom !== s.atBottom) {
+      s.atBottom = atBottom
+      s.onAtBottom?.(atBottom)
+    }
+    if (s.unread.key == null || !settled) return
     const place = unreadPlace(el, s.unread.startsAboveRows)
     setUnreadAboveKey(place === 'above' ? s.unread.key : null)
-    if (place === 'reached') setUnreadSeenKey(s.unread.key)
+    // A window that reaches the present with no divider in it holds nothing
+    // unread from anyone else: there is no divider to see.
+    const nothingToSee = place == null && s.window.atLatest && !unreadDividerIn(el)
+    const { marker } = s.unread
+    if ((place === 'reached' || nothingToSee) && !marker.seen && s.seenReported !== marker) {
+      s.seenReported = marker
+      s.onUnreadSeen?.(marker.afterId)
+    }
   }
 
   // Before the layout effects below, which read them.
@@ -1422,9 +1472,25 @@ function ChatPanel({
     scrollRef.current.onLoadNewer = onLoadNewer
     scrollRef.current.onLanded = onLanded
     scrollRef.current.rowsBehind = rowsBehind
-    scrollRef.current.unread = { key: unreadKey, startsAboveRows: unreadStartsAboveRows }
+    scrollRef.current.unread = {
+      key: unreadKey,
+      startsAboveRows: unreadStartsAboveRows,
+      marker: unreadMarker
+    }
     scrollRef.current.noteUnread = noteUnread
+    scrollRef.current.onAtBottom = onAtBottom
+    scrollRef.current.onUnreadSeen = onUnreadSeen
   })
+
+  // "At the bottom" was reported for this panel's tab and channel: taken back
+  // when the panel goes or is handed another, which then reports afresh.
+  useLayoutEffect(() => {
+    const s = scrollRef.current
+    return () => {
+      if (s.atBottom) onAtBottom?.(false)
+      s.atBottom = false
+    }
+  }, [onAtBottom])
 
   // After every rendered feed change, decide where to leave the scroll position.
   // `feedPresence` intentionally trails `feed` by one layout commit, so using
@@ -1538,6 +1604,16 @@ function ChatPanel({
     listRef.current?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, easing: 'ease' })
   }, [channelKey, feedWindow.epoch, switchAnim])
 
+  // A divider that comes to a chat already shown is drawn in; one that was
+  // there when the panel took the chat just stands.
+  const dividerRef = useRef({ channelKey, id: unreadDividerId })
+  useLayoutEffect(() => {
+    const prev = dividerRef.current
+    dividerRef.current = { channelKey, id: unreadDividerId }
+    if (prev.channelKey !== channelKey || prev.id || !unreadDividerId || !msgAnim) return
+    revealUnreadDivider(listRef.current)
+  }, [channelKey, unreadDividerId, msgAnim])
+
   // Whether the unread bar is due, once the list above has been placed.
   useLayoutEffect(() => {
     scrollRef.current.noteUnread?.()
@@ -1545,10 +1621,12 @@ function ChatPanel({
     feedPresence,
     channelKey,
     unreadKey,
+    unreadMarker,
     unreadStartsAboveRows,
     unreadDividerId,
     feedWindow,
-    landing
+    landing,
+    onAtBottom
   ])
 
   // A window shorter than the scrollport, or a page that left the view near an
@@ -2169,8 +2247,9 @@ function ChatPanel({
             return <MessageRow key={entry.id} entry={entry} status={status} dayLabel={dayLabel} />
           }
           // Group consecutive messages from the same author (within a short
-          // window, and not split by a system notice or day divider): only the
-          // first shows the avatar + author + time; the rest are bare lines.
+          // window, and not split by a system notice, day divider or the "New"
+          // divider): only the first shows the avatar + author + time; the
+          // rest are bare lines.
           // A reply always starts its own group: its preview line needs the
           // header above it to make sense.
           // Call and activity messages are real messages (reactions, replies)
@@ -2179,6 +2258,7 @@ function ChatPanel({
           const grouped =
             !compact &&
             dayLabel == null &&
+            entry.id !== unreadDividerId &&
             !entry.replyTo &&
             !callEntry &&
             prev &&

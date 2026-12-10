@@ -367,6 +367,22 @@ test('a jump page without its target changes nothing, unless any landing near it
   )
 })
 
+test('a live message that came in while a jump page was out is noted as missed only if the page stops short of the present', () => {
+  // The window stays attached while the jump is out, so the live row joins it.
+  const during = appendLive(startLoad(twoChannels(), 'a', 'jump'), 'a', row('a', 150))
+  assert.deepEqual(idsOf(during, 'a').slice(-1), ['150'])
+  const detached = applyAroundPage(during, 'a', page('a', 30, 79), '55', { arrivedLive: true })
+  assert.equal(idsOf(detached.state, 'a').includes('150'), false)
+  assert.equal(windowOf(detached.state.windows, 'a').missedLive, true)
+  // Nothing came in: nothing missed.
+  const quiet = applyAroundPage(twoChannels(), 'a', page('a', 30, 79), '55')
+  assert.equal(windowOf(quiet.state.windows, 'a').missedLive, false)
+  // A page shorter than 50 is the whole channel: live messages are taken again.
+  const whole = applyAroundPage(during, 'a', page('a', 120, 150), '130', { arrivedLive: true })
+  assert.equal(windowOf(whole.state.windows, 'a').atLatest, true)
+  assert.equal(windowOf(whole.state.windows, 'a').missedLive, false)
+})
+
 test('the newest page after a detached window swaps the view; an attached one does not', () => {
   const detached = applyAroundPage(twoChannels(), 'a', page('a', 30, 79), '55').state
   const epoch = windowOf(detached.windows, 'a').epoch

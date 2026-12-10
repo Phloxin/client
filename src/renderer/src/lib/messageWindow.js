@@ -126,7 +126,15 @@ export function applyLatestPage(state, channelId, page, heldNewest = null) {
 // of the present (live messages then wait for paging to reach it). `found`
 // is false, and the state left as it was, when the target is missing from the
 // page (deleted) unless `anyTarget` says landing near it is enough.
-export function applyAroundPage(state, channelId, page, targetId, { anyTarget = false } = {}) {
+// `arrivedLive`: a live message came in while the page was out. It joined the
+// rows being replaced, so a window that stops short of the present missed it.
+export function applyAroundPage(
+  state,
+  channelId,
+  page,
+  targetId,
+  { anyTarget = false, arrivedLive = false } = {}
+) {
   const rows = pageRows(page)
   if (!anyTarget && !rows.some((r) => r.id === targetId)) return { state, found: false }
   const whole = rows.length < PAGE_SIZE
@@ -138,7 +146,7 @@ export function applyAroundPage(state, channelId, page, targetId, { anyTarget = 
       atLatest: whole,
       loading: null,
       error: null,
-      missedLive: false,
+      missedLive: !whole && arrivedLive,
       epoch: win.epoch + 1
     }),
     found: true

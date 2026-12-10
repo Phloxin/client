@@ -159,7 +159,14 @@ import {
   startLoad,
   windowOf
 } from '../lib/messageWindow'
-import { nextMarkers, withoutMarker } from '../lib/unreadMarker'
+import {
+  caughtUpChats,
+  heldChats,
+  nextMarkers,
+  withMarkerSeen,
+  withoutMarker,
+  withPanelAtBottom
+} from '../lib/unreadMarker'
 import {
   applyReady,
   applyRingEnded,
@@ -562,6 +569,8 @@ function bindChatHandlers(h, tabId, channelId) {
     onLanded: (nonce) => h.landed(channelId, nonce),
     onJumpToUnread: (afterId) => h.jumpTo(channelId, afterId, 'unread'),
     onDismissUnread: () => h.dismissUnread(channelId),
+    onUnreadSeen: (afterId) => h.unreadSeen(channelId, afterId),
+    onAtBottom: (atBottom) => h.atBottom(tabId, channelId, atBottom),
     onStartActivity: (activityId) => h.startActivity(channelId, activityId),
     onJoinRoom: h.joinRoom,
     onWatchTogether: (videoId, title) => h.watchTogether(channelId, videoId, title)
@@ -844,6 +853,9 @@ function Main() {
   const [readStates, setReadStates] = useState({})
   // Where each chat's "new messages" divider sits (lib/unreadMarker).
   const [unreadMarkers, setUnreadMarkers] = useState({})
+  // The chat tabs whose list is at the bottom of a window that reaches the
+  // present, as their panels report it: { [tabId]: channelId }.
+  const [chatsAtBottom, setChatsAtBottom] = useState({})
   // Chats are read, and acknowledged, only while the window has focus. Under
   // the e2e harness (window.pylonTest) it always counts as focused: its
   // clients run side by side and read what they show whichever has the focus.
@@ -1482,6 +1494,8 @@ function Main() {
     setReadStates({})
     setUnreadMarkers({})
     readingChatIdsRef.current = new Set()
+    caughtUpChatIdsRef.current = new Set()
+    heldChatIdsRef.current = new Set()
     setTraffic([])
   }, [token])
 
@@ -1701,11 +1715,22 @@ function Main() {
 
   // The chats being read on the previous pass of the effect below.
   const readingChatIdsRef = useRef(new Set())
+  // The chats caught up on its last pass while the window had focus, so as of
+  // the moment the window lost it.
+  const caughtUpChatIdsRef = useRef(new Set())
+  // The chats whose acknowledgement was held on its last pass (lib/unreadMarker
+  // heldChats); none while the window has no focus.
+  const heldChatIdsRef = useRef(new Set())
+  const atBottomChannelIds = useMemo(() => new Set(Object.values(chatsAtBottom)), [chatsAtBottom])
 
   // A chat on screen in any pane, while the window has focus, acks its latest
-  // message and clears the unread dot, optimistically updating the local
-  // cursor. Re-runs when a new message lands in an open chat. Before that, the
-  // unread markers are moved on from the cursors as they were.
+  // message and clears the unread dot once it is caught up: its list is at the
+  // bottom of a window that reaches the present and its divider has been seen
+  // (lib/unreadMarker). At the bottom with the divider not seen yet, the ack is
+  // held: it goes when the divider is seen or the chat leaves the screen from
+  // there, and is dropped once the list leaves the bottom. The local cursor is
+  // updated optimistically. Re-runs when a new message lands in an open chat.
+  // Before that, the unread markers are moved on from the cursors as they were.
   useEffect(() => {
     const reading = new Set()
     if (windowFocused) {
@@ -1716,25 +1741,40 @@ function Main() {
     const wasReading = readingChatIdsRef.current
     readingChatIdsRef.current = reading
     const lastMessageIds = Object.fromEntries(channels.map((c) => [c.id, c.last_message_id]))
-    setUnreadMarkers((prev) =>
-      nextMarkers(prev, {
-        visible: visibleChatChannelIds,
-        reading,
-        wasReading,
-        readStates,
-        lastMessageIds
-      })
+    const pass = {
+      visible: visibleChatChannelIds,
+      reading,
+      wasReading,
+      wasCaughtUp: caughtUpChatIdsRef.current,
+      readStates,
+      lastMessageIds
+    }
+    setUnreadMarkers((prev) => nextMarkers(prev, pass))
+    // Judged on this pass's markers: a divider placed just now is not seen yet.
+    const place = {
+      reading,
+      atBottom: atBottomChannelIds,
+      markers: nextMarkers(unreadMarkers, pass)
+    }
+    const caughtUp = caughtUpChats(place)
+    if (windowFocused) caughtUpChatIdsRef.current = caughtUp
+    // A held acknowledgement is sent when its chat leaves the screen from the
+    // bottom; one left from anywhere else is dropped.
+    const released = [...heldChatIdsRef.current].filter(
+      (id) => !visibleChatChannelIds.has(id) && channels.some((c) => c.id === id)
     )
-    if (!visibleChatChannelIds.size) return
-    // Reading a DM also clears its inbox alert.
-    setDmNotifications((prev) =>
-      prev.some((n) => visibleChatChannelIds.has(n.channelId))
-        ? prev.filter((n) => !visibleChatChannelIds.has(n.channelId))
-        : prev
-    )
-    if (!token || !windowFocused) return
+    heldChatIdsRef.current = heldChats(place)
+    if (visibleChatChannelIds.size) {
+      // Reading a DM also clears its inbox alert.
+      setDmNotifications((prev) =>
+        prev.some((n) => visibleChatChannelIds.has(n.channelId))
+          ? prev.filter((n) => !visibleChatChannelIds.has(n.channelId))
+          : prev
+      )
+    }
+    if (!token) return
     const acks = []
-    for (const id of visibleChatChannelIds) {
+    for (const id of windowFocused ? [...caughtUp, ...released] : released) {
       const latest = channels.find((c) => c.id === id)?.last_message_id ?? null
       // Follow the newest id down as well as up. After a delete the id we
       // acked may be gone, and the server refused it if the delete got there first.
@@ -1743,7 +1783,16 @@ function Main() {
     if (!acks.length) return
     setReadStates((prev) => ({ ...prev, ...Object.fromEntries(acks) }))
     for (const [id, latest] of acks) markChannelRead(id, latest)
-  }, [visibleChatChannelIds, channels, readStates, token, markChannelRead, windowFocused])
+  }, [
+    visibleChatChannelIds,
+    channels,
+    readStates,
+    token,
+    markChannelRead,
+    windowFocused,
+    unreadMarkers,
+    atBottomChannelIds
+  ])
 
   // (Re)baseline stream-sound detection on connect / channel change / recovery:
   // snapshot the streams in view (by tile id, so re-consumed streams after a
@@ -2808,6 +2857,8 @@ function Main() {
     // The chat's newest page, if one was on its way, was dropped for the jump.
     const reloadAfterFailure =
       entry.loading === 'latest' || !chatChannelIdsRef.current.has(channelId)
+    // Also for whatever cancels the jump: a send, or the chat leaving the screen.
+    entry.reloadAfterJump = reloadAfterFailure
     entry.loading = 'jump'
     setChatFeed((state) => startLoad(state, channelId, 'jump'))
     const giveUp = () => {
@@ -2825,8 +2876,11 @@ function Main() {
           return
         }
         entry.loading = null
+        const arrivedLive = entry.arrivals !== arrivals
         setChatFeed(
-          (state) => applyAroundPage(state, channelId, page, messageId, { anyTarget: true }).state
+          (state) =>
+            applyAroundPage(state, channelId, page, messageId, { anyTarget: true, arrivedLive })
+              .state
         )
         if (page.length) land(true)
         if (isFullPage(page)) return
@@ -2865,12 +2919,19 @@ function Main() {
       load: loadChannelHistory
     }
     if (newConnection) clearChatFeed()
-    // Drop a detached window and any pending landing as soon as its chat
-    // leaves the screen, so re-opening it never flashes the old window.
+    // Drop a detached window, a jump still on its way and any pending landing
+    // as soon as its chat leaves the screen, so re-opening it never flashes
+    // the old window.
     for (const id of prev.visible) {
       if (visibleChatChannelIds.has(id)) continue
       const entry = historyEntry(historyRef.current, id)
-      if (entry.loading === 'jump') continue
+      // A jump that had dropped a newest-page load leaves a live chat to load it again.
+      const reload = entry.loading === 'jump' && entry.reloadAfterJump
+      if (entry.loading === 'jump') {
+        entry.gen++
+        entry.loading = null
+        setChatFeed((state) => failLoad(state, id, null))
+      }
       clearLanding(id)
       if (!windowOf(feedWindowsRef.current, id).atLatest) {
         entry.gen++
@@ -2879,6 +2940,8 @@ function Main() {
           windowOf(state.windows, id).atLatest ? state : dropWindow(state, id)
         )
         if (chatChannelIds.has(id)) loadChannelHistory(id)
+      } else if (reload && chatChannelIds.has(id)) {
+        loadChannelHistory(id)
       }
     }
     for (const id of chatChannelIds) {
@@ -3307,6 +3370,8 @@ function Main() {
       setReadStates({})
       setUnreadMarkers({})
       readingChatIdsRef.current = new Set()
+      caughtUpChatIdsRef.current = new Set()
+      heldChatIdsRef.current = new Set()
       setRooms([])
       setRoomProtocols([])
       setConnectionStatus('connected')
@@ -4482,14 +4547,19 @@ function Main() {
     // From a window short of the present, the chat goes back to it first, so
     // the message lands in view (it is started before the send, so the echo
     // counts as arriving during that load and is caught up on). An in-flight
-    // jump is cancelled so it cannot yank the view away after sending.
+    // jump is cancelled so it cannot yank the view away after sending; one that
+    // had dropped a newest-page load gives way to that load again.
     if (!windowOf(feedWindows, channelId).atLatest) {
       jumpToPresent(channelId)
     } else if (historyEntry(historyRef.current, channelId).loading === 'jump') {
       const entry = historyEntry(historyRef.current, channelId)
-      entry.gen++
-      entry.loading = null
-      setChatFeed((state) => failLoad(state, channelId, null))
+      if (entry.reloadAfterJump) {
+        loadChannelHistory(channelId)
+      } else {
+        entry.gen++
+        entry.loading = null
+        setChatFeed((state) => failLoad(state, channelId, null))
+      }
     }
 
     const payload = {
@@ -5213,7 +5283,20 @@ function Main() {
     jumpToPresent,
     landed: clearLanding,
     jumpTo: jumpToMessage,
-    dismissUnread: (channelId) => setUnreadMarkers((prev) => withoutMarker(prev, channelId)),
+    // "Mark as read" is a command, so it acks at once wherever the list is
+    // scrolled; left to the caught-up rule, a refocus while scrolled up would
+    // bring the divider back at the old cursor.
+    dismissUnread: (channelId) => {
+      setUnreadMarkers((prev) => withoutMarker(prev, channelId))
+      const latest = channels.find((c) => c.id === channelId)?.last_message_id ?? null
+      if (!token || latest === (readStates[channelId] ?? null)) return
+      setReadStates((prev) => ({ ...prev, [channelId]: latest }))
+      markChannelRead(channelId, latest)
+    },
+    unreadSeen: (channelId, afterId) =>
+      setUnreadMarkers((prev) => withMarkerSeen(prev, channelId, afterId)),
+    atBottom: (tabId, channelId, atBottom) =>
+      setChatsAtBottom((prev) => withPanelAtBottom(prev, tabId, channelId, atBottom)),
     startActivity: handleStartActivity,
     joinRoom: handleJoinRoom,
     watchTogether: handleWatchTogether
@@ -5271,6 +5354,8 @@ function Main() {
             unreadMarker={unreadMarkers[channelId] ?? null}
             onJumpToUnread={on.onJumpToUnread}
             onDismissUnread={on.onDismissUnread}
+            onUnreadSeen={on.onUnreadSeen}
+            onAtBottom={on.onAtBottom}
             pokeTargetName={dmNameOf(channelId)}
             callAction={chatCallAction(tab)}
             activityCatalog={activityCatalog}
