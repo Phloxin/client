@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { motion, AnimatePresence } from 'motion/react'
 import { overlayPop, scrimFade } from '../lib/motionPresets'
 import VoiceChannel from './VoiceChannel'
+import ChannelDeleteDialog from './ChannelDeleteDialog'
 import ClientIndicator from './ClientIndicator'
 import ServerMenu from './ServerMenu'
 import VoiceConnectionBar from './VoiceConnectionBar'
@@ -62,6 +63,7 @@ function Sidebar({
   onJoinConsumed,
   onCreateChannel,
   onDeleteChannel,
+  canEditChannels,
   onReorderChannel,
   onMoveClient,
   onPreviewChannel,
@@ -184,6 +186,19 @@ function Sidebar({
       channels.filter((c) => c.type !== 'dm').sort((a, b) => (a.position ?? 0) - (b.position ?? 0)),
     [channels]
   )
+
+  // The channel a "Delete Channel" is waiting on confirmation for. Read from the
+  // live list so the dialog follows a rename; a channel deleted or hidden from
+  // us meanwhile closes it, and it stays closed if the channel comes back.
+  const [pendingDeleteId, setPendingDeleteId] = useState(null)
+  const pendingDelete =
+    pendingDeleteId == null ? null : sortedChannels.find((c) => c.id === pendingDeleteId)
+  if (pendingDeleteId != null && !pendingDelete) setPendingDeleteId(null)
+  const closeDeleteDialog = useCallback(() => setPendingDeleteId(null), [])
+  const confirmDeleteChannel = (id) => {
+    setPendingDeleteId(null)
+    onDeleteChannel?.(id)
+  }
 
   // Channels pop in on connect / add; removals are instant (the hook has no exit
   // phase) since the bulk exit on disconnect looked bad.
@@ -578,7 +593,8 @@ function Sidebar({
             speakingClients={voice.channelId === ch.id ? voice.speakingClients : EMPTY}
             tileClientIds={voice.channelId === ch.id ? tileIds : EMPTY_SET}
             onJoin={voice.join}
-            onDeleteChannel={onDeleteChannel}
+            onDeleteChannel={setPendingDeleteId}
+            canEditChannels={canEditChannels}
             onRequestCreateChannel={openCreateChannel}
             onShowChannelSummary={onShowChannelSummary}
             onOpenFiles={onOpenFiles}
@@ -817,6 +833,19 @@ function Sidebar({
               </div>
             </motion.div>
           </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {pendingDelete && (
+          <ChannelDeleteDialog
+            key={pendingDelete.id}
+            channel={pendingDelete}
+            clients={clients}
+            selfId={self?.id}
+            onCancel={closeDeleteDialog}
+            onConfirm={confirmDeleteChannel}
+          />
         )}
       </AnimatePresence>
     </aside>

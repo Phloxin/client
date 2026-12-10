@@ -73,7 +73,11 @@ function ScreenSourcePicker({ onSelect, onCancel, initialTab = 'screens' }) {
   const [openedOnDevices] = useState(initialTab === 'devices')
   const prefs = useMemo(loadPrefs, [])
   const [fps, setFps] = useState(prefs.fps ?? 30)
-  const [resolution, setResolution] = useState(prefs.resolution ?? '1080p')
+  // A saved label that is not in the list falls back to the default: Share
+  // reads the size from the list.
+  const [resolution, setResolution] = useState(
+    RESOLUTIONS.some((r) => r.label === prefs.resolution) ? prefs.resolution : '1080p'
+  )
   // Bias the encoder toward sharp frames ('detail', for text/UI) or smooth
   // motion ('motion', for video-heavy shares). Threaded to soup as optimizeFor.
   const [optimizeFor, setOptimizeFor] = useState(prefs.optimizeFor ?? 'motion')
@@ -176,8 +180,9 @@ function ScreenSourcePicker({ onSelect, onCancel, initialTab = 'screens' }) {
   const needsAppList = effectiveAudioMode === 'app' && caps?.platform !== 'win32'
 
   // Keep the Linux playback-app list live while per-app mode is selected.
-  // Requests are scheduled sequentially because the main-process bridge has a
-  // single in-flight list-apps reply slot.
+  // The main-process bridge answers overlapping list-apps requests in order,
+  // but each refresh still waits for the previous reply, so a slow host never
+  // has enumerations from the picker piling up behind each other.
   useEffect(() => {
     if (!needsAppList) return
     let cancelled = false

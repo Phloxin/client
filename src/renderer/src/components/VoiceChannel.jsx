@@ -40,6 +40,7 @@ function VoiceChannel({
   tileClientIds,
   onJoin,
   onDeleteChannel,
+  canEditChannels,
   onRequestCreateChannel,
   onShowChannelSummary,
   onOpenFiles,
@@ -274,13 +275,15 @@ function VoiceChannel({
           >
             <IconPlus size={16} /> Add Channel
           </button>
-          <button
-            type="button"
-            className="channel-context-item danger"
-            onClick={menuAction(onDeleteChannel)}
-          >
-            <IconTrash size={16} /> Delete Channel
-          </button>
+          {canEditChannels && (
+            <button
+              type="button"
+              className="channel-context-item danger"
+              onClick={menuAction(onDeleteChannel)}
+            >
+              <IconTrash size={16} /> Delete Channel
+            </button>
+          )}
         </div>
       )}
     </div>

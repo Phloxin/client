@@ -1674,7 +1674,7 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
     sidecarCodecs = Array.isArray(capture?.codecs) ? capture.codecs : null
     codecs = nativeScreenCodecNames(ctx, sidecarCodecs)
     if (codecs.length === 0) {
-      closeNativeCapture(capture.pid)
+      if (capture) closeNativeCapture(capture.pid)
       if (!isActiveShare(ctx)) throw shareSupersededError()
       console.warn(
         '[Soup] The native engine has no codec this channel allows; sharing through Chromium'

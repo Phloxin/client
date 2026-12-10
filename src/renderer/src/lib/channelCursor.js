@@ -5,7 +5,7 @@
 
 // Whether id `b` is newer than id `a`. Ids are decimal strings that only grow,
 // so a longer one is newer.
-function isNewerId(b, a) {
+export function isNewerId(b, a) {
   const x = String(a)
   const y = String(b)
   return y.length > x.length || (y.length === x.length && y > x)

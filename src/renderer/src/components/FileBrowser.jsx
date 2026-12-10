@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { formatBytes, previewKind } from '../lib/attachments'
 import { assetUrl } from '../lib/serverConfig'
+import { formatShortDateTime } from '../lib/timeFormat'
 import './BanListMenu.css'
 import './FileBrowser.css'
 import {
@@ -45,9 +46,6 @@ function FileTypeIcon({ file }) {
   if (previewKind(file.filename, type)) return <IconFileText size={20} />
   return <IconFile size={20} />
 }
-
-const formatDate = (ms) =>
-  new Date(ms).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
 
 // 'Files' tab body, opened from a channel's right-click menu: the channel's
 // attachments (FileApiObject[]), newest first, with search, type filter, and
@@ -245,7 +243,7 @@ function FileBrowser({
                   </span>
                   <span className="bl-meta">
                     {formatBytes(file.size)} · {uploaderName(file.uploader)} ·{' '}
-                    {formatDate(file.created_at)}
+                    {formatShortDateTime(file.created_at)}
                   </span>
                 </div>
                 {confirming ? (

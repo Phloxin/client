@@ -192,6 +192,106 @@
   text-decoration: underline;
 }
 
+/* Channel details header: the name with its rename pencil, or the editor, which
+   takes the rest of the card. The card is not a section, so it reveals the
+   pencil on hover itself. */
+.client-summary-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.client-summary-name-row .client-summary-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.client-summary-card:hover .client-summary-edit-btn {
+  opacity: 1;
+}
+
+/* Single-line editors (channel name, user limit). */
+.client-summary-line-edit {
+  flex: 1;
+  min-width: 0;
+}
+
+.client-summary-name-input {
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+}
+
+/* The focus ring would otherwise drown the danger border in the accent colour. */
+.client-summary-edit-input.invalid,
+.client-summary-edit-input.invalid:focus-visible {
+  border-color: var(--color-danger);
+  outline-color: var(--color-danger);
+}
+
+.client-summary-edit-input.saving {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.client-summary-edit-error {
+  margin-top: 4px;
+  font-size: var(--font-size-xs);
+  color: var(--color-danger);
+}
+
+.client-summary-edit-counter {
+  float: right;
+  margin-left: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.client-summary-edit-counter.over {
+  color: var(--color-danger);
+}
+
+/* User limit: "{members} / [input]" on one line, the input about six digits
+   wide. */
+.client-summary-edit-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.client-summary-limit-input {
+  width: calc(6ch + 22px);
+  field-sizing: fixed;
+  font-variant-numeric: tabular-nums;
+}
+
+.client-summary-edit-note {
+  margin-top: 4px;
+  font-size: var(--font-size-xs);
+  color: var(--color-warning);
+}
+
+.client-summary-edit-help {
+  margin-top: 4px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+@keyframes clientSummaryEditIn {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-anim-overlays='on'] .client-summary-line-edit,
+  html[data-anim-overlays='on'] .client-summary-edit-error,
+  html[data-anim-overlays='on'] .client-summary-edit-note {
+    animation: clientSummaryEditIn 140ms ease-out;
+  }
+}
+
 /* Assigned server groups, rendered as a wrap of pill chips. */
 .client-summary-roles {
   display: flex;

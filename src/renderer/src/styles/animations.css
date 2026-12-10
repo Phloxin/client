@@ -108,6 +108,14 @@ html[data-anim-messages='slide'] .chat-messages > [data-anim-status='entering'] 
   }
 }
 
+/* Buttons at the ends of the message list give a little when pressed. */
+@media (prefers-reduced-motion: no-preference) {
+  html[data-anim-messages='slide'] .chat-feed-retry:active,
+  html[data-anim-messages='slide'] .chat-feed-retry-btn:active {
+    transform: scale(0.97);
+  }
+}
+
 /* Respect the OS "reduce motion" setting as a hard safety net, even if the user
    explicitly enabled animations. The hooks also short-circuit in this case. */
 @media (prefers-reduced-motion: reduce) {

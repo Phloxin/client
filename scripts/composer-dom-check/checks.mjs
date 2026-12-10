@@ -372,7 +372,7 @@ check(
     await d.focusEnd('composer')
     await d.type('keep')
     const at = await pointAt(d, 'composer', 3)
-    const previews = () => document.querySelectorAll('.chat-attachment-preview').length
+    const previews = () => document.querySelectorAll('.composer-attachment').length
     const problems = []
     let n = 0
     for (const [label, withText] of [
@@ -408,9 +408,7 @@ check('a drop of HTML, text or a file on a disabled composer changes nothing', a
     const at = await d.center('.chat-input-bar .composer-editor > .ProseMirror')
     await d.drop(at.x, at.y, drag)
     const st = await d.state('composer')
-    const count = await d.evaluate(
-      () => document.querySelectorAll('.chat-attachment-preview').length
-    )
+    const count = await d.evaluate(() => document.querySelectorAll('.composer-attachment').length)
     if (st.wire !== '') problems.push(`${label}: text became ${json(st.wire)}`)
     if (count) problems.push(`${label}: ${count} attachments`)
   }
@@ -422,9 +420,7 @@ check('image paste goes to onPasteFiles, the text is untouched', async (d) => {
   await d.focusEnd('composer')
   await d.type('keep')
   await d.paste({ png: PNG, text: 'ignored' })
-  const previews = await d.evaluate(
-    () => document.querySelectorAll('.chat-attachment-preview').length
-  )
+  const previews = await d.evaluate(() => document.querySelectorAll('.composer-attachment').length)
   const st = await d.state('composer')
   if (previews !== 1 || st.wire !== 'keep')
     return fail(`previews ${previews}, wire ${json(st.wire)}`)

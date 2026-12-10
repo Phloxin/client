@@ -29,11 +29,20 @@ function Popout() {
       }
   )
 
+  // Closing this window does not unmount it, so the subscription also ends on
+  // pagehide. Otherwise the opener keeps the closed window's listener, and with
+  // it the window's whole heap and document, and calls into it on every
+  // change: 1.6 MB and one detached document per pop-out opened and closed.
   useEffect(() => {
     if (!bridge) return
     const update = () => setData(bridge.getData())
     update()
-    return bridge.subscribe(update)
+    const unsubscribe = bridge.subscribe(update)
+    window.addEventListener('pagehide', unsubscribe)
+    return () => {
+      window.removeEventListener('pagehide', unsubscribe)
+      unsubscribe()
+    }
   }, [bridge])
 
   // This window's focus and visibility go to the opener, which works out whether the sharer's

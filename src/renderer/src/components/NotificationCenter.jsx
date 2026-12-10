@@ -2,11 +2,9 @@
 import { motion, AnimatePresence } from 'motion/react'
 import { IconTrash } from '@tabler/icons-react'
 import { menuPop, spring } from '../lib/motionPresets'
+import { formatClock } from '../lib/timeFormat'
 
 // The pieces NotificationBell and Inbox share, styled by NotificationBell.css.
-
-const formatTime = (ts) =>
-  new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 
 export function UnreadBadge({ count }) {
   return count > 0 ? <span className="notif-badge">{count > 9 ? '9+' : count}</span> : null
@@ -81,7 +79,7 @@ export function NotificationText({ notification }) {
   return (
     <>
       <span className="notif-item-msg">{notification.message}</span>
-      <span className="notif-item-time">{formatTime(notification.timestamp)}</span>
+      <span className="notif-item-time">{formatClock(notification.timestamp)}</span>
     </>
   )
 }

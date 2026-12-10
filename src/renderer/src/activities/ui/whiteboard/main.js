@@ -2502,5 +2502,8 @@
   layout()
   refresh()
   addEventListener('resize', layout)
-  new ResizeObserver(layout).observe(app)
+  const resized = new ResizeObserver(layout)
+  resized.observe(app)
+  // The dock's border only shows once the theme arrives, after the first layout.
+  resized.observe($('dock'), { box: 'border-box' })
 })()

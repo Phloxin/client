@@ -26,8 +26,15 @@ let getWindow = () => null
 let quitApp = () => {}
 let currentState = null
 
-function showWindow() {
+// The tray outlives the window while quit waits on a sidecar to exit, and a
+// destroyed window throws on every call.
+function liveWindow() {
   const win = getWindow()
+  return win && !win.isDestroyed() ? win : null
+}
+
+function showWindow() {
+  const win = liveWindow()
   if (!win) return
   if (win.isMinimized()) win.restore()
   win.show()
@@ -37,7 +44,7 @@ function showWindow() {
 // The menu's Mute/Deafen ride the same keybinds:trigger channel the global
 // shortcuts and in-app buttons use, so all three stay in sync (see SideBar).
 function trigger(action) {
-  getWindow()?.webContents.send('keybinds:trigger', action)
+  liveWindow()?.webContents.send('keybinds:trigger', action)
 }
 
 // The tray is Windows-only for now.

@@ -772,14 +772,15 @@
     return new DOMRect(r.left + r.width / 2 - w / 2, r.top + r.height / 2 - h / 2, w, h)
   }
 
-  // Marks a card the viewer has just drawn, once it has landed, for a moment.
+  // Marks a card the viewer has just drawn, once it has landed, for a moment. On the stage's
+  // clock, so a snapshot that lands the card early marks it then, not later on a newer table.
   function markNew(id, delay) {
-    setTimeout(() => {
+    fx.at(delay, () => {
       const el = handEl.querySelector(`[data-key="${id}"]`)
       if (!el) return
       el.classList.add('new')
       setTimeout(() => el.classList.remove('new'), 2400)
-    }, delay)
+    })
   }
 
   // Before the table is redrawn: what leaves it in this change, with where it lies now.

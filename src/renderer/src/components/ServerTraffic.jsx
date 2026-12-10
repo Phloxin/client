@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react'
 import { IconActivity, IconServer } from '@tabler/icons-react'
+import { formatClock } from '../lib/timeFormat'
 
 // Live log of members coming online / going offline plus moderation events
 // (kicks, bans) and channel create/delete, shown while you're in the server but
@@ -57,9 +58,7 @@ function ServerTraffic({ entries, clients }) {
               <span className="traffic-name">{e.name}</span>
               <span className="traffic-action">{e.action}</span>
             </span>
-            <time className="traffic-time">
-              {new Date(e.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-            </time>
+            <time className="traffic-time">{formatClock(e.ts)}</time>
           </div>
         )
       })}

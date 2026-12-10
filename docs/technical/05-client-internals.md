@@ -275,6 +275,14 @@ Settings live in `localStorage` under separate keys per concern (`micSettings`,
 where the shape has changed (`MIC_SETTINGS_VERSION`), so an old stored object is
 migrated rather than trusted.
 
+Composer drafts sit beside them under `chatDrafts` (`lib/drafts.js`): per server
+and account (`JSON.stringify([host, clientId])`, the auto idle scope), per
+channel `{ text, replyToId, ts }`, plain text only, never attachments. Bounded to
+20 000 characters a draft, 50 drafts and 200 000 characters an account, 30 days
+and 8 accounts; anything unreadable loads as empty. Writes follow typing by
+500 ms, go out at once on send, and are flushed when the window hides or closes.
+They stay on disk after logout.
+
 `SettingsContext` is also the place where a setting is *applied*, not just
 stored: changing the output device calls into the playback graph, changing the
 soundpack calls into `sounds.js`, changing appearance calls
@@ -390,7 +398,7 @@ shared helpers (`cards.js`, `seats.js`, `room.js`, `player.js`, `base.css`,
 | Attachments | Multipart upload with the message, an in-app image/video viewer, rename and delete, native save-to-disk, and a per-channel file browser with search and type filters |
 | Reactions | Live counts; hovering a chip names everyone who reacted, with anyone who has since left folded into "+N others" |
 | Replies | A quoted line that jumps to the original, reading "Original message was deleted" once the target is gone |
-| Unread state | A sidebar dot derived from each channel's `last_message_id` against an acknowledged read cursor, synced across devices via `ReadStateUpdated` |
+| Unread state | A sidebar dot derived from each channel's `last_message_id` against an acknowledged read cursor, synced across devices via `ReadStateUpdated`. A chat on screen acknowledges its newest message only while the window has focus. The cursor a chat had when you started reading it ([`unreadMarker.js`](../../src/renderer/src/lib/unreadMarker.js)) puts a "New" divider above the first unread message from someone else, and a bar at the top of the list jumps up to it while it is above the view |
 
 ## 5.10 Permissions in the client
 

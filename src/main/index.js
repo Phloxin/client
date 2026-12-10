@@ -278,16 +278,16 @@ if (enableFeatures.length > 0) {
   app.commandLine.appendSwitch('enable-features', enableFeatures.join(','))
 }
 
-// PREFER_SCREENSHARE_CODEC=H264|AV1|VP9 is the codec screen shares try first
+// PREFER_SCREENSHARE_CODEC=H264|AV1|VP9|VP8 is the codec screen shares try first
 // (consumed in the renderer via preload's preferScreenshareCodec — see
 // renderer/src/lib/soup/nativeCodec.js). Only warn here; the value is
 // normalized and applied in the renderer.
 {
   const preferCodec = process.env.PREFER_SCREENSHARE_CODEC?.trim().toUpperCase()
-  if (preferCodec && !['H264', 'AV1', 'VP9'].includes(preferCodec)) {
+  if (preferCodec && !['H264', 'AV1', 'VP9', 'VP8'].includes(preferCodec)) {
     console.warn(
       `[main] Ignoring invalid PREFER_SCREENSHARE_CODEC="${process.env.PREFER_SCREENSHARE_CODEC}" ` +
-        '(expected H264, AV1, or VP9)'
+        '(expected H264, AV1, VP9, or VP8)'
     )
   }
 }

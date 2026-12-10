@@ -135,7 +135,8 @@
     color 0.15s ease;
 }
 
-.chat-jump-pill:hover {
+.chat-jump-pill:hover:not([aria-busy='true']),
+.chat-jump-pill:focus-visible {
   background: var(--color-surface);
   color: var(--color-text);
 }
@@ -144,6 +145,280 @@
   background: var(--color-primary);
   border-color: var(--color-primary);
   color: var(--color-accent-contrast);
+}
+
+.chat-jump-pill.has-new:hover:not([aria-busy='true']),
+.chat-jump-pill.has-new:focus-visible {
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
+  color: var(--color-accent-contrast);
+}
+
+/* The pill while the present's messages load: a second press does nothing. */
+.chat-jump-pill[aria-busy='true'] {
+  cursor: progress;
+}
+
+/* ── Unread messages ─────────────────────────────────────────────────── */
+
+/* The "New" line above the first unread message, in the accent of the unread
+   dot, with its tag at the right end. */
+.chat-unread-divider {
+  display: flex;
+  align-items: center;
+  padding: 6px 24px;
+}
+
+.chat-unread-divider-line {
+  flex: 1;
+  height: 1px;
+  background: var(--color-primary);
+  /* Drawn in from the tag when a jump lands on it. */
+  transform-origin: right center;
+}
+
+.chat-unread-divider-tag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--color-primary);
+  color: var(--color-accent-contrast);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-bold);
+  line-height: 1.4;
+}
+
+/* The unread bar's place: first in the list, stuck to the top of the view. It
+   has no height, so the bar adds nothing to the list's. */
+.chat-unread-bar-slot {
+  position: sticky;
+  top: 8px;
+  z-index: 5;
+  flex-shrink: 0;
+  height: 0;
+  display: flex;
+  justify-content: center;
+  padding: 0 16px;
+}
+
+.chat-unread-bar {
+  display: flex;
+  max-width: min(420px, 100%);
+  border-radius: 999px;
+  box-shadow: var(--shadow-2);
+  transition: transform 0.15s ease;
+}
+
+.chat-unread-bar button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 14px;
+  border: none;
+  background: var(--color-primary);
+  color: var(--color-accent-contrast);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.3;
+  white-space: nowrap;
+  transition: background 0.15s ease;
+}
+
+.chat-unread-bar .chat-unread-bar-jump {
+  border-radius: 999px 0 0 999px;
+}
+
+.chat-unread-bar .chat-unread-bar-dismiss {
+  border-radius: 0 999px 999px 0;
+}
+
+/* The hairline between the two parts. */
+.chat-unread-bar-dismiss::before {
+  content: '';
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 0;
+  width: 1px;
+  background: color-mix(in srgb, var(--color-accent-contrast) 30%, transparent);
+}
+
+.chat-unread-bar button:hover:not([aria-busy='true']),
+.chat-unread-bar button:focus-visible {
+  background: var(--color-primary-hover);
+}
+
+.chat-unread-bar button:focus-visible {
+  z-index: 1;
+}
+
+/* The jump while its messages load: no hover, and a second press does nothing. */
+.chat-unread-bar button[aria-busy='true'] {
+  cursor: progress;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-anim-overlays='on'] .chat-unread-bar:has(button:active:not([aria-busy='true'])) {
+    transform: scale(0.97);
+  }
+}
+
+/* ── Ends of the loaded history (ChatFeedEdge) ───────────────────────── */
+
+/* A loader or a failed page at one end of the list, else an empty row of the
+   same height, so either appearing moves nothing. */
+.chat-feed-edge {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 24px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.chat-feed-edge-failed {
+  color: var(--color-text-secondary);
+}
+
+/* Retry inside an edge row: a text button. */
+.chat-feed-retry {
+  display: inline-block;
+  padding: 2px 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--color-primary);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  transition:
+    color 0.15s ease,
+    transform 0.15s ease;
+}
+
+.chat-feed-retry:hover,
+.chat-feed-retry:focus-visible {
+  text-decoration: underline;
+}
+
+/* The start of the channel: who or what it is, then a hairline above the
+   first day divider. */
+.chat-feed-start {
+  flex-shrink: 0;
+  padding: 32px 24px 8px;
+}
+
+.chat-feed-start-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--color-background-mute);
+  color: var(--color-text-tertiary);
+}
+
+html[data-transparency='true'] .chat-feed-start-icon {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) var(--transparency-opacity, 85%),
+    transparent
+  );
+}
+
+.chat-feed-start-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.chat-feed-start-title {
+  margin-top: 12px;
+  font-size: var(--font-size-xl);
+  font-weight: var(--font-weight-bold);
+  line-height: 1.25;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.chat-feed-start-line {
+  margin-top: 4px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-secondary);
+}
+
+.chat-feed-start-rule {
+  height: 1px;
+  margin-top: 16px;
+  background: var(--hairline);
+}
+
+/* A chat with nothing to show yet: centred in the list. */
+.chat-feed-first-load {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 24px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.chat-feed-first-load-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-feed-first-load .chat-feed-edge-failed {
+  font-size: var(--font-size-sm);
+}
+
+/* The first load's Retry: a bordered secondary button. */
+.chat-feed-retry-btn {
+  padding: 7px 16px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    transform 0.15s ease;
+}
+
+.chat-feed-retry-btn:hover,
+.chat-feed-retry-btn:focus-visible {
+  color: var(--color-text);
+  background: var(--color-border-light);
+}
+
+html[data-transparency='true'] .chat-feed-retry-btn {
+  background: color-mix(
+    in srgb,
+    var(--color-surface) var(--transparency-opacity, 85%),
+    transparent
+  );
+}
+
+html[data-transparency='true'] .chat-feed-retry-btn:hover,
+html[data-transparency='true'] .chat-feed-retry-btn:focus-visible {
+  background: color-mix(
+    in srgb,
+    var(--color-border-light) var(--transparency-opacity, 85%),
+    transparent
+  );
 }
 
 /* System notices: quiet centered service lines. */

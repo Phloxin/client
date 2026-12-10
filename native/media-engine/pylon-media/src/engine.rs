@@ -1237,7 +1237,9 @@ impl Transport {
                 Ok(payloads) => payloads,
                 Err(error) => {
                     tracing::warn!(%error, bytes = data.len(), "frame that is not OBUs dropped");
-                    Vec::new()
+                    // The frames after it refer to it. Dropped here, so it is warned of once.
+                    self.control.want_key_frame();
+                    return Ok(());
                 }
             },
         };

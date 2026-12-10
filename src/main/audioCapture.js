@@ -13,16 +13,27 @@ let capabilitiesPromise = null
 // webContents of the renderer that started the active capture, for error events
 let activeSender = null
 let stoppingHost = false
-// Single-flight resolvers for host replies, keyed by reply type
+// Resolvers for host replies: a queue per reply type, oldest first. The host
+// answers each request as it takes it, so replies of a type come back in the
+// order their requests went out, and overlapping requests each get their own.
 const pending = new Map()
 
+// The oldest request waiting on `replyType`, removed from its queue, or undefined.
+function takePending(replyType) {
+  const queue = pending.get(replyType)
+  const waiter = queue?.shift()
+  if (queue?.length === 0) pending.delete(replyType)
+  return waiter
+}
+
 function resolvePending(replyType, value) {
-  pending.get(replyType)?.resolve(value)
-  pending.delete(replyType)
+  takePending(replyType)?.resolve(value)
 }
 
 function rejectPending(reason) {
-  for (const [, { reject }] of pending) reject(new Error(reason))
+  for (const queue of pending.values()) {
+    for (const { reject } of queue) reject(new Error(reason))
+  }
   pending.clear()
 }
 
@@ -39,7 +50,8 @@ function notifyCaptureError(message) {
 
 function hostRequest(type, replyType, payload = {}, ports = []) {
   return new Promise((resolve, reject) => {
-    pending.set(replyType, { resolve, reject })
+    if (!pending.has(replyType)) pending.set(replyType, [])
+    pending.get(replyType).push({ resolve, reject })
     host.postMessage({ type, ...payload }, ports)
   })
 }
@@ -63,17 +75,15 @@ function ensureHost() {
       case 'started':
         resolvePending('started', msg.backend)
         break
-      case 'error':
+      case 'error': {
         console.error('[audioCapture] Native capture host reported an error:', msg.message)
         // A pending start gets the error as its rejection; errors outside a
         // start (capture died mid-share) go to the renderer as an event.
-        if (pending.has('started')) {
-          pending.get('started').reject(new Error(msg.message))
-          pending.delete('started')
-        } else {
-          notifyCaptureError(msg.message)
-        }
+        const start = takePending('started')
+        if (start) start.reject(new Error(msg.message))
+        else notifyCaptureError(msg.message)
         break
+      }
     }
   })
 
