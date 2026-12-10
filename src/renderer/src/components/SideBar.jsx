@@ -36,7 +36,6 @@ import { RoleIcon } from '../lib/roleIcon'
 const MIN_WIDTH = 180
 const MAX_WIDTH = 550
 const DEFAULT_WIDTH = 240
-const EMPTY = {}
 const EMPTY_SET = new Set()
 
 function Sidebar({
@@ -590,7 +589,7 @@ function Sidebar({
             deafened={deafened}
             joined={voice.joined && voice.channelId === ch.id}
             error={voice.errorChannelId === ch.id ? voice.error : null}
-            speakingClients={voice.channelId === ch.id ? voice.speakingClients : EMPTY}
+            speaking={voice.channelId === ch.id ? voice.speaking : null}
             tileClientIds={voice.channelId === ch.id ? tileIds : EMPTY_SET}
             onJoin={voice.join}
             onDeleteChannel={setPendingDeleteId}

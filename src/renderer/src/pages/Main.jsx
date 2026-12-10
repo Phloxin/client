@@ -16,7 +16,7 @@ import '../App.css'
 import { useAuth } from '../context/AuthContext'
 import { ClientActionsProvider } from '../context/ClientActionsContext'
 import { VoiceSessionProvider } from '../context/VoiceSessionContext'
-import { useVoiceSessionOwner } from '../lib/useVoiceSessionOwner'
+import { SELF_SPEAKING, useVoiceSessionOwner } from '../lib/useVoiceSessionOwner'
 import SideBar from '../components/SideBar'
 import VideoGrid from '../components/VideoGrid'
 import ChatPanel from '../components/ChatPanel'
@@ -106,6 +106,7 @@ import {
 } from '../lib/serverConfig'
 import { validateMessage, statusOf } from '../lib/presence'
 import { useAutoIdle } from '../lib/useAutoIdle'
+import { useLatestHandlers } from '../lib/useLatestHandlers'
 import { authFetch, getFreshToken, setOnSessionExpired, setOnUpdateRequired } from '../lib/auth'
 import {
   CloseAction,
@@ -541,6 +542,32 @@ function withOsName(version) {
   return labeled.length <= MAX_CLIENT_VERSION_CHARS ? labeled : version
 }
 
+// One chat tab's ChatPanel callbacks, bound to the tab and its channel, over
+// `h`: Main's chat handlers, which always run the latest render's code.
+function bindChatHandlers(h, tabId, channelId) {
+  return {
+    onSend: (...args) => h.send(tabId, ...args),
+    onEditMessage: (messageId, content) => h.edit(channelId, messageId, content),
+    onDeleteMessage: (messageId) => h.deleteMessage(channelId, messageId),
+    onSetFilePublic: (_messageId, fileId, isPublic) => h.setFilePublic(channelId, fileId, isPublic),
+    onDeleteFile: (_messageId, fileId) => h.deleteFile(channelId, fileId),
+    onCopyLink: h.copyLink,
+    onReactMessage: h.react,
+    onLoadReactors: h.loadReactors,
+    onTyping: () => h.typing(channelId),
+    onLoadOlder: () => h.loadOlder(channelId),
+    onLoadNewer: () => h.loadNewer(channelId),
+    onRetry: (edge) => h.retry(channelId, edge),
+    onJumpToPresent: () => h.jumpToPresent(channelId),
+    onLanded: (nonce) => h.landed(channelId, nonce),
+    onJumpToUnread: (afterId) => h.jumpTo(channelId, afterId, 'unread'),
+    onDismissUnread: () => h.dismissUnread(channelId),
+    onStartActivity: (activityId) => h.startActivity(channelId, activityId),
+    onJoinRoom: h.joinRoom,
+    onWatchTogether: (videoId, title) => h.watchTogether(channelId, videoId, title)
+  }
+}
+
 // #endregion
 
 function Main() {
@@ -763,10 +790,6 @@ function Main() {
   // hard-mute stream audio.
   const [selectedTileId, setSelectedTileId] = useState(null)
   const [poppedOut, setPoppedOut] = useState(false)
-  // Per-stream screen-share audio ({ [clientId]: { volume, muted } }), owned and
-  // persisted per server by playback; this mirrors it for the stream view and
-  // the popout bridge (see the subscribeStreamAudio effect below).
-  const [streamAudio, setStreamAudioSnapshot] = useState(() => getAllStreamAudioState())
   const [watchedTileIds, setWatchedTileIds] = useState(() => new Set())
 
   // Voice self-state (mic mute / deafen). Owned here rather than in SideBar so
@@ -1094,8 +1117,6 @@ function Main() {
     onError: showError
   })
   const allVideoStreams = voice.videoStreams
-  // Live per-client speaking map for the theatre participant rail's rings.
-  const speakingClients = voice.speakingClients
   const resetVoice = voice.reset
 
   // #endregion
@@ -1128,17 +1149,23 @@ function Main() {
 
   // Drive the Windows system-tray mic indicator. Deafen outranks mute outranks
   // talking; mute/deafen show even when not in a channel (they're global toggles),
-  // matching TeamSpeak. No-op off Windows (main ignores the message).
+  // matching TeamSpeak. No-op off Windows (main ignores the message). Our own
+  // speaking is read from its store, so it does not render Main as it flips.
+  const selfSpeakingStore = voice.selfSpeakingStore
   useEffect(() => {
-    const state = deafened
-      ? 'deafened'
-      : micMuted
-        ? 'muted'
-        : voice.selfSpeaking
-          ? 'talking'
-          : 'idle'
-    window.electron?.ipcRenderer?.send('tray:voice-state', state)
-  }, [micMuted, deafened, voice.selfSpeaking])
+    const send = () => {
+      const state = deafened
+        ? 'deafened'
+        : micMuted
+          ? 'muted'
+          : selfSpeakingStore.get(SELF_SPEAKING)
+            ? 'talking'
+            : 'idle'
+      window.electron?.ipcRenderer?.send('tray:voice-state', state)
+    }
+    send()
+    return selfSpeakingStore.subscribe(send)
+  }, [micMuted, deafened, selfSpeakingStore])
 
   // #endregion
 
@@ -1268,16 +1295,21 @@ function Main() {
     selectedTileIdRef.current = selectedTileId
   }, [selectedTileId])
   useEffect(() => {
-    streamAudioRef.current = streamAudio
-  }, [streamAudio])
-  useEffect(() => {
     watchedTileIdsRef.current = watchedTileIds
   }, [watchedTileIds])
 
-  // Mirror playback's per-stream audio state. The callback fires after every
+  // Mirror playback's per-stream audio state ({ [clientId]: { volume, muted } })
+  // for the popout bridge, and tell the popout. The callback fires after every
   // change (from either window) and whenever the overrides reload for a new
-  // server host.
-  useEffect(() => subscribeStreamAudio(() => setStreamAudioSnapshot(getAllStreamAudioState())), [])
+  // server host. Held in a ref: the stream view reads playback itself, so a
+  // slider tick does not render Main.
+  useEffect(() => {
+    streamAudioRef.current = getAllStreamAudioState()
+    return subscribeStreamAudio(() => {
+      streamAudioRef.current = getAllStreamAudioState()
+      popoutListenersRef.current.forEach((cb) => cb())
+    })
+  }, [])
   // Playback reloads its per-host overrides lazily, on the next read, so read
   // once when the connected server changes; that reload is what notifies the
   // subscription above with the new server's levels.
@@ -1306,7 +1338,7 @@ function Main() {
   // Notify the popout window whenever the data it mirrors changes.
   useEffect(() => {
     popoutListenersRef.current.forEach((cb) => cb())
-  }, [allVideoStreams, clients, selectedTileId, streamAudio, watchedTileIds])
+  }, [allVideoStreams, clients, selectedTileId, watchedTileIds])
 
   // Consumer lifetime follows the watch set: watching a stream subscribes to it,
   // stopping unsubscribes. Driven here rather than in VideoGrid because the
@@ -4817,7 +4849,8 @@ function Main() {
     status: statusOf(presences[client?.id]),
     send: sendAutoPresence,
     // Talking unmuted in voice counts as activity (no mouse/keyboard needed).
-    speaking: voice.selfTalking && !micMuted && !deafened
+    talking: voice.selfTalkingStore,
+    muted: micMuted || deafened
   })
 
   // Manual presence (op 6) is a patch: omitted fields are preserved server-side.
@@ -5112,20 +5145,23 @@ function Main() {
       : []
     return {
       channelId: dm.id,
-      entries: callBarEntries({
-        channelId: dm.id,
-        participants: [{ id: client?.id }, ...dmOthers(dm, client?.id)],
-        selfId: client?.id,
-        joined,
-        clientsById: new Map(clients.map((c) => [c.id, c])),
-        speaking: speakingClients,
-        selfMuted: micMuted,
-        selfDeafened: deafened,
-        streamers: new Set(liveStreams.get(dm.id) ?? []),
-        tileOwners: new Set(tileOwners),
-        ringing: new Set(outgoingRings.channelId === dm.id ? outgoingRings.rings.keys() : []),
-        isOffline: (id) => statusOf(presences[id]) === 'offline'
-      }),
+      // The bar reads who is speaking from the store and builds its entries with it.
+      speaking: voice.speaking,
+      entriesFor: (speaking) =>
+        callBarEntries({
+          channelId: dm.id,
+          participants: [{ id: client?.id }, ...dmOthers(dm, client?.id)],
+          selfId: client?.id,
+          joined,
+          clientsById: new Map(clients.map((c) => [c.id, c])),
+          speaking,
+          selfMuted: micMuted,
+          selfDeafened: deafened,
+          streamers: new Set(liveStreams.get(dm.id) ?? []),
+          tileOwners: new Set(tileOwners),
+          ringing: new Set(outgoingRings.channelId === dm.id ? outgoingRings.rings.keys() : []),
+          isOffline: (id) => statusOf(presences[id]) === 'offline'
+        }),
       joined,
       startedAt: callStartedAt(feed, dm.id),
       compact: tab.kind === 'streams',
@@ -5144,28 +5180,81 @@ function Main() {
   // #endregion
 
   // #region ─── Tab chrome: render, describe, menus ───────────────────
+  // Each chat's rows, filtered once per change of the feed rather than on
+  // every render, so a chat's feed keeps its identity while the feed does.
+  const chatFeedOf = useMemo(() => {
+    const byChannel = new Map()
+    return (channelId) => {
+      if (!byChannel.has(channelId)) {
+        byChannel.set(
+          channelId,
+          feed.filter((e) => e.type === 'system' || e.channelId === channelId)
+        )
+      }
+      return byChannel.get(channelId)
+    }
+  }, [feed])
+
+  // What a chat's callbacks run: this render's code, behind wrappers that keep
+  // one identity, so ChatPanel's callbacks stay the same from render to render.
+  const chatHandlers = useLatestHandlers({
+    send: (tabId, ...args) => handleSendMessage(layout.tabs[tabId], ...args),
+    edit: handleEditMessage,
+    deleteMessage: handleDeleteMessage,
+    setFilePublic: handleSetFilePublic,
+    deleteFile: handleDeleteFile,
+    copyLink: handleCopyLink,
+    react: handleReactMessage,
+    loadReactors: handleLoadReactors,
+    typing: handleTyping,
+    loadOlder: loadOlderMessages,
+    loadNewer: loadNewerMessages,
+    retry: retryHistory,
+    jumpToPresent,
+    landed: clearLanding,
+    jumpTo: jumpToMessage,
+    dismissUnread: (channelId) => setUnreadMarkers((prev) => withoutMarker(prev, channelId)),
+    startActivity: handleStartActivity,
+    joinRoom: handleJoinRoom,
+    watchTogether: handleWatchTogether
+  })
+  // Each chat tab's callbacks, bound once to its tab and channel; a tab that
+  // moves to another channel gets a new set.
+  const [chatHandlerSets] = useState(() => new Map())
+  const chatHandlersOf = (tab) => {
+    const held = chatHandlerSets.get(tab.id)
+    if (held?.channelId === tab.ref) return held.handlers
+    const handlers = bindChatHandlers(chatHandlers, tab.id, tab.ref)
+    chatHandlerSets.set(tab.id, { channelId: tab.ref, handlers })
+    return handlers
+  }
+  useEffect(() => {
+    for (const tabId of chatHandlerSets.keys()) {
+      if (!layout.tabs[tabId]) chatHandlerSets.delete(tabId)
+    }
+  }, [layout, chatHandlerSets])
+
   // A pane's view of its active tab; with no tab, the home view (the server
   // traffic log). A chat or Files view works on its own tab's channel.
   const renderTab = (tab) => {
     switch (tab?.kind) {
       case 'chat': {
         const channelId = tab.ref
+        const on = chatHandlersOf(tab)
         return (
           <ChatPanel
-            feed={feed.filter((e) => e.type === 'system' || e.channelId === channelId)}
+            feed={chatFeedOf(channelId)}
             clients={clients}
             selfId={client?.id}
-            onSend={(...args) => handleSendMessage(tab, ...args)}
-            onEditMessage={(messageId, content) => handleEditMessage(channelId, messageId, content)}
-            onDeleteMessage={(messageId) => handleDeleteMessage(channelId, messageId)}
-            onSetFilePublic={(_messageId, fileId, isPublic) =>
-              handleSetFilePublic(channelId, fileId, isPublic)
-            }
-            onDeleteFile={(_messageId, fileId) => handleDeleteFile(channelId, fileId)}
-            onCopyLink={handleCopyLink}
-            onReactMessage={handleReactMessage}
-            onLoadReactors={handleLoadReactors}
-            onTyping={() => handleTyping(channelId)}
+            onSend={on.onSend}
+            onEditMessage={on.onEditMessage}
+            onDeleteMessage={on.onDeleteMessage}
+            onSetFilePublic={on.onSetFilePublic}
+            onDeleteFile={on.onDeleteFile}
+            onCopyLink={on.onCopyLink}
+            onReactMessage={on.onReactMessage}
+            onLoadReactors={on.onLoadReactors}
+            onTyping={on.onTyping}
             onError={showError}
             typingUsers={typingUsersIn(channelId)}
             disabled={channelId == null}
@@ -5173,24 +5262,24 @@ function Main() {
             channelKey={channelId}
             window={windowOf(feedWindows, channelId)}
             channelInfo={chatChannelInfo(channelId)}
-            onLoadOlder={() => loadOlderMessages(channelId)}
-            onLoadNewer={() => loadNewerMessages(channelId)}
-            onRetry={(edge) => retryHistory(channelId, edge)}
-            onJumpToPresent={() => jumpToPresent(channelId)}
+            onLoadOlder={on.onLoadOlder}
+            onLoadNewer={on.onLoadNewer}
+            onRetry={on.onRetry}
+            onJumpToPresent={on.onJumpToPresent}
             landing={landings[channelId] ?? null}
-            onLanded={(nonce) => clearLanding(channelId, nonce)}
+            onLanded={on.onLanded}
             unreadMarker={unreadMarkers[channelId] ?? null}
-            onJumpToUnread={(afterId) => jumpToMessage(channelId, afterId, 'unread')}
-            onDismissUnread={() => setUnreadMarkers((prev) => withoutMarker(prev, channelId))}
+            onJumpToUnread={on.onJumpToUnread}
+            onDismissUnread={on.onDismissUnread}
             pokeTargetName={dmNameOf(channelId)}
             callAction={chatCallAction(tab)}
             activityCatalog={activityCatalog}
             channelRooms={roomsInChannel(rooms, channelId)}
             roomTabs={activityTabRefs}
             activityAccess={activityAccessIn(channelId)}
-            onStartActivity={(activityId) => handleStartActivity(channelId, activityId)}
-            onJoinRoom={handleJoinRoom}
-            onWatchTogether={(videoId, title) => handleWatchTogether(channelId, videoId, title)}
+            onStartActivity={on.onStartActivity}
+            onJoinRoom={on.onJoinRoom}
+            onWatchTogether={on.onWatchTogether}
           />
         )
       }
@@ -5214,14 +5303,13 @@ function Main() {
             onSetStreamWatched={handleSetStreamWatched}
             onStopSharing={shareControl.stop}
             shareControl={shareControl}
-            streamAudio={streamAudio}
             onSetStreamAudio={setStreamAudioState}
             theatre={theatre}
             onToggleTheatre={toggleTheatre}
             voiceClients={clients
               .filter((c) => c.channel_id === selfChannelId)
               .sort((a, b) => (a.name || '').localeCompare(b.name || ''))}
-            speakingClients={speakingClients}
+            speaking={voice.speaking}
             selfId={client?.id}
             micMuted={micMuted}
             deafened={deafened}
@@ -5522,11 +5610,10 @@ function Main() {
 
   // #region ─── Client actions (context value) ────────────────────────
   // Handed to ClientActionsProvider so a client context menu can be opened from
-  // anywhere (currently the sidebar roster and chat message authors).
-  const clientActions = {
-    // The live roster, so an open context menu re-reads its client each render
-    // instead of showing the snapshot it was opened with.
-    clients,
+  // anywhere (currently the sidebar roster and chat message authors). The
+  // handlers keep one identity and run the latest render's code, so the value
+  // changes only with the data it carries.
+  const clientHandlers = useLatestHandlers({
     onOpenDm: handleOpenDm,
     onCall: handleCallUser,
     onPoke: handlePoke,
@@ -5537,24 +5624,62 @@ function Main() {
     onUnban: handleUnbanUser,
     onSetAvatar: handleSetAvatar,
     onSetNickname: handleSetNickname,
-    presences,
     onSetPresence: sendPresence,
     onShowClientSummary: handleShowClientSummary,
-    roles,
     onAssignRole: handleAssignRole,
     onRemoveRole: handleRemoveRole,
-    vanity,
     onToggleVanity: handleToggleVanity,
     onOpenRolesGroups: () => setRolesGroupsOpen(true),
     onOpenStreamDebug: () => handleConnectionInfo({ show: true }),
     onWatchStream: handleWatchStream,
-    canKickMembers,
-    canBanMembers,
-    canMuteMembers,
-    canManageRoles,
-    isAdmin,
     onIssueResetCode: handleIssueResetCode
-  }
+  })
+  const clientActions = useMemo(
+    () => ({
+      // The live roster, so an open context menu re-reads its client each render
+      // instead of showing the snapshot it was opened with.
+      clients,
+      onOpenDm: clientHandlers.onOpenDm,
+      onCall: clientHandlers.onCall,
+      onPoke: clientHandlers.onPoke,
+      onKick: clientHandlers.onKick,
+      onKickFromChannel: clientHandlers.onKickFromChannel,
+      onGag: clientHandlers.onGag,
+      onBan: clientHandlers.onBan,
+      onUnban: clientHandlers.onUnban,
+      onSetAvatar: clientHandlers.onSetAvatar,
+      onSetNickname: clientHandlers.onSetNickname,
+      presences,
+      onSetPresence: clientHandlers.onSetPresence,
+      onShowClientSummary: clientHandlers.onShowClientSummary,
+      roles,
+      onAssignRole: clientHandlers.onAssignRole,
+      onRemoveRole: clientHandlers.onRemoveRole,
+      vanity,
+      onToggleVanity: clientHandlers.onToggleVanity,
+      onOpenRolesGroups: clientHandlers.onOpenRolesGroups,
+      onOpenStreamDebug: clientHandlers.onOpenStreamDebug,
+      onWatchStream: clientHandlers.onWatchStream,
+      canKickMembers,
+      canBanMembers,
+      canMuteMembers,
+      canManageRoles,
+      isAdmin,
+      onIssueResetCode: clientHandlers.onIssueResetCode
+    }),
+    [
+      clients,
+      presences,
+      roles,
+      vanity,
+      canKickMembers,
+      canBanMembers,
+      canMuteMembers,
+      canManageRoles,
+      isAdmin,
+      clientHandlers
+    ]
+  )
 
   // #endregion
 

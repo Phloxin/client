@@ -58,6 +58,8 @@ import {
 } from '../lib/chatScroll'
 import { compareIds, DEFAULT_WINDOW, firstUnreadId, unreadStartsAbove } from '../lib/messageWindow'
 import { clearDraft, getDraft, setDraftReply, setDraftText } from '../lib/drafts'
+import { useLatestHandlers } from '../lib/useLatestHandlers'
+import { formatHourMinute, formatLongDate } from '../lib/timeFormat'
 import { useClientMenu } from './ClientContextMenu'
 import { useClientActions } from '../context/ClientActionsContext'
 import { useAnimationCategory, useSettings } from '../context/SettingsContext'
@@ -314,7 +316,7 @@ function attachmentKind(file) {
 
 function formatTime(ts) {
   if (!ts) return ''
-  return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  return formatHourMinute(ts)
 }
 
 // "Today" / "Yesterday" / "June 24, 2026" label for a day divider.
@@ -325,7 +327,7 @@ function formatDateLabel(ts) {
   yesterday.setDate(today.getDate() - 1)
   if (d.toDateString() === today.toDateString()) return 'Today'
   if (d.toDateString() === yesterday.toDateString()) return 'Yesterday'
-  return d.toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' })
+  return formatLongDate(d)
 }
 
 // Splits text into grapheme clusters so a ZWJ sequence, flag, or skin-tone
@@ -359,15 +361,23 @@ function emojiOnlySizeClass(text) {
 // A message body as markdown. Memoized so the parse only re-runs when the text
 // changes, not on every feed re-render. Emoji-only messages get a jumbo/medium
 // size class.
-// eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
-const MessageText = memo(function MessageText({ text, resolveMention, onImageClick }) {
-  const sizeClass = emojiOnlySizeClass(text)
-  return (
-    <div className={`chat-message-text${sizeClass ? ` ${sizeClass}` : ''}`}>
-      {renderMarkdown(text, resolveMention, onImageClick)}
-    </div>
-  )
-})
+const MessageText = memo(
+  // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+  function MessageText({ text, resolveMention, onImageClick }) {
+    const sizeClass = emojiOnlySizeClass(text)
+    return (
+      <div className={`chat-message-text${sizeClass ? ` ${sizeClass}` : ''}`}>
+        {renderMarkdown(text, resolveMention, onImageClick)}
+      </div>
+    )
+  },
+  // resolveMention follows the roster, which changes on every mute, join or
+  // leave; only a `<@id>` token reads it, so a text without one keeps its parse.
+  (prev, next) =>
+    prev.text === next.text &&
+    prev.onImageClick === next.onImageClick &&
+    (prev.resolveMention === next.resolveMention || !next.text?.includes('<@'))
+)
 
 // The @mention popup's rows, from a ComposerEditor's mention state. `onPick`
 // and `onHover` take the row's index.
@@ -721,6 +731,437 @@ function formatTyping(names) {
   return 'Several people are typing'
 }
 
+// Whether two rosters give the same names to the same ids, in the same order.
+const sameNames = (a, b) =>
+  a === b ||
+  (!!a &&
+    !!b &&
+    a.length === b.length &&
+    a.every((c, i) => String(c.id) === String(b[i].id) && c.name === b[i].name))
+
+// Hover text for a reaction chip: who reacted, with anyone we can't name
+// folded into "+N others". `userIds` is the first page of reactors, fetched on
+// the chip's first hover (onLoadReactors) and kept current by live events, so
+// it can be a subset; `count` covers the rest and `me` supplies "You". Ids
+// compare as strings — roster ids may be numbers while the server's are
+// snowflake strings.
+function reactionTitle(r, selfId, nameOf) {
+  const names = (r.userIds || [])
+    .filter((id) => String(id) !== String(selfId))
+    .map((id) => nameOf(String(id)) || null)
+  if (r.me) names.unshift('You')
+  const known = names.filter(Boolean).slice(0, MAX_REACTION_NAMES)
+  const others = r.count - known.length
+  if (!known.length) return `${r.count} reaction${r.count === 1 ? '' : 's'}`
+  const list = reactionNameList.format(
+    others > 0 ? [...known, `${others} other${others === 1 ? '' : 's'}`] : known
+  )
+  return `${list} reacted with ${r.emoji}`
+}
+
+// One row of the feed: a message, or a system notice. Memoised, and fed only
+// values that keep their identity while its own data is unchanged (the
+// panel's handlers come in as `handlers`, which always run the panel's latest
+// code), so a panel render redraws just the rows that changed: a full pass
+// over 500 rows cost 11 ms. `dayLabel` is the day divider's text, or null
+// when there is none. `utcOffset` is not read: the time formatters are
+// rebuilt when it changes, and a new one redraws the row's times with them.
+/* eslint-disable react/prop-types -- The renderer does not use runtime PropTypes. */
+const MessageRow = memo(function MessageRow({
+  entry,
+  status,
+  dayLabel,
+  grouped,
+  unreadDivider,
+  searchMatch,
+  isEditing,
+  authorKnown,
+  authorName,
+  authorAvatar,
+  replyAuthorName,
+  replyText,
+  kindText,
+  room,
+  hasTab,
+  lookup,
+  editClients,
+  resolveMention,
+  selfId,
+  disabled,
+  canModerate,
+  msgAnim,
+  activityAccess,
+  onJoinRoom,
+  onWatchTogether,
+  handlers
+}) {
+  const dayDivider =
+    dayLabel != null ? (
+      <div key={`day-${entry.id}`} className="chat-day-divider">
+        <span>{dayLabel}</span>
+      </div>
+    ) : null
+
+  if (entry.type === 'system') {
+    return (
+      <div data-anim-status={status}>
+        {dayDivider}
+        <div className="chat-system-entry">{entry.text}</div>
+      </div>
+    )
+  }
+  const callEntry = isCallMessage(entry) || isActivityMessage(entry)
+  // An uploaded file referenced by an embed resolves to the same URL, so
+  // it's shown through the embed card — drop it from standalone attachments.
+  const embedUrls = new Set()
+  for (const em of entry.embeds || []) {
+    for (const med of [em.image, em.thumbnail, em.video]) {
+      if (med?.url) embedUrls.add(med.url)
+    }
+  }
+  const visibleAttachments = (entry.attachments || []).filter((a) => !embedUrls.has(a.url))
+  // Only the author may edit, and only a plain message; the author or a
+  // moderator (canModerate: MANAGE_MESSAGES outside DMs) may delete,
+  // except a call or activity message, which nobody can. The server
+  // enforces both; hide the controls while that row is in edit mode.
+  const isOwn = selfId != null && entry.authorId === selfId
+  const canEdit = isOwn && entry.kind === 'default' && !disabled && !isEditing
+  const canDelete = !callEntry && (isOwn || canModerate) && !disabled && !isEditing
+  const edited = !!entry.editedTs && !isEditing
+  // First image in the message (attachment, else embed image) for Copy Image.
+  const imageUrl =
+    visibleAttachments.find((a) => a.kind === 'image')?.url ||
+    (entry.embeds || []).map((em) => (em.image || em.thumbnail)?.url).find(Boolean) ||
+    null
+  // Replying needs a live composer, but copying doesn't — so a peeked
+  // (disabled) channel still gets a menu, just without Reply.
+  const canReply = !disabled && !isEditing
+  const hasMenu = canReply || canEdit || canDelete || entry.text || imageUrl
+  // Who may make a file public/private or delete it: the uploader (the
+  // message author) or a moderator. The server enforces the real rule.
+  const canManageFiles = (isOwn || canModerate) && !disabled
+  // Opens the shared message menu; from an attachment it also carries
+  // that file, which adds Copy Link / Make Public / Delete File.
+  const openMessageMenu = (e, attachment = null) => {
+    e.preventDefault()
+    e.stopPropagation()
+    handlers.openMenu({
+      id: entry.id,
+      x: e.clientX,
+      y: e.clientY,
+      text: entry.text || null,
+      imageUrl,
+      canEdit,
+      canDelete,
+      // The whole entry, so Reply can seed the composer bar
+      // with the author's name as well as the id.
+      entry: canReply ? entry : null,
+      attachment: attachment ? { ...attachment, canManage: canManageFiles } : null
+    })
+  }
+  // The author's name and avatar open their summary and client menu; the
+  // client is looked up when that happens. One who has left stays inert.
+  const authorProps = authorKnown
+    ? {
+        onContextMenu: (e) => handlers.authorMenu(e, entry.authorId),
+        onClick: () => handlers.showAuthor(entry.authorId)
+      }
+    : {}
+  // Nothing left to show: the message's only file was deleted.
+  const removed =
+    entry.kind === 'default' &&
+    !isEditing &&
+    !entry.text &&
+    !visibleAttachments.length &&
+    !entry.embeds?.length
+  // Accent wash on messages that mention us (directly or @everyone).
+  const mentionsMe =
+    entry.mentionEveryone || (selfId != null && (entry.mentions || []).includes(selfId))
+  return (
+    <div data-mid={entry.id} data-anim-status={status}>
+      {dayDivider}
+      {unreadDivider && (
+        <div className="chat-unread-divider" role="separator" aria-label="New messages">
+          <span className="chat-unread-divider-line" />
+          <span className="chat-unread-divider-tag" aria-hidden="true">
+            New
+          </span>
+        </div>
+      )}
+      <div
+        className={`chat-message${grouped ? ' grouped' : ''}${isCallMessage(entry) ? ' chat-call-message' : ''}${mentionsMe ? ' mentioned' : ''}${searchMatch ? ' search-match' : ''}`}
+        onContextMenu={hasMenu ? (e) => openMessageMenu(e) : undefined}
+      >
+        {!disabled && !isEditing && (
+          <div className="chat-hover-actions">
+            {QUICK_REACTIONS.map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                className="chat-hover-action"
+                title={`React with ${emoji}`}
+                onClick={() => handlers.react(entry.id, emoji)}
+              >
+                {emoji}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="chat-hover-action"
+              title="More reactions"
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect()
+                handlers.pickReaction({ id: entry.id, x: r.right, y: r.bottom + 4 })
+              }}
+            >
+              <IconMoodPlus size={16} />
+            </button>
+            <button
+              type="button"
+              className="chat-hover-action"
+              title="Reply"
+              onClick={() => handlers.reply(entry)}
+            >
+              <IconArrowBackUp size={16} />
+            </button>
+          </div>
+        )}
+        {callEntry ? null : grouped ? (
+          <span className="chat-avatar-spacer" aria-hidden="true" />
+        ) : (
+          // aria-hidden: the avatar duplicates the author name beside it,
+          // which carries the accessible link/menu affordance.
+          <span
+            className={`chat-avatar${authorKnown ? ' chat-avatar-actionable' : ''}`}
+            aria-hidden="true"
+            {...authorProps}
+          >
+            {authorAvatar ? (
+              <img className="chat-avatar-img" src={authorAvatar} alt="" />
+            ) : (
+              authorName.charAt(0).toUpperCase()
+            )}
+          </span>
+        )}
+        <div className="chat-message-body">
+          {entry.replyTo &&
+            (entry.replyTo.message ? (
+              <button
+                type="button"
+                className="chat-reply-preview"
+                title="Jump to the replied message"
+                onClick={() => handlers.jumpTo(entry.replyTo.id)}
+              >
+                <IconArrowBackUp size={13} className="chat-reply-icon" />
+                <span className="chat-reply-author">{replyAuthorName}</span>
+                <span className="chat-reply-text">{replyText}</span>
+              </button>
+            ) : (
+              <div className="chat-reply-preview chat-reply-gone">
+                <IconArrowBackUp size={13} className="chat-reply-icon" />
+                <span className="chat-reply-text">Original message was deleted</span>
+              </div>
+            ))}
+          {!grouped && !callEntry && (
+            <div className="chat-message-header">
+              {authorKnown ? (
+                <span
+                  className="chat-message-author chat-message-author-link"
+                  role="button"
+                  tabIndex={0}
+                  title={`View ${authorName}'s profile`}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      handlers.showAuthor(entry.authorId)
+                    }
+                  }}
+                  {...authorProps}
+                >
+                  {authorName}
+                </span>
+              ) : (
+                <span className="chat-message-author">{authorName}</span>
+              )}
+              <span className="chat-message-time">{formatTime(entry.ts)}</span>
+              {edited && <span className="chat-message-edited">(edited)</span>}
+            </div>
+          )}
+          {isEditing ? (
+            <MessageEditor
+              initialWire={entry.text || ''}
+              clients={editClients}
+              onSave={(content) => handlers.saveEdit(entry.id, content)}
+              onCancel={handlers.cancelEdit}
+            />
+          ) : removed ? (
+            <div className="chat-message-removed">File removed</div>
+          ) : entry.kind === 'activity' ? (
+            <ActivityCard
+              entry={entry}
+              room={room}
+              lookup={lookup}
+              selfId={selfId}
+              hasTab={hasTab}
+              access={activityAccess}
+              onJoinRoom={onJoinRoom}
+              formatTime={formatTime}
+            />
+          ) : callEntry ? (
+            <div className="chat-system-entry chat-call-entry">
+              {entry.kind === 'call_ended' ? (
+                <IconPhoneEnd size={14} stroke={2} />
+              ) : (
+                <IconPhoneCall size={14} stroke={2} />
+              )}
+              <span>{kindText}</span>
+              <span className="chat-call-time">{formatTime(entry.ts)}</span>
+            </div>
+          ) : (
+            <>
+              {entry.kind === 'poke' && (
+                <div className="chat-poke">
+                  <IconHandFinger size={13} stroke={2} />
+                  <span>{kindText}</span>
+                </div>
+              )}
+              {entry.text ? (
+                <MessageText
+                  text={entry.text}
+                  resolveMention={resolveMention}
+                  onImageClick={handlers.viewImage}
+                />
+              ) : (
+                // A kind from a newer server, with no text to fall back on.
+                isUnknownMessage(entry) && (
+                  <div className="chat-message-unsupported">{UNKNOWN_MESSAGE_TEXT}</div>
+                )
+              )}
+            </>
+          )}
+          {grouped && edited && (
+            <span className="chat-message-edited chat-message-edited-inline">(edited)</span>
+          )}
+          {visibleAttachments.length > 0 && (
+            <div className="chat-message-attachments">
+              {visibleAttachments.map((a) => (
+                <div
+                  key={a.id}
+                  className="chat-attachment"
+                  onContextMenu={
+                    hasMenu || a.publicUrl || canManageFiles
+                      ? (e) => openMessageMenu(e, a)
+                      : undefined
+                  }
+                >
+                  {a.kind === 'image' ? (
+                    <img
+                      src={a.url}
+                      alt={a.description || a.name}
+                      title={a.description || undefined}
+                      className="chat-attachment-image"
+                      onClick={() =>
+                        handlers.viewImage({
+                          url: a.url,
+                          name: a.name,
+                          key: `${entry.id}:${a.id}`
+                        })
+                      }
+                    />
+                  ) : a.kind === 'video' ? (
+                    <video
+                      src={a.url}
+                      controls
+                      title={a.description || undefined}
+                      aria-label={a.description || undefined}
+                    />
+                  ) : a.kind === 'audio' && canPlayAudio(a.contentType) ? (
+                    <AudioAttachment attachment={a} onDownload={handlers.download} />
+                  ) : (
+                    <>
+                      <FileAttachment
+                        attachment={a}
+                        onPreview={handlers.viewFile}
+                        onDownload={handlers.download}
+                      />
+                      {previewKind(a.name, a.contentType) != null && (
+                        <TextAttachmentPreview
+                          attachment={a}
+                          onOpenViewer={() => handlers.viewFile(a)}
+                        />
+                      )}
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {(entry.embeds || []).map((embed, idx) => (
+            <MessageEmbed
+              key={idx}
+              embed={embed}
+              onImageClick={(image) => handlers.viewImage({ ...image, key: `${entry.id}:e${idx}` })}
+              onWatchTogether={onWatchTogether}
+            />
+          ))}
+          {/* Rendered even when empty (hidden via :empty) so chips can
+              play their exit animation as the last one is removed. */}
+          <div className="chat-reactions">
+            <AnimatePresence initial={false}>
+              {(entry.reactions || []).map((r) => (
+                <motion.button
+                  key={r.emoji}
+                  type="button"
+                  className={`chat-reaction${r.me ? ' mine' : ''}`}
+                  title={reactionTitle(r, selfId, resolveMention)}
+                  // Enough reactors for the names the title shows, us included.
+                  onMouseEnter={() =>
+                    handlers.loadReactors(entry.id, r.emoji, MAX_REACTION_NAMES + 1)
+                  }
+                  onFocus={() => handlers.loadReactors(entry.id, r.emoji, MAX_REACTION_NAMES + 1)}
+                  onClick={() => handlers.react(entry.id, r.emoji)}
+                  layout={msgAnim}
+                  // Only re-measure when this message's own reactions
+                  // change — otherwise unrelated re-renders (typing
+                  // indicator, new messages) replay the slide and the
+                  // chips drift apart from their message.
+                  layoutDependency={entry.reactions}
+                  {...(msgAnim
+                    ? {
+                        initial: { opacity: 0, scale: 0.4 },
+                        animate: { opacity: 1, scale: 1 },
+                        exit: { opacity: 0, scale: 0.4 },
+                        transition: { duration: 0.15, ease: 'easeOut' }
+                      }
+                    : { initial: false })}
+                >
+                  {r.emoji}
+                  {/* Keyed by count so a change remounts the number and
+                      it ticks in from above. */}
+                  <motion.span
+                    key={msgAnim ? r.count : 'count'}
+                    className="chat-reaction-count"
+                    {...(msgAnim
+                      ? {
+                          initial: { y: -7, opacity: 0 },
+                          animate: { y: 0, opacity: 1 },
+                          transition: { duration: 0.15, ease: 'easeOut' }
+                        }
+                      : {})}
+                  >
+                    {r.count}
+                  </motion.span>
+                </motion.button>
+              ))}
+            </AnimatePresence>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+})
+/* eslint-enable react/prop-types */
+
 function ChatPanel({
   feed,
   clients,
@@ -797,7 +1238,6 @@ function ChatPanel({
     activityAccess !== 'unsupported' &&
     activityCatalog.some((a) => a.id === WATCH_TOGETHER) &&
     (activityAccess === 'ok' || channelRooms.some((r) => r.activity_id === WATCH_TOGETHER))
-  const [text, setText] = useState(() => getDraft(channelKey)?.text || '')
   const [attachments, setAttachments] = useState([])
   // The pending attachment whose options dialog is open, or null. The dialog
   // only shows while that file is still pending.
@@ -827,7 +1267,6 @@ function ChatPanel({
   const [viewerImage, setViewerImage] = useState(null)
   if (draftKey !== channelKey) {
     setDraftKey(channelKey)
-    setText(getDraft(channelKey)?.text || '')
     setMention(null)
     // Its set was the old channel's images.
     setViewerImage(null)
@@ -857,8 +1296,14 @@ function ChatPanel({
 
   // The composer's wire text, mirrored for the draft, the typing notice and
   // the list re-pin; the editor owns the document and is never fed it back.
+  // Kept out of state: a render of the whole feed per keystroke cost 25 ms
+  // with 500 rows, and nothing is drawn from it.
+  const textRef = useRef(null)
   const updateText = (wire) => {
-    setText(wire)
+    if (wire !== textRef.current) {
+      textRef.current = wire
+      followComposer()
+    }
     setDraftText(channelKey, wire)
     if (wire) onTyping?.()
   }
@@ -942,10 +1387,15 @@ function ChatPanel({
   // would sit on is not known yet.
   const unreadAfterId = unreadMarker?.afterId ?? null
   const unreadKey = unreadAfterId == null ? null : `${channelKey}:${unreadAfterId}`
-  const unreadStartsAboveRows = unreadStartsAbove(feed, channelKey, unreadAfterId, feedWindow)
-  const unreadDividerId = unreadStartsAboveRows
-    ? null
-    : firstUnreadId(feed, channelKey, unreadAfterId, selfId)
+  // Both scan the channel's rows, so they run only when what they read changes.
+  const unreadStartsAboveRows = useMemo(
+    () => unreadStartsAbove(feed, channelKey, unreadAfterId, feedWindow),
+    [feed, channelKey, unreadAfterId, feedWindow]
+  )
+  const unreadDividerId = useMemo(
+    () => (unreadStartsAboveRows ? null : firstUnreadId(feed, channelKey, unreadAfterId, selfId)),
+    [unreadStartsAboveRows, feed, channelKey, unreadAfterId, selfId]
+  )
   // The unread bar shows while the first unread message is above the view
   // (`unreadAboveKey`: the marker that was measured so), until its divider has
   // been in view once (`unreadSeenKey`). Both name the marker they were
@@ -1158,14 +1608,22 @@ function ChatPanel({
 
   // The composer sizes itself to its text, squeezing the list. While
   // following, keep the newest message in view: pinBottom's scrollHeight read
-  // forces the layout that includes the composer's new height.
-  useLayoutEffect(() => {
+  // forces the layout that includes the composer's new height. Run from the
+  // change handler, after the editor has drawn the change, and here at mount
+  // and when a channel switch loads a draft that differs from the text before.
+  const followComposer = () => {
     const list = listRef.current
     if (!list || !scrollRef.current.follow) return
     pinBottom(list, scrollRef.current)
     setScrolledUp(false)
     setNewBelow(false)
-  }, [text])
+  }
+  useLayoutEffect(() => {
+    const draft = getDraft(channelKey)?.text || ''
+    if (draft === textRef.current) return
+    textRef.current = draft
+    followComposer()
+  }, [channelKey])
 
   // Close the emoji picker on outside click
   useEffect(() => {
@@ -1412,18 +1870,30 @@ function ChatPanel({
     addFiles(files)
   }
 
+  // The roster by id, the first entry winning as a search from the front would.
+  const clientById = useMemo(() => {
+    const byId = new Map()
+    for (const c of clients || []) if (!byId.has(c.id)) byId.set(c.id, c)
+    return byId
+  }, [clients])
+
   // The message author's roster entry, or undefined if they've since left — in
   // which case their name/avatar stay inert (no summary link, no menu).
-  const resolveClient = (entry) => clients?.find((c) => c.id === entry.authorId)
+  const resolveClient = (entry) => clientById.get(entry.authorId)
 
   const resolveName = (entry) => resolveClient(entry)?.name || entry.author || 'Unknown'
 
-  // Stable per clients-roster so the memoized MessageText only re-parses when
-  // the roster actually changes. Snowflake ids compare as strings — the token
-  // regex captures a string while roster ids may be numbers.
+  // The roster as last seen with different names: a mute, a move or a status
+  // change replaces `clients` without renaming anyone.
+  const [namedClients, setNamedClients] = useState(clients)
+  if (namedClients !== clients && !sameNames(namedClients, clients)) setNamedClients(clients)
+
+  // Stable while no name changes, so the memoized MessageText and the rows
+  // only redraw when a name they show can. Snowflake ids compare as strings —
+  // the token regex captures a string while roster ids may be numbers.
   const resolveMention = useMemo(
-    () => (id) => clients?.find((c) => String(c.id) === id)?.name,
-    [clients]
+    () => (id) => namedClients?.find((c) => String(c.id) === id)?.name,
+    [namedClients]
   )
 
   const lookupClient = useMemo(() => clientLookup(clients), [clients])
@@ -1517,38 +1987,11 @@ function ChatPanel({
     if (currentMatch != null) jumpToMessage(currentMatch)
   }, [currentMatch])
 
-  // Hover text for a reaction chip: who reacted, with anyone we can't name
-  // folded into "+N others". `userIds` is the first page of reactors, fetched on
-  // the chip's first hover (onLoadReactors) and kept current by live events, so
-  // it can be a subset; `count` covers the rest and `me` supplies "You". Ids
-  // compare as strings — roster ids may be numbers while the server's are
-  // snowflake strings.
-  const reactionTitle = (r) => {
-    const names = (r.userIds || [])
-      .filter((id) => String(id) !== String(selfId))
-      .map((id) => clients?.find((c) => String(c.id) === String(id))?.name || null)
-    if (r.me) names.unshift('You')
-    const known = names.filter(Boolean).slice(0, MAX_REACTION_NAMES)
-    const others = r.count - known.length
-    if (!known.length) return `${r.count} reaction${r.count === 1 ? '' : 's'}`
-    const list = reactionNameList.format(
-      others > 0 ? [...known, `${others} other${others === 1 ? '' : 's'}`] : known
-    )
-    return `${list} reacted with ${r.emoji}`
-  }
-
   // One shared context menu for the whole feed (only one can be open at a time),
   // opened by right-clicking any message's author name or avatar. Same menu the
   // sidebar roster shows, minus the voice-only volume control.
   const clientActions = useClientActions()
   const { menu: authorMenu, openMenu: openAuthorMenu } = useClientMenu(clientActions)
-  const authorProps = (c) => {
-    if (!c) return {}
-    return {
-      onContextMenu: (e) => openAuthorMenu(e, c, { isSelf: c.id === selfId, rosterMode: true }),
-      onClick: () => clientActions.onShowClientSummary?.(c.id)
-    }
-  }
 
   // Nothing to show yet: the first page is on its way, or it failed.
   const firstLoad =
@@ -1568,6 +2011,42 @@ function ChatPanel({
     if (editingId === target.id) setEditingId(null)
     onDeleteMessage?.(target.id)
   }
+
+  // What the rows call, kept to one identity for the panel's life.
+  const rowHandlers = useLatestHandlers({
+    openMenu: setMsgMenu,
+    pickReaction: setReactPicker,
+    react: (id, emoji) => onReactMessage?.(id, emoji),
+    loadReactors: (id, emoji, limit) => onLoadReactors?.(id, emoji, limit),
+    reply: startReply,
+    jumpTo: jumpToMessage,
+    // The server would reject it, so the editor stays open with the text
+    // rather than closing on a failed edit.
+    saveEdit: (id, content) => {
+      const tooLong = messageTooLong(content, messageCharLimit())
+      if (tooLong) {
+        onError?.(tooLong)
+        return
+      }
+      onEditMessage?.(id, content)
+      setEditingId(null)
+    },
+    cancelEdit: () => setEditingId(null),
+    viewImage: setViewerImage,
+    viewFile: setViewerFile,
+    download: downloadAttachment,
+    authorMenu: (e, authorId) =>
+      openAuthorMenu(e, clientById.get(authorId), {
+        isSelf: authorId === selfId,
+        rosterMode: true
+      }),
+    showAuthor: (authorId) => clientActions.onShowClientSummary?.(authorId),
+    joinRoom: (roomId) => onJoinRoom(roomId),
+    watchTogether: (videoId, title) => onWatchTogether(videoId, title)
+  })
+  const joinRoom = onJoinRoom ? rowHandlers.joinRoom : undefined
+  const utcOffset = new Date().getTimezoneOffset()
+  const watchTogether = watchTogetherShown ? rowHandlers.watchTogether : undefined
 
   return (
     <div
@@ -1678,23 +2157,16 @@ function ChatPanel({
         )}
         {feedPresence.map(({ item: entry, status }, i) => {
           const prev = feedPresence[i - 1]?.item
-          const dayDivider =
+          const dayLabel =
             entry.ts &&
             (!prev ||
               !prev.ts ||
-              new Date(prev.ts).toDateString() !== new Date(entry.ts).toDateString()) ? (
-              <div key={`day-${entry.id}`} className="chat-day-divider">
-                <span>{formatDateLabel(entry.ts)}</span>
-              </div>
-            ) : null
+              new Date(prev.ts).toDateString() !== new Date(entry.ts).toDateString())
+              ? formatDateLabel(entry.ts)
+              : null
 
           if (entry.type === 'system') {
-            return (
-              <div key={entry.id} data-anim-status={status}>
-                {dayDivider}
-                <div className="chat-system-entry">{entry.text}</div>
-              </div>
-            )
+            return <MessageRow key={entry.id} entry={entry} status={status} dayLabel={dayLabel} />
           }
           // Group consecutive messages from the same author (within a short
           // window, and not split by a system notice or day divider): only the
@@ -1706,7 +2178,7 @@ function ChatPanel({
           const callEntry = isCallMessage(entry) || isActivityMessage(entry)
           const grouped =
             !compact &&
-            !dayDivider &&
+            dayLabel == null &&
             !entry.replyTo &&
             !callEntry &&
             prev &&
@@ -1715,370 +2187,42 @@ function ChatPanel({
             !isActivityMessage(prev) &&
             prev.authorId === entry.authorId &&
             entry.ts - prev.ts < GROUP_WINDOW_MS
-          // An uploaded file referenced by an embed resolves to the same URL, so
-          // it's shown through the embed card — drop it from standalone attachments.
-          const embedUrls = new Set()
-          for (const em of entry.embeds || []) {
-            for (const med of [em.image, em.thumbnail, em.video]) {
-              if (med?.url) embedUrls.add(med.url)
-            }
-          }
-          const visibleAttachments = (entry.attachments || []).filter((a) => !embedUrls.has(a.url))
-          const isEditing = editingId === entry.id
           const author = resolveClient(entry)
-          const authorName = resolveName(entry)
-          // Only the author may edit, and only a plain message; the author or a
-          // moderator (canModerate: MANAGE_MESSAGES outside DMs) may delete,
-          // except a call or activity message, which nobody can. The server
-          // enforces both; hide the controls while that row is in edit mode.
-          const isOwn = selfId != null && entry.authorId === selfId
-          const canEdit = isOwn && entry.kind === 'default' && !disabled && !isEditing
-          const canDelete = !callEntry && (isOwn || canModerate) && !disabled && !isEditing
-          const edited = !!entry.editedTs && !isEditing
-          // First image in the message (attachment, else embed image) for Copy Image.
-          const imageUrl =
-            visibleAttachments.find((a) => a.kind === 'image')?.url ||
-            (entry.embeds || []).map((em) => (em.image || em.thumbnail)?.url).find(Boolean) ||
-            null
-          // Replying needs a live composer, but copying doesn't — so a peeked
-          // (disabled) channel still gets a menu, just without Reply.
-          const canReply = !disabled && !isEditing
-          const hasMenu = canReply || canEdit || canDelete || entry.text || imageUrl
-          // Who may make a file public/private or delete it: the uploader (the
-          // message author) or a moderator. The server enforces the real rule.
-          const canManageFiles = (isOwn || canModerate) && !disabled
-          // Opens the shared message menu; from an attachment it also carries
-          // that file, which adds Copy Link / Make Public / Delete File.
-          const openMessageMenu = (e, attachment = null) => {
-            e.preventDefault()
-            e.stopPropagation()
-            setMsgMenu({
-              id: entry.id,
-              x: e.clientX,
-              y: e.clientY,
-              text: entry.text || null,
-              imageUrl,
-              canEdit,
-              canDelete,
-              // The whole entry, so Reply can seed the composer bar
-              // with the author's name as well as the id.
-              entry: canReply ? entry : null,
-              attachment: attachment ? { ...attachment, canManage: canManageFiles } : null
-            })
-          }
-          // Nothing left to show: the message's only file was deleted.
-          const removed =
-            entry.kind === 'default' &&
-            !isEditing &&
-            !entry.text &&
-            !visibleAttachments.length &&
-            !entry.embeds?.length
-          // Accent wash on messages that mention us (directly or @everyone).
-          const mentionsMe =
-            entry.mentionEveryone || (selfId != null && (entry.mentions || []).includes(selfId))
+          const replied = entry.replyTo?.message
+          const activity = entry.kind === 'activity'
           return (
-            <div key={entry.id} data-mid={entry.id} data-anim-status={status}>
-              {dayDivider}
-              {entry.id === unreadDividerId && (
-                <div className="chat-unread-divider" role="separator" aria-label="New messages">
-                  <span className="chat-unread-divider-line" />
-                  <span className="chat-unread-divider-tag" aria-hidden="true">
-                    New
-                  </span>
-                </div>
-              )}
-              <div
-                className={`chat-message${grouped ? ' grouped' : ''}${isCallMessage(entry) ? ' chat-call-message' : ''}${mentionsMe ? ' mentioned' : ''}${entry.id === currentMatch ? ' search-match' : ''}`}
-                onContextMenu={hasMenu ? (e) => openMessageMenu(e) : undefined}
-              >
-                {!disabled && !isEditing && (
-                  <div className="chat-hover-actions">
-                    {QUICK_REACTIONS.map((emoji) => (
-                      <button
-                        key={emoji}
-                        type="button"
-                        className="chat-hover-action"
-                        title={`React with ${emoji}`}
-                        onClick={() => onReactMessage?.(entry.id, emoji)}
-                      >
-                        {emoji}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      className="chat-hover-action"
-                      title="More reactions"
-                      onClick={(e) => {
-                        const r = e.currentTarget.getBoundingClientRect()
-                        setReactPicker({ id: entry.id, x: r.right, y: r.bottom + 4 })
-                      }}
-                    >
-                      <IconMoodPlus size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      className="chat-hover-action"
-                      title="Reply"
-                      onClick={() => startReply(entry)}
-                    >
-                      <IconArrowBackUp size={16} />
-                    </button>
-                  </div>
-                )}
-                {callEntry ? null : grouped ? (
-                  <span className="chat-avatar-spacer" aria-hidden="true" />
-                ) : (
-                  // aria-hidden: the avatar duplicates the author name beside it,
-                  // which carries the accessible link/menu affordance.
-                  <span
-                    className={`chat-avatar${author ? ' chat-avatar-actionable' : ''}`}
-                    aria-hidden="true"
-                    {...authorProps(author)}
-                  >
-                    {author?.avatar ? (
-                      <img className="chat-avatar-img" src={author.avatar} alt="" />
-                    ) : (
-                      authorName.charAt(0).toUpperCase()
-                    )}
-                  </span>
-                )}
-                <div className="chat-message-body">
-                  {entry.replyTo &&
-                    (entry.replyTo.message ? (
-                      <button
-                        type="button"
-                        className="chat-reply-preview"
-                        title="Jump to the replied message"
-                        onClick={() => jumpToMessage(entry.replyTo.id)}
-                      >
-                        <IconArrowBackUp size={13} className="chat-reply-icon" />
-                        <span className="chat-reply-author">
-                          {resolveName(entry.replyTo.message)}
-                        </span>
-                        <span className="chat-reply-text">
-                          {previewText(
-                            entry.replyTo.message,
-                            resolveMention,
-                            kindLabel(entry.replyTo.message)
-                          )}
-                        </span>
-                      </button>
-                    ) : (
-                      <div className="chat-reply-preview chat-reply-gone">
-                        <IconArrowBackUp size={13} className="chat-reply-icon" />
-                        <span className="chat-reply-text">Original message was deleted</span>
-                      </div>
-                    ))}
-                  {!grouped && !callEntry && (
-                    <div className="chat-message-header">
-                      {author ? (
-                        <span
-                          className="chat-message-author chat-message-author-link"
-                          role="button"
-                          tabIndex={0}
-                          title={`View ${authorName}'s profile`}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault()
-                              clientActions.onShowClientSummary?.(entry.authorId)
-                            }
-                          }}
-                          {...authorProps(author)}
-                        >
-                          {authorName}
-                        </span>
-                      ) : (
-                        <span className="chat-message-author">{authorName}</span>
-                      )}
-                      <span className="chat-message-time">{formatTime(entry.ts)}</span>
-                      {edited && <span className="chat-message-edited">(edited)</span>}
-                    </div>
-                  )}
-                  {isEditing ? (
-                    <MessageEditor
-                      initialWire={entry.text || ''}
-                      clients={clients}
-                      onSave={(content) => {
-                        // The server would reject it, so the editor stays open
-                        // with the text rather than closing on a failed edit.
-                        const tooLong = messageTooLong(content, messageCharLimit())
-                        if (tooLong) {
-                          onError?.(tooLong)
-                          return
-                        }
-                        onEditMessage?.(entry.id, content)
-                        setEditingId(null)
-                      }}
-                      onCancel={() => setEditingId(null)}
-                    />
-                  ) : removed ? (
-                    <div className="chat-message-removed">File removed</div>
-                  ) : entry.kind === 'activity' ? (
-                    <ActivityCard
-                      entry={entry}
-                      room={findRoom(channelRooms, entry.activity?.room_id)}
-                      lookup={lookupClient}
-                      selfId={selfId}
-                      hasTab={!!roomTabs?.has(entry.activity?.room_id)}
-                      access={activityAccess}
-                      onJoinRoom={onJoinRoom}
-                      formatTime={formatTime}
-                    />
-                  ) : callEntry ? (
-                    <div className="chat-system-entry chat-call-entry">
-                      {entry.kind === 'call_ended' ? (
-                        <IconPhoneEnd size={14} stroke={2} />
-                      ) : (
-                        <IconPhoneCall size={14} stroke={2} />
-                      )}
-                      <span>{kindLabel(entry)}</span>
-                      <span className="chat-call-time">{formatTime(entry.ts)}</span>
-                    </div>
-                  ) : (
-                    <>
-                      {entry.kind === 'poke' && (
-                        <div className="chat-poke">
-                          <IconHandFinger size={13} stroke={2} />
-                          <span>{kindLabel(entry)}</span>
-                        </div>
-                      )}
-                      {entry.text ? (
-                        <MessageText
-                          text={entry.text}
-                          resolveMention={resolveMention}
-                          onImageClick={setViewerImage}
-                        />
-                      ) : (
-                        // A kind from a newer server, with no text to fall back on.
-                        isUnknownMessage(entry) && (
-                          <div className="chat-message-unsupported">{UNKNOWN_MESSAGE_TEXT}</div>
-                        )
-                      )}
-                    </>
-                  )}
-                  {grouped && edited && (
-                    <span className="chat-message-edited chat-message-edited-inline">(edited)</span>
-                  )}
-                  {visibleAttachments.length > 0 && (
-                    <div className="chat-message-attachments">
-                      {visibleAttachments.map((a) => (
-                        <div
-                          key={a.id}
-                          className="chat-attachment"
-                          onContextMenu={
-                            hasMenu || a.publicUrl || canManageFiles
-                              ? (e) => openMessageMenu(e, a)
-                              : undefined
-                          }
-                        >
-                          {a.kind === 'image' ? (
-                            <img
-                              src={a.url}
-                              alt={a.description || a.name}
-                              title={a.description || undefined}
-                              className="chat-attachment-image"
-                              onClick={() =>
-                                setViewerImage({
-                                  url: a.url,
-                                  name: a.name,
-                                  key: `${entry.id}:${a.id}`
-                                })
-                              }
-                            />
-                          ) : a.kind === 'video' ? (
-                            <video
-                              src={a.url}
-                              controls
-                              title={a.description || undefined}
-                              aria-label={a.description || undefined}
-                            />
-                          ) : a.kind === 'audio' && canPlayAudio(a.contentType) ? (
-                            <AudioAttachment attachment={a} onDownload={downloadAttachment} />
-                          ) : (
-                            <>
-                              <FileAttachment
-                                attachment={a}
-                                onPreview={setViewerFile}
-                                onDownload={downloadAttachment}
-                              />
-                              {previewKind(a.name, a.contentType) != null && (
-                                <TextAttachmentPreview
-                                  attachment={a}
-                                  onOpenViewer={() => setViewerFile(a)}
-                                />
-                              )}
-                            </>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {(entry.embeds || []).map((embed, idx) => (
-                    <MessageEmbed
-                      key={idx}
-                      embed={embed}
-                      onImageClick={(image) =>
-                        setViewerImage({ ...image, key: `${entry.id}:e${idx}` })
-                      }
-                      onWatchTogether={watchTogetherShown ? onWatchTogether : undefined}
-                    />
-                  ))}
-                  {/* Rendered even when empty (hidden via :empty) so chips can
-                      play their exit animation as the last one is removed. */}
-                  <div className="chat-reactions">
-                    <AnimatePresence initial={false}>
-                      {(entry.reactions || []).map((r) => (
-                        <motion.button
-                          key={r.emoji}
-                          type="button"
-                          className={`chat-reaction${r.me ? ' mine' : ''}`}
-                          title={reactionTitle(r)}
-                          // Enough reactors for the names the title shows, us included.
-                          onMouseEnter={() =>
-                            onLoadReactors?.(entry.id, r.emoji, MAX_REACTION_NAMES + 1)
-                          }
-                          onFocus={() =>
-                            onLoadReactors?.(entry.id, r.emoji, MAX_REACTION_NAMES + 1)
-                          }
-                          onClick={() => onReactMessage?.(entry.id, r.emoji)}
-                          layout={msgAnim}
-                          // Only re-measure when this message's own reactions
-                          // change — otherwise unrelated re-renders (typing
-                          // indicator, new messages) replay the slide and the
-                          // chips drift apart from their message.
-                          layoutDependency={entry.reactions}
-                          {...(msgAnim
-                            ? {
-                                initial: { opacity: 0, scale: 0.4 },
-                                animate: { opacity: 1, scale: 1 },
-                                exit: { opacity: 0, scale: 0.4 },
-                                transition: { duration: 0.15, ease: 'easeOut' }
-                              }
-                            : { initial: false })}
-                        >
-                          {r.emoji}
-                          {/* Keyed by count so a change remounts the number and
-                              it ticks in from above. */}
-                          <motion.span
-                            key={msgAnim ? r.count : 'count'}
-                            className="chat-reaction-count"
-                            {...(msgAnim
-                              ? {
-                                  initial: { y: -7, opacity: 0 },
-                                  animate: { y: 0, opacity: 1 },
-                                  transition: { duration: 0.15, ease: 'easeOut' }
-                                }
-                              : {})}
-                          >
-                            {r.count}
-                          </motion.span>
-                        </motion.button>
-                      ))}
-                    </AnimatePresence>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <MessageRow
+              key={entry.id}
+              entry={entry}
+              status={status}
+              dayLabel={dayLabel}
+              grouped={grouped}
+              unreadDivider={entry.id === unreadDividerId}
+              searchMatch={entry.id === currentMatch}
+              isEditing={editingId === entry.id}
+              authorKnown={!!author}
+              authorName={resolveName(entry)}
+              authorAvatar={author?.avatar}
+              replyAuthorName={replied ? resolveName(replied) : undefined}
+              replyText={
+                replied ? previewText(replied, resolveMention, kindLabel(replied)) : undefined
+              }
+              kindText={callEntry || entry.kind === 'poke' ? kindLabel(entry) : undefined}
+              room={activity ? findRoom(channelRooms, entry.activity?.room_id) : undefined}
+              hasTab={activity ? !!roomTabs?.has(entry.activity?.room_id) : undefined}
+              lookup={activity ? lookupClient : undefined}
+              editClients={editingId === entry.id ? clients : undefined}
+              resolveMention={resolveMention}
+              selfId={selfId}
+              disabled={disabled}
+              canModerate={canModerate}
+              msgAnim={msgAnim}
+              activityAccess={activityAccess}
+              onJoinRoom={joinRoom}
+              onWatchTogether={watchTogether}
+              handlers={rowHandlers}
+              utcOffset={utcOffset}
+            />
           )
         })}
         {!feedWindow.atLatest && (

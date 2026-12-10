@@ -26,7 +26,13 @@ import {
   IconHeadphones,
   IconHeadphonesOff
 } from '@tabler/icons-react'
-import { setVideoStreamRoles, startStreamDebugStats, subscribeStreamViewers } from '../lib/soup'
+import {
+  getAllStreamAudioState,
+  setVideoStreamRoles,
+  startStreamDebugStats,
+  subscribeStreamAudio,
+  subscribeStreamViewers
+} from '../lib/soup'
 import { useImageColors } from '../lib/imageColors'
 import { useWheelSlider } from '../lib/useWheelSlider'
 import { syncSelfPreviewPlayback } from '../lib/selfPreviewPlayback'
@@ -38,6 +44,7 @@ import {
   resolveStreamFocus
 } from '../lib/streamView'
 import { sortTiles } from '../lib/streamTiles'
+import { useSpeaking } from '../lib/speakingStore'
 import { spring } from '../lib/motionPresets'
 import { useAnimationCategory } from '../context/SettingsContext'
 import {
@@ -53,7 +60,6 @@ import StreamDebugOverlay from './StreamDebugOverlay'
 // theatre-mode props always.
 const EMPTY_WATCHED = new Set()
 const EMPTY_LIST = []
-const EMPTY_SPEAKING = {}
 const EMPTY_AUDIO = {}
 // A stream with no audio override plays at 100%, unmuted.
 const DEFAULT_STREAM_AUDIO = { volume: 1, muted: false }
@@ -175,6 +181,18 @@ function StreamPausedOverlay({ compact = false, isSelf = false }) {
   )
 }
 
+// A theatre rail participant. Its own component so a speaking ring flip
+// redraws only this chip.
+// eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+function TheatreParticipant({ speaking, clientId, title, children }) {
+  const speakingNow = useSpeaking(speaking, clientId)
+  return (
+    <div className={`theatre-participant${speakingNow ? ' speaking' : ''}`} title={title}>
+      {children}
+    </div>
+  )
+}
+
 // The stream view. The main area shows what you are looking at and a strip of
 // thumbnails below it holds every other stream (partitionStreamView): the
 // focused stream fills the main area alone, or with nothing focused the watched
@@ -207,8 +225,9 @@ function VideoGrid({
   // Per-stream screen-share audio, { [clientId]: { volume (gain, 1 = 100%),
   // muted } }; a client without an entry is at 100%. Every watched stream is
   // audible at once, each at its own level. onSetStreamAudio(clientId, patch)
-  // changes one (routed to the opener's soup when popped out).
-  streamAudio = EMPTY_AUDIO,
+  // changes one (routed to the opener's soup when popped out). Given only in
+  // the pop-out; the app's own window reads playback's levels itself.
+  streamAudio: streamAudioProp,
   onSetStreamAudio,
   // Theatre mode: fills the window with participant icons + voice controls
   // overlaid. Only the main window supplies these (the popout omits them, so
@@ -216,7 +235,8 @@ function VideoGrid({
   theatre = false,
   onToggleTheatre,
   voiceClients = EMPTY_LIST,
-  speakingClients = EMPTY_SPEAKING,
+  // Who is speaking (lib/speakingStore), for the rail's rings.
+  speaking,
   selfId,
   micMuted = false,
   deafened = false,
@@ -339,6 +359,19 @@ function VideoGrid({
     return subscribeStreamViewers(setLocalStreamViewers)
   }, [streamViewersProp])
   const streamViewers = streamViewersProp ?? localStreamViewers
+  // A level change renders the grid, not the app around it. A plain state
+  // update from playback's listener, so it renders when and with what Main's
+  // copy of the levels did.
+  const [localStreamAudio, setLocalStreamAudio] = useState(() =>
+    streamAudioProp ? EMPTY_AUDIO : getAllStreamAudioState()
+  )
+  useEffect(() => {
+    if (streamAudioProp) return
+    const update = () => setLocalStreamAudio(getAllStreamAudioState())
+    update()
+    return subscribeStreamAudio(update)
+  }, [streamAudioProp])
+  const streamAudio = streamAudioProp ?? localStreamAudio
   const [viewersOpen, setViewersOpen] = useState(false)
 
   const sortedStreams = sortTiles(streams)
@@ -963,18 +996,13 @@ function VideoGrid({
   // a speaking ring, a mute/deafen badge, a streaming marker, and the name.
   const renderParticipant = (c) => {
     const isSelfC = c.id === selfId
-    const speaking = !!speakingClients[c.id]
     // Our own live toggles beat the roster echo; others come from their voice
     // state (a server gag reads as muted, matching the sidebar indicator).
     const cDeaf = isSelfC ? deafened : !!c.self_deaf
     const cMic = isSelfC ? micMuted : !!c.self_mute || !!c.server_mute
     const initial = c.name?.charAt(0).toUpperCase() ?? '?'
     return (
-      <div
-        key={c.id}
-        className={`theatre-participant${speaking ? ' speaking' : ''}`}
-        title={c.name}
-      >
+      <TheatreParticipant key={c.id} speaking={speaking} clientId={c.id} title={c.name}>
         <span className="theatre-avatar">
           {c.avatar ? (
             <img className="theatre-avatar-img" src={c.avatar} alt="" aria-hidden="true" />
@@ -995,7 +1023,7 @@ function VideoGrid({
         {streamingClientIds.has(c.id) && (
           <IconVideoFilled size={14} className="theatre-streaming-icon" aria-label="Streaming" />
         )}
-      </div>
+      </TheatreParticipant>
     )
   }
 

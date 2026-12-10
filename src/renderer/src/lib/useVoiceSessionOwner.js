@@ -25,6 +25,10 @@ import { getScreenAudioCapabilities } from './screenAudio'
 import { audioOptionsFor } from './captureOptions'
 import { dmDisplayName } from './dm'
 import { sourceOfProducedType, tileIdOf } from './streamTiles'
+import { createSpeakingStore } from './speakingStore'
+
+// The key our own speaking state is held under in the session's selfSpeakingStore.
+export const SELF_SPEAKING = 'self'
 
 // Chromium's OverconstrainedError has an empty message, so err.message alone
 // would render a blank banner. Each error name gets its own remedy text.
@@ -106,11 +110,15 @@ export function useVoiceSessionOwner({
   // null while closed, else the tab it opened on ('screens' | 'devices').
   const [sourcePickerOpen, setSourcePickerOpen] = useState(null)
   const [videoStreams, setVideoStreams] = useState([])
-  const [speakingClients, setSpeakingClients] = useState({})
-  // Our own speaking state, for the system-tray mic indicator.
-  const [selfSpeaking, setSelfSpeaking] = useState(false)
-  // Our own "talking" decision, for auto-idle.
-  const [selfTalking, setSelfTalking] = useState(false)
+  // Who is speaking, read by each ring for its own client (lib/speakingStore).
+  const [speaking] = useState(createSpeakingStore)
+  // Our own speaking state, for the system-tray mic indicator, under SELF_SPEAKING.
+  // A store of its own: a channel switch clears the rings but leaves this.
+  const [selfSpeakingStore] = useState(createSpeakingStore)
+  // Our own "talking" decision, for auto-idle, under SELF_SPEAKING. A store of
+  // its own, so its flips neither render the owner nor reach the tray's
+  // listener on the store above; the resets clear both together.
+  const [selfTalkingStore] = useState(createSpeakingStore)
   const { micSettings } = useSettings()
 
   const joinedRef = useRef(false)
@@ -205,11 +213,8 @@ export function useVoiceSessionOwner({
   }
 
   const handleClientSpeaking = (clientId, isSpeaking) => {
-    setSpeakingClients((prev) => {
-      if (!!prev[clientId] === isSpeaking) return prev
-      return { ...prev, [clientId]: isSpeaking }
-    })
-    if (clientId === selfIdRef.current) setSelfSpeaking(isSpeaking)
+    speaking.set(clientId, isSpeaking)
+    if (clientId === selfIdRef.current) selfSpeakingStore.set(SELF_SPEAKING, isSpeaking)
   }
 
   // Cut a sleeping ladder's remaining delay short (a device re-enumerated).
@@ -409,9 +414,9 @@ export function useVoiceSessionOwner({
     activeShareRef.current = noShareHandles()
     setShares(NO_SHARES)
     setVideoStreams([])
-    setSpeakingClients({})
-    setSelfSpeaking(false)
-    setSelfTalking(false)
+    speaking.clear()
+    selfSpeakingStore.set(SELF_SPEAKING, false)
+    selfTalkingStore.set(SELF_SPEAKING, false)
   }
 
   // Fired on a teardown: our own leave (no argument), or soup giving up on
@@ -563,7 +568,7 @@ export function useVoiceSessionOwner({
     onMediaState: handleMediaState,
     onVideoStream: handleVideoStream,
     onClientSpeaking: handleClientSpeaking,
-    onLocalTalking: setSelfTalking,
+    onLocalTalking: (talking) => selfTalkingStore.set(SELF_SPEAKING, talking),
     onStreamEnded: handleStreamEnded,
     onStreamPaused: handleStreamPaused,
     onScreenAudioError: handleScreenAudioError
@@ -641,7 +646,7 @@ export function useVoiceSessionOwner({
     cancelPublishRetries()
     setShares(NO_SHARES)
     setVideoStreams([])
-    setSpeakingClients({})
+    speaking.clear()
   }
 
   const handleLeave = () => {
@@ -654,9 +659,9 @@ export function useVoiceSessionOwner({
     setJoined(false)
     setShares(NO_SHARES)
     setVideoStreams([])
-    setSpeakingClients({})
-    setSelfSpeaking(false)
-    setSelfTalking(false)
+    speaking.clear()
+    selfSpeakingStore.set(SELF_SPEAKING, false)
+    selfTalkingStore.set(SELF_SPEAKING, false)
     setSourcePickerOpen(null)
     setSessionChannel(null)
   }
@@ -1024,9 +1029,9 @@ export function useVoiceSessionOwner({
       errorChannelId: error ? errorChannelId : null,
       shares,
       videoStreams,
-      speakingClients,
-      selfSpeaking,
-      selfTalking,
+      speaking,
+      selfSpeakingStore,
+      selfTalkingStore,
       sourcePickerOpen,
       ...actions
     }),
@@ -1038,9 +1043,9 @@ export function useVoiceSessionOwner({
       errorChannelId,
       shares,
       videoStreams,
-      speakingClients,
-      selfSpeaking,
-      selfTalking,
+      speaking,
+      selfSpeakingStore,
+      selfTalkingStore,
       sourcePickerOpen,
       actions
     ]

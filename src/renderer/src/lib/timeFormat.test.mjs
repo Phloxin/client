@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { formatClock, formatShortDateTime } from './timeFormat.js'
+import { formatClock, formatHourMinute, formatLongDate, formatShortDateTime } from './timeFormat.js'
 
 // A spread of instants: both halves of the day, midnight and noon, month and
 // year edges, and the hours around the usual DST switches.
@@ -31,11 +31,31 @@ test('formatShortDateTime gives what toLocaleString gives with the same options'
   }
 })
 
-test('both take what new Date takes: a Date and an ISO string read the same as the number', () => {
+test('formatHourMinute gives what toLocaleTimeString gives with the same options', () => {
+  for (const ts of instants) {
+    const expected = new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    assert.equal(formatHourMinute(ts), expected, `at ${new Date(ts).toISOString()}`)
+  }
+})
+
+test('formatLongDate gives what toLocaleDateString gives with the same options', () => {
+  for (const ts of instants) {
+    const expected = new Date(ts).toLocaleDateString([], {
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric'
+    })
+    assert.equal(formatLongDate(ts), expected, `at ${new Date(ts).toISOString()}`)
+  }
+})
+
+test('all four take what new Date takes: a Date and an ISO string read the same as the number', () => {
   const ts = Date.UTC(2026, 5, 15, 13, 5)
   for (const value of [new Date(ts), new Date(ts).toISOString()]) {
     assert.equal(formatClock(value), formatClock(ts))
     assert.equal(formatShortDateTime(value), formatShortDateTime(ts))
+    assert.equal(formatHourMinute(value), formatHourMinute(ts))
+    assert.equal(formatLongDate(value), formatLongDate(ts))
   }
 })
 
@@ -57,12 +77,18 @@ const uncachedClock = (ts) =>
   new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 const uncachedShortDateTime = (ts) =>
   new Date(ts).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
+const uncachedHourMinute = (ts) =>
+  new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+const uncachedLongDate = (ts) =>
+  new Date(ts).toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' })
 
-test('after the system timezone changes, both give what the uncached calls give in the new zone', () => {
+test('after the system timezone changes, all four give what the uncached calls give in the new zone', () => {
   const berlin = inZone('Europe/Berlin', () => {
     for (const ts of instants) {
       assert.equal(formatClock(ts), uncachedClock(ts))
       assert.equal(formatShortDateTime(ts), uncachedShortDateTime(ts))
+      assert.equal(formatHourMinute(ts), uncachedHourMinute(ts))
+      assert.equal(formatLongDate(ts), uncachedLongDate(ts))
     }
     return instants.map(formatClock)
   })
@@ -70,6 +96,8 @@ test('after the system timezone changes, both give what the uncached calls give 
     for (const ts of instants) {
       assert.equal(formatClock(ts), uncachedClock(ts), `at ${new Date(ts).toISOString()}`)
       assert.equal(formatShortDateTime(ts), uncachedShortDateTime(ts))
+      assert.equal(formatHourMinute(ts), uncachedHourMinute(ts))
+      assert.equal(formatLongDate(ts), uncachedLongDate(ts))
     }
     return instants.map(formatClock)
   })
@@ -104,16 +132,19 @@ test('the formatters are built once per zone, with rows from both sides of DST, 
       for (const ts of [winter, summer, ...instants]) {
         fresh.formatClock(ts)
         fresh.formatShortDateTime(ts)
+        fresh.formatHourMinute(ts)
+        fresh.formatLongDate(ts)
       }
     }
     fresh.formatClock(NaN)
   })
-  assert.equal(built, 2)
+  // One of each of the four formatters.
+  assert.equal(built, 4)
 
   inZone('Asia/Tokyo', () => {
     for (const ts of instants) fresh.formatClock(ts)
   })
-  assert.equal(built, 4)
+  assert.equal(built, 8)
 })
 
 test('an invalid date reads "Invalid Date", as the toLocale methods do, instead of throwing', () => {
@@ -126,5 +157,7 @@ test('an invalid date reads "Invalid Date", as the toLocale methods do, instead 
       formatShortDateTime(value),
       new Date(value).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
     )
+    assert.equal(formatHourMinute(value), uncachedHourMinute(value))
+    assert.equal(formatLongDate(value), uncachedLongDate(value))
   }
 })

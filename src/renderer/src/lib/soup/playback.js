@@ -46,10 +46,13 @@ const streamAudioListeners = createListeners('stream audio')
 // host is not: no control for a client outlives the connection to its server.
 const clientAudioListeners = createListeners('client audio')
 const clientAudioOverrides = createAudioOverrideStore(CLIENT_AUDIO_OVERRIDES_KEY)
-const streamAudioOverrides = createAudioOverrideStore(
-  STREAM_AUDIO_OVERRIDES_KEY,
-  streamAudioListeners.notify
-)
+// What getAllStreamAudioState returns, kept until the overrides change so a
+// subscriber can tell a change by identity; null once they have.
+let streamAudioSnapshot = null
+const streamAudioOverrides = createAudioOverrideStore(STREAM_AUDIO_OVERRIDES_KEY, () => {
+  streamAudioSnapshot = null
+  streamAudioListeners.notify()
+})
 
 // ─── Rebuildable remote-audio Web Audio graph ────────────────────
 // Given an audio entry (carries stream / clientId / producedType), build the
@@ -613,6 +616,7 @@ export function setStreamAudioState(clientId, { volume, muted } = {}) {
     muted: muted != null ? muted : current.muted
   }
   streamAudioOverrides.set(clientId, next)
+  streamAudioSnapshot = null
   // Unmuting or raising a stream is the user asking to hear it now, so wake a
   // suspended playback context. (Building an audio graph resumes the context
   // too, via getPlaybackContext; this covers one that has suspended since.)
@@ -630,13 +634,19 @@ export function getStreamAudioState(clientId) {
 
 // Plain-object snapshot of the current host's stream-audio overrides,
 // { [clientId]: { volume, muted } }. A client without an entry is at the
-// default (100%, unmuted).
+// default (100%, unmuted). The same object until the next change or reload,
+// so callers must not write to it.
 export function getAllStreamAudioState() {
-  const snapshot = {}
-  for (const [clientId, state] of streamAudioOverrides.entries()) {
-    snapshot[clientId] = { ...state }
+  // Reading is what reloads the overrides for a new server host.
+  streamAudioOverrides.ensure()
+  if (!streamAudioSnapshot) {
+    const snapshot = {}
+    for (const [clientId, state] of streamAudioOverrides.entries()) {
+      snapshot[clientId] = { ...state }
+    }
+    streamAudioSnapshot = snapshot
   }
-  return snapshot
+  return streamAudioSnapshot
 }
 
 // `cb()` runs after any stream-audio change and after the overrides reload for

@@ -20,7 +20,9 @@ function current() {
   if (offset !== builtAtOffset) {
     formatters = {
       clock: new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' }),
-      shortDateTime: new Intl.DateTimeFormat([], { dateStyle: 'short', timeStyle: 'short' })
+      shortDateTime: new Intl.DateTimeFormat([], { dateStyle: 'short', timeStyle: 'short' }),
+      hourMinute: new Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit' }),
+      longDate: new Intl.DateTimeFormat([], { month: 'long', day: 'numeric', year: 'numeric' })
     }
     builtAtOffset = offset
   }
@@ -39,3 +41,9 @@ export const formatClock = (value) => formatWith('clock', value)
 
 // "12/10/26, 9:41 AM": toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }).
 export const formatShortDateTime = (value) => formatWith('shortDateTime', value)
+
+// "9:41 AM": toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).
+export const formatHourMinute = (value) => formatWith('hourMinute', value)
+
+// "December 10, 2026": toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' }).
+export const formatLongDate = (value) => formatWith('longDate', value)

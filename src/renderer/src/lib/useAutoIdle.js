@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSettings } from '../context/SettingsContext'
 import { createAutoIdleController, IDLE_POLL_INTERVAL_MS, idleSecondsWithVoice } from './autoIdle'
+import { SELF_SPEAKING } from './useVoiceSessionOwner'
 
-// `speaking`: we are talking unmuted in voice right now. It resets the idle
-// clock like input does, so someone mid-conversation never drifts to Away.
-export function useAutoIdle({ scope, connected, status, send, speaking = false }) {
+// Talking unmuted in voice (`talking`, the session's store of our own talking
+// state, while not `muted`) resets the idle clock like input does, so someone
+// mid-conversation never drifts to Away.
+export function useAutoIdle({ scope, connected, status, send, talking, muted = false }) {
   const { autoIdleSettings } = useSettings()
   const [controller] = useState(createAutoIdleController)
   // Read by the poll, so speech flips don't restart the polling effect.
-  const speakingRef = useRef(speaking)
+  const speakingRef = useRef(false)
   const lastSpokeAtRef = useRef(null)
 
   // Keep ownership through a transient reconnect, but never across logouts,
@@ -18,15 +20,25 @@ export function useAutoIdle({ scope, connected, status, send, speaking = false }
     lastSpokeAtRef.current = null
   }, [controller, scope])
 
-  // Stamp the end of each burst of speech; while speaking the poll uses now.
+  // Stamp the start and end of each burst of speech; while speaking the poll
+  // uses now. Talking is followed from its store here, so its flips do not
+  // render the caller; a change of `muted` starts or ends a burst as well.
   useEffect(() => {
+    let speaking = !muted && !!talking?.get(SELF_SPEAKING)
     speakingRef.current = speaking
-    if (!speaking) return
-    lastSpokeAtRef.current = Date.now()
-    return () => {
+    if (speaking) lastSpokeAtRef.current = Date.now()
+    const unsubscribe = talking?.subscribe(() => {
+      const next = !muted && talking.get(SELF_SPEAKING)
+      if (next === speaking) return
+      speaking = next
+      speakingRef.current = next
       lastSpokeAtRef.current = Date.now()
+    })
+    return () => {
+      unsubscribe?.()
+      if (speaking) lastSpokeAtRef.current = Date.now()
     }
-  }, [speaking])
+  }, [talking, muted])
 
   useEffect(() => {
     const ipc = window.electron?.ipcRenderer

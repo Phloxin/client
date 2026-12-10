@@ -11,6 +11,7 @@ import {
 } from '@tabler/icons-react'
 import { useAnimationCategory } from '../context/SettingsContext'
 import { useElapsed } from '../lib/activities/useElapsed'
+import { useSpeakingMap } from '../lib/speakingStore'
 import { collapseSection, spring } from '../lib/motionPresets'
 import './DmCallBar.css'
 
@@ -381,15 +382,19 @@ export function DmCallBar({
 
 // A pane's place for the call bar, above its view. Always rendered, so the bar
 // folds in and out as a call starts and ends; keyed by the view, so a switch of
-// views brings its bar (or none) with it at once.
+// views brings its bar (or none) with it at once. `call.entriesFor(speaking)`
+// builds the participants with who is speaking, read here from `call.speaking`
+// (lib/speakingStore) so a ring flip redraws only the bar; a bar on its way out
+// keeps the entries it last had.
 export function DmCallBarSlot({ viewKey, call }) {
   const anim = useAnimationCategory('callBar')
+  const speaking = useSpeakingMap(call?.speaking)
   return (
     <AnimatePresence key={viewKey} initial={false}>
       {call && (
         <motion.div key="bar" className="dm-call-slot" {...collapseSection(anim)}>
           <div className="dm-call-pad">
-            <DmCallBar key={call.channelId} {...call} />
+            <DmCallBar key={call.channelId} {...call} entries={call.entriesFor(speaking)} />
           </div>
         </motion.div>
       )}
