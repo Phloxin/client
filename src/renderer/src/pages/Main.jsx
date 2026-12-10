@@ -5796,7 +5796,7 @@ function Main() {
                     type="button"
                     className="rg-close"
                     onClick={() => setResetCode(null)}
-                    title="Close"
+                    aria-label="Close"
                   >
                     <IconX size={16} />
                   </button>
@@ -5961,7 +5961,7 @@ function Main() {
                     <button
                       className="settings-close-btn"
                       onClick={closeSettings}
-                      title="Close settings"
+                      aria-label="Close settings"
                     >
                       <IconX size={18} />
                     </button>

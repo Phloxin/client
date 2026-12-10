@@ -115,25 +115,18 @@ function StreamContextMenu({
     onClose()
   }
 
-  const watchItem = isSelf ? (
-    onStopSharing && (
-      <button
-        type="button"
-        className="client-context-menu-item danger"
-        onClick={act(onStopSharing)}
-      >
-        {source === 'camera' ? <IconVideoOff size={16} /> : <IconScreenShareOff size={16} />}
-        {source === 'camera' ? 'Stop camera' : 'Stop sharing screen'}
-      </button>
-    )
-  ) : watched ? (
+  // Start or stop consuming this stream. On our own share that only means
+  // previewing it locally — the stream stays live either way — so it's worded
+  // as a preview. This is the only way out of a stream being watched: there is
+  // no stop button over the picture.
+  const watchRow = watched ? (
     <button
       type="button"
       className="client-context-menu-item"
       onClick={act(() => onSetWatched(false))}
     >
       <IconEyeOff size={16} />
-      Stop watching
+      {isSelf ? 'Stop previewing' : 'Stop watching'}
     </button>
   ) : (
     <button
@@ -142,8 +135,26 @@ function StreamContextMenu({
       onClick={act(() => onSetWatched(true))}
     >
       <IconPlayerPlayFilled size={16} />
-      Watch stream
+      {isSelf ? 'Preview stream' : 'Watch stream'}
     </button>
+  )
+
+  const watchItem = isSelf ? (
+    <>
+      {watchRow}
+      {onStopSharing && (
+        <button
+          type="button"
+          className="client-context-menu-item danger"
+          onClick={act(onStopSharing)}
+        >
+          {source === 'camera' ? <IconVideoOff size={16} /> : <IconScreenShareOff size={16} />}
+          {source === 'camera' ? 'Stop camera' : 'Stop sharing screen'}
+        </button>
+      )}
+    </>
+  ) : (
+    watchRow
   )
 
   // Our own share's controls. Pausing restarts nothing: viewers keep the stream
@@ -265,7 +276,8 @@ function StreamContextMenu({
               type="button"
               className="client-volume-btn"
               onClick={audio.onToggleMute}
-              title={audio.muted ? 'Unmute stream' : 'Mute stream'}
+              data-tooltip={audio.muted ? 'Unmute stream' : 'Mute stream'}
+              aria-label={audio.muted ? 'Unmute stream' : 'Mute stream'}
             >
               {audio.icon}
             </button>

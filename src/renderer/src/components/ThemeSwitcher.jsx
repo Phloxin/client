@@ -45,7 +45,7 @@ export function ThemeSwitcher() {
               aria-checked={active}
               className={`theme-card${active ? ' active' : ''}`}
               onClick={() => setCurrentTheme(t.id)}
-              title={t.description}
+              data-tooltip={t.description}
             >
               <span className="theme-card-preview" style={{ background: chrome }}>
                 <span className="theme-card-canvas" style={{ background: canvas }}>

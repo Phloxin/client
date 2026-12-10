@@ -56,7 +56,6 @@ export function NotificationPanel({
                 type="button"
                 className="notif-clear-btn"
                 onClick={() => onClear?.()}
-                title="Clear all"
               >
                 <IconTrash size={14} />
                 Clear all

@@ -144,3 +144,14 @@ export function tabCallPop(enabled) {
     exit: { opacity: 0, scale: 0.6, transition: { duration: 0.1, ease: 'easeIn' } }
   }
 }
+
+// Tooltip bubble: a brief fade-and-settle. It rides on top of the hover delay,
+// so it stays short — anything slower reads as lag rather than motion.
+export function tooltipPop(enabled) {
+  if (!enabled) return noMotion
+  return {
+    initial: { opacity: 0, scale: 0.96 },
+    animate: { opacity: 1, scale: 1, transition: { duration: 0.12, ease: 'easeOut' } },
+    exit: { opacity: 0, transition: { duration: 0.08, ease: 'easeIn' } }
+  }
+}

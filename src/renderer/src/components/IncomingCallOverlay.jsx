@@ -38,7 +38,7 @@ function IncomingCallOverlay({ calls, onAnswer, onDecline, onClose }) {
               <button
                 type="button"
                 className="ic-btn decline"
-                title="Decline"
+                aria-label="Decline"
                 onClick={() => onDecline(call.channelId)}
               >
                 <IconPhoneOff size={18} />
@@ -46,7 +46,7 @@ function IncomingCallOverlay({ calls, onAnswer, onDecline, onClose }) {
               <button
                 type="button"
                 className="ic-btn answer"
-                title="Answer"
+                aria-label="Answer"
                 onClick={() => onAnswer(call.channelId)}
               >
                 <IconPhone size={18} />

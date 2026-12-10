@@ -98,7 +98,7 @@ function FileViewer({ src, name, size, kind, onClose, onDownload }) {
       >
         <div className="file-viewer-header">
           <IconFileText size={18} className="file-viewer-icon" />
-          <span className="file-viewer-name" title={name}>
+          <span className="file-viewer-name" data-tooltip={name}>
             {name}
           </span>
           {size != null && <span className="file-viewer-size">{formatBytes(size)}</span>}
@@ -111,10 +111,10 @@ function FileViewer({ src, name, size, kind, onClose, onDownload }) {
               ariaLabel="Markdown view"
             />
           )}
-          <button type="button" className="file-viewer-btn" title="Download" onClick={onDownload}>
+          <button type="button" className="file-viewer-btn" aria-label="Download" onClick={onDownload}>
             <IconDownload size={18} />
           </button>
-          <button type="button" className="file-viewer-btn" title="Close" onClick={onClose}>
+          <button type="button" className="file-viewer-btn" aria-label="Close" onClick={onClose}>
             <IconX size={18} />
           </button>
         </div>

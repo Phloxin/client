@@ -407,7 +407,7 @@ function ServerMenu({
           e.preventDefault()
           setCtxPos({ x: e.clientX, y: e.clientY })
         }}
-        title={
+        data-tooltip={
           connected ? `Connected to ${serverName || connectedServer.nickname}` : 'Not connected'
         }
       >
@@ -418,7 +418,6 @@ function ServerMenu({
         {connected && (
           <button
             className="server-menu-disconnect"
-            title="Disconnect from server"
             aria-label="Disconnect from server"
             onClick={(e) => {
               // Don't also trip the row's open-logs click.
@@ -437,7 +436,7 @@ function ServerMenu({
           <div className="server-menu-section-label">
             <span>Server Bookmarks</span>
             <span className="server-menu-section-divider" aria-hidden="true" />
-            <button className="server-menu-add-btn" title="Add server" onClick={openAddModal}>
+            <button className="server-menu-add-btn" aria-label="Add server" onClick={openAddModal}>
               <IconPlus size={15} />
             </button>
           </div>
@@ -464,7 +463,8 @@ function ServerMenu({
                   <div className="server-menu-item-actions">
                     <button
                       className="server-menu-item-edit"
-                      title="Edit server bookmark"
+                      data-tooltip="Edit server bookmark"
+                      aria-label="Edit server bookmark"
                       onClick={(e) => {
                         e.stopPropagation()
                         openEditModal(server)
@@ -474,7 +474,8 @@ function ServerMenu({
                     </button>
                     <button
                       className="server-menu-item-remove"
-                      title="Delete server bookmark"
+                      data-tooltip="Delete server bookmark"
+                      aria-label="Delete server bookmark"
                       onClick={(e) => {
                         e.stopPropagation()
                         onRemoveServer(server.id)
@@ -664,7 +665,6 @@ function ServerMenu({
                     <button
                       type="button"
                       className="add-server-password-toggle"
-                      title={showPassword ? 'Hide password' : 'Show password'}
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
                       onClick={() => setShowPassword((v) => !v)}
                     >

@@ -34,7 +34,8 @@ function Inbox({ notifications = [], onOpen, onClear, silent = false }) {
         type="button"
         className="title-bar-btn notif-bell"
         onClick={toggle}
-        title="Direct Messages"
+        data-tooltip="Direct Messages"
+        aria-label="Direct Messages"
       >
         <IconInbox size={16} />
         <UnreadBadge count={unread} />

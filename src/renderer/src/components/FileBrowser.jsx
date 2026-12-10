@@ -237,7 +237,7 @@ function FileBrowser({
                   )}
                 </span>
                 <div className="bl-info">
-                  <span className="bl-name fb-name" title={file.filename}>
+                  <span className="bl-name fb-name" data-tooltip={file.filename}>
                     {file.filename}
                     {file.public_url && <span className="fb-badge">public</span>}
                   </span>
@@ -274,7 +274,7 @@ function FileBrowser({
                       <button
                         type="button"
                         className="fb-action"
-                        title="Open"
+                        aria-label="Open"
                         onClick={() => open(file)}
                       >
                         <IconEye size={16} />
@@ -286,7 +286,7 @@ function FileBrowser({
                     <button
                       type="button"
                       className="fb-action"
-                      title="Download"
+                      aria-label="Download"
                       onClick={() => onDownload?.({ url: assetUrl(file.url), name: file.filename })}
                     >
                       <IconDownload size={16} />
@@ -295,7 +295,8 @@ function FileBrowser({
                       <button
                         type="button"
                         className="fb-action"
-                        title="Copy Link"
+                        data-tooltip="Copy Link"
+                        aria-label="Copy Link"
                         onClick={() => onCopyLink?.(file.public_url)}
                       >
                         <IconLink size={16} />
@@ -306,7 +307,7 @@ function FileBrowser({
                         <button
                           type="button"
                           className="fb-action"
-                          title={file.public_url ? 'Make Private' : 'Make Public'}
+                          data-tooltip={file.public_url ? 'Make Private' : 'Make Public'}
                           disabled={busy}
                           onClick={() =>
                             run(file.id, () => onSetPublic?.(file.id, !file.public_url))
@@ -317,7 +318,7 @@ function FileBrowser({
                         <button
                           type="button"
                           className="fb-action danger"
-                          title="Delete"
+                          aria-label="Delete"
                           disabled={busy}
                           onClick={() => setConfirmId(file.id)}
                         >

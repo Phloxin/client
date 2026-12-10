@@ -135,7 +135,7 @@ function Tile({ ref, attachment, list, anim, onOpen, onRemove, onKeyDown, onKeyb
       role="group"
       tabIndex={0}
       aria-label={`${attachment.name}, ${visibility}`}
-      title={[attachment.name, formatBytes(attachment.file.size), description]
+      data-tooltip={[attachment.name, formatBytes(attachment.file.size), description]
         .filter(Boolean)
         .join('\n')}
       dragListener={false}
@@ -180,7 +180,7 @@ function Tile({ ref, attachment, list, anim, onOpen, onRemove, onKeyDown, onKeyb
         <div className="composer-attachment-media">
           <TileMedia attachment={attachment} />
         </div>
-        <span className="composer-attachment-badge" title={BADGE_TITLES[visibility]}>
+        <span className="composer-attachment-badge" data-tooltip={BADGE_TITLES[visibility]}>
           {attachment.public ? (
             <IconWorld size={19} stroke={2} />
           ) : (
@@ -191,7 +191,6 @@ function Tile({ ref, attachment, list, anim, onOpen, onRemove, onKeyDown, onKeyb
           <button
             type="button"
             className="composer-attachment-action composer-attachment-edit"
-            title="Modify"
             aria-label="Modify"
             onClick={(e) => {
               e.stopPropagation()
@@ -203,7 +202,6 @@ function Tile({ ref, attachment, list, anim, onOpen, onRemove, onKeyDown, onKeyb
           <button
             type="button"
             className="composer-attachment-action composer-attachment-remove"
-            title="Remove"
             aria-label="Remove"
             onClick={(e) => {
               e.stopPropagation()

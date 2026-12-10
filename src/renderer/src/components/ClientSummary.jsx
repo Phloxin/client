@@ -319,7 +319,7 @@ function AboutText({ text, resolveMention, onEdit }) {
           <button
             type="button"
             className="client-profile-about-edit"
-            title="Edit about"
+            data-tooltip="Edit about"
             aria-label="Edit about"
             onClick={onEdit}
           />
@@ -425,7 +425,7 @@ function PokeNote({ onSend, onCancel }) {
       <button
         type="button"
         className="client-profile-poke-send"
-        title="Send poke"
+        data-tooltip="Send poke"
         aria-label="Send poke"
         onClick={() => onSend(text)}
       >
@@ -452,7 +452,7 @@ function VolumeRow({ clientId }) {
       <button
         type="button"
         className="client-profile-row-icon client-profile-volume-toggle"
-        title={muteLabel}
+        data-tooltip={muteLabel}
         aria-label={muteLabel}
         aria-pressed={volume.muted}
         onClick={volume.onToggleMute}
@@ -474,14 +474,15 @@ function VolumeRow({ clientId }) {
           value={shown}
           onChange={volume.onChange}
           onDoubleClick={volume.onReset}
-          title="Volume — 100% is normal, drag right to boost (double-click to reset)"
+          data-tooltip="Volume — 100% is normal, drag right to boost (double-click to reset)"
+          aria-label="Volume — 100% is normal, drag right to boost (double-click to reset)"
         />
       </div>
       {modified ? (
         <button
           type="button"
           className="client-profile-volume-value client-profile-volume-reset"
-          title="Reset volume to 100%"
+          data-tooltip="Reset volume to 100%"
           aria-label={`Volume ${shown}%, reset to 100%`}
           onClick={volume.onReset}
         >
@@ -547,7 +548,7 @@ function RightNowRow({ row, icon: Icon, onAction, onOpenChannel, onOpenClient })
         {rest.length > 0 && (
           <>
             {' and '}
-            <span className="client-profile-with-rest" title={rest.map((p) => p.name).join(', ')}>
+            <span className="client-profile-with-rest" data-tooltip={rest.map((p) => p.name).join(', ')}>
               {rest.length} {rest.length === 1 ? 'other' : 'others'}
             </span>
           </>
@@ -608,7 +609,7 @@ function RemoveTag({ label, onRemove }) {
     <button
       type="button"
       className="client-profile-tag-remove"
-      title={label}
+      data-tooltip={label}
       aria-label={label}
       onClick={onRemove}
     >
@@ -910,7 +911,7 @@ function ClientSummary({
                 <button
                   type="button"
                   className="client-profile-avatar client-profile-avatar-btn"
-                  title={avatarTitle}
+                  data-tooltip={avatarTitle}
                   aria-label={avatarTitle}
                   onClick={handleAvatarClick}
                   onContextMenu={handleAvatarContextMenu}
@@ -929,7 +930,7 @@ function ClientSummary({
                 <button
                   type="button"
                   className="client-profile-avatar-edit"
-                  title="Change avatar"
+                  data-tooltip="Change avatar"
                   aria-label="Change avatar"
                   aria-expanded={menu?.kind === 'avatar'}
                   onMouseDown={keepMenu}
@@ -941,7 +942,7 @@ function ClientSummary({
               <span
                 className={`client-profile-dot presence-${line.status}`}
                 role="img"
-                title={line.label}
+                data-tooltip={line.label}
                 aria-label={line.label}
               />
             </div>
@@ -964,7 +965,7 @@ function ClientSummary({
                       <button
                         type="button"
                         className="client-profile-name-edit"
-                        title="Edit display name"
+                        data-tooltip="Edit display name"
                         aria-label="Edit display name"
                         onClick={() => setEditingName(true)}
                       >
@@ -1051,7 +1052,7 @@ function ClientSummary({
                   <button
                     type="button"
                     className="client-profile-btn icon"
-                    title="More actions"
+                    data-tooltip="More actions"
                     aria-label="More actions"
                     onClick={openMore}
                   >
@@ -1086,7 +1087,7 @@ function ClientSummary({
                       <button
                         type="button"
                         className="client-profile-status-action"
-                        title="Edit status message"
+                        data-tooltip="Edit status message"
                         aria-label="Edit status message"
                         onClick={() => setEditingStatus(true)}
                       >
@@ -1095,7 +1096,7 @@ function ClientSummary({
                       <button
                         type="button"
                         className="client-profile-status-action danger"
-                        title="Clear status message"
+                        data-tooltip="Clear status message"
                         aria-label="Clear status message"
                         onClick={clearStatusMessage}
                       >
@@ -1109,7 +1110,7 @@ function ClientSummary({
                     <button
                       type="button"
                       className="client-profile-status-edit"
-                      title="Edit status message"
+                      data-tooltip="Edit status message"
                       aria-label="Edit status message"
                       onClick={() => setEditingStatus(true)}
                     />
@@ -1174,7 +1175,7 @@ function ClientSummary({
                         <button
                           type="button"
                           className="client-profile-section-edit"
-                          title="Edit about"
+                          data-tooltip="Edit about"
                           aria-label="Edit about"
                           onClick={() => setEditingAbout(true)}
                         >

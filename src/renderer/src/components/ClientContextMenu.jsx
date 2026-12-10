@@ -159,7 +159,8 @@ export function MenuVolumeSlider({ wheelRef, value, onChange, onReset }) {
           value={value}
           onChange={onChange}
           onDoubleClick={onReset}
-          title="Volume — 100% is normal, drag right to boost (double-click to reset)"
+          data-tooltip="Volume — 100% is normal, drag right to boost (double-click to reset)"
+          aria-label="Volume — 100% is normal, drag right to boost (double-click to reset)"
         />
       </div>
       <span className="client-volume-value">{value}%</span>
@@ -195,7 +196,7 @@ function InlineEntry({ value, onChange, placeholder, maxLength, onSubmit, onCanc
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={enterOrEscape(onSubmit, onCancel)}
       />
-      <button type="button" className="client-poke-send" onClick={onSubmit} title={title}>
+      <button type="button" className="client-poke-send" onClick={onSubmit} data-tooltip={title} aria-label={title}>
         <Icon size={16} />
       </button>
     </div>
@@ -356,7 +357,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                   maxLength={STATUS_MESSAGE_MAX * 2}
                   onSubmit={submitStatusMessage}
                   onCancel={() => setMsgOpen(false)}
-                  title="Save status message"
+                  aria-label="Save status message"
                   icon={IconCheck}
                 />
               ) : (
@@ -394,7 +395,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                 placeholder="Display name"
                 onSubmit={submitNickname}
                 onCancel={() => setNickOpen(false)}
-                title="Save display name"
+                aria-label="Save display name"
                 icon={IconCheck}
               />
             ) : (
@@ -459,7 +460,8 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                 type="button"
                 className="client-volume-btn"
                 onClick={volume.onToggleMute}
-                title={volume.muted ? 'Unmute for me' : 'Mute for me'}
+                data-tooltip={volume.muted ? 'Unmute for me' : 'Mute for me'}
+                aria-label={volume.muted ? 'Unmute for me' : 'Mute for me'}
               >
                 <VolumeIcon size={16} />
               </button>
@@ -505,7 +507,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                 placeholder="Add a message (optional)"
                 onSubmit={submitPoke}
                 onCancel={() => setPokeOpen(false)}
-                title="Send poke"
+                aria-label="Send poke"
                 icon={IconHandFinger}
               />
             ) : (

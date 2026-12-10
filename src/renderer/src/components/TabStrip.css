@@ -236,10 +236,11 @@ html[data-anim-call-bar='on'] .tab-call.live svg {
 }
 
 /* The connected group (Chat + Streams of the joined channel or call): one
-   tinted segment at the left edge, its tint showing through its own tabs.
-   Its basis and floor are its full tabs' (--group-wide of them, sized like any
-   single tab) plus its narrow ones, so the channel's tab stays as wide as it
-   is when merely peeked at. Leaving is the dock's door button (or the tab
+   segment pinned at the left edge, carrying no fill of its own — its tabs read
+   active or inactive like any other, and the gap after it is what sets it
+   apart. Its basis and floor are its full tabs' (--group-wide of them, sized
+   like any single tab) plus its narrow ones, so the channel's tab stays as wide
+   as it is when merely peeked at. Leaving is the dock's door button (or the tab
    menu), not a control here. */
 .tab-group {
   display: flex;
@@ -248,8 +249,6 @@ html[data-anim-call-bar='on'] .tab-call.live svg {
     calc(var(--group-wide, 1) * var(--tab-wide) + var(--group-narrow, 1) * var(--tab-narrow));
   min-width: calc(var(--group-wide, 1) * 80px + var(--group-narrow, 1) * var(--tab-narrow));
   margin-right: 6px;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  background: color-mix(in srgb, var(--color-primary) 8%, transparent);
 }
 
 /* ── Right-click menu (same chrome as the channel menu) ───────────────────── */

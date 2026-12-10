@@ -39,7 +39,6 @@ function AvatarStack({ ids, lookup, anim }) {
                   key={id}
                   className="activity-card-avatar"
                   role="img"
-                  title={person.name}
                   aria-label={person.name}
                   {...item}
                 >
@@ -51,7 +50,7 @@ function AvatarStack({ ids, lookup, anim }) {
               <motion.span
                 key="more"
                 className="activity-card-avatar activity-card-more"
-                title={hidden.map((id) => lookup(id).name).join(', ')}
+                data-tooltip={hidden.map((id) => lookup(id).name).join(', ')}
                 {...item}
               >
                 +{hidden.length}
@@ -159,7 +158,7 @@ export default function ActivityCard({
         </AnimatePresence>
       </div>
       {model.detail && (
-        <div className="activity-card-detail" title={model.detail}>
+        <div className="activity-card-detail" data-tooltip={model.detail}>
           <IconPlayerPlay size={14} stroke={2} aria-hidden="true" />
           <span>{model.detail}</span>
         </div>

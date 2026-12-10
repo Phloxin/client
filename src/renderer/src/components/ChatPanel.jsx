@@ -608,7 +608,7 @@ function MessageEmbed({ embed, onImageClick, onWatchTogether }) {
             type="button"
             className="chat-embed-play"
             onClick={() => setPlaying(true)}
-            title="Play"
+            aria-label="Play"
           >
             {poster && <img src={poster} alt={embed.title || ''} className="chat-embed-media" />}
             <span className="chat-embed-play-icon" aria-hidden="true">
@@ -660,20 +660,21 @@ function FileAttachment({ attachment, onPreview, onDownload }) {
 
   return (
     // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
-    <div className="chat-attachment-file" title={attachment.description || undefined}>
+    <div className="chat-attachment-file" data-tooltip={attachment.description || undefined}>
       <IconFileText size={24} className="chat-attachment-file-icon" />
       <div className="chat-attachment-file-info">
         {canPreview ? (
           <button
             type="button"
             className="chat-attachment-file-name chat-attachment-file-link"
-            title={`Preview ${attachment.name}`}
+            data-tooltip={`Preview ${attachment.name}`}
+            aria-label={`Preview ${attachment.name}`}
             onClick={() => onPreview(attachment)}
           >
             {attachment.name}
           </button>
         ) : (
-          <span className="chat-attachment-file-name" title={attachment.name}>
+          <span className="chat-attachment-file-name" data-tooltip={attachment.name}>
             {attachment.name}
           </span>
         )}
@@ -685,7 +686,7 @@ function FileAttachment({ attachment, onPreview, onDownload }) {
         <button
           type="button"
           className="chat-attachment-file-action"
-          title="Preview"
+          aria-label="Preview"
           onClick={() => onPreview(attachment)}
         >
           <IconEye size={18} />
@@ -694,7 +695,7 @@ function FileAttachment({ attachment, onPreview, onDownload }) {
       <button
         type="button"
         className="chat-attachment-file-action"
-        title="Download"
+        aria-label="Download"
         onClick={download}
         disabled={downloading}
       >
@@ -917,7 +918,8 @@ const MessageRow = memo(function MessageRow({
                 key={emoji}
                 type="button"
                 className="chat-hover-action"
-                title={`React with ${emoji}`}
+                data-tooltip={`React with ${emoji}`}
+                aria-label={`React with ${emoji}`}
                 onClick={() => handlers.react(entry.id, emoji)}
               >
                 {emoji}
@@ -926,7 +928,7 @@ const MessageRow = memo(function MessageRow({
             <button
               type="button"
               className="chat-hover-action"
-              title="More reactions"
+              aria-label="More reactions"
               onClick={(e) => {
                 const r = e.currentTarget.getBoundingClientRect()
                 handlers.pickReaction({ id: entry.id, x: r.right, y: r.bottom + 4 })
@@ -937,7 +939,7 @@ const MessageRow = memo(function MessageRow({
             <button
               type="button"
               className="chat-hover-action"
-              title="Reply"
+              aria-label="Reply"
               onClick={() => handlers.reply(entry)}
             >
               <IconArrowBackUp size={16} />
@@ -967,7 +969,8 @@ const MessageRow = memo(function MessageRow({
               <button
                 type="button"
                 className="chat-reply-preview"
-                title="Jump to the replied message"
+                data-tooltip="Jump to the replied message"
+                aria-label="Jump to the replied message"
                 onClick={() => handlers.jumpTo(entry.replyTo.id)}
               >
                 <IconArrowBackUp size={13} className="chat-reply-icon" />
@@ -987,7 +990,7 @@ const MessageRow = memo(function MessageRow({
                   className="chat-message-author chat-message-author-link"
                   role="button"
                   tabIndex={0}
-                  title={`View ${authorName}'s profile`}
+                  data-tooltip={`View ${authorName}'s profile`}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault()
@@ -1076,7 +1079,7 @@ const MessageRow = memo(function MessageRow({
                     <img
                       src={a.url}
                       alt={a.description || a.name}
-                      title={a.description || undefined}
+                      data-tooltip={a.description || undefined}
                       className="chat-attachment-image"
                       onClick={() =>
                         handlers.viewImage({
@@ -1090,7 +1093,7 @@ const MessageRow = memo(function MessageRow({
                     <video
                       src={a.url}
                       controls
-                      title={a.description || undefined}
+                      data-tooltip={a.description || undefined}
                       aria-label={a.description || undefined}
                     />
                   ) : a.kind === 'audio' && canPlayAudio(a.contentType) ? (
@@ -1131,7 +1134,7 @@ const MessageRow = memo(function MessageRow({
                   key={r.emoji}
                   type="button"
                   className={`chat-reaction${r.me ? ' mine' : ''}`}
-                  title={reactionTitle(r, selfId, resolveMention)}
+                  data-tooltip={reactionTitle(r, selfId, resolveMention)}
                   // Enough reactors for the names the title shows, us included.
                   onMouseEnter={() =>
                     handlers.loadReactors(entry.id, r.emoji, MAX_REACTION_NAMES + 1)
@@ -2169,7 +2172,8 @@ function ChatPanel({
           <button
             type="button"
             className="chat-search-btn"
-            title="Previous match (Shift+Enter)"
+            data-tooltip="Previous match (Shift+Enter)"
+            aria-label="Previous match (Shift+Enter)"
             disabled={!matches.length}
             onClick={() => stepMatch(-1)}
           >
@@ -2178,7 +2182,8 @@ function ChatPanel({
           <button
             type="button"
             className="chat-search-btn"
-            title="Next match (Enter)"
+            data-tooltip="Next match (Enter)"
+            aria-label="Next match (Enter)"
             disabled={!matches.length}
             onClick={() => stepMatch(1)}
           >
@@ -2187,7 +2192,8 @@ function ChatPanel({
           <button
             type="button"
             className="chat-search-btn"
-            title="Close search (Esc)"
+            data-tooltip="Close search (Esc)"
+            aria-label="Close search (Esc)"
             onClick={closeSearch}
           >
             <IconX size={14} />
@@ -2334,7 +2340,8 @@ function ChatPanel({
           <button
             type="button"
             className="chat-replying-cancel"
-            title="Cancel reply (Esc)"
+            data-tooltip="Cancel reply (Esc)"
+            aria-label="Cancel reply (Esc)"
             onClick={() => chooseReply(null)}
           >
             <IconX size={14} />
@@ -2427,7 +2434,7 @@ function ChatPanel({
               <button
                 type="button"
                 className="chat-icon-btn"
-                title="Emoji"
+                aria-label="Emoji"
                 onClick={() => setShowEmoji((prev) => !prev)}
                 disabled={disabled}
               >
@@ -2447,7 +2454,6 @@ function ChatPanel({
           <button
             type="button"
             className={`chat-call-btn ${callAction.state}`}
-            title={callAction.title}
             aria-label={callAction.title}
             disabled={callAction.disabled}
             onClick={callAction.onClick}

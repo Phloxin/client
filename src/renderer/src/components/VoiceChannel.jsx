@@ -175,7 +175,7 @@ function VoiceChannel({
                 <motion.span
                   className="client-avatar"
                   key={c.id}
-                  title={c.name}
+                  data-tooltip={c.name}
                   variants={avatarStackItem}
                 >
                   {c.avatar ? (
@@ -202,7 +202,7 @@ function VoiceChannel({
           <button
             type="button"
             className="channel-collapse-btn"
-            title={collapsed ? 'Expand users' : 'Collapse users'}
+            aria-label={collapsed ? 'Expand users' : 'Collapse users'}
             aria-expanded={!collapsed}
             onClick={(e) => {
               e.stopPropagation()

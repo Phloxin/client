@@ -29,7 +29,7 @@ function NotificationBell({ notifications = [], onClear, onOpen, silent = false 
         type="button"
         className="title-bar-btn notif-bell"
         onClick={toggle}
-        title="Notifications"
+        data-tooltip="Notifications"
       >
         {/* Keyed on `jingle` so each bump remounts the icon and replays the jingle. */}
         <IconBell

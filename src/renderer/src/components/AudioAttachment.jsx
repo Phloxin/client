@@ -198,7 +198,7 @@ export default function AudioAttachment({ attachment, onDownload }) {
       className="audio-attachment"
       data-status={status}
       data-motion={motion ? 'on' : undefined}
-      title={description || undefined}
+      data-tooltip={description || undefined}
     >
       <audio
         ref={audioRef}
@@ -238,7 +238,7 @@ export default function AudioAttachment({ attachment, onDownload }) {
           type="button"
           className="audio-attachment-play"
           aria-label={failed ? `Can't play ${name}` : `${playLabel} ${name}`}
-          title={failed ? undefined : playLabel}
+          data-tooltip={failed ? undefined : playLabel}
           aria-busy={busy || undefined}
           disabled={failed}
           onClick={togglePlay}
@@ -260,7 +260,7 @@ export default function AudioAttachment({ attachment, onDownload }) {
           )}
         </button>
         <div className="audio-attachment-info">
-          <span className="audio-attachment-name" title={name}>
+          <span className="audio-attachment-name" data-tooltip={name}>
             {name}
           </span>
           <span className="audio-attachment-meta">
@@ -275,7 +275,7 @@ export default function AudioAttachment({ attachment, onDownload }) {
               type="button"
               className="chat-attachment-file-action"
               aria-label={muted ? 'Unmute' : 'Mute'}
-              title={muted ? 'Unmute' : 'Mute'}
+              data-tooltip={muted ? 'Unmute' : 'Mute'}
               onClick={() =>
                 changeVolume({
                   volume: muted && volume.volume === 0 ? 100 : volume.volume,
@@ -303,7 +303,7 @@ export default function AudioAttachment({ attachment, onDownload }) {
           type="button"
           className="chat-attachment-file-action"
           aria-label={`Download ${name}`}
-          title="Download"
+          data-tooltip="Download"
           onClick={download}
           disabled={downloading}
         >

@@ -186,14 +186,13 @@ export function DmCallBar({
       <button
         type="button"
         className={className}
-        title={`Watch ${e.name}'s stream`}
         aria-label={`Watch ${e.name}'s stream`}
         onClick={() => onWatchStream(e.id)}
       >
         <IconVideoFilled />
       </button>
     ) : (
-      <span className={className} role="img" aria-label="Streaming" title="Streaming">
+      <span className={className} role="img" aria-label="Streaming">
         <IconVideoFilled />
       </span>
     )
@@ -205,7 +204,7 @@ export function DmCallBar({
       <button
         type="button"
         className="dcb-ring"
-        title={`Ring ${e.name}`}
+        aria-label={`Ring ${e.name}`}
         disabled={pending.has(e.id)}
         onClick={() => ring(e.id)}
       >
@@ -222,7 +221,7 @@ export function DmCallBar({
       className={`dcb-chip${e.inCall ? '' : ' absent'}${e.speaking ? ' speaking' : ''}${
         e.status === 'ringing' ? ' ringing' : ''
       }`}
-      title={describe(e)}
+      data-tooltip={describe(e)}
       layout={anim}
       {...placed}
       {...chipPop(anim)}
@@ -246,7 +245,6 @@ export function DmCallBar({
           <button
             type="button"
             className="dcb-avatar-ring"
-            title={`Ring ${e.name}`}
             aria-label={`Ring ${e.name}`}
             disabled={pending.has(e.id)}
             onClick={() => ring(e.id)}
@@ -299,7 +297,7 @@ export function DmCallBar({
                 <motion.span
                   key="more"
                   {...moreProps}
-                  title={entries
+                  data-tooltip={entries
                     .slice(shown.length)
                     .map((e) => e.name)
                     .join(', ')}
@@ -311,7 +309,7 @@ export function DmCallBar({
                   key="more"
                   {...moreProps}
                   type="button"
-                  title={`Show all ${entries.length}`}
+                  data-tooltip={`Show all ${entries.length}`}
                   onClick={onToggleExpanded}
                 >
                   +{more}
@@ -320,7 +318,7 @@ export function DmCallBar({
           </AnimatePresence>
         </motion.div>
         <div className="dcb-meta">
-          <span className="dcb-clock" title={joined ? 'In call' : 'Call in progress'}>
+          <span className="dcb-clock" data-tooltip={joined ? 'In call' : 'Call in progress'}>
             <IconPhoneFilled size={14} />
             {startedAt != null && <CallTimer startedAt={startedAt} />}
           </span>
@@ -328,7 +326,8 @@ export function DmCallBar({
             <button
               type="button"
               className="dcb-join"
-              title={join.title}
+              data-tooltip={join.title}
+              aria-label={join.title}
               disabled={join.disabled}
               onClick={join.onClick}
             >
@@ -339,7 +338,6 @@ export function DmCallBar({
             <button
               type="button"
               className="dcb-toggle"
-              title={expanded ? 'Collapse' : 'Expand'}
               aria-label={expanded ? 'Collapse call' : 'Expand call'}
               aria-expanded={expanded}
               onClick={onToggleExpanded}

@@ -44,7 +44,7 @@ function RolesGroupsMenu({ roles = [], vanity = [], onCreateVanity, onClose }) {
       >
         <div className="rg-header">
           <span className="rg-title">Roles and Groups</span>
-          <button type="button" className="rg-close" onClick={onClose} title="Close">
+          <button type="button" className="rg-close" onClick={onClose} aria-label="Close">
             <IconX size={16} />
           </button>
         </div>
@@ -85,7 +85,7 @@ function RolesGroupsMenu({ roles = [], vanity = [], onCreateVanity, onClose }) {
                   type="button"
                   className="rg-icon-btn"
                   onClick={() => iconInputRef.current?.click()}
-                  title={avatar ? 'Change icon' : 'Add icon (optional)'}
+                  data-tooltip={avatar ? 'Change icon' : 'Add icon (optional)'}
                 >
                   {avatar ? (
                     <img src={avatar} alt="" className="rg-row-icon" />
@@ -110,7 +110,8 @@ function RolesGroupsMenu({ roles = [], vanity = [], onCreateVanity, onClose }) {
                   className="rg-icon-btn"
                   onClick={submit}
                   disabled={!name.trim()}
-                  title="Create group"
+                  data-tooltip="Create group"
+                  aria-label="Create group"
                 >
                   <IconPlus size={16} />
                 </button>

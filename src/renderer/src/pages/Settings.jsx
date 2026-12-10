@@ -587,10 +587,10 @@ function Settings({ account }) {
                       return (
                         <div key={id} className="settings-section settings-toggle-row">
                           <div className="settings-toggle-copy">
-                            <label title={filename}>
+                            <label data-tooltip={filename}>
                               {label}
                               {UNWIRED_SOUNDS.has(id) && (
-                                <span className="sound-unwired" title="No trigger wired yet">
+                                <span className="sound-unwired" data-tooltip="No trigger wired yet">
                                   not wired
                                 </span>
                               )}
@@ -601,7 +601,6 @@ function Settings({ account }) {
                               <button
                                 type="button"
                                 className="sound-preview-btn"
-                                title={`Play ${filename}`}
                                 aria-label={`Play ${filename}`}
                                 onClick={() => playUiSound(id, undefined, true)}
                               >
@@ -612,7 +611,12 @@ function Settings({ account }) {
                               <button
                                 type="button"
                                 className={`sound-preview-btn sound-toast-btn${toastOn ? ' active' : ''}`}
-                                title={
+                                data-tooltip={
+                                  toastOn
+                                    ? 'Banner shown — click to hide the toast for this notification'
+                                    : 'Banner hidden — click to show the toast for this notification'
+                                }
+                                aria-label={
                                   toastOn
                                     ? 'Banner shown — click to hide the toast for this notification'
                                     : 'Banner hidden — click to show the toast for this notification'
@@ -627,7 +631,6 @@ function Settings({ account }) {
                               <button
                                 type="button"
                                 className={`sound-preview-btn sound-os-btn${osOn ? ' active' : ''}`}
-                                title={osTitle}
                                 aria-label={osTitle}
                                 aria-pressed={osOn}
                                 disabled={!osMasterOn}
@@ -650,7 +653,8 @@ function Settings({ account }) {
                               <button
                                 key={val}
                                 type="button"
-                                title={title}
+                                data-tooltip={title}
+                                aria-label={title}
                                 aria-pressed={state === val}
                                 className={`sound-state-seg ${val}${state === val ? ' active' : ''}`}
                                 onClick={() => setSoundState({ [id]: val })}

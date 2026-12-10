@@ -100,7 +100,8 @@ function ComposerPlusMenu({
         type="button"
         ref={buttonRef}
         className={`chat-icon-btn${shown ? ' active' : ''}`}
-        title="Attach or start an activity"
+        data-tooltip="Attach or start an activity"
+        aria-label="Attach or start an activity"
         onClick={toggle}
         disabled={disabled}
         aria-haspopup="menu"

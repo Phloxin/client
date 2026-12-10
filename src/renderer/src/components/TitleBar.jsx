@@ -83,7 +83,7 @@ function TitleBar({
               type="button"
               className="title-bar-btn"
               onClick={() => ipc?.send('window-minimize')}
-              title="Minimize"
+              aria-label="Minimize"
             >
               <IconMinus size={16} />
             </button>
@@ -91,7 +91,7 @@ function TitleBar({
               type="button"
               className="title-bar-btn"
               onClick={() => ipc?.send('window-maximize-toggle')}
-              title={maximized ? 'Restore' : 'Maximize'}
+              aria-label={maximized ? 'Restore' : 'Maximize'}
             >
               {maximized ? <IconCopy size={14} /> : <IconSquare size={14} />}
             </button>
@@ -101,7 +101,7 @@ function TitleBar({
           type="button"
           className="title-bar-btn title-bar-close"
           onClick={() => ipc?.send('window-close')}
-          title="Close"
+          aria-label="Close"
         >
           <IconX size={16} />
         </button>

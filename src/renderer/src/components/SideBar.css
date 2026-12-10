@@ -34,10 +34,12 @@ html[data-client-panel-position='right'] .sidebar {
   align-items: stretch;
 }
 
+/* Stacked rows: the view tabs, and in the roster view a search row under them.
+   A column so the tabs span the full width — nothing shares their row. */
 .channel-section-label {
   padding: 0 4px 10px;
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: var(--spacing-sm);
   /* Anchors the roster filter popover to the header's bottom-right. */
   position: relative;
@@ -72,13 +74,21 @@ html[data-client-panel-position='right'] .sidebar {
   margin-top: 6px;
 }
 
-/* Live roster search, sits between the view tabs and the user list. */
-.sidebar-search {
+/* The search field and the roster filter button, side by side under the tabs. */
+.sidebar-search-row {
   flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: var(--spacing-sm);
-  margin: 0 4px 8px 2px;
+}
+
+/* Live roster search, sits between the view tabs and the user list. */
+.sidebar-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
   padding: 0 8px;
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
@@ -127,10 +137,6 @@ html[data-client-panel-position='right'] .sidebar {
 .channel-add-btn.active {
   border-color: var(--color-primary);
   color: var(--color-primary);
-}
-
-.sidebar-view-tabs {
-  flex: 1;
 }
 
 /* Background Transparency: the track's own alpha (.seg-tabs), scaled by the opacity

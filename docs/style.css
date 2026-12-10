@@ -1,10 +1,42 @@
+/* Mirrors the app's "Console" design language on its default Studio theme.
+   Tokens are lifted from src/renderer/src/styles/{themes,base,gradients}.css —
+   when the app's Studio palette moves, move these with it. */
+
+@font-face {
+  font-family: 'Inter Variable';
+  src: url('inter.woff2') format('woff2-variations');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
 :root {
-  --bg: #0d0f14;
-  --panel: #151922;
-  --text: #e6e9ef;
-  --muted: #9aa4b8;
-  --accent: #6d8cff;
-  --line: #232838;
+  /* Studio: ink-blue chrome, radio-dial amber signal. */
+  --bg: #0f1317;
+  --bg-mute: #0a0d10;
+  --panel: #171d23;
+  --surface: #242c35;
+
+  --text: #e9edf1;
+  --muted: #a6b1bc;
+  --dim: #78848f;
+
+  --accent: #f0a63c;
+  --accent-hover: #ffbd62;
+  --on-accent: #1d1304;
+  --reaction: #57b9a3;
+
+  --line: #262e37;
+  --line-strong: #37414d;
+
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+
+  /* --shadow-tint for Studio is 4 6 10. */
+  --shadow-1: 0 1px 2px rgb(4 6 10 / 0.25);
+  --shadow-2: 0 2px 8px rgb(4 6 10 / 0.28), 0 1px 2px rgb(4 6 10 / 0.2);
+  --shadow-3: 0 16px 40px rgb(4 6 10 / 0.38), 0 4px 12px rgb(4 6 10 / 0.24);
 }
 
 * {
@@ -13,18 +45,31 @@
 
 body {
   margin: 0;
-  background: var(--bg);
   color: var(--text);
-  font: 16px/1.6 system-ui, -apple-system, Segoe UI, sans-serif;
-  background-image: radial-gradient(
-    80rem 40rem at 50% -10rem,
-    rgba(109, 140, 255, 0.18),
-    transparent 70%
-  );
+  font:
+    16px/1.55 'Inter Variable',
+    Inter,
+    system-ui,
+    -apple-system,
+    Segoe UI,
+    sans-serif;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  /* The app's --gradient-app: a faint accent whisper at the top, the only hue
+     in otherwise neutral chrome, deepening toward the darkest ramp tone. */
+  background: var(--bg)
+    radial-gradient(
+      140% 120% at 50% -10%,
+      color-mix(in srgb, var(--bg) 90%, var(--accent)) 0%,
+      var(--bg) 55%,
+      color-mix(in srgb, var(--bg) 88%, var(--bg-mute)) 100%
+    )
+    no-repeat;
+  background-attachment: fixed;
 }
 
 main {
-  max-width: 60rem;
+  max-width: 62rem;
   margin: 0 auto;
   padding: 5rem 1.5rem 6rem;
 }
@@ -42,14 +87,15 @@ header img {
 
 h1 {
   font-size: clamp(2.5rem, 7vw, 4rem);
+  font-weight: 700;
   margin: 1rem 0 0.5rem;
   letter-spacing: -0.03em;
 }
 
 .tagline {
   color: var(--muted);
-  font-size: 1.2rem;
-  max-width: 34rem;
+  font-size: 1.15rem;
+  max-width: 36rem;
   margin: 0 auto 2.5rem;
 }
 
@@ -62,27 +108,43 @@ h1 {
 
 a.btn {
   display: inline-block;
-  padding: 0.75rem 1.5rem;
-  border-radius: 0.6rem;
+  padding: 0.7rem 1.5rem;
+  border-radius: var(--radius-sm);
   text-decoration: none;
   font-weight: 600;
-  border: 1px solid var(--line);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
   color: var(--text);
-}
-
-a.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #0d0f14;
+  box-shadow: var(--shadow-1);
+  transition:
+    background-color 0.15s,
+    border-color 0.15s;
 }
 
 a.btn:hover {
-  filter: brightness(1.1);
+  border-color: var(--accent);
+}
+
+/* The app's --gradient-primary: a vertical sheen from the hover tone down to
+   the base accent, like a softly lit key. */
+a.primary {
+  background: linear-gradient(180deg, var(--accent-hover) 0%, var(--accent) 100%);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  box-shadow: var(--shadow-2);
+}
+
+a.primary:hover {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent-hover) 88%, #fff) 0%,
+    var(--accent-hover) 100%
+  );
 }
 
 .platforms {
-  color: var(--muted);
-  font-size: 0.9rem;
+  color: var(--dim);
+  font-size: 0.85rem;
   text-align: center;
   margin-top: 1rem;
 }
@@ -96,6 +158,7 @@ a.btn:hover {
 .showcase h2 {
   text-align: center;
   font-size: 2rem;
+  font-weight: 700;
   margin: 0 0 0.25rem;
   letter-spacing: -0.02em;
 }
@@ -106,23 +169,32 @@ a.btn:hover {
   margin: 0 0 2rem;
 }
 
+/* The app's SegmentedTabs: a recessed track with a raised pill under the
+   active tab. */
 .tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.4rem;
+  gap: 2px;
   justify-content: center;
-  margin-bottom: 1.5rem;
+  width: fit-content;
+  margin: 0 auto 1.5rem;
+  padding: 3px;
+  background: color-mix(in srgb, var(--bg-mute) 80%, transparent);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
 }
 
 .tabs button {
   font: inherit;
+  font-size: 0.9rem;
   font-weight: 600;
   color: var(--muted);
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 0.5rem;
-  padding: 0.55rem 1rem;
+  background: transparent;
+  border: none;
+  border-radius: calc(var(--radius-md) - 3px);
+  padding: 0.45rem 0.9rem;
   cursor: pointer;
+  transition: color 0.15s ease;
 }
 
 .tabs button:hover {
@@ -131,19 +203,27 @@ a.btn:hover {
 
 .tabs button[aria-selected='true'] {
   color: var(--text);
-  border-color: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
 }
 
+/* Elevated panels use the app's --gradient-surface: a full-height slide along
+   the neutral ramp, lifted toward --surface at the top. */
 .panel {
   display: grid;
   grid-template-columns: 1.4fr 1fr;
   gap: 2rem;
   align-items: center;
-  background: var(--panel);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--panel) 88%, var(--surface)) 0%,
+    var(--panel) 55%,
+    color-mix(in srgb, var(--panel) 92%, var(--bg)) 100%
+  );
   border: 1px solid var(--line);
-  border-radius: 0.8rem;
+  border-radius: var(--radius-xl);
   padding: 1.5rem;
+  box-shadow: var(--shadow-3);
 }
 
 .panel[hidden] {
@@ -163,13 +243,14 @@ a.btn:hover {
 
 .panel img {
   width: 100%;
-  border-radius: 0.5rem;
-  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--line-strong);
 }
 
 .panel h3 {
   margin: 0 0 0.5rem;
-  font-size: 1.4rem;
+  font-size: 1.35rem;
+  font-weight: 600;
   letter-spacing: -0.02em;
 }
 
@@ -187,6 +268,10 @@ a.btn:hover {
 
 .panel li {
   margin-bottom: 0.35rem;
+}
+
+.panel li::marker {
+  color: var(--accent);
 }
 
 @media (max-width: 45rem) {
@@ -226,15 +311,22 @@ a.btn:hover {
 }
 
 .card {
-  background: var(--panel);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--panel) 88%, var(--surface)) 0%,
+    var(--panel) 55%,
+    color-mix(in srgb, var(--panel) 92%, var(--bg)) 100%
+  );
   border: 1px solid var(--line);
-  border-radius: 0.8rem;
+  border-radius: var(--radius-lg);
   padding: 1.25rem 1.4rem;
+  box-shadow: var(--shadow-2);
 }
 
 .card h3 {
   margin: 0 0 0.4rem;
   font-size: 1.05rem;
+  font-weight: 600;
 }
 
 .card p {
@@ -265,10 +357,17 @@ a.btn:hover {
 footer {
   margin-top: 5rem;
   text-align: center;
-  color: var(--muted);
+  color: var(--dim);
   font-size: 0.9rem;
 }
 
 footer a {
   color: var(--muted);
+}
+
+/* Keyboard focus: the app's single accent-tinted ring. */
+:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 75%, var(--text));
+  outline-offset: 2px;
+  border-radius: 6px;
 }

@@ -24,7 +24,6 @@ import {
   IconScreenShareOff,
   IconVideo,
   IconVideoOff,
-  IconPlus,
   IconX,
   IconFilter,
   IconSearch,
@@ -482,27 +481,51 @@ function Sidebar({
               { id: 'users', label: 'Users' }
             ]}
           />
-          {sidebarView === 'users' ? (
-            <button
-              type="button"
-              className={`channel-add-btn${filterIds.size > 0 ? ' active' : ''}`}
-              title={filterIds.size > 0 ? `Filtering by ${filterIds.size}` : 'Filter users'}
-              // Keep the outside-click handler from closing on mousedown only for
-              // onClick to immediately toggle it back open.
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={() => setFilterOpen((v) => !v)}
-            >
-              <IconFilter size={16} stroke={2.2} />
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="channel-add-btn"
-              title="Add channel"
-              onClick={() => openCreateChannel()}
-            >
-              <IconPlus size={16} stroke={2.2} />
-            </button>
+          {/* Roster search and its filter button share the row below the tabs, so
+              the tabs have the header's full width to themselves. Adding a
+              channel is in a channel's right-click menu. */}
+          {sidebarView === 'users' && (
+            <div className="sidebar-search-row">
+              <div className="sidebar-search">
+                <IconSearch size={15} stroke={2} />
+                <input
+                  type="search"
+                  value={search}
+                  placeholder="Search users"
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && search) {
+                      // Clear before the app-level Escape closes something underneath.
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setSearch('')
+                    }
+                  }}
+                />
+                {search && (
+                  <button
+                    type="button"
+                    className="sidebar-search-clear"
+                    aria-label="Clear search"
+                    onClick={() => setSearch('')}
+                  >
+                    <IconX size={14} stroke={2.2} />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className={`channel-add-btn${filterIds.size > 0 ? ' active' : ''}`}
+                data-tooltip={filterIds.size > 0 ? `Filtering by ${filterIds.size}` : 'Filter users'}
+                aria-label={filterIds.size > 0 ? `Filtering by ${filterIds.size}` : 'Filter users'}
+                // Keep the outside-click handler from closing on mousedown only for
+                // onClick to immediately toggle it back open.
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => setFilterOpen((v) => !v)}
+              >
+                <IconFilter size={16} stroke={2.2} />
+              </button>
+            </div>
           )}
           {filterOpen && sidebarView === 'users' && (
             <div className="client-context-menu user-filter-menu" ref={filterRef}>
@@ -624,37 +647,6 @@ function Sidebar({
       </div>
 
       {sidebarView === 'users' && (
-        <div className="sidebar-search">
-          <IconSearch size={15} stroke={2} />
-          <input
-            type="search"
-            value={search}
-            placeholder="Search users"
-            onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && search) {
-                // Clear before the app-level Escape closes something underneath.
-                e.preventDefault()
-                e.stopPropagation()
-                setSearch('')
-              }
-            }}
-          />
-          {search && (
-            <button
-              type="button"
-              className="sidebar-search-clear"
-              title="Clear search"
-              aria-label="Clear search"
-              onClick={() => setSearch('')}
-            >
-              <IconX size={14} stroke={2.2} />
-            </button>
-          )}
-        </div>
-      )}
-
-      {sidebarView === 'users' && (
         <div className="sidebar-user-list">
           {(() => {
             // Connected clients plus any banned users not currently connected.
@@ -720,7 +712,7 @@ function Sidebar({
         <div className="dock-actions">
           <button
             className={`control-btn${micMuted ? ' active' : ''}`}
-            title={micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
+            aria-label={micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
             onClick={onToggleMic}
           >
             {micMuted ? (
@@ -731,7 +723,7 @@ function Sidebar({
           </button>
           <button
             className={`control-btn${deafened ? ' active' : ''}`}
-            title={deafened ? 'Unmute Sound' : 'Mute Sound'}
+            aria-label={deafened ? 'Unmute Sound' : 'Mute Sound'}
             onClick={onToggleDeafen}
           >
             {deafened ? (
@@ -742,7 +734,7 @@ function Sidebar({
           </button>
           <button
             className={`control-btn${voice.shares.screen ? ' streaming' : ''}`}
-            title={voice.shares.screen ? 'Stop sharing screen' : 'Share screen'}
+            aria-label={voice.shares.screen ? 'Stop sharing screen' : 'Share screen'}
             disabled={!voice.joined}
             onClick={voice.toggleScreenShare}
           >
@@ -754,7 +746,7 @@ function Sidebar({
           </button>
           <button
             className={`control-btn${voice.shares.camera ? ' streaming' : ''}`}
-            title={voice.shares.camera ? 'Stop camera' : 'Start camera'}
+            aria-label={voice.shares.camera ? 'Stop camera' : 'Start camera'}
             disabled={!voice.joined}
             onClick={voice.toggleCamera}
           >
@@ -766,7 +758,7 @@ function Sidebar({
           </button>
           <button
             className="control-btn"
-            title="Settings"
+            aria-label="Settings"
             onClick={onOpenSettings}
           >
             <IconSettings size={18} />

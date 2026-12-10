@@ -236,7 +236,8 @@ function ServerAdminMenu({ isAdmin, canCreateInvites, host, clients = [], onErro
                     <button
                       type="button"
                       className="sa-icon-btn"
-                      title="Copy code"
+                      data-tooltip="Copy code"
+                      aria-label="Copy code"
                       onClick={() => copy(invite.code, 'Invite code')}
                     >
                       <IconCopy size={15} />
@@ -244,7 +245,8 @@ function ServerAdminMenu({ isAdmin, canCreateInvites, host, clients = [], onErro
                     <button
                       type="button"
                       className="sa-icon-btn"
-                      title="Copy link"
+                      data-tooltip="Copy link"
+                      aria-label="Copy link"
                       disabled={!host}
                       onClick={() => copy(inviteLink(host, invite.code), 'Invite link')}
                     >
@@ -253,7 +255,8 @@ function ServerAdminMenu({ isAdmin, canCreateInvites, host, clients = [], onErro
                     <button
                       type="button"
                       className="sa-icon-btn danger"
-                      title="Revoke"
+                      data-tooltip="Revoke"
+                      aria-label="Revoke"
                       disabled={invite.revoked_at != null}
                       onClick={() => revoke(invite.id)}
                     >

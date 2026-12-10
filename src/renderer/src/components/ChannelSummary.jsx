@@ -328,7 +328,7 @@ function ChannelSummary({
         <button
           type="button"
           className="client-summary-avatar channel-summary-avatar-btn"
-          title={hasIcon ? 'View channel icon (right-click for options)' : 'Set channel icon'}
+          data-tooltip={hasIcon ? 'View channel icon (right-click for options)' : 'Set channel icon'}
           onClick={handleIconClick}
           onContextMenu={handleIconContextMenu}
         >
@@ -371,7 +371,7 @@ function ChannelSummary({
                   ref={nameEditBtnRef}
                   type="button"
                   className="client-summary-edit-btn"
-                  title="Rename channel"
+                  data-tooltip="Rename channel"
                   aria-label="Rename channel"
                   onClick={() => setEditingName(true)}
                 >
@@ -390,7 +390,7 @@ function ChannelSummary({
             <button
               type="button"
               className="client-summary-edit-btn"
-              title="Edit description"
+              aria-label="Edit description"
               onClick={() => setEditing(true)}
             >
               <IconPencil size={14} />
@@ -418,7 +418,7 @@ function ChannelSummary({
               ref={limitEditBtnRef}
               type="button"
               className="client-summary-edit-btn"
-              title="Edit user limit"
+              data-tooltip="Edit user limit"
               aria-label="Edit user limit"
               onClick={() => setEditingLimit(true)}
             >

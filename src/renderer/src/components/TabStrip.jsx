@@ -109,7 +109,6 @@ function TabStrip({
       role="tab"
       tabIndex={0}
       aria-selected={tab.active}
-      title={tab.title}
       className={`tab${tab.active ? ' active' : ''}${tab.preview ? ' preview' : ''}${
         tab.pinned ? ' pinned' : ''
       }${tab.narrow ? ' narrow' : ''}${drag?.tab.id === tab.id ? ' dragging' : ''}`}
@@ -160,7 +159,6 @@ function TabStrip({
         <button
           type="button"
           className={`tab-btn tab-pin${tab.pinned ? ' on' : ''}`}
-          title={tab.pinned ? 'Unpin tab' : 'Pin tab'}
           aria-label={tab.pinned ? 'Unpin tab' : 'Pin tab'}
           onClick={(e) => {
             e.stopPropagation()
@@ -176,7 +174,6 @@ function TabStrip({
         <button
           type="button"
           className={`tab-btn tab-close${tab.closeIcon ? ' leave' : ''}`}
-          title={tab.closeTitle ?? 'Close tab'}
           aria-label={tab.closeTitle ?? 'Close tab'}
           onClick={(e) => {
             e.stopPropagation()

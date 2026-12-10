@@ -11,7 +11,8 @@ export default function PickerSegment({ options, value, onChange }) {
           key={option.value}
           type="button"
           className={`picker-segment-btn${option.value === value ? ' active' : ''}`}
-          title={option.title}
+          data-tooltip={option.title}
+          aria-label={option.title}
           onClick={() => onChange(option.value)}
         >
           {option.label}

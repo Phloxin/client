@@ -261,7 +261,7 @@ function ImageViewer({ src, name, items, startKey, onClose }) {
         <button
           type="button"
           className="image-viewer-btn"
-          title="Download"
+          aria-label="Download"
           onClick={handleDownload}
           disabled={downloading}
         >
@@ -270,13 +270,14 @@ function ImageViewer({ src, name, items, startKey, onClose }) {
         <button
           type="button"
           className="image-viewer-btn"
-          title="Reset zoom"
+          data-tooltip="Reset zoom"
+          aria-label="Reset zoom"
           onClick={reset}
           disabled={scale === 1 && offset.x === 0 && offset.y === 0}
         >
           <IconZoomReset size={18} />
         </button>
-        <button type="button" className="image-viewer-btn" title="Close" onClick={onClose}>
+        <button type="button" className="image-viewer-btn" aria-label="Close" onClick={onClose}>
           <IconX size={18} />
         </button>
       </div>
@@ -337,7 +338,7 @@ function ImageViewer({ src, name, items, startKey, onClose }) {
             type="button"
             className="image-viewer-btn image-viewer-arrow image-viewer-prev"
             aria-label="Previous image"
-            title="Previous image"
+            data-tooltip="Previous image"
             aria-disabled={prevKey == null || undefined}
             onClick={arrowClick(-1)}
           >
@@ -347,7 +348,7 @@ function ImageViewer({ src, name, items, startKey, onClose }) {
             type="button"
             className="image-viewer-btn image-viewer-arrow image-viewer-next"
             aria-label="Next image"
-            title="Next image"
+            data-tooltip="Next image"
             aria-disabled={nextKey == null || undefined}
             onClick={arrowClick(1)}
           >

@@ -394,7 +394,7 @@ function ScreenSourcePicker({ onSelect, onCancel, initialTab = 'screens' }) {
           )}
 
           {activeTab !== 'devices' && capsLoaded && caps.backend === 'none' && (
-            <div className="picker-audio-warning" title={caps.reason || undefined}>
+            <div className="picker-audio-warning" data-tooltip={caps.reason || undefined}>
               {caps.platform === 'win32'
                 ? 'Per-app audio filtering is unavailable; system audio uses Windows loopback.'
                 : 'Screen audio capture is unavailable; this share will be video-only.'}

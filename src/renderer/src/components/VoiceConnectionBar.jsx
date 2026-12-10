@@ -87,7 +87,7 @@ export default function VoiceConnectionBar({
       <button
         type="button"
         className="voice-connection-status"
-        title={details}
+        data-tooltip={details}
         onClick={() => onToggleConnectionInfo()}
       >
         <span className="voice-connection-icon">
@@ -112,7 +112,8 @@ export default function VoiceConnectionBar({
         <button
           type="button"
           className="voice-connection-info-btn warning"
-          title={`${e2eeWarning} — open Connection Info`}
+          data-tooltip={`${e2eeWarning} — open Connection Info`}
+          aria-label={`${e2eeWarning} — open Connection Info`}
           onClick={() => onToggleConnectionInfo({ show: true })}
         >
           <IconShieldExclamation size={16} />
@@ -121,7 +122,7 @@ export default function VoiceConnectionBar({
       <button
         type="button"
         className="voice-connection-info-btn leave"
-        title="Leave Channel"
+        aria-label="Leave Channel"
         onClick={onLeave}
       >
         <IconDoorExit size={16} />

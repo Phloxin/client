@@ -323,7 +323,7 @@ function ClientIndicator({
   return (
     <div
       className={`client-indicator${connecting ? ' connecting' : ''}`}
-      title={connecting ? `${client.name} is connecting to voice…` : undefined}
+      data-tooltip={connecting ? `${client.name} is connecting to voice…` : undefined}
       data-anim-status={animStatus}
       draggable={canDragToChannel}
       onDragStart={canDragToChannel ? handleDragStart : undefined}
@@ -343,7 +343,7 @@ function ClientIndicator({
           initial
         )}
         {showPresenceDot && (
-          <span className={`presence-dot presence-${status}`} title={presenceTitle} />
+          <span className={`presence-dot presence-${status}`} data-tooltip={presenceTitle} />
         )}
       </span>
       <span className="client-name">{client.name}</span>
@@ -362,7 +362,7 @@ function ClientIndicator({
       {showIcons && !rosterMode && groups.length > 0 && (
         <span className="client-badges" ref={badgesRef}>
           {groups.slice(0, shownBadges).map((g) => (
-            <span key={g.id} className="client-badge" title={g.name}>
+            <span key={g.id} className="client-badge" data-tooltip={g.name}>
               {g.avatar ? (
                 <img src={g.avatar} alt="" className="client-badge-img" />
               ) : (
@@ -373,7 +373,7 @@ function ClientIndicator({
           {hiddenBadges > 0 && (
             <span
               className="client-badge-counter"
-              title={groups
+              data-tooltip={groups
                 .slice(shownBadges)
                 .map((g) => g.name)
                 .join(', ')}
@@ -392,7 +392,8 @@ function ClientIndicator({
           <button
             type="button"
             className="client-streaming-btn"
-            title={`Watch ${client.name}'s stream`}
+            data-tooltip={`Watch ${client.name}'s stream`}
+            aria-label={`Watch ${client.name}'s stream`}
             onClick={(e) => {
               e.stopPropagation()
               onWatchStream(client.id)
@@ -404,7 +405,7 @@ function ClientIndicator({
             </span>
           </button>
         ) : (
-          <span className="client-streaming-glyph" title={`${client.name} is streaming`}>
+          <span className="client-streaming-glyph" data-tooltip={`${client.name} is streaming`}>
             <IconVideoFilled size={15} className="client-streaming-icon" aria-label="Streaming" />
           </span>
         ))}
@@ -412,7 +413,8 @@ function ClientIndicator({
         <button
           type="button"
           className="client-dm-btn"
-          title={`Message ${client.name}`}
+          data-tooltip={`Message ${client.name}`}
+          aria-label={`Message ${client.name}`}
           onClick={(e) => {
             e.stopPropagation()
             onOpenDm(client.id)

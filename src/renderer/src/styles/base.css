@@ -36,10 +36,16 @@
   --border-radius-md: var(--radius-md);
 
   /* Elevation. --shadow-tint is theme-defined (black for dark themes, a soft
-     ink for light) so depth reads correctly on both. */
+     ink for light) so depth reads correctly on both. --shadow-3 carries a
+     negative spread: a 36px blur would otherwise halo ~18px past the content
+     canvas on every side, which read as a glow around it rather than a shadow
+     under it. The spread pulls the cast in before the blur, keeping the drop
+     below the panel while tightening its flanks. */
   --shadow-1: 0 1px 2px rgb(var(--shadow-tint) / 0.25);
   --shadow-2: 0 2px 8px rgb(var(--shadow-tint) / 0.28), 0 1px 2px rgb(var(--shadow-tint) / 0.2);
-  --shadow-3: 0 16px 40px rgb(var(--shadow-tint) / 0.38), 0 4px 12px rgb(var(--shadow-tint) / 0.24);
+  --shadow-3:
+    0 15px 36px -5px rgb(var(--shadow-tint) / 0.35),
+    0 4px 10px -2px rgb(var(--shadow-tint) / 0.22);
 
   /* Hairlines: panel borders that read on any surface of the theme. */
   --hairline: color-mix(in srgb, var(--color-border) 72%, transparent);
