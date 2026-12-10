@@ -133,6 +133,14 @@ import { WATCH_TOGETHER, addVideo } from '../lib/activities/watchTogether'
 import { dmDisplayName, dmOthers, inCallText } from '../lib/dm'
 import { callBarEntries, callStartedAt, dmCallState } from '../lib/dmCall'
 import {
+  createdFold,
+  deletedFold,
+  foldChannels,
+  foldPending,
+  isChannelUnread,
+  mergeChannelUpserts
+} from '../lib/channelCursor'
+import {
   applyReady,
   applyRingEnded,
   applyRinging,
@@ -1560,12 +1568,12 @@ function Main() {
   }, [feed])
 
   // Unread is derived, not stored: a channel is unread when its newest message
-  // (last_message_id) differs from our acknowledged cursor. A null===null pair
-  // (empty channel, never acked) is correctly read. Drives the sidebar dot.
+  // (last_message_id) is newer than our acknowledged cursor. Drives the
+  // sidebar dot.
   const unreadChannelIds = useMemo(() => {
     const set = new Set()
     for (const ch of channels) {
-      if ((ch.last_message_id ?? null) !== (readStates[ch.id] ?? null)) set.add(ch.id)
+      if (isChannelUnread(ch.last_message_id, readStates[ch.id])) set.add(ch.id)
     }
     return set
   }, [channels, readStates])
@@ -1598,6 +1606,8 @@ function Main() {
     const acks = []
     for (const id of visibleChatChannelIds) {
       const latest = channels.find((c) => c.id === id)?.last_message_id ?? null
+      // Follow the newest id down as well as up. After a delete the id we
+      // acked may be gone, and the server refused it if the delete got there first.
       if (latest !== (readStates[id] ?? null)) acks.push([id, latest])
     }
     if (!acks.length) return
@@ -1937,9 +1947,17 @@ function Main() {
       // any existing entry: the server's Ready/ChannelCreated may have already added
       // this channel in its bare shape, and our stamp needs to win.
       const dm = { ...channel, type: 'dm', recipients: [client?.id, userId] }
+      // The response was composed before whatever the socket has delivered
+      // since, so a channel the socket already gave us keeps its own newest
+      // message id.
       setChannels((prev) =>
         prev.some((c) => c.id === dm.id)
-          ? prev.map((c) => (c.id === dm.id ? { ...c, ...dm } : c))
+          ? prev.map((c) => {
+              if (c.id !== dm.id) return c
+              const last_message_id =
+                'last_message_id' in c ? c.last_message_id : dm.last_message_id
+              return { ...c, ...dm, last_message_id }
+            })
           : [...prev, dm]
       )
       return dm.id
@@ -3039,7 +3057,7 @@ function Main() {
     const seedUnreadDms = (chans, reads, clientList) => {
       const self = selfIdRef.current
       const seeded = chans
-        .filter((c) => c.type === 'dm' && (c.last_message_id ?? null) !== (reads[c.id] ?? null))
+        .filter((c) => c.type === 'dm' && isChannelUnread(c.last_message_id, reads[c.id]))
         .map((c) => {
           const o = dmOther(c, self)
           const name =
@@ -3237,15 +3255,17 @@ function Main() {
       channelFlushTimer = setTimeout(() => {
         const pending = pendingChannelUpserts
         pendingChannelUpserts = new Map()
-        setChannels((prev) => {
-          const merged = prev.map((ch) =>
-            pending.has(ch.id) ? { ...ch, ...pending.get(ch.id) } : ch
-          )
-          const existing = new Set(prev.map((ch) => ch.id))
-          const added = [...pending.values()].filter((ch) => !existing.has(ch.id))
-          return added.length ? [...merged, ...added] : merged
-        })
+        setChannels((prev) => mergeChannelUpserts(prev, pending))
       }, 150)
+    }
+
+    // A message event moves a channel's newest message id. The channel may
+    // still be waiting in the batch above (a brand-new DM, or one edited a
+    // moment ago), so that copy moves too: otherwise the flush would add the
+    // channel without this message, or put the older id back.
+    const foldLastMessageId = (channelId, fold) => {
+      foldPending(pendingChannelUpserts, channelId, fold)
+      setChannels((prev) => foldChannels(prev, channelId, fold))
     }
 
     // The voice channel the roster has a client in. Client objects carry no
@@ -3259,6 +3279,9 @@ function Main() {
       // auth. Replaces (not merges) the lists with the authoritative state — this
       // is the websocket's equivalent of the old REST baseline fetch.
       if (ev === 'Ready') {
+        // Channel events still batched predate this snapshot.
+        clearTimeout(channelFlushTimer)
+        pendingChannelUpserts = new Map()
         setChannels(data.channels)
         // Authoritative presence snapshot. Keyed by client_id; absent = offline.
         setPresences(Object.fromEntries((data.presences || []).map((p) => [p.client_id, p])))
@@ -3537,9 +3560,7 @@ function Main() {
         // Advance the channel's newest-message pointer — unread is derived from
         // this vs. our read cursor. (The server does not auto-ack the sender, so
         // our own sends rely on the view→ack effect to mark them read.)
-        setChannels((prev) =>
-          prev.map((c) => (c.id === data.channel_id ? { ...c, last_message_id: data.id } : c))
-        )
+        foldLastMessageId(data.channel_id, createdFold(data.id))
         // Sending a message ends that author's typing indicator immediately,
         // leaving anyone else still typing untouched.
         if (!callKind && !activityKind) {
@@ -3597,9 +3618,13 @@ function Main() {
           kind === 'call_started'
             ? data.channel_id !== serverVoiceChannelRef.current
             : kind !== 'call_ended'
+        // A channel still in the 150 ms ChannelCreated batch counts too, so the
+        // first message of a brand-new DM is found.
+        const messageChannel =
+          channelsRef.current.find((c) => c.id === data.channel_id) ??
+          pendingChannelUpserts.get(data.channel_id)
         if (data.author !== selfIdRef.current && !readingHere && alerts) {
-          const dmChannel = channelsRef.current.find((c) => c.id === data.channel_id)
-          if (dmChannel?.type === 'dm') {
+          if (messageChannel?.type === 'dm') {
             const name = clientsRef.current.find((c) => c.id === data.author)?.name || 'Someone'
             setDmNotifications((prev) => [
               {
@@ -3621,14 +3646,10 @@ function Main() {
           }
         }
         // A desktop notification for a DM, a mention or a poke (lib/osNotifyEvents
-        // says which; notifyOs applies the settings, DND and deafen). A channel
-        // still in the 150 ms ChannelCreated batch counts too, so the first message
-        // of a brand-new DM pops up.
+        // says which; notifyOs applies the settings, DND and deafen).
         const popup = messagePopup(data, {
           selfId: selfIdRef.current,
-          channel:
-            channelsRef.current.find((c) => c.id === data.channel_id) ??
-            pendingChannelUpserts.get(data.channel_id),
+          channel: messageChannel,
           nameOf: (id) => clientNameIn(clientsRef.current, id),
           now: Date.now(),
           notified: osNotifiedIdsRef.current
@@ -3717,11 +3738,7 @@ function Main() {
         // The event carries the channel's new newest-message id (null if now
         // empty); keep last_message_id in sync so unread derivation stays correct.
         if (data !== null && typeof data === 'object' && 'last_message_id' in data) {
-          setChannels((prev) =>
-            prev.map((c) =>
-              c.id === data.channel_id ? { ...c, last_message_id: data.last_message_id } : c
-            )
-          )
+          foldLastMessageId(data.channel_id, deletedFold(data.last_message_id))
         }
         if (data?.channel_id != null && visibleFilesChannelIdsRef.current.has(data.channel_id)) {
           setFilesRevisions(bumpRevision(data.channel_id))
@@ -3751,6 +3768,8 @@ function Main() {
         if (removed?.type !== 'dm') {
           logTraffic(removedId, removed?.name || data?.name || 'A channel', 'was deleted', null)
         }
+        // A channel event still batched for it would add it back on the flush.
+        pendingChannelUpserts.delete(removedId)
         setChannels((prev) => prev.filter((ch) => ch.id !== removedId))
         // Its activity rooms go with it; no ActivityRoomClosed follows.
         setRooms((prev) => channelRoomsDeleted(prev, removedId))
