@@ -50,16 +50,7 @@
   const fx = casino.stage($('fx'))
   const deck = $('deck').firstElementChild
   const slots = [...$('board').children]
-  const same = (a, b) => a != null && b != null && String(a) === String(b)
-  const span = (className, text) => {
-    const el = document.createElement('span')
-    el.className = className
-    if (text != null) el.textContent = text
-    return el
-  }
-  // A net as the plate and the ledger print it: +340, −2,000 (a real minus sign), 0.
-  const signed = (n) =>
-    n > 0 ? `+${casino.money(n)}` : n < 0 ? `−${casino.money(-n)}` : casino.money(0)
+  const { same, span } = casino
 
   // ── The table's fixed parts ───────────────────────────────────────────────
 
@@ -103,42 +94,18 @@
     }
   })
 
+  // The casino plate with the hand's name and what the seat won on its edges.
   function plate(id) {
-    const el = document.createElement('div')
-    el.className = 'plate'
-    const wrap = span('avatar-wrap')
-    wrap.append(room.avatarEl(id), casino.ring())
-    const text = span('plate-text')
-    const name = span('plate-name')
-    name.append(span('', room.nameOf(id)))
-    const net = span('plate-net')
-    net.hidden = true
-    text.append(name, span('plate-stack'), net)
-    const tag = span('tag')
-    tag.hidden = true
-    el.append(wrap, text, tag, span('pill best'), span('pill gold won'))
-    el.dataset.avatar = room.avatarOf(id) ?? ''
+    const el = casino.plate(id)
+    el.append(span('pill best'), span('pill gold won'))
     return el
-  }
-
-  // The name and avatar follow the client list, which may arrive after the seat.
-  function refreshPlate(pod) {
-    const id = pod.client
-    if (!pod.plate || id == null) return
-    const name = pod.plate.querySelector('.plate-name > span')
-    if (name.textContent !== room.nameOf(id)) name.textContent = room.nameOf(id)
-    const avatar = room.avatarOf(id) ?? ''
-    if (pod.plate.dataset.avatar !== avatar) {
-      pod.plate.dataset.avatar = avatar
-      pod.plate.querySelector('.avatar').replaceWith(room.avatarEl(id))
-    }
   }
 
   // ── Reading a snapshot ────────────────────────────────────────────────────
 
-  // The viewer's own input: the raise amount on the slider, for the decision it was set on, and
-  // the reveal asked for and not yet applied or refused.
-  // `typed` is the amount box's text while the viewer is typing in it, else null.
+  // The viewer's own input: the raise amount for the decision it was set on, the amount box's
+  // text while the viewer is typing in it (else null), and the reveal asked for and not yet
+  // applied or refused.
   const local = { raiseTo: null, typed: null, decision: '', presets: {}, reveal: null }
   // The lend popover: the broke player it lends to (null while closed), the amount it would send
   // and, like the raise box, the box's text while the viewer is typing in it.
@@ -233,16 +200,6 @@
 
   // ── Drawing ───────────────────────────────────────────────────────────────
 
-  // The net line under the stack: green above 0, red below, hidden at 0.
-  function setNet(pod, net) {
-    const el = pod.plate?.querySelector('.plate-net')
-    if (!el) return
-    el.hidden = !net
-    el.textContent = net ? signed(net) : ''
-    el.classList.toggle('up', net > 0)
-    el.classList.toggle('down', net < 0)
-  }
-
   function drawPod(pod, seat, view) {
     const id = view.seats[seat] ?? null
     const hand = view.hand
@@ -291,7 +248,7 @@
     el.classList.toggle('winner', won > 0)
 
     if (!pod.plate) return
-    refreshPlate(pod)
+    casino.refreshPlate(pod.plate, pod.client)
     const best = dealt && !p.folded && p.best ? CATEGORY[p.best.category] : null
     pod.best.hidden = !best
     if (best) {
@@ -306,11 +263,8 @@
     pod.plate.querySelector('.plate-stack').textContent = casino.money(
       view.chips[String(id)] ?? p?.stack ?? 0
     )
-    setNet(pod, netOf(view, id))
-    const name = pod.plate.querySelector('.plate-name')
-    const crown = name.querySelector('.crown')
-    if (same(view.leader, id) && !crown) name.appendChild(casino.crown())
-    if (!same(view.leader, id)) crown?.remove()
+    casino.setNet(pod.plate, netOf(view, id))
+    casino.setCrown(pod.plate.querySelector('.plate-name'), same(view.leader, id))
     const tag = pod.plate.querySelector('.tag')
     const allIn = !!p && !p.folded && p.stack === 0 && !over
     const text = allIn
@@ -762,8 +716,8 @@
       const netWas = netOf(a, pod.client)
       const netNow = netOf(b, pod.client)
       if (netNow > netWas && land > 0) {
-        setNet(pod, netWas)
-        fx.at(land, () => setNet(pod, netNow))
+        casino.setNet(pod.plate, netWas)
+        fx.at(land, () => casino.setNet(pod.plate, netNow))
       }
     }
   }
@@ -1046,8 +1000,6 @@
 
   // ── Floating tiles: the hands guide and the ledger ────────────────────────
 
-  // Both float over the game on casino.tile (cards.js): dragged by the head, resized from the
-  // corner, kept inside the frame, the one touched last on top.
   const handsTile = casino.tile($('hands'), $('hands-head'), 'right')
   const ledgerTile = casino.tile($('ledger'), $('ledger-head'), 'left')
   $('help').addEventListener('click', handsTile.toggle)
@@ -1067,11 +1019,9 @@
 
   // ── The ledger ────────────────────────────────────────────────────────────
 
-  // Everyone who sat down, highest net first: what they bought from the bank, the chips they hold,
-  // what they lent (+) and borrowed (−), and the net the server worked out. Then each loan.
+  // The rows with what each player lent (+) and borrowed (−) before the net, then each loan.
   function drawLedger(view) {
     if ($('ledger').hidden) return
-    const net = view.net ?? {}
     const loans = view.loans
     const lent = new Map()
     const borrowed = new Map()
@@ -1079,38 +1029,16 @@
       lent.set(String(l.from), (lent.get(String(l.from)) ?? 0) + l.amount)
       borrowed.set(String(l.to), (borrowed.get(String(l.to)) ?? 0) + l.amount)
     }
-    const ids = Object.keys(net).sort((a, b) => netOf(view, b) - netOf(view, a))
-    const cell = (text, className = '') => {
+    const rows = casino.ledgerRows(view, (id) => {
       const td = document.createElement('td')
-      if (className) td.className = className
-      if (text != null) td.textContent = text
-      return td
-    }
-    const rows = ids.map((id) => {
-      const tr = document.createElement('tr')
-      tr.classList.toggle('me', same(id, room.you))
-      const who = cell(null, 'who')
-      const inner = span('who-inner')
-      inner.append(room.avatarEl(id), span('who-name', room.nameOf(id)))
-      who.append(inner)
-      const loansCell = cell(null, 'loans')
-      if (lent.has(id)) loansCell.append(span('lent', `+${casino.money(lent.get(id))}`))
-      if (borrowed.has(id)) {
-        loansCell.append(span('borrowed', `−${casino.money(borrowed.get(id))}`))
-      }
-      if (!loansCell.childElementCount) loansCell.append(span('none', '–'))
-      const n = netOf(view, id)
-      tr.append(
-        who,
-        cell(casino.money(view.bought[id] ?? 0)),
-        cell(casino.money(chipsOf(view, id))),
-        loansCell,
-        cell(signed(n), `net${n > 0 ? ' up' : n < 0 ? ' down' : ''}`)
-      )
-      return tr
+      td.className = 'loans'
+      if (lent.has(id)) td.append(span('lent', `+${casino.money(lent.get(id))}`))
+      if (borrowed.has(id)) td.append(span('borrowed', `−${casino.money(borrowed.get(id))}`))
+      if (!td.childElementCount) td.append(span('none', '–'))
+      return [td]
     })
     $('ledger-rows').replaceChildren(...rows)
-    $('ledger-empty').hidden = ids.length > 0
+    $('ledger-empty').hidden = rows.length > 0
     $('ledger-loans').replaceChildren(
       ...loans.map((l) => {
         const li = document.createElement('li')
@@ -1138,7 +1066,7 @@
   const RANK = { A: 14, K: 13, Q: 12, J: 11, T: 10 }
   const SUIT = { s: 'spades', h: 'hearts', d: 'diamonds', c: 'clubs' }
   for (const [category, hand, text] of GUIDE) {
-    const dt = document.createElement('dt')
+    const cards = []
     let kicker = false
     for (const code of hand.split(' ')) {
       if (code === '|') {
@@ -1147,13 +1075,9 @@
       }
       const el = casino.card({ rank: RANK[code[0]] ?? Number(code[0]), suit: SUIT[code[1]] })
       el.classList.toggle('kicker', kicker)
-      dt.append(el)
+      cards.push(el)
     }
-    const dd = document.createElement('dd')
-    const b = document.createElement('b')
-    b.textContent = CATEGORY[category][0]
-    dd.append(b, text)
-    $('legend').append(dt, dd)
+    casino.legendEntry($('legend'), cards, CATEGORY[category][0], text)
   }
 
   room.onRender(() => {
@@ -1162,7 +1086,7 @@
     if (!view) return
     if (view !== prev) drawSnapshot(view)
     else {
-      for (const pod of pods) refreshPlate(pod)
+      for (const pod of pods) casino.refreshPlate(pod.plate, pod.client)
       drawControls()
     }
   })

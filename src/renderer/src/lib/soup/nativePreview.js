@@ -112,20 +112,6 @@ export function createPreviewGate({
   }
 }
 
-// A picture's base64 JPEG as bytes, or null when it is not base64.
-export function jpegBytes(base64) {
-  if (typeof base64 !== 'string' || base64.length === 0) return null
-  let binary
-  try {
-    binary = atob(base64)
-  } catch {
-    return null
-  }
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return bytes
-}
-
 // Draws pictures one at a time: a picture that arrives while the one before is still being
 // decoded is dropped, and none is drawn once canDraw() is false.
 //   decode(picture)  → a promise of an image

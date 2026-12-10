@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react'
-import { setOutputDevice, setMasterVolume } from '../lib/soup'
+import { setOutputDevice, setMasterVolume, setStreamAttenuation } from '../lib/soup'
 import {
   setSoundStateMap,
   setToastStateMap,
@@ -41,6 +41,15 @@ const DEFAULT_SETTINGS = {
   hifiVoice: false,
   outputDeviceId: 'default',
   outputVolume: 100,
+  // Stream attenuation lowers watched streams' audio while someone talks. Off
+  // until the user switches it on, so nothing changes on update. The amount is
+  // the percent to lower by, 50 (-12 dB) so that switching it on does something
+  // at once. The two switches pick whose talking counts: other people's, and
+  // our own.
+  streamAttenuationEnabled: false,
+  streamAttenuation: 50,
+  streamAttenuationOthers: true,
+  streamAttenuationSelf: false,
   // Bumped when a change makes an existing stored value mean something different;
   // read by migrateMicSettings to rewrite old saves.
   settingsVersion: MIC_SETTINGS_VERSION
@@ -48,7 +57,6 @@ const DEFAULT_SETTINGS = {
 
 const DEFAULT_APPEARANCE = {
   transparencyEnabled: false,
-  transparencyBlur: 20,
   transparencyOpacity: 85,
   gradientsEnabled: true,
   shadowsEnabled: true,
@@ -113,6 +121,24 @@ function migrateMicSettings(saved) {
   return merged
 }
 
+// The JSON saved under `key`, passed through `revive`; `fallback` when nothing is saved or it
+// can't be read.
+function loadSaved(key, fallback, revive = (saved) => saved) {
+  try {
+    const saved = localStorage.getItem(key)
+    return saved ? revive(JSON.parse(saved)) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+// A state updater that merges `changes` over the previous object and saves the result under `key`.
+const mergeAndSave = (key, changes) => (prev) => {
+  const merged = { ...prev, ...changes }
+  localStorage.setItem(key, JSON.stringify(merged))
+  return merged
+}
+
 export function SettingsProvider({ children }) {
   const [autoIdleSettings, setAutoIdleSettings] = useState(() => {
     try {
@@ -134,16 +160,11 @@ export function SettingsProvider({ children }) {
     }
   }, [autoIdleSettings])
 
-  const [appearanceSettings, setAppearanceSettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('appearanceSettings')
-      return saved
-        ? migrateAppearance({ ...DEFAULT_APPEARANCE, ...JSON.parse(saved) })
-        : DEFAULT_APPEARANCE
-    } catch {
-      return DEFAULT_APPEARANCE
-    }
-  })
+  const [appearanceSettings, setAppearanceSettings] = useState(() =>
+    loadSaved('appearanceSettings', DEFAULT_APPEARANCE, (saved) =>
+      migrateAppearance({ ...DEFAULT_APPEARANCE, ...saved })
+    )
+  )
 
   useEffect(() => {
     applyAppearanceSettings(appearanceSettings)
@@ -156,51 +177,29 @@ export function SettingsProvider({ children }) {
   }, [appearanceSettings])
 
   const updateAppearanceSettings = (changes) => {
-    setAppearanceSettings((prev) => {
-      const merged = { ...prev, ...changes }
-      localStorage.setItem('appearanceSettings', JSON.stringify(merged))
-      return merged
-    })
+    setAppearanceSettings(mergeAndSave('appearanceSettings', changes))
   }
 
-  const [animationSettings, setAnimationSettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('animationSettings')
-      return saved
-        ? migrateAnimations({ ...DEFAULT_ANIMATIONS, ...JSON.parse(saved) })
-        : DEFAULT_ANIMATIONS
-    } catch {
-      return DEFAULT_ANIMATIONS
-    }
-  })
+  const [animationSettings, setAnimationSettings] = useState(() =>
+    loadSaved('animationSettings', DEFAULT_ANIMATIONS, (saved) =>
+      migrateAnimations({ ...DEFAULT_ANIMATIONS, ...saved })
+    )
+  )
 
   useEffect(() => {
     applyAnimationSettings(animationSettings)
   }, [animationSettings])
 
   const updateAnimationSettings = (changes) => {
-    setAnimationSettings((prev) => {
-      const merged = { ...prev, ...changes }
-      localStorage.setItem('animationSettings', JSON.stringify(merged))
-      return merged
-    })
+    setAnimationSettings(mergeAndSave('animationSettings', changes))
   }
 
-  const [keybindSettings, setKeybindSettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('keybindSettings')
-      return saved ? { ...DEFAULT_KEYBINDS, ...JSON.parse(saved) } : DEFAULT_KEYBINDS
-    } catch {
-      return DEFAULT_KEYBINDS
-    }
-  })
+  const [keybindSettings, setKeybindSettings] = useState(() =>
+    loadSaved('keybindSettings', DEFAULT_KEYBINDS, (saved) => ({ ...DEFAULT_KEYBINDS, ...saved }))
+  )
 
   const updateKeybindSettings = (changes) => {
-    setKeybindSettings((prev) => {
-      const merged = { ...prev, ...changes }
-      localStorage.setItem('keybindSettings', JSON.stringify(merged))
-      return merged
-    })
+    setKeybindSettings(mergeAndSave('keybindSettings', changes))
   }
 
   // Mirror the current binds into the main process, which owns the global
@@ -212,44 +211,26 @@ export function SettingsProvider({ children }) {
   // In-app shortcuts (tab navigation). Kept apart from keybindSettings because
   // main registers every entry of that object globally; these stay in the
   // renderer. A cleared shortcut is stored as null.
-  const [appShortcutSettings, setAppShortcutSettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('appShortcutSettings')
-      return saved ? { ...DEFAULT_APP_SHORTCUTS, ...JSON.parse(saved) } : DEFAULT_APP_SHORTCUTS
-    } catch {
-      return DEFAULT_APP_SHORTCUTS
-    }
-  })
+  const [appShortcutSettings, setAppShortcutSettings] = useState(() =>
+    loadSaved('appShortcutSettings', DEFAULT_APP_SHORTCUTS, (saved) => ({
+      ...DEFAULT_APP_SHORTCUTS,
+      ...saved
+    }))
+  )
 
   const updateAppShortcutSettings = (changes) => {
-    setAppShortcutSettings((prev) => {
-      const merged = { ...prev, ...changes }
-      localStorage.setItem('appShortcutSettings', JSON.stringify(merged))
-      return merged
-    })
+    setAppShortcutSettings(mergeAndSave('appShortcutSettings', changes))
   }
 
-  const [micSettings, setMicSettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('micSettings')
-      // Merge over defaults so settings stored before a new key was added still
-      // pick up a sensible value for it, then run scale migrations.
-      return saved ? migrateMicSettings(JSON.parse(saved)) : DEFAULT_SETTINGS
-    } catch {
-      return DEFAULT_SETTINGS
-    }
-  })
+  // migrateMicSettings merges over the defaults, so settings stored before a new key
+  // was added still pick up a sensible value for it, then runs the scale migrations.
+  const [micSettings, setMicSettings] = useState(() =>
+    loadSaved('micSettings', DEFAULT_SETTINGS, migrateMicSettings)
+  )
 
   // Per-sound state, keyed by sound id: 'off' | 'on' | 'pin'. Absent = 'on', so
   // only sounds the user has changed from the default are stored.
-  const [soundState, setSoundStateObj] = useState(() => {
-    try {
-      const saved = localStorage.getItem('soundState')
-      return saved ? JSON.parse(saved) : {}
-    } catch {
-      return {}
-    }
-  })
+  const [soundState, setSoundStateObj] = useState(() => loadSaved('soundState', {}))
 
   // Mirror sound-state prefs into the (non-React) sounds module so playUiSound
   // can honour them — on load and on every change.
@@ -259,14 +240,7 @@ export function SettingsProvider({ children }) {
 
   // Per-notification toast state, keyed by the same sound id: false = banner
   // suppressed. Absent = shown, so only toasts the user turned off are stored.
-  const [toastState, setToastStateObj] = useState(() => {
-    try {
-      const saved = localStorage.getItem('toastState')
-      return saved ? JSON.parse(saved) : {}
-    } catch {
-      return {}
-    }
-  })
+  const [toastState, setToastStateObj] = useState(() => loadSaved('toastState', {}))
 
   useEffect(() => {
     setToastStateMap(toastState)
@@ -278,14 +252,7 @@ export function SettingsProvider({ children }) {
   const [osNotifyEnabled, setOsNotifyEnabledState] = useState(
     () => localStorage.getItem('osNotifyEnabled') !== 'false'
   )
-  const [osNotifyState, setOsNotifyStateObj] = useState(() => {
-    try {
-      const saved = localStorage.getItem('osNotifyState')
-      return saved ? JSON.parse(saved) : {}
-    } catch {
-      return {}
-    }
-  })
+  const [osNotifyState, setOsNotifyStateObj] = useState(() => loadSaved('osNotifyState', {}))
 
   // Mirror both into the (non-React) desktop-notification gate, on load and on change.
   useEffect(() => {
@@ -299,16 +266,11 @@ export function SettingsProvider({ children }) {
 
   // `changes` is a map of soundId -> boolean (false = no desktop notification for it).
   const setOsNotifyState = (changes) => {
-    setOsNotifyStateObj((prev) => {
-      const merged = { ...prev, ...changes }
-      localStorage.setItem('osNotifyState', JSON.stringify(merged))
-      return merged
-    })
+    setOsNotifyStateObj(mergeAndSave('osNotifyState', changes))
   }
 
   const [soundpack, setSoundpackState] = useState(() => localStorage.getItem('soundpack') || 'default')
 
-  // Mirror the chosen soundpack into the sounds module on load and on change.
   useEffect(() => {
     setActiveSoundpack(soundpack)
   }, [soundpack])
@@ -326,7 +288,6 @@ export function SettingsProvider({ children }) {
     return raw !== null && Number.isFinite(saved) ? Math.min(100, Math.max(0, saved)) : 50
   })
 
-  // Mirror volume into the sounds module (as 0..1) on load and on change.
   useEffect(() => {
     setSoundVolume(soundVolume / 100)
   }, [soundVolume])
@@ -339,20 +300,12 @@ export function SettingsProvider({ children }) {
   // `changes` is a map of soundId -> 'off'|'on'|'pin'; pass several to set a whole
   // section at once.
   const setSoundState = (changes) => {
-    setSoundStateObj((prev) => {
-      const merged = { ...prev, ...changes }
-      localStorage.setItem('soundState', JSON.stringify(merged))
-      return merged
-    })
+    setSoundStateObj(mergeAndSave('soundState', changes))
   }
 
   // `changes` is a map of soundId -> boolean (false hides that notification's toast).
   const setToastState = (changes) => {
-    setToastStateObj((prev) => {
-      const merged = { ...prev, ...changes }
-      localStorage.setItem('toastState', JSON.stringify(merged))
-      return merged
-    })
+    setToastStateObj(mergeAndSave('toastState', changes))
   }
 
   // Push playback (output) settings into the media layer so they apply to any
@@ -366,6 +319,20 @@ export function SettingsProvider({ children }) {
   useEffect(() => {
     setMasterVolume((micSettings.outputVolume ?? 100) / 100)
   }, [micSettings.outputVolume])
+
+  useEffect(() => {
+    setStreamAttenuation({
+      enabled: micSettings.streamAttenuationEnabled,
+      amount: micSettings.streamAttenuation,
+      others: micSettings.streamAttenuationOthers,
+      self: micSettings.streamAttenuationSelf
+    })
+  }, [
+    micSettings.streamAttenuationEnabled,
+    micSettings.streamAttenuation,
+    micSettings.streamAttenuationOthers,
+    micSettings.streamAttenuationSelf
+  ])
 
   const updateMicSettings = (newSettings) => {
     const merged = {

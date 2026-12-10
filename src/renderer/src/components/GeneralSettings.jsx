@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { IconRefresh, IconDownload, IconCircleCheck, IconAlertTriangle } from '@tabler/icons-react'
 import { useSettings } from '../context/SettingsContext'
 import { MAX_IDLE_MINUTES, validIdleMinutes } from '../lib/autoIdle'
+import SettingsToggleRow from './SettingsToggleRow'
 
 // Startup behaviour and window-geometry persistence are Windows-only: the
 // login-item registry has no Linux equivalent through Electron, and Linux/macOS
@@ -207,24 +208,17 @@ function GeneralSettings() {
           </div>
         )}
 
-        <div className="settings-section settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor="auto-idle-toggle">Auto Idle Status</label>
-            <p className="settings-section-desc">
-              Set your status to Away when you aren&apos;t using your computer. Return to Online
-              when you become active again. Manually selected statuses are preserved.
-            </p>
-          </div>
-          <label className="toggle-switch">
-            <input
-              type="checkbox"
-              id="auto-idle-toggle"
-              checked={autoIdleSettings.enabled}
-              onChange={(e) => updateAutoIdleSettings({ enabled: e.target.checked })}
-            />
-            <span className="toggle-slider" />
-          </label>
-        </div>
+        <SettingsToggleRow
+          id="auto-idle-toggle"
+          label="Auto Idle Status"
+          checked={autoIdleSettings.enabled}
+          onChange={(enabled) => updateAutoIdleSettings({ enabled })}
+        >
+          <p className="settings-section-desc">
+            Set your status to Away when you aren&apos;t using your computer. Return to Online when
+            you become active again. Manually selected statuses are preserved.
+          </p>
+        </SettingsToggleRow>
 
         <div className="settings-section">
           <label htmlFor="auto-idle-minutes">Idle after (minutes)</label>
@@ -259,44 +253,30 @@ function GeneralSettings() {
 
         {isWindows && (
           <>
-            <div className="settings-section settings-toggle-row">
-              <div className="settings-toggle-copy">
-                <label htmlFor="launch-on-startup-toggle">Launch on Startup</label>
-                <p className="settings-section-desc">
-                  Open Pylon automatically when you sign in to Windows.
-                </p>
-              </div>
-              <label className="toggle-switch">
-                <input
-                  type="checkbox"
-                  id="launch-on-startup-toggle"
-                  checked={launchOnStartup ?? false}
-                  disabled={launchOnStartup == null}
-                  onChange={(e) => toggleLaunchOnStartup(e.target.checked)}
-                />
-                <span className="toggle-slider" />
-              </label>
-            </div>
+            <SettingsToggleRow
+              id="launch-on-startup-toggle"
+              label="Launch on Startup"
+              checked={launchOnStartup ?? false}
+              disabled={launchOnStartup == null}
+              onChange={toggleLaunchOnStartup}
+            >
+              <p className="settings-section-desc">
+                Open Pylon automatically when you sign in to Windows.
+              </p>
+            </SettingsToggleRow>
 
-            <div className="settings-section settings-toggle-row">
-              <div className="settings-toggle-copy">
-                <label htmlFor="retain-window-bounds-toggle">Retain Window Size and Position</label>
-                <p className="settings-section-desc">
-                  Reopen the window at the size and place on your desktop where you last closed it.
-                  Turn off to always start at the default size, centered.
-                </p>
-              </div>
-              <label className="toggle-switch">
-                <input
-                  type="checkbox"
-                  id="retain-window-bounds-toggle"
-                  checked={retainBounds ?? true}
-                  disabled={retainBounds == null}
-                  onChange={(e) => toggleRetainBounds(e.target.checked)}
-                />
-                <span className="toggle-slider" />
-              </label>
-            </div>
+            <SettingsToggleRow
+              id="retain-window-bounds-toggle"
+              label="Retain Window Size and Position"
+              checked={retainBounds ?? true}
+              disabled={retainBounds == null}
+              onChange={toggleRetainBounds}
+            >
+              <p className="settings-section-desc">
+                Reopen the window at the size and place on your desktop where you last closed it.
+                Turn off to always start at the default size, centered.
+              </p>
+            </SettingsToggleRow>
           </>
         )}
       </div>

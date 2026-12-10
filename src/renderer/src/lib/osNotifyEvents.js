@@ -97,7 +97,8 @@ export function rememberNotified(notified, id, max = NOTIFIED_MAX) {
   while (notified.size > max) notified.delete(notified.values().next().value)
 }
 
-// The keys of the popups a channel being read takes away (D9).
+// The keys of the popups a channel being read takes away: reading the channel
+// has shown what they were about.
 export const channelPopupKeys = (channelId) => [
   `dm:${channelId}`,
   `mention:${channelId}`,

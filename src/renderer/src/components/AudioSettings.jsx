@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { IconMicrophone, IconHeadphones } from '@tabler/icons-react'
 import VolumeGateMeter from './VolumeGateMeter'
+import SettingsToggleRow from './SettingsToggleRow'
 
 function AudioSettings({ micSettings, updateMicSettings }) {
   const [audioDevices, setAudioDevices] = useState([])
@@ -35,6 +36,11 @@ function AudioSettings({ micSettings, updateMicSettings }) {
 
   const isDirty = JSON.stringify(draftSettings) !== JSON.stringify(micSettings)
 
+  // Switched off, nothing is lowered, so the amount and whose talking counts
+  // have nothing to choose.
+  const attenuationOff = draftSettings.streamAttenuationEnabled !== true
+  const attenuationAmount = draftSettings.streamAttenuation ?? 50
+
   const handleApply = () => {
     updateMicSettings(draftSettings)
   }
@@ -53,26 +59,6 @@ function AudioSettings({ micSettings, updateMicSettings }) {
       </div>
 
       <div className="settings-panel-group">
-        {/* 1. Microphone Device */}
-        <div className="settings-section">
-          <label>Input Device</label>
-          <div className="settings-select-row">
-            <IconMicrophone size={18} stroke={2} />
-            <select
-              value={draftSettings.deviceId || 'default'}
-              onChange={(e) => updateDraft({ deviceId: e.target.value })}
-            >
-              <option value="default">Default Device</option>
-              {audioDevices.map((device) => (
-                <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Audio Input ${device.deviceId.slice(0, 8)}`}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {/* 2. Output Device */}
         <div className="settings-section">
           <label>Output Device</label>
           <p className="settings-section-desc">
@@ -94,7 +80,6 @@ function AudioSettings({ micSettings, updateMicSettings }) {
           </div>
         </div>
 
-        {/* 3. Output Volume */}
         <div className="settings-section">
           <label>Output Volume</label>
           <p className="settings-section-desc">
@@ -113,26 +98,42 @@ function AudioSettings({ micSettings, updateMicSettings }) {
             <span className="settings-volume-value">{draftSettings.outputVolume ?? 100}%</span>
           </div>
         </div>
+      </div>
 
-        {/* 4. Volume Gate toggle + meter */}
-        <div className="settings-section settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor="useVolumeGate">Use Voice Gate</label>
-            <p className="settings-section-desc">
-              Silences your mic when ambient noise falls below a set level, cutting background sound
-              between words.
-            </p>
+      <div className="theme-switcher-header">
+        <h3>Microphone</h3>
+      </div>
+
+      <div className="settings-panel-group">
+        <div className="settings-section">
+          <label>Input Device</label>
+          <div className="settings-select-row">
+            <IconMicrophone size={18} stroke={2} />
+            <select
+              value={draftSettings.deviceId || 'default'}
+              onChange={(e) => updateDraft({ deviceId: e.target.value })}
+            >
+              <option value="default">Default Device</option>
+              {audioDevices.map((device) => (
+                <option key={device.deviceId} value={device.deviceId}>
+                  {device.label || `Audio Input ${device.deviceId.slice(0, 8)}`}
+                </option>
+              ))}
+            </select>
           </div>
-          <label className="toggle-switch">
-            <input
-              type="checkbox"
-              id="useVolumeGate"
-              checked={draftSettings.useVolumeGate}
-              onChange={(e) => updateDraft({ useVolumeGate: e.target.checked })}
-            />
-            <span className="toggle-slider" />
-          </label>
         </div>
+
+        <SettingsToggleRow
+          id="useVolumeGate"
+          label="Use Voice Gate"
+          checked={draftSettings.useVolumeGate}
+          onChange={(checked) => updateDraft({ useVolumeGate: checked })}
+        >
+          <p className="settings-section-desc">
+            Silences your mic when ambient noise falls below a set level, cutting background sound
+            between words.
+          </p>
+        </SettingsToggleRow>
 
         <div className="settings-section">
           <label>Voice Gate Threshold</label>
@@ -149,123 +150,139 @@ function AudioSettings({ micSettings, updateMicSettings }) {
           />
         </div>
 
-        {/* 5. AI Noise Suppression (RNNoise) - mutually exclusive with browser Noise Suppression */}
-        <div className="settings-section settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor="useRnnoise">AI Noise Suppression (Recommended)</label>
-            <p className="settings-section-desc">
-              Uses a voice-trained model to strip keyboard/typing sounds and steady background noise
-              while letting your voice through. More effective than basic noise suppression for
-              typing. Enabling this turns off basic Noise Suppression. Pair with a low Voice Gate
-              for the best experience.
-            </p>
-          </div>
-          <label className="toggle-switch">
+        {/* RNNoise and the browser's noise suppression are mutually exclusive: turning one on
+            turns the other off. */}
+        <SettingsToggleRow
+          id="useRnnoise"
+          label="AI Noise Suppression (Recommended)"
+          checked={draftSettings.useRnnoise}
+          onChange={(checked) =>
+            updateDraft(
+              checked ? { useRnnoise: true, noiseSuppression: false } : { useRnnoise: false }
+            )
+          }
+        >
+          <p className="settings-section-desc">
+            Uses a voice-trained model to strip keyboard/typing sounds and steady background noise
+            while letting your voice through. More effective than basic noise suppression for
+            typing. Enabling this turns off basic Noise Suppression. Pair with a low Voice Gate for
+            the best experience.
+          </p>
+        </SettingsToggleRow>
+
+        <SettingsToggleRow
+          id="noiseSuppression"
+          label="Standard Noise Suppression"
+          checked={draftSettings.noiseSuppression}
+          onChange={(checked) =>
+            updateDraft(
+              checked ? { noiseSuppression: true, useRnnoise: false } : { noiseSuppression: false }
+            )
+          }
+        >
+          <p className="settings-section-desc">
+            Basic filtering of steady background noise such as fans, air conditioning, and keyboard
+            clicks. Enabling this turns off AI Noise Suppression.
+          </p>
+        </SettingsToggleRow>
+
+        <SettingsToggleRow
+          id="echoCancellation"
+          label="Echo Cancellation"
+          checked={draftSettings.echoCancellation}
+          onChange={(checked) => updateDraft({ echoCancellation: checked })}
+        >
+          <p className="settings-section-desc">
+            Removes echoes caused by your speakers being picked up by your microphone.
+          </p>
+          <p className="settings-section-desc">
+            PLEASE NOTE: This feature can interfere with the microphone test above.
+          </p>
+        </SettingsToggleRow>
+
+        <SettingsToggleRow
+          id="autoGainControl"
+          label="Auto Gain Control"
+          checked={draftSettings.autoGainControl}
+          onChange={(checked) => updateDraft({ autoGainControl: checked })}
+        >
+          <p className="settings-section-desc">
+            Automatically adjusts microphone volume to maintain a consistent input level.
+          </p>
+        </SettingsToggleRow>
+
+        {/* Music-grade Opus; bypasses the speech-tuned processing above. */}
+        <SettingsToggleRow
+          id="hifiVoice"
+          label="Hi-Fi Voice"
+          checked={draftSettings.hifiVoice === true}
+          onChange={(checked) => updateDraft({ hifiVoice: checked })}
+        >
+          <p className="settings-section-desc">
+            Higher-quality stereo audio for music (uses more bandwidth).{' '}
+            <strong>
+              Echo cancellation, noise suppression, and auto gain control are bypassed while this is
+              on.
+            </strong>
+          </p>
+        </SettingsToggleRow>
+      </div>
+
+      <div className="theme-switcher-header">
+        <h3>Streams</h3>
+      </div>
+
+      <div className="settings-panel-group">
+        <SettingsToggleRow
+          id="streamAttenuationEnabled"
+          label="Stream Attenuation"
+          checked={!attenuationOff}
+          onChange={(checked) => updateDraft({ streamAttenuationEnabled: checked })}
+        >
+          <p className="settings-section-desc">
+            Lowers the audio of streams you&apos;re watching while someone talks.
+          </p>
+        </SettingsToggleRow>
+
+        <div className="settings-section stream-attenuation-row">
+          <label>Amount</label>
+          <div className="settings-volume-row">
             <input
-              type="checkbox"
-              id="useRnnoise"
-              checked={draftSettings.useRnnoise}
-              onChange={(e) =>
-                updateDraft(
-                  e.target.checked
-                    ? { useRnnoise: true, noiseSuppression: false }
-                    : { useRnnoise: false }
-                )
-              }
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value={attenuationAmount}
+              disabled={attenuationOff}
+              onChange={(e) => updateDraft({ streamAttenuation: Number(e.target.value) })}
+              className="settings-volume-slider"
             />
-            <span className="toggle-slider" />
-          </label>
+            <span className="settings-volume-value">{attenuationAmount}%</span>
+          </div>
         </div>
 
-        {/* 6. Noise Suppression (browser) - mutually exclusive with AI Noise Suppression */}
-        <div className="settings-section settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor="noiseSuppression">Standard Noise Suppression</label>
-            <p className="settings-section-desc">
-              Basic filtering of steady background noise such as fans, air conditioning, and
-              keyboard clicks. Enabling this turns off AI Noise Suppression.
-            </p>
-          </div>
-          <label className="toggle-switch">
-            <input
-              type="checkbox"
-              id="noiseSuppression"
-              checked={draftSettings.noiseSuppression}
-              onChange={(e) =>
-                updateDraft(
-                  e.target.checked
-                    ? { noiseSuppression: true, useRnnoise: false }
-                    : { noiseSuppression: false }
-                )
-              }
-            />
-            <span className="toggle-slider" />
-          </label>
-        </div>
+        <SettingsToggleRow
+          id="streamAttenuationOthers"
+          label="When others speak"
+          className="stream-attenuation-row"
+          checked={draftSettings.streamAttenuationOthers !== false}
+          disabled={attenuationOff}
+          onChange={(checked) => updateDraft({ streamAttenuationOthers: checked })}
+        />
 
-        {/* 7. Echo Cancellation */}
-        <div className="settings-section settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor="echoCancellation">Echo Cancellation</label>
-            <p className="settings-section-desc">
-              Removes echoes caused by your speakers being picked up by your microphone.
-            </p>
-            <p className="settings-section-desc">
-              PLEASE NOTE: This feature can interfere with the microphone test above.
-            </p>
-          </div>
-          <label className="toggle-switch">
-            <input
-              type="checkbox"
-              id="echoCancellation"
-              checked={draftSettings.echoCancellation}
-              onChange={(e) => updateDraft({ echoCancellation: e.target.checked })}
-            />
-            <span className="toggle-slider" />
-          </label>
-        </div>
-
-        {/* 8. Auto Gain Control */}
-        <div className="settings-section settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor="autoGainControl">Auto Gain Control</label>
-            <p className="settings-section-desc">
-              Automatically adjusts microphone volume to maintain a consistent input level.
-            </p>
-          </div>
-          <label className="toggle-switch">
-            <input
-              type="checkbox"
-              id="autoGainControl"
-              checked={draftSettings.autoGainControl}
-              onChange={(e) => updateDraft({ autoGainControl: e.target.checked })}
-            />
-            <span className="toggle-slider" />
-          </label>
-        </div>
-
-        {/* 9. Hi-Fi Voice — music-grade Opus; bypasses the speech-tuned processing above */}
-        <div className="settings-section settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor="hifiVoice">Hi-Fi Voice</label>
-            <p className="settings-section-desc">
-              Higher-quality stereo audio for music (uses more bandwidth).{' '}
-              <strong>
-                Echo cancellation, noise suppression, and auto gain control are bypassed while this
-                is on.
-              </strong>
-            </p>
-          </div>
-          <label className="toggle-switch">
-            <input
-              type="checkbox"
-              id="hifiVoice"
-              checked={draftSettings.hifiVoice === true}
-              onChange={(e) => updateDraft({ hifiVoice: e.target.checked })}
-            />
-            <span className="toggle-slider" />
-          </label>
-        </div>
+        <SettingsToggleRow
+          id="streamAttenuationSelf"
+          label="When I speak"
+          className="stream-attenuation-row"
+          checked={draftSettings.streamAttenuationSelf === true}
+          disabled={attenuationOff}
+          onChange={(checked) => updateDraft({ streamAttenuationSelf: checked })}
+        >
+          <p className="settings-section-desc">
+            Best with headphones: through speakers, the stream&apos;s own sound reaches your mic and
+            counts as you talking.
+          </p>
+        </SettingsToggleRow>
       </div>
 
       {isDirty && (

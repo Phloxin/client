@@ -58,7 +58,8 @@ export function micProfileAllowsVoiceDsp(micSettings) {
 // capture source for a device rather than to the individual track, so this is
 // also the definition of "a different capture": two settings objects with equal
 // constraints can share one open capture, and two that differ cannot (see
-// acquireMicCapture in soup.js for the release-then-reopen dance that implies).
+// acquireMicCapture in soup/localAudio.js for the release-then-reopen dance that
+// implies).
 export function micConstraints(micSettings) {
   // Hi-Fi Voice captures stereo with every speech-tuned processor off: the
   // browser DSP collapses the stereo image and pumps music, and stereo is what

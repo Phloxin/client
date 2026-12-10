@@ -1,7 +1,8 @@
 // One controller per room this client is in, outside React so switching tabs or moving one
-// between panes keeps the session. A controller owns the room session, reconnects one that drops while its room
-// is listed, and keeps what a view needs to catch up: status, you, creator, clients, the clock
-// offset, the close reason and the state log (the last snapshot and every delta after it).
+// between panes keeps the session. A controller owns the room session, reconnects one that drops
+// while its room is listed, and keeps what a view needs to catch up: status, you, creator,
+// clients, the clock offset, the close reason and the state log (the last snapshot and every
+// delta after it).
 //
 // Status: 'connecting' until the first `joined`, 'joined', 'reconnecting' after a drop, 'closed'
 // once the room is over (`closeReason` is the server's reason, null when it was not given), and

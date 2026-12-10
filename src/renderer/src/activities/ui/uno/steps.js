@@ -48,6 +48,18 @@
     ra.players.length === rb.players.length &&
     ra.players.every((p, i) => same(p.client, rb.players[i].client))
 
+  // Whether snapshot `b` seats the clients of `a` in another order, the free seats where they
+  // were: the leader shuffled the seats.
+  function reseated(a, b) {
+    const before = a?.seats
+    const after = b?.seats
+    if (!before || !after) return false
+    if (before.some((s, i) => (s == null) !== (after[i] == null))) return false
+    if (before.every((s, i) => s == null || same(s, after[i]))) return false
+    const sat = new Set(before.filter((s) => s != null).map(String))
+    return after.every((s) => s == null || sat.has(String(s)))
+  }
+
   // The cards player `i` holds in `rb` and did not in `ra`; null for each one the viewer is not
   // shown.
   function gained(ra, rb, i, count) {
@@ -177,5 +189,5 @@
     }
   }
 
-  window.unosteps = { COLORS, same, kindOf, playable, sorted, along, discards, diff }
+  window.unosteps = { COLORS, same, kindOf, playable, sorted, along, discards, reseated, diff }
 })()

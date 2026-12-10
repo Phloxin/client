@@ -1,5 +1,6 @@
 import { ipcMain, BrowserWindow, globalShortcut } from 'electron'
 import { normalizeAccelerator, uiohookKeyNameToAccelerator } from '../shared/keybinds'
+import { isWayland } from './platform'
 
 // X11, Windows, and macOS use a passive uIOhook listener. Wayland intentionally
 // prevents that kind of global input observation, so it uses Electron's
@@ -30,8 +31,6 @@ let backend = 'starting'
 let registrationStatus = {}
 const portalRegistrations = new Map() // actionId -> Electron accelerator
 
-const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland'
-
 function firstWindow() {
   return BrowserWindow.getAllWindows()[0] || null
 }
@@ -50,6 +49,16 @@ function publishStatus(target = null) {
   const payload = statusPayload()
   if (target && !target.isDestroyed()) target.send('keybinds:status', payload)
   else sendToRenderer('keybinds:status', payload)
+}
+
+// Every action's status under the passive hook: `bound` for those with a combo.
+function passiveStatus(bound) {
+  return Object.fromEntries(
+    Object.entries(binds).map(([action, combo]) => [
+      action,
+      combo ? { ...bound } : { registered: false, reason: 'unassigned' }
+    ])
+  )
 }
 
 function trigger(action) {
@@ -153,27 +162,15 @@ async function startPassiveHook() {
     uIOhook.start()
     started = true
     backend = 'passive-hook'
-    registrationStatus = Object.fromEntries(
-      Object.entries(binds).map(([action, combo]) => [
-        action,
-        combo ? { registered: true } : { registered: false, reason: 'unassigned' }
-      ])
-    )
+    registrationStatus = passiveStatus({ registered: true })
     publishStatus()
   } catch (err) {
     backend = 'unavailable'
-    registrationStatus = Object.fromEntries(
-      Object.entries(binds).map(([action, combo]) => [
-        action,
-        combo
-          ? {
-              registered: false,
-              reason: 'error',
-              message: 'The operating-system keyboard hook could not be started.'
-            }
-          : { registered: false, reason: 'unassigned' }
-      ])
-    )
+    registrationStatus = passiveStatus({
+      registered: false,
+      reason: 'error',
+      message: 'The operating-system keyboard hook could not be started.'
+    })
     console.error('[keybinds] failed to start global hook:', err)
     publishStatus()
   }
@@ -185,12 +182,7 @@ export function setupGlobalKeybinds() {
     binds = next || {}
     if (isWayland) updatePortalBinds(binds)
     else if (started) {
-      registrationStatus = Object.fromEntries(
-        Object.entries(binds).map(([action, combo]) => [
-          action,
-          combo ? { registered: true } : { registered: false, reason: 'unassigned' }
-        ])
-      )
+      registrationStatus = passiveStatus({ registered: true })
       publishStatus(e.sender)
     }
   })

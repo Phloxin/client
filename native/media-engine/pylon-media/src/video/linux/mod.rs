@@ -1,6 +1,5 @@
-// The video pipeline's Linux half: raw frames
-// as DMA-BUFs, libavcodec's VA-API encoder, the pattern producer's upload, and screen capture
-// through the desktop portal and PipeWire.
+// The video pipeline's Linux half: raw frames as DMA-BUFs, libavcodec's VA-API encoder, the
+// pattern producer's upload, and screen capture through the desktop portal and PipeWire.
 
 #[cfg(feature = "capture")]
 pub mod capture;
@@ -75,24 +74,38 @@ pub fn pattern_source(
     Ok(Box::new(VideoPipeline::new(producer, encoder)))
 }
 
-/// Whether this build on this machine encodes AV1: FFmpeg has `av1_vaapi` and the driver
-/// an AV1 Profile 0 encode config, asked of VA-API as for H264. No encoder is opened. Asked once
-/// per process.
+/// Whether this build on this machine encodes AV1: FFmpeg has `av1_vaapi` and the driver an AV1
+/// Profile 0 encode config. No encoder is opened. Asked once per process.
 pub fn av1_encode_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        use ffmpeg_sys_next as ff;
-        super::ffi::quiet_logs();
-        // SAFETY: a lookup by name.
-        if unsafe { ff::avcodec_find_encoder_by_name(c"av1_vaapi".as_ptr()) }.is_null() {
-            return false;
-        }
-        let available = super::ffi::device(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, va::RENDER_NODE)
-            .and_then(|display| va::encode_limits(&display, VideoCodec::Av1))
-            .is_ok();
-        tracing::info!(available, "AV1 encode");
-        available
-    })
+    *AVAILABLE.get_or_init(|| encode_available(VideoCodec::Av1, "AV1"))
+}
+
+/// Whether this build on this machine encodes H264 High: FFmpeg has `h264_vaapi` and the driver
+/// an H264 High encode config. No encoder is opened. Asked once per process.
+pub fn h264_high_encode_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| encode_available(VideoCodec::H264High, "H264 High"))
+}
+
+/// Whether FFmpeg has the VA-API encoder of `codec` and the driver an encode config for it, the
+/// latter logged as `label`.
+fn encode_available(codec: VideoCodec, label: &str) -> bool {
+    use ffmpeg_sys_next as ff;
+    super::ffi::quiet_logs();
+    if encoder::check_encoder(codec).is_err() {
+        return false;
+    }
+    let available = super::ffi::device(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, va::RENDER_NODE)
+        .and_then(|display| va::encode_limits(&display, codec))
+        .is_ok();
+    tracing::info!(available, "{label} encode");
+    available
+}
+
+/// `XR24` and the like for a fourcc.
+pub fn fourcc_text(fourcc: u32) -> String {
+    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@ import { useAnimatedPresence } from '../lib/animation'
 import { collapseSection, avatarStack, avatarStackItem, spring } from '../lib/motionPresets'
 import { assetUrl } from '../lib/serverConfig'
 import { useMenuPosition } from '../lib/menuPosition'
+import { CLIENT_DND_TYPE } from '../lib/dragTypes'
 import ClientIndicator from './ClientIndicator'
+import { useSpeaking } from '../lib/speakingStore'
 import './VoiceChannel.css'
 import {
   IconDiamondsFilled,
@@ -18,6 +20,15 @@ import {
 } from '@tabler/icons-react'
 
 const STACK_MAX = 3
+
+// A row with its speaking ring read from the session's store (null outside the
+// session's channel). Its own component so a ring flip redraws only this row.
+// eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+function SpeakingClientIndicator({ speaking, client, ...props }) {
+  // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+  const speakingNow = useSpeaking(speaking, client.id)
+  return <ClientIndicator {...props} client={client} speaking={speakingNow} />
+}
 
 function VoiceChannel({
   channel,
@@ -35,10 +46,11 @@ function VoiceChannel({
   deafened,
   joined,
   error,
-  speakingClients,
+  speaking,
   tileClientIds,
   onJoin,
   onDeleteChannel,
+  canEditChannels,
   onRequestCreateChannel,
   onShowChannelSummary,
   onOpenFiles,
@@ -101,9 +113,12 @@ function VoiceChannel({
     setMenuPos({ x: e.clientX, y: e.clientY })
   }
 
-  // Client entries carry their id under a custom MIME type so this only reacts to
-  // a client drag, never the channel-reorder drag (which uses text/plain).
-  const CLIENT_DND_TYPE = 'application/x-client-id'
+  // A menu entry's click: close the menu, then run the action for this channel.
+  const menuAction = (action) => () => {
+    setMenuPos(null)
+    action?.(channel.id)
+  }
+
   const handleClientDragOver = (e) => {
     if (!onMoveClient || !e.dataTransfer.types.includes(CLIENT_DND_TYPE)) return
     e.preventDefault()
@@ -160,7 +175,7 @@ function VoiceChannel({
                 <motion.span
                   className="client-avatar"
                   key={c.id}
-                  title={c.name}
+                  data-tooltip={c.name}
                   variants={avatarStackItem}
                 >
                   {c.avatar ? (
@@ -187,7 +202,7 @@ function VoiceChannel({
           <button
             type="button"
             className="channel-collapse-btn"
-            title={collapsed ? 'Expand users' : 'Collapse users'}
+            aria-label={collapsed ? 'Expand users' : 'Collapse users'}
             aria-expanded={!collapsed}
             onClick={(e) => {
               e.stopPropagation()
@@ -214,11 +229,11 @@ function VoiceChannel({
         {!collapsed && clientPresence.length > 0 && (
           <motion.div className="channel-clients" {...collapseSection(collapseAnimEnabled)}>
             {clientPresence.map(({ key, item: c, status }) => (
-              <ClientIndicator
+              <SpeakingClientIndicator
                 key={key}
                 client={c}
                 animStatus={status}
-                speaking={!!speakingClients[c.id]}
+                speaking={speaking}
                 // Our live toggles only describe this session's voice connection;
                 // another session of ours (a second app) shows the roster state.
                 micMuted={c.id === self?.id && joined ? micMuted : !!c.self_mute}
@@ -256,43 +271,29 @@ function VoiceChannel({
           <button
             type="button"
             className="channel-context-item"
-            onClick={() => {
-              setMenuPos(null)
-              onShowChannelSummary?.(channel.id)
-            }}
+            onClick={menuAction(onShowChannelSummary)}
           >
             <IconInfoCircle size={16} /> Channel Details
           </button>
-          <button
-            type="button"
-            className="channel-context-item"
-            onClick={() => {
-              setMenuPos(null)
-              onOpenFiles?.(channel.id)
-            }}
-          >
+          <button type="button" className="channel-context-item" onClick={menuAction(onOpenFiles)}>
             <IconFiles size={16} /> Files
           </button>
           <button
             type="button"
             className="channel-context-item"
-            onClick={() => {
-              setMenuPos(null)
-              onRequestCreateChannel?.(channel.id)
-            }}
+            onClick={menuAction(onRequestCreateChannel)}
           >
             <IconPlus size={16} /> Add Channel
           </button>
-          <button
-            type="button"
-            className="channel-context-item danger"
-            onClick={() => {
-              setMenuPos(null)
-              onDeleteChannel?.(channel.id)
-            }}
-          >
-            <IconTrash size={16} /> Delete Channel
-          </button>
+          {canEditChannels && (
+            <button
+              type="button"
+              className="channel-context-item danger"
+              onClick={menuAction(onDeleteChannel)}
+            >
+              <IconTrash size={16} /> Delete Channel
+            </button>
+          )}
         </div>
       )}
     </div>

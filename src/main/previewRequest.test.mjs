@@ -88,7 +88,7 @@ test('previewOverride ignores anything else', () => {
   }
 })
 
-test('previewRequestBody passes a mode of jpeg or stream, and refuses any other (smooth P1)', () => {
+test('previewRequestBody passes a mode of jpeg or stream, and refuses any other', () => {
   const ok = { fps: 10, max_width: 1280, max_height: 720 }
   assert.deepEqual(previewRequestBody({ ...ok, mode: 'stream' }), { ...ok, mode: 'stream' })
   assert.deepEqual(previewRequestBody({ ...ok, mode: 'jpeg' }), { ...ok, mode: 'jpeg' })

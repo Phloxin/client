@@ -146,7 +146,7 @@ fn buffer_pods(dmabuf: bool) -> Result<Vec<Vec<u8>>, String> {
     let buffers = serialize(Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
-        properties: vec![property(spa_sys::SPA_PARAM_BUFFERS_dataType, Value::Int(types as i32))],
+        properties: vec![property(spa_sys::SPA_PARAM_BUFFERS_dataType, Value::Int(types))],
     })?;
     let header = serialize(Object {
         type_: SpaTypes::ObjectParamMeta.as_raw(),
@@ -203,15 +203,15 @@ struct Local {
     format_at: Option<Instant>,
     /// What the capture ended with, once it has.
     over: Option<CaptureEvent>,
-    /// The frames' capture times, DMA-BUF and memory frames alike, and
-    /// whether the first frame said which clock it is timed by.
+    /// The frames' capture times, DMA-BUF and memory frames alike, and whether the first frame
+    /// said which clock it is timed by.
     clock: CaptureClock,
     clock_logged: bool,
 }
 
-/// How long before `now` (both CLOCK_MONOTONIC, in nanoseconds) the compositor composed a
-/// frame whose header says `pts`, negative for a `pts` after `now`: the capture
-/// clock's window decides whether it is trusted. `None` for a `pts` of 0 or less.
+/// How long before `now` (both CLOCK_MONOTONIC, in nanoseconds) the compositor composed a frame
+/// whose header says `pts`, negative for a `pts` after `now`: the capture clock's window decides
+/// whether it is trusted. `None` for a `pts` of 0 or less.
 fn frame_age(pts: i64, now: u64) -> Option<i64> {
     let now = i64::try_from(now).ok()?;
     if pts <= 0 {
@@ -253,13 +253,15 @@ unsafe fn header_pts(buffer: *mut pw::sys::pw_buffer) -> Option<i64> {
 /// # Safety
 /// `buffer` is a buffer just dequeued from the stream.
 unsafe fn usable(buffer: *mut pw::sys::pw_buffer) -> Option<&'static spa_sys::spa_data> {
-    // SAFETY: a dequeued pw_buffer points to its spa_buffer, its metas and datas.
+    // SAFETY: a dequeued pw_buffer points to its spa_buffer, whose metas (when not null) and
+    // datas hold n_metas and n_datas entries.
     unsafe {
         let spa = (*buffer).buffer;
         if spa.is_null() || (*spa).n_datas == 0 {
             return None;
         }
-        let metas = std::slice::from_raw_parts((*spa).metas, (*spa).n_metas as usize);
+        // A null metas is no metas: a slice may not start at null, even an empty one.
+        let metas = if (*spa).metas.is_null() { &[][..] } else { std::slice::from_raw_parts((*spa).metas, (*spa).n_metas as usize) };
         for meta in metas {
             if meta.type_ == spa_sys::SPA_META_Header && meta.size as usize >= size_of::<spa_sys::spa_meta_header>() {
                 let header = &*(meta.data as *const spa_sys::spa_meta_header);
@@ -876,5 +878,20 @@ mod tests {
         live.insert(0x1000, 9);
         assert!(!is_live(&live, BufferId { address: 0x1000, generation: 3 }));
         assert!(!is_live(&live, BufferId { address: 0x2000, generation: 9 }));
+    }
+
+    #[test]
+    fn a_buffer_without_a_metas_array_is_judged_by_its_data_alone() {
+        // SAFETY: all zeros is a valid spa_data and pw_buffer, plain C data.
+        let (mut data, mut buffer): (spa_sys::spa_data, pw::sys::pw_buffer) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+        let mut chunk = spa_sys::spa_chunk { offset: 0, size: 16, stride: 16, flags: 0 };
+        data.type_ = spa_sys::SPA_DATA_MemPtr;
+        data.chunk = &mut chunk;
+        let datas: *mut spa_sys::spa_data = &mut data;
+        let mut spa = spa_sys::spa_buffer { n_metas: 0, n_datas: 1, metas: std::ptr::null_mut(), datas };
+        buffer.buffer = &mut spa;
+        // SAFETY: every pointer in the buffer is to a local that outlives the call.
+        let usable = unsafe { usable(&mut buffer) };
+        assert!(usable.is_some_and(|data| std::ptr::eq(data, datas)));
     }
 }

@@ -1,8 +1,5 @@
-import { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
+import { useState, useRef, useLayoutEffect, useCallback } from 'react'
 import {
-  IconVolume,
-  IconVolume2,
-  IconVolume4,
   IconVolumeOff,
   IconHandFinger,
   IconPhotoUp,
@@ -16,17 +13,20 @@ import {
   IconCheck,
   IconUserCheck,
   IconUsersGroup,
-  IconPlus,
   IconPencil,
   IconMessage2,
   IconMessageCircleFilled,
+  IconPhoneCall,
   IconX,
   IconActivity
 } from '@tabler/icons-react'
 import { STATUSES, STATUS_MESSAGE_MAX, statusOf, statusLabel } from '../lib/presence'
 import { fileToAvatarDataUrl } from '../lib/avatarFile'
-import { RoleIcon } from '../lib/roleIcon'
+import { volumeLevel } from '../lib/clientProfile'
+import { GroupChoices, RoleChoices } from './RoleGroupChoices'
+import { VOLUME_ICONS } from './volumeIcons'
 import { useMenuPosition } from '../lib/menuPosition'
+import { useMenuDismiss } from './useMenuDismiss'
 import { useWheelSlider } from '../lib/useWheelSlider'
 import { useClientActions } from '../context/ClientActionsContext'
 
@@ -37,12 +37,14 @@ import { useClientActions } from '../context/ClientActionsContext'
 // Which actions this menu can offer for `client`. Computed up front so callers
 // can skip opening a menu that would be empty.
 function capabilities(client, o) {
-  const { isSelf, rosterMode, isBanned } = o
+  const { isSelf, rosterMode, profileMode, isBanned, hasVisibleVoice, isConnected } = o
   // Volume + poke for others, avatar for ourselves. (rosterMode entries aren't
-  // voice participants, so no volume there.)
-  const canVolume = !isSelf && !rosterMode && !!o.volume
-  const canPoke = !isSelf && !!o.onPoke
-  const canOpenDm = !isSelf && !!o.onOpenDm
+  // voice participants, so no volume there. profileMode hides actions the
+  // profile page already puts directly on the page.)
+  const canVolume = !isSelf && !rosterMode && !profileMode && !!o.volume
+  const canPoke = !isSelf && !profileMode && !!o.onPoke
+  const canOpenDm = !isSelf && !profileMode && !!o.onOpenDm
+  const canCall = !isSelf && !profileMode && !!o.onCall
   const canSetAvatar = isSelf && !!o.onSetAvatar
   const canSetNickname = isSelf && !!o.onSetNickname
   const canSetPresence = isSelf && !!o.onSetPresence
@@ -52,14 +54,19 @@ function capabilities(client, o) {
   const canStreamDebug = isSelf && !!o.onOpenStreamDebug
   // Moderation on another user, permission-gated by our own role permissions
   // (the server enforces them too). Kick only boots a live session, so it's
-  // channel-view only; ban + roles also work from the Users roster.
-  const canKick = !isSelf && !rosterMode && o.canKickMembers
+  // channel-view only (or profile view when they are connected); ban + roles
+  // also work from the Users roster.
+  const canKick =
+    !isSelf && (!rosterMode || (!!profileMode && isConnected !== false)) && o.canKickMembers
   // Kick from channel just clears their channel (PATCH channel_id: null) — a much
   // lighter action than a server kick, so it's not gated on canKickMembers; the
   // server enforces MOVE_MEMBERS (incl. per-channel overwrites). Channel-view only
-  // and only when they're actually in a channel.
+  // (or profile view when they're in a visible channel).
   const canKickFromChannel =
-    !isSelf && !rosterMode && !!o.onKickFromChannel && client.channel_id != null
+    !isSelf &&
+    (!rosterMode || !!profileMode) &&
+    !!o.onKickFromChannel &&
+    (profileMode ? !!hasVisibleVoice : client.channel_id != null)
   const canBan = !isSelf && o.canBanMembers
   const canUnban = !isSelf && o.canBanMembers && isBanned
   // Gag = server-wide mute (PATCH /client { server_mute }), gated on MUTE_MEMBERS.
@@ -67,10 +74,10 @@ function capabilities(client, o) {
   const canGag = !isSelf && !!o.onGag && o.canMuteMembers
   // The server also refuses anyone who outranks us, such as an admin resetting the owner.
   const canIssueResetCode = !isSelf && !!o.isAdmin && !!o.onIssueResetCode
-  const canAssignRole = !isSelf
+  const canAssignRole = !isSelf && !profileMode
   // Groups are cosmetic, so unlike roles they're also assignable to ourselves —
   // our own menu shows the picker below Set Avatar instead of under moderation.
-  const canAssignGroup = !!o.onToggleVanity
+  const canAssignGroup = !profileMode && !!o.onToggleVanity
   const canModerate =
     canAssignRole ||
     (!isSelf && canAssignGroup) ||
@@ -79,23 +86,24 @@ function capabilities(client, o) {
     canGag ||
     canBan ||
     canIssueResetCode
+  const hasPrimary =
+    canSetPresence ||
+    canSetNickname ||
+    canSetAvatar ||
+    (isSelf && canAssignGroup) ||
+    canStreamDebug ||
+    canVolume ||
+    canOpenDm ||
+    canCall ||
+    canPoke
   // A banned user's menu collapses to just Unban; otherwise it offers the normal
   // set. Don't open at all when nothing would be actionable.
-  const canOpen = isBanned
-    ? canUnban
-    : canVolume ||
-      canPoke ||
-      canOpenDm ||
-      canSetAvatar ||
-      canSetNickname ||
-      canSetPresence ||
-      canStreamDebug ||
-      canAssignGroup ||
-      canModerate
+  const canOpen = isBanned ? canUnban : hasPrimary || canModerate
   return {
     canVolume,
     canPoke,
     canOpenDm,
+    canCall,
     canSetAvatar,
     canSetNickname,
     canSetPresence,
@@ -106,8 +114,10 @@ function capabilities(client, o) {
     canUnban,
     canGag,
     canIssueResetCode,
+    canAssignRole,
     canAssignGroup,
     canModerate,
+    hasPrimary,
     canOpen
   }
 }
@@ -128,6 +138,67 @@ export function Submenu({ children }) {
   return (
     <div ref={ref} className={`client-role-list${place}`}>
       {children}
+    </div>
+  )
+}
+
+// A volume row's slider (0..200, 100 at the centre tick) and its % readout.
+// `wheelRef` is the parent's useWheelSlider ref.
+// eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+export function MenuVolumeSlider({ wheelRef, value, onChange, onReset }) {
+  return (
+    <>
+      <div className="client-volume-slider-wrap">
+        <span className="client-volume-center-tick" aria-hidden="true" />
+        <input
+          ref={wheelRef}
+          type="range"
+          className="client-volume-slider"
+          min={0}
+          max={200}
+          value={value}
+          onChange={onChange}
+          onDoubleClick={onReset}
+          data-tooltip="Volume — 100% is normal, drag right to boost (double-click to reset)"
+          aria-label="Volume — 100% is normal, drag right to boost (double-click to reset)"
+        />
+      </div>
+      <span className="client-volume-value">{value}%</span>
+    </>
+  )
+}
+
+// Keys of an inline editor: Enter submits, Escape backs out. Both are claimed,
+// so that Escape leaves the menu itself open.
+const enterOrEscape = (onEnter, onEscape) => (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    onEnter()
+  } else if (e.key === 'Escape') {
+    e.preventDefault()
+    onEscape()
+  }
+}
+
+// A text box swapped in for the item that opened it, with a button that does
+// what Enter does. Escape puts the item back.
+// eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+function InlineEntry({ value, onChange, placeholder, maxLength, onSubmit, onCancel, title, icon }) {
+  const Icon = icon
+  return (
+    <div className="client-poke-row">
+      <input
+        className="client-poke-input"
+        value={value}
+        autoFocus
+        maxLength={maxLength}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={enterOrEscape(onSubmit, onCancel)}
+      />
+      <button type="button" className="client-poke-send" onClick={onSubmit} data-tooltip={title} aria-label={title}>
+        <Icon size={16} />
+      </button>
     </div>
   )
 }
@@ -161,25 +232,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
   const volumeWheelRef = useWheelSlider(volume?.onChange)
   const myStatus = statusOf(opts.presence)
 
-  // Close on outside click or Escape. Escape is marked handled so the app-level
-  // Escape (Main.jsx) doesn't also close a view underneath.
-  useEffect(() => {
-    const close = (e) => {
-      if (menuRef.current && !menuRef.current.contains(e.target)) onClose()
-    }
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    document.addEventListener('mousedown', close)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', close)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [onClose])
+  useMenuDismiss(menuRef, onClose)
 
   const submitPoke = () => {
     opts.onPoke?.(client.id, pokeText)
@@ -236,49 +289,21 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
       </button>
       {submenu === 'group' && (
         <Submenu>
-          <button
-            type="button"
-            className="client-context-menu-item"
-            onClick={() => {
+          <GroupChoices
+            client={client}
+            vanity={vanity}
+            onToggleVanity={opts.onToggleVanity}
+            onCreateGroup={() => {
               onClose()
               opts.onOpenRolesGroups?.()
             }}
-          >
-            <IconPlus size={16} />
-            Create Group
-          </button>
-          {vanity.map((g) => {
-            const has = (client.vanity_ids || []).includes(g.id)
-            return (
-              <button
-                key={g.id}
-                type="button"
-                className="client-context-menu-item"
-                onClick={() => opts.onToggleVanity?.(client.id, g.id, !has)}
-              >
-                <IconCheck size={16} style={{ visibility: has ? 'visible' : 'hidden' }} />
-                {g.avatar ? (
-                  <img src={g.avatar} alt="" className="client-group-icon" />
-                ) : (
-                  <IconUsersGroup size={16} />
-                )}
-                {g.name}
-              </button>
-            )
-          })}
+          />
         </Submenu>
       )}
     </div>
   )
 
-  const VolumeIcon =
-    !volume || volume.muted || volume.value === 0
-      ? IconVolumeOff
-      : volume.value < 50
-        ? IconVolume4
-        : volume.value <= 99
-          ? IconVolume2
-          : IconVolume
+  const VolumeIcon = volume ? VOLUME_ICONS[volumeLevel(volume.value, volume.muted)] : IconVolumeOff
 
   return (
     <div
@@ -325,33 +350,16 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                 </button>
               ))}
               {msgOpen ? (
-                <div className="client-poke-row">
-                  <input
-                    className="client-poke-input"
-                    value={msgText}
-                    autoFocus
-                    maxLength={STATUS_MESSAGE_MAX * 2}
-                    placeholder="Status message"
-                    onChange={(e) => setMsgText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        submitStatusMessage()
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault()
-                        setMsgOpen(false)
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="client-poke-send"
-                    onClick={submitStatusMessage}
-                    title="Save status message"
-                  >
-                    <IconCheck size={16} />
-                  </button>
-                </div>
+                <InlineEntry
+                  value={msgText}
+                  onChange={setMsgText}
+                  placeholder="Status message"
+                  maxLength={STATUS_MESSAGE_MAX * 2}
+                  onSubmit={submitStatusMessage}
+                  onCancel={() => setMsgOpen(false)}
+                  aria-label="Save status message"
+                  icon={IconCheck}
+                />
               ) : (
                 <button
                   type="button"
@@ -381,32 +389,15 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
           )}
           {caps.canSetNickname &&
             (nickOpen ? (
-              <div className="client-poke-row">
-                <input
-                  className="client-poke-input"
-                  value={nickText}
-                  autoFocus
-                  placeholder="Display name"
-                  onChange={(e) => setNickText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      submitNickname()
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault()
-                      setNickOpen(false)
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="client-poke-send"
-                  onClick={submitNickname}
-                  title="Save display name"
-                >
-                  <IconCheck size={16} />
-                </button>
-              </div>
+              <InlineEntry
+                value={nickText}
+                onChange={setNickText}
+                placeholder="Display name"
+                onSubmit={submitNickname}
+                onCancel={() => setNickOpen(false)}
+                aria-label="Save display name"
+                icon={IconCheck}
+              />
             ) : (
               <button
                 type="button"
@@ -460,7 +451,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
               }}
             >
               <IconActivity size={16} />
-                Connection Info
+              Connection Info
             </button>
           )}
           {caps.canVolume && (
@@ -469,25 +460,17 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                 type="button"
                 className="client-volume-btn"
                 onClick={volume.onToggleMute}
-                title={volume.muted ? 'Unmute for me' : 'Mute for me'}
+                data-tooltip={volume.muted ? 'Unmute for me' : 'Mute for me'}
+                aria-label={volume.muted ? 'Unmute for me' : 'Mute for me'}
               >
                 <VolumeIcon size={16} />
               </button>
-              <div className="client-volume-slider-wrap">
-                <span className="client-volume-center-tick" aria-hidden="true" />
-                <input
-                  ref={volumeWheelRef}
-                  type="range"
-                  className="client-volume-slider"
-                  min={0}
-                  max={200}
-                  value={volume.muted ? 0 : volume.value}
-                  onChange={volume.onChange}
-                  onDoubleClick={volume.onReset}
-                  title="Volume — 100% is normal, drag right to boost (double-click to reset)"
-                />
-              </div>
-              <span className="client-volume-value">{volume.muted ? 0 : volume.value}%</span>
+              <MenuVolumeSlider
+                wheelRef={volumeWheelRef}
+                value={volume.muted ? 0 : volume.value}
+                onChange={volume.onChange}
+                onReset={volume.onReset}
+              />
             </div>
           )}
           {caps.canOpenDm && (
@@ -503,34 +486,30 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
               Direct Message
             </button>
           )}
+          {caps.canCall && (
+            <button
+              type="button"
+              className="client-context-menu-item"
+              onClick={() => {
+                opts.onCall?.(client.id)
+                onClose()
+              }}
+            >
+              <IconPhoneCall size={16} />
+              Call
+            </button>
+          )}
           {caps.canPoke &&
             (pokeOpen ? (
-              <div className="client-poke-row">
-                <input
-                  className="client-poke-input"
-                  value={pokeText}
-                  autoFocus
-                  placeholder="Add a message (optional)"
-                  onChange={(e) => setPokeText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      submitPoke()
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault()
-                      setPokeOpen(false)
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="client-poke-send"
-                  onClick={submitPoke}
-                  title="Send poke"
-                >
-                  <IconHandFinger size={16} />
-                </button>
-              </div>
+              <InlineEntry
+                value={pokeText}
+                onChange={setPokeText}
+                placeholder="Add a message (optional)"
+                onSubmit={submitPoke}
+                onCancel={() => setPokeOpen(false)}
+                aria-label="Send poke"
+                icon={IconHandFinger}
+              />
             ) : (
               <button
                 type="button"
@@ -543,7 +522,9 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
             ))}
           {caps.canModerate && (
             <>
-              <div className="client-context-menu-divider" aria-hidden="true" />
+              {caps.hasPrimary && (
+                <div className="client-context-menu-divider" aria-hidden="true" />
+              )}
               {modAction ? (
                 <div className="client-mod-composer">
                   <input
@@ -552,15 +533,7 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                     autoFocus
                     placeholder={`${modAction === 'ban' ? 'Ban' : 'Kick'} reason (optional)`}
                     onChange={(e) => setModReason(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        submitMod()
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault()
-                        setModAction(null)
-                      }
-                    }}
+                    onKeyDown={enterOrEscape(submitMod, () => setModAction(null))}
                   />
                   {modAction === 'ban' && (
                     <>
@@ -606,46 +579,28 @@ function ClientContextMenu({ client, pos, onClose, opts, caps }) {
                 </div>
               ) : (
                 <>
-                  <div className="client-submenu">
-                    <button
-                      type="button"
-                      className="client-context-menu-item"
-                      onClick={() => setSubmenu((v) => (v === 'role' ? null : 'role'))}
-                    >
-                      <IconUserShield size={16} />
-                      Assign Role
-                    </button>
-                    {submenu === 'role' && (
-                      <Submenu>
-                        {assignableRoles.length === 0 ? (
-                          <div className="client-role-empty">No roles</div>
-                        ) : (
-                          assignableRoles.map((role) => {
-                            const has = (client.role_ids || []).includes(role.id)
-                            return (
-                              <button
-                                key={role.id}
-                                type="button"
-                                className="client-context-menu-item"
-                                onClick={() =>
-                                  has
-                                    ? opts.onRemoveRole?.(client.id, role.id)
-                                    : opts.onAssignRole?.(client.id, role.id)
-                                }
-                              >
-                                <IconCheck
-                                  size={16}
-                                  style={{ visibility: has ? 'visible' : 'hidden' }}
-                                />
-                                <RoleIcon role={role} size={16} />
-                                {role.name}
-                              </button>
-                            )
-                          })
-                        )}
-                      </Submenu>
-                    )}
-                  </div>
+                  {caps.canAssignRole && (
+                    <div className="client-submenu">
+                      <button
+                        type="button"
+                        className="client-context-menu-item"
+                        onClick={() => setSubmenu((v) => (v === 'role' ? null : 'role'))}
+                      >
+                        <IconUserShield size={16} />
+                        Assign Role
+                      </button>
+                      {submenu === 'role' && (
+                        <Submenu>
+                          <RoleChoices
+                            client={client}
+                            roles={assignableRoles}
+                            onAssignRole={opts.onAssignRole}
+                            onRemoveRole={opts.onRemoveRole}
+                          />
+                        </Submenu>
+                      )}
+                    </div>
+                  )}
                   {caps.canAssignGroup && groupPicker}
                   {caps.canKickFromChannel && (
                     <button
@@ -730,9 +685,11 @@ export function useClientMenu(opts) {
   // render so role/group toggles show up in the picker without reopening.
   const { clients } = useClientActions()
 
+  const canOpen = (client, extraOpts) =>
+    !!client && capabilities(client, { ...opts, ...extraOpts }).canOpen
+
   const openMenu = (e, client, extraOpts) => {
-    if (!client) return
-    if (!capabilities(client, { ...opts, ...extraOpts }).canOpen) return
+    if (!canOpen(client, extraOpts)) return
     e.preventDefault()
     e.stopPropagation()
     setTarget({ client, extra: extraOpts, pos: { x: e.clientX, y: e.clientY } })
@@ -741,9 +698,7 @@ export function useClientMenu(opts) {
   // Only the per-client extras are captured at open time; `opts` is re-read every
   // render so live values (the volume slider's position) stay current.
   const merged = target ? { ...opts, ...target.extra } : null
-  const live = target
-    ? (clients?.find((c) => c.id === target.client.id) ?? target.client)
-    : null
+  const live = target ? (clients?.find((c) => c.id === target.client.id) ?? target.client) : null
   const menu = target ? (
     <ClientContextMenu
       key={`${target.client.id}:${target.pos.x},${target.pos.y}`}
@@ -755,5 +710,5 @@ export function useClientMenu(opts) {
     />
   ) : null
 
-  return { menu, openMenu, open: target != null }
+  return { menu, openMenu, canOpen, open: target != null }
 }

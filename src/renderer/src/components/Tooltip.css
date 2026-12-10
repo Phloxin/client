@@ -1,0 +1,51 @@
+/* ============================================================================
+   TOOLTIP — the app's own, in place of the OS `title` bubble.
+
+   One element, moved and refilled by TooltipLayer, so there is never more than
+   one on screen. Fixed-position in a body portal: a tooltip from a control
+   inside the scrolling sidebar or a clipped toolbar is never cut off by it.
+   ============================================================================ */
+
+.tooltip-bubble {
+  position: fixed;
+  z-index: 2000;
+  max-width: 260px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  /* The ramp's darkest neutral, so the bubble reads as its own layer above
+     every panel in every theme. No border: the arrow is a plain triangle and
+     an outline would have to be mitred around it for nothing. */
+  background: var(--color-background-mute);
+  box-shadow: var(--shadow-2);
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.35;
+  text-align: center;
+  /* Titles that were multi-line as `title` (attachment name / size / caption,
+     the voice connection details) keep their breaks. */
+  white-space: pre-line;
+  /* Never swallow a hover or a click meant for what it points at. */
+  pointer-events: none;
+}
+
+/* The arrow, centred under the anchor rather than the bubble: a control near a
+   window edge keeps its tooltip on screen, and the arrow still points at it.
+   --arrow is set by TooltipLayer, already clamped inside the rounded ends. */
+.tooltip-bubble::after {
+  content: '';
+  position: absolute;
+  left: var(--arrow, 50%);
+  translate: -50% 0;
+  border: 6px solid transparent;
+}
+
+.tooltip-bubble.top::after {
+  top: 100%;
+  border-top-color: var(--color-background-mute);
+}
+
+.tooltip-bubble.bottom::after {
+  bottom: 100%;
+  border-bottom-color: var(--color-background-mute);
+}

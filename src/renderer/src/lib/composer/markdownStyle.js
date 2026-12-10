@@ -2,7 +2,7 @@ import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 
 import { markdownRanges } from '../markdownParse.js'
-import { inlineWireLength, toWire } from './wire.js'
+import { contentOffsetAt, inlineWireLength, toWire } from './wire.js'
 
 // The box shows the markdown as typed, every marker kept, styled the way the
 // sent message will render it: the ranges come from the same parse the
@@ -37,21 +37,8 @@ function wireLength(para) {
 // in the range: `side` < 0 for a start, > 0 for an end.
 function posInLine(line, offset, side) {
   const { para, pos } = line
-  let at = pos + 1
-  if (para.childCount === 1 && para.firstChild.isText) return at + offset
-  let wire = 0
-  for (let i = 0; i < para.childCount; i++) {
-    const child = para.child(i)
-    const length = inlineWireLength(child)
-    if (offset <= wire + length) {
-      if (child.isText || offset === wire) return at + (offset - wire)
-      if (offset === wire + length) return at + child.nodeSize
-      return side < 0 ? at : at + child.nodeSize
-    }
-    wire += length
-    at += child.nodeSize
-  }
-  return at
+  if (para.childCount === 1 && para.firstChild.isText) return pos + 1 + offset
+  return pos + 1 + contentOffsetAt(para, offset, side)
 }
 
 // The last line starting at or before wire offset `offset`.

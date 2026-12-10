@@ -1,7 +1,6 @@
-// The video pipeline's Windows half: raw
-// frames as BGRA D3D11 textures on one device, our own D3D11 video processor, libavcodec's Quick
-// Sync or NVENC encoder, the pattern producer's upload, and with the `capture` feature Windows
-// Graphics Capture (`capture/`).
+// The video pipeline's Windows half: raw frames as BGRA D3D11 textures on one device, our own
+// D3D11 video processor, libavcodec's Quick Sync or NVENC encoder, the pattern producer's upload,
+// and with the `capture` feature Windows Graphics Capture (`capture/`).
 
 #[cfg(feature = "capture")]
 pub mod capture;
@@ -31,8 +30,7 @@ pub struct D3d11Frame {
     pub height: u32,
     pub capture_time: Instant,
     /// What must live as long as the frame: the capture's own frame object, whose buffer goes back
-    /// to the capture when this frame is dropped. `None` for the pattern. Held, never
-    /// read.
+    /// to the capture when this frame is dropped. `None` for the pattern. Held, never read.
     #[allow(dead_code)]
     pub(crate) hold: Option<Hold>,
 }
@@ -77,14 +75,15 @@ pub fn pattern_source(
         },
         device,
         (width, height),
+        codec,
     )?;
     Ok(Box::new(VideoPipeline::new(producer, encoder)))
 }
 
-/// The encoders here are H264's.
+/// The encoders here are H264's, Constrained Baseline or High.
 pub(crate) fn refuse_other_than_h264(codec: crate::VideoCodec) -> Result<(), Error> {
     match codec {
-        crate::VideoCodec::H264 => Ok(()),
+        crate::VideoCodec::H264 | crate::VideoCodec::H264High => Ok(()),
         other => Err(Error::invalid(format!("{} is not supported on Windows, only H264", other.name()))),
     }
 }
@@ -103,7 +102,7 @@ mod tests {
     fn encoder(width: u32, height: u32, start_bitrate: u64) -> (Arc<device::Device>, D3d11Encoder) {
         let device = device::Device::open().unwrap();
         let config = EncoderConfig { width, height, fps: 60, start_bitrate, filler: false };
-        let encoder = D3d11Encoder::new(config, device.clone(), (width, height)).unwrap();
+        let encoder = D3d11Encoder::new(config, device.clone(), (width, height), crate::VideoCodec::H264).unwrap();
         (device, encoder)
     }
 

@@ -266,6 +266,20 @@ test('the parse with positions gives the same tree, and loses no text', () => {
   }
 })
 
+test('without diagrams a mermaid fence is a plain code block, quoted or not', () => {
+  const opts = { ...STATE, diagrams: false }
+  assert.equal(
+    show(parseMarkdown('```mermaid\ngraph TD\n```', opts)),
+    '[codeBlock{lang=undefined onImageClick=fn:openImage}"graph TD"]'
+  )
+  assert.equal(
+    show(parseMarkdown('```js\nx\n```', opts)),
+    '[codeBlock{lang="js" onImageClick=fn:openImage}"x"]'
+  )
+  const quoted = JSON.stringify(parseMarkdown('> ```mermaid\n> graph TD\n> ```', opts))
+  assert.doesNotMatch(quoted, /"lang":"mermaid"/)
+})
+
 test('the module needs nothing but simple-markdown', () => {
   const source = readFileSync(new URL('./markdownParse.js', import.meta.url), 'utf8')
   const imports = [...source.matchAll(/(?:^|\n)\s*import\s[^'"]*['"]([^'"]+)['"]/g)].map(

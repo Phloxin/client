@@ -10,11 +10,12 @@ import {
   IconUsersGroup,
   IconMessageCircleFilled
 } from '@tabler/icons-react'
-import { setClientAudioState, getClientAudioState } from '../lib/soup'
+import { useClientVolume } from '../lib/useClientVolume'
 import { useClientMenu } from './ClientContextMenu'
 import { useSettings } from '../context/SettingsContext'
 import { useClientActions } from '../context/ClientActionsContext'
 import { statusOf, statusLabel } from '../lib/presence'
+import { CLIENT_DND_TYPE } from '../lib/dragTypes'
 
 // rosterMode renders a presence-only entry (the sidebar's Users tab): no mic/
 // status indicator and no right-click volume control, since those entries aren't
@@ -70,9 +71,11 @@ function ClientIndicator({
     return () => clearTimeout(fadeTimerRef.current)
   }, [speaking])
 
-  const initialAudioState = getClientAudioState(client.id)
-  const [volume, setVolume] = useState(Math.round(initialAudioState.volume * 100))
-  const [localMuted, setLocalMuted] = useState(initialAudioState.muted)
+  // Our own volume and mute for this client, shared with every other control
+  // for them. Only an in-channel row of someone else offers the controls (see
+  // the menu's capabilities); a roster row or our own only reads the level.
+  const volume = useClientVolume(client.id)
+  const localMuted = volume.muted
 
   // TeamSpeak-style group decorations: tag names after the client name, icon
   // badges right-aligned. When the row runs out of space the tags give way
@@ -199,55 +202,28 @@ function ClientIndicator({
     return () => ro.disconnect()
   }, [groupCount, showTags, showIcons])
 
-  // Apply this client's local volume/mute override whenever it changes. Skipped
-  // in rosterMode — those entries don't control playback (and shouldn't clobber
-  // the volume the in-channel indicator manages for the same client).
-  useEffect(() => {
-    if (isSelf || rosterMode) return
-    setClientAudioState(client.id, { volume: volume / 100, muted: localMuted })
-  }, [client.id, volume, localMuted, isSelf, rosterMode])
-
   const gagged = !!client.server_mute
 
-  // Single-click opens this client's summary; double-click opens a DM. A click
-  // always precedes a dblclick, so the single-click action is deferred briefly and
-  // cancelled if a double-click follows. stopPropagation keeps both off the
-  // enclosing channel row (whose double-click joins voice).
-  const clickTimerRef = useRef(null)
-  useEffect(() => () => clearTimeout(clickTimerRef.current), [])
-
+  // Single-click opens this client's summary at once; double-click opens a DM.
+  // Both land in the pane's preview tab, so the DM replaces the summary the first
+  // click opened, the same way a channel row's click previews and its
+  // double-click joins. stopPropagation keeps both off the enclosing channel row
+  // (whose double-click joins voice).
   const handleClick = (e) => {
     if (!onShowClientSummary) return
     e.stopPropagation()
-    clearTimeout(clickTimerRef.current)
-    clickTimerRef.current = setTimeout(() => onShowClientSummary(client.id), 200)
+    onShowClientSummary(client.id)
   }
 
   const handleDoubleClick = (e) => {
-    clearTimeout(clickTimerRef.current)
     if (isSelf || !onOpenDm) return
     e.stopPropagation()
     onOpenDm(client.id)
   }
 
   const handleDragStart = (e) => {
-    e.dataTransfer.setData('application/x-client-id', String(client.id))
+    e.dataTransfer.setData(CLIENT_DND_TYPE, String(client.id))
     e.dataTransfer.effectAllowed = 'move'
-  }
-
-  const toggleLocalMute = () => setLocalMuted((prev) => !prev)
-
-  const handleVolumeChange = (e) => {
-    const next = Number(e.target.value)
-    setVolume(next)
-    if (next > 0 && localMuted) setLocalMuted(false)
-    if (next === 0 && !localMuted) setLocalMuted(true)
-  }
-
-  // Snap back to the 100% baseline (the center marker)
-  const resetVolume = () => {
-    setVolume(100)
-    setLocalMuted(false)
   }
 
   const {
@@ -255,6 +231,7 @@ function ClientIndicator({
     onSetPresence,
     onOpenStreamDebug,
     onWatchStream,
+    onCall,
     presences,
     isAdmin,
     onIssueResetCode
@@ -288,6 +265,7 @@ function ClientIndicator({
     // The menu edits our own presence; `presence` here is this row's client.
     presence,
     onOpenDm,
+    onCall,
     onPoke,
     onKick,
     onKickFromChannel,
@@ -306,13 +284,7 @@ function ClientIndicator({
     canMuteMembers,
     isAdmin,
     onIssueResetCode,
-    volume: {
-      value: volume,
-      muted: localMuted,
-      onChange: handleVolumeChange,
-      onToggleMute: toggleLocalMute,
-      onReset: resetVolume
-    }
+    volume
   })
 
   // Drag this entry onto a channel header to move the client there. The id rides
@@ -351,7 +323,7 @@ function ClientIndicator({
   return (
     <div
       className={`client-indicator${connecting ? ' connecting' : ''}`}
-      title={connecting ? `${client.name} is connecting to voice…` : undefined}
+      data-tooltip={connecting ? `${client.name} is connecting to voice…` : undefined}
       data-anim-status={animStatus}
       draggable={canDragToChannel}
       onDragStart={canDragToChannel ? handleDragStart : undefined}
@@ -371,7 +343,7 @@ function ClientIndicator({
           initial
         )}
         {showPresenceDot && (
-          <span className={`presence-dot presence-${status}`} title={presenceTitle} />
+          <span className={`presence-dot presence-${status}`} data-tooltip={presenceTitle} />
         )}
       </span>
       <span className="client-name">{client.name}</span>
@@ -390,7 +362,7 @@ function ClientIndicator({
       {showIcons && !rosterMode && groups.length > 0 && (
         <span className="client-badges" ref={badgesRef}>
           {groups.slice(0, shownBadges).map((g) => (
-            <span key={g.id} className="client-badge" title={g.name}>
+            <span key={g.id} className="client-badge" data-tooltip={g.name}>
               {g.avatar ? (
                 <img src={g.avatar} alt="" className="client-badge-img" />
               ) : (
@@ -401,7 +373,7 @@ function ClientIndicator({
           {hiddenBadges > 0 && (
             <span
               className="client-badge-counter"
-              title={groups
+              data-tooltip={groups
                 .slice(shownBadges)
                 .map((g) => g.name)
                 .join(', ')}
@@ -413,17 +385,17 @@ function ClientIndicator({
       )}
       {streaming &&
         (streamWatchable && onWatchStream ? (
-          // Click to jump to this client's stream in the Streams view. stopPropagation
-          // + clearing the row's deferred single-click keeps it off the summary/DM
-          // handlers on the enclosing row. Only streams with a tile in our joined
-          // channel are clickable; ones elsewhere just show the glyph.
+          // Click to jump to this client's stream in the Streams view.
+          // stopPropagation keeps it off the summary/DM handlers on the enclosing
+          // row. Only streams with a tile in our joined channel are clickable;
+          // ones elsewhere just show the glyph.
           <button
             type="button"
             className="client-streaming-btn"
-            title={`Watch ${client.name}'s stream`}
+            data-tooltip={`Watch ${client.name}'s stream`}
+            aria-label={`Watch ${client.name}'s stream`}
             onClick={(e) => {
               e.stopPropagation()
-              clearTimeout(clickTimerRef.current)
               onWatchStream(client.id)
             }}
             onDoubleClick={(e) => e.stopPropagation()}
@@ -433,7 +405,7 @@ function ClientIndicator({
             </span>
           </button>
         ) : (
-          <span className="client-streaming-glyph" title={`${client.name} is streaming`}>
+          <span className="client-streaming-glyph" data-tooltip={`${client.name} is streaming`}>
             <IconVideoFilled size={15} className="client-streaming-icon" aria-label="Streaming" />
           </span>
         ))}
@@ -441,10 +413,10 @@ function ClientIndicator({
         <button
           type="button"
           className="client-dm-btn"
-          title={`Message ${client.name}`}
+          data-tooltip={`Message ${client.name}`}
+          aria-label={`Message ${client.name}`}
           onClick={(e) => {
             e.stopPropagation()
-            clearTimeout(clickTimerRef.current)
             onOpenDm(client.id)
           }}
           onDoubleClick={(e) => e.stopPropagation()}

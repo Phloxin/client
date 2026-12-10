@@ -1,8 +1,7 @@
 // The sharer's own picture of a native share as the share itself: the sidecar hands over the
-// frames its encoder made,
-// before they are encrypted (`preview_frame` messages, through main), and a WebCodecs
-// VideoDecoder here turns them back into pictures for the preview's canvas. Full size, full
-// frame rate, what viewers get. The frames are the sharer's screen: they are never logged, stored
+// frames its encoder made, before they are encrypted (`preview_frame` messages, through main),
+// and a WebCodecs VideoDecoder here turns them back into pictures for the preview's canvas. Full
+// size, full frame rate, what viewers get. The frames are the sharer's screen: they are never logged, stored
 // or sent anywhere but the decoder. The JPEG pictures of nativePreview.js stay the fallback.
 // Pure parts and a decoder that takes VideoDecoder from its caller, so it can be tested.
 
@@ -32,8 +31,14 @@ export function setStreamPreviewBehind(value) {
 }
 
 // What isConfigSupported is asked about, before any frame said more: Constrained Baseline at
-// level 4.2 (1080p at 60) for H264, Main profile 8 bit at level 4.0 for AV1.
-export const STREAM_PROBE_CODECS = { H264: 'avc1.42E02A', AV1: 'av01.0.08M.08' }
+// level 4.2 (1080p at 60) for H264, Constrained High at the same level for H264High (the
+// sidecar's High stream sets constraint_set4 and 5 in its SPS, so that is what its key frames
+// say), Main profile 8 bit at level 4.0 for AV1.
+export const STREAM_PROBE_CODECS = {
+  H264: 'avc1.42E02A',
+  H264High: 'avc1.640C2A',
+  AV1: 'av01.0.08M.08'
+}
 
 // Chromium takes 'prefer-hardware' as "hardware only" and refuses it where there is no hardware
 // decoder; 'no-preference' is the hardware where there is one, else software.
@@ -193,10 +198,12 @@ export function av1CodecString(bytes) {
   }
 }
 
-// The codec string of a key frame of `codec` ('h264' or 'av1', as preview_frame names it).
+// The codec string of a key frame of `codec` ('h264' or 'av1', as preview_frame names it). A
+// High share's frames are H264 to this, under either name: the profile comes from the SPS.
 export function streamCodecString(codec, bytes) {
-  if (codec === 'h264') return h264CodecString(bytes)
-  if (codec === 'av1') return av1CodecString(bytes)
+  const name = typeof codec === 'string' ? codec.toLowerCase() : ''
+  if (name === 'h264' || name === 'h264high') return h264CodecString(bytes)
+  if (name === 'av1') return av1CodecString(bytes)
   return null
 }
 
@@ -210,7 +217,7 @@ const pixelRate = (shape) => {
 }
 
 // { mode: 'stream', hardwareAcceleration } when this VideoDecoder says it decodes the share's
-// codec ('H264' or 'AV1'), first with the hardware, else { mode: 'jpeg', reason }. With only
+// codec ('H264High', 'H264' or 'AV1'), first with the hardware, else { mode: 'jpeg', reason }. With only
 // 'no-preference' the stream only when the share's `shape` ({ width, height, fps }, what is sent)
 // is at most SOFTWARE_PIXEL_RATE (no shape: no limit). After a stream preview of this run
 // could not keep up, always the JPEGs.
@@ -307,13 +314,16 @@ export function createStreamPreviewDecoder({
   let frameRequest = null
   let paintTimer = null
 
-  const stop = () => {
-    if (askTimer != null) clearTimer(askTimer)
-    askTimer = null
+  const cancelPaint = () => {
     if (frameRequest != null) cancelFrame(frameRequest)
     frameRequest = null
     if (paintTimer != null) clearTimer(paintTimer)
     paintTimer = null
+  }
+  const stop = () => {
+    if (askTimer != null) clearTimer(askTimer)
+    askTimer = null
+    cancelPaint()
     kept?.close()
     kept = null
     try {
@@ -330,10 +340,7 @@ export function createStreamPreviewDecoder({
   }
   // `byTimer`: the timer came first (an animation frame did not come in PAINT_TIMER_MS).
   const paint = (byTimer) => {
-    if (frameRequest != null) cancelFrame(frameRequest)
-    frameRequest = null
-    if (paintTimer != null) clearTimer(paintTimer)
-    paintTimer = null
+    cancelPaint()
     const frame = kept
     kept = null
     if (!frame) return

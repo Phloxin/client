@@ -32,7 +32,7 @@ function Toast({ toast, onDismiss }) {
           className={`toast ${variant}`}
           onClick={onDismiss}
           role={variant === 'error' ? 'alert' : 'status'}
-          title="Dismiss"
+          aria-label="Dismiss"
           {...toastSlide(overlayAnim)}
         >
           {variant === 'success' ? (

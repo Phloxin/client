@@ -14,6 +14,8 @@
   let busy = false
 
   const post = (message) => parent.postMessage(message, '*')
+  // Ids run from 1 to 2^32 - 1, the most the shell takes, then start again.
+  const after = (id) => (id >= 4294967295 ? 1 : id + 1)
   const noop = () => {}
   const applyTheme = (vars) => {
     const root = document.documentElement
@@ -134,7 +136,7 @@
     // reason when it is refused.
     action(data) {
       const id = nextId
-      nextId = nextId >= 4294967295 ? 1 : nextId + 1
+      nextId = after(nextId)
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject, okGeneration: null })
         post({ type: 'action', id, data })
@@ -144,7 +146,7 @@
     // bundle with the export capability. Resolves when done, rejects with the shell's reason.
     exportImage(op, name, data) {
       const id = nextExportId
-      nextExportId = nextExportId >= 4294967295 ? 1 : nextExportId + 1
+      nextExportId = after(nextExportId)
       return new Promise((resolve, reject) => {
         exporting.set(id, { resolve, reject })
         post({ type: 'export', op, id, name, data })

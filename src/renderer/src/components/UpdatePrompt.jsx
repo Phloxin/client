@@ -44,7 +44,6 @@ function UpdatePrompt() {
           setStage('downloaded')
           break
         case 'error':
-          // Only surface errors once the user opted into this update flow.
           if (engaged.current) {
             setError(msg.message || 'Update failed.')
             setStage('error')

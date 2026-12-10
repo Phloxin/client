@@ -144,6 +144,10 @@ export function type(state, text) {
   return state
 }
 
+// One plain Backspace over the character before the caret.
+export const backspaceChar = (state) =>
+  state.apply(state.tr.delete(state.selection.from - 1, state.selection.from).setTime(tick()))
+
 export function undoOnce(state) {
   let next = null
   assert.equal(
@@ -170,4 +174,50 @@ export function mentionIds(doc) {
     if (node.type.name === 'mention') ids.push(node.attrs.id)
   })
   return ids
+}
+
+const KEY_CODES = {
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  Escape: 27,
+  ArrowUp: 38,
+  ArrowDown: 40,
+  Delete: 46
+}
+
+// A keydown as the browser reports it. Tests run on Linux, where Mod is Ctrl.
+export function keydown(key, { ctrl = false, shift = false, alt = false, meta = false } = {}) {
+  return {
+    type: 'keydown',
+    key: shift && key.length === 1 ? key.toUpperCase() : key,
+    keyCode: KEY_CODES[key] ?? key.toUpperCase().charCodeAt(0),
+    ctrlKey: ctrl,
+    shiftKey: shift,
+    altKey: alt,
+    metaKey: meta,
+    preventDefault() {}
+  }
+}
+
+// A stand-in view: the state, and a dispatch that applies to it.
+export function standInView(state) {
+  const view = {
+    state,
+    composing: false,
+    editable: true,
+    dispatch: (tr) => (view.state = view.state.apply(tr))
+  }
+  return view
+}
+
+// A seeded random number generator (mulberry32), so generated cases are the
+// same on every run.
+export function mulberry32(seed) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
 }

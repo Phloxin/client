@@ -351,73 +351,59 @@
   background: rgba(0, 0, 0, 0.75);
 }
 
-/* ── Per-stream watch / close toggle + stopped placeholder ──────────────── */
+/* ── Per-stream watch control + stopped placeholder ─────────────────────── */
 
-/* Top-right cluster of a tile: the focused stream's viewer count, then the
-   watch/close toggle. */
+/* Top-right cluster of the focused tile: the viewer count. */
 .stream-tile-actions {
   position: absolute;
-  top: 6px;
-  right: 6px;
+  top: 12px;
+  right: 12px;
   z-index: 2;
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.stream-tile.focused .stream-tile-actions {
-  top: 12px;
-  right: 12px;
-}
-
-/* The watch/close control: one pill in two colours — green to start watching,
-   red to close a stream we're watching. The close pill is hidden until hover,
-   since it only applies to a tile already showing video. */
-.stream-watch-cta,
-.stream-toggle-btn {
-  display: inline-flex;
+/* Start watching: a translucent disc sat over the sharer's avatar, matched to
+   it in size so it reads as a play button on the avatar rather than a control
+   floating near it. Hover-only — the tile body starts the stream too, and
+   stopping again lives in the right-click menu. */
+.stream-play-overlay {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+  z-index: 2;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
+  justify-content: center;
+  width: 84px;
+  height: 84px;
+  padding: 0;
   border: none;
-  border-radius: 999px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45);
   color: #fff;
-  font-size: 0.8rem;
-  font-weight: 600;
   cursor: pointer;
-  transition:
-    background 0.15s ease,
-    opacity 0.15s ease,
-    transform 0.12s ease;
-}
-
-.stream-watch-cta {
-  background: var(--color-success);
-}
-
-.stream-toggle-btn {
-  background: var(--color-danger);
   opacity: 0;
+  transition:
+    opacity 0.15s ease,
+    background 0.15s ease;
 }
 
-.stream-watch-cta:hover {
-  background: color-mix(in srgb, var(--color-success) 85%, #000);
-  transform: scale(1.04);
-}
-
-.stream-toggle-btn:hover {
-  background: color-mix(in srgb, var(--color-danger) 85%, #000);
-  transform: scale(1.04);
-}
-
-.stream-tile:hover .stream-toggle-btn {
+.stream-tile:hover .stream-play-overlay,
+.stream-play-overlay:focus-visible {
   opacity: 1;
 }
 
-/* Icon-only and compact inside the small thumbnails. */
-.stream-tile.thumb .stream-watch-cta,
-.stream-tile.thumb .stream-toggle-btn {
-  padding: 7px;
+.stream-play-overlay:hover {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+/* Matches the thumbnail's smaller avatar. */
+.stream-tile.thumb .stream-play-overlay {
+  width: 46px;
+  height: 46px;
 }
 
 /* Placeholder shown in place of the video when a stream is closed. The flat
@@ -511,18 +497,23 @@
 
 /* ── Focused stream's name, debug overlay, viewer count ──────────────────── */
 
+/* Top-left, not bottom: the control bar's scrim (.viewer-controls::before)
+   washes over the bottom edge, and the name was reading through it. Its own
+   solid plate, like the grid tiles' (.tile-label), rather than a second scrim. */
 .focus-label {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  padding: 12px 16px;
+  top: 12px;
+  left: 12px;
+  z-index: 2;
+  max-width: calc(100% - 24px);
+  padding: 4px 10px;
   display: flex;
   align-items: center;
   gap: 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(0, 0, 0, 0.75);
   color: #fff;
   font-size: 0.95rem;
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.6) 0%, transparent 100%);
   pointer-events: none;
   opacity: 0;
   transition: opacity 0.15s ease;
@@ -564,6 +555,11 @@
   backdrop-filter: blur(4px);
   pointer-events: none;
   font-variant-numeric: tabular-nums;
+}
+
+/* The focused tile's name plate owns the top-left corner; drop below it. */
+.stream-tile.focused .stream-debug-overlay {
+  top: 54px;
 }
 
 /* Each line's label and value sit in the overlay's two columns. */
@@ -621,11 +617,14 @@
   opacity: 1;
 }
 
-/* Wider than a square .vid-btn to fit the count beside the icon. */
-.focus-viewers-btn {
+/* Wider than a square .vid-btn to fit the count beside the icon. Qualified with
+   .vid-btn deliberately: that rule is further down this file and sets
+   `width: 32px; padding: 0`, so at equal specificity it won on source order and
+   squeezed this pill back to a padding-less square with the eye on its edge. */
+.vid-btn.focus-viewers-btn {
   width: auto;
-  gap: 5px;
-  padding: 0 9px;
+  gap: 7px;
+  padding: 0 12px;
 }
 
 .focus-viewers-count {

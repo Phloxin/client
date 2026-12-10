@@ -1,4 +1,4 @@
-// Small, browser-independent recovery primitives used by soup.js. Keeping the
+// Small, browser-independent recovery primitives used by soup. Keeping the
 // failure contract here makes it possible to fault-inject capture and producer
 // operations with node:test without loading the whole Electron renderer.
 

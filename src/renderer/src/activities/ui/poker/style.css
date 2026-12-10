@@ -1,8 +1,8 @@
 /* Poker: the oval table with the board, the pot and the deck in the middle and nine pods around it
    (hole cards over a plate, the street bet and the dealer button in front). Wide, the pods sit on
    the rail of a lying oval; under 520 px the table stands up, with three pods down each side, two
-   at the top and the viewer's at the bottom. The dock holds the raise panel and the turn's
-   buttons. */
+   at the top and the viewer's at the bottom. The dock, on an apron at the table's foot, holds
+   the raise panel and the turn's buttons. */
 
 .table.pk {
   --cs-felt: #1f5f8b;
@@ -623,10 +623,10 @@
   height: 22px;
   margin: 0;
   padding: 0 8px;
-  border: 1px solid var(--color-border);
+  border: 1px solid color-mix(in srgb, var(--cs-brass) 52%, transparent);
   border-radius: 6px;
-  background: var(--color-background);
-  color: var(--color-text);
+  background: rgb(0 0 0 / 34%);
+  color: var(--cs-ink);
   font: inherit;
   font-weight: 600;
   font-size: 13px;
@@ -635,7 +635,7 @@
 }
 
 .raise-amount:focus {
-  border-color: var(--color-primary);
+  border-color: var(--cs-gold);
   outline: none;
 }
 
@@ -645,7 +645,7 @@
 
 /* Typed past the limits: the raise button shows the amount it was held to. */
 .raise-amount.out {
-  border-color: var(--color-danger);
+  border-color: var(--cs-lose);
 }
 
 /* As tall as the amount box, so the row keeps its height. */
@@ -681,25 +681,6 @@
   --actions-h: 50px;
 }
 
-.reveal {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  color: var(--color-text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.reveal[hidden] {
-  display: none;
-}
-
-.reveal input {
-  margin: 0;
-  accent-color: var(--color-primary);
-}
-
 @media (max-width: 519px) {
   .turn {
     grid-template-columns: minmax(0, 1fr);
@@ -718,30 +699,7 @@
   }
 }
 
-/* ── The net line, the Lend button and the lend popover ──────────────────── */
-
-/* Under the stack: what the player is up or down on what they bought in, plus loans. */
-.plate-net {
-  font-weight: 700;
-  font-size: var(--fs-tiny);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-
-.plate-net[hidden] {
-  display: none;
-}
-
-.plate-net.up,
-.ledger-table .net.up {
-  color: #5fd38d;
-}
-
-.plate-net.down,
-.ledger-table .net.down {
-  color: #ff7d7d;
-}
+/* ── The Lend button and the lend popover ────────────────────────────────── */
 
 /* On a broke player's plate, where the winnings would lie on its lower edge. */
 .pod .btn.lend {
@@ -909,92 +867,13 @@
 
 /* ── The ledger ──────────────────────────────────────────────────────────── */
 
-.ledger-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 14px;
-  font-variant-numeric: tabular-nums;
-}
-
-.ledger-table th {
-  padding: 0 6px 6px;
-  border-bottom: 1px solid rgb(255 255 255 / 14%);
-  color: var(--cs-ink-soft);
-  font-weight: 600;
-  font-size: 12px;
-  text-align: right;
-  white-space: nowrap;
-}
-
-.ledger-table td {
-  padding: 6px;
-  border-bottom: 1px solid rgb(255 255 255 / 7%);
-  text-align: right;
-  white-space: nowrap;
-}
-
-.ledger-table th:first-child,
-.ledger-table td:first-child {
-  padding-left: 0;
-  text-align: left;
-}
-
-.ledger-table th:last-child,
-.ledger-table td:last-child {
-  padding-right: 0;
-}
-
-/* The name takes what the numbers leave and is cut short to fit. */
-.ledger-table td.who {
-  width: 100%;
-  max-width: 0;
-}
-
-.who-inner {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-
-.who-inner .avatar {
-  width: 22px;
-  height: 22px;
-  background: #2c3644;
-  color: #d5dbe3;
-  font-size: 11px;
-}
-
-.who-name {
-  overflow: hidden;
-  font-weight: 600;
-  text-overflow: ellipsis;
-}
-
-.ledger-table tr.me .who-name {
-  color: var(--cs-gold);
-}
-
+/* casino.css draws the table; these are the loans column and the list of loans under it. */
 .ledger-table td.loans {
   color: var(--cs-ink-soft);
 }
 
 .ledger-table td.loans span + span {
   margin-left: 6px;
-}
-
-.ledger-table td.net {
-  font-weight: 700;
-}
-
-.ledger-empty {
-  margin: 10px 0 0;
-  color: var(--cs-ink-soft);
-  font-size: 14px;
-}
-
-.ledger-empty[hidden] {
-  display: none;
 }
 
 .ledger-loans {
@@ -1012,16 +891,6 @@
 }
 
 @media (max-width: 420px) {
-  .ledger-table {
-    font-size: 13px;
-  }
-
-  .ledger-table th,
-  .ledger-table td {
-    padding-right: 4px;
-    padding-left: 4px;
-  }
-
   .legend {
     --card-w: 27px;
     gap: 8px 10px;

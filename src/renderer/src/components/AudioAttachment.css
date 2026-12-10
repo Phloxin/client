@@ -1,0 +1,258 @@
+/* Inline audio attachment: the file card's box with a play button, the file
+   name over a time line, mute with a slider that opens beside it, Download,
+   and a scrub bar under all of it. The same height in every state. */
+
+/* A fixed height (padding, 36 px row, gap, 16 px bar, border) so the row it
+   sits in never changes size when metadata arrives or the file fails. */
+.audio-attachment {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  height: 80px;
+  width: 380px;
+  max-width: 100%;
+  padding: 10px 12px;
+  background: var(--color-background-mute);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  transition: border-color 0.15s ease;
+}
+
+html[data-transparency='true'] .audio-attachment {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) var(--transparency-opacity, 85%),
+    transparent
+  );
+}
+
+.audio-attachment[data-status='playing'] {
+  border-color: color-mix(in srgb, var(--color-primary) 45%, transparent);
+}
+
+.audio-attachment audio {
+  display: none;
+}
+
+.audio-attachment-row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  height: 36px;
+}
+
+/* ── Play / pause ───────────────────────────────────────────────────────── */
+
+.audio-attachment-play {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--color-primary);
+  color: var(--color-accent-contrast);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    transform 0.15s ease;
+}
+
+.audio-attachment-play:hover:not(:disabled),
+.audio-attachment-play:focus-visible {
+  background: var(--color-primary-hover);
+}
+
+.audio-attachment[data-motion='on'] .audio-attachment-play:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.audio-attachment-play:disabled {
+  background: var(--color-background-soft);
+  color: var(--color-danger);
+  cursor: default;
+}
+
+.audio-attachment[data-motion='on'] .audio-attachment-icon {
+  animation: audioIconIn 100ms ease-out;
+}
+
+@keyframes audioIconIn {
+  from {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Buffering: an arc turning once a second. */
+.audio-attachment-ring {
+  width: 16px;
+  height: 16px;
+  border: 2px solid color-mix(in srgb, var(--color-accent-contrast) 30%, transparent);
+  border-top-color: var(--color-accent-contrast);
+  border-radius: 50%;
+  animation: audioRingTurn 1s linear infinite;
+}
+
+@keyframes audioRingTurn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Mute and Download: focus looks like hover, and a press gives a little. */
+.audio-attachment .chat-attachment-file-action:focus-visible {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.audio-attachment[data-motion='on'] .chat-attachment-file-action:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+/* ── Name and time ──────────────────────────────────────────────────────── */
+
+.audio-attachment-info {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.audio-attachment-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--color-text);
+}
+
+.audio-attachment-meta {
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.audio-attachment[data-status='error'] .audio-attachment-meta {
+  color: var(--color-danger);
+}
+
+/* ── Volume ─────────────────────────────────────────────────────────────── */
+
+/* The button comes first for Tab; the slider is drawn to its left. */
+.audio-attachment-volume {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.audio-attachment-volume-slider {
+  width: 0;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.audio-attachment-volume:hover .audio-attachment-volume-slider,
+.audio-attachment-volume:focus-within .audio-attachment-volume-slider {
+  width: 72px;
+  margin-right: 4px;
+  opacity: 1;
+}
+
+.audio-attachment[data-motion='on'] .audio-attachment-volume-slider {
+  transition:
+    width 0.15s ease,
+    margin 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.audio-attachment-volume-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--color-primary) 0 var(--level),
+    color-mix(in srgb, var(--color-text) 14%, transparent) var(--level) 100%
+  );
+}
+
+.audio-attachment-volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 10px;
+  height: 10px;
+  margin-top: -3px;
+  border: none;
+  border-radius: 50%;
+  background: var(--color-primary);
+}
+
+/* ── Scrub bar ──────────────────────────────────────────────────────────── */
+
+/* No transition on the fill: it is written every frame while playing. */
+.audio-attachment-seek {
+  --played: 0%;
+  --buffered: 0%;
+  display: block;
+  width: 100%;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.audio-attachment-seek:disabled {
+  cursor: default;
+}
+
+/* The card keeps its height; the controls row centres in it. */
+.audio-attachment[data-status='error'] .audio-attachment-seek {
+  display: none;
+}
+
+.audio-attachment-seek::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--color-primary) 0 var(--played),
+    color-mix(in srgb, var(--color-text) 28%, transparent) var(--played) var(--buffered),
+    color-mix(in srgb, var(--color-text) 14%, transparent) var(--buffered) 100%
+  );
+}
+
+.audio-attachment-seek::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border: none;
+  border-radius: 50%;
+  background: var(--color-primary);
+  opacity: 0;
+}
+
+.audio-attachment-seek:not(:disabled):hover::-webkit-slider-thumb,
+.audio-attachment-seek:focus-visible::-webkit-slider-thumb,
+.audio-attachment-seek:active::-webkit-slider-thumb {
+  opacity: 1;
+}

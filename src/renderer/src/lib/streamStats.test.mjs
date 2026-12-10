@@ -23,6 +23,14 @@ test('codecLabel skips RTX and tolerates incomplete parameters', () => {
   assert.equal(codecLabel(), undefined)
 })
 
+test('codecLabel says High for H264 in the High profile', () => {
+  const h264 = (id) => ({ mimeType: 'video/H264', parameters: { 'profile-level-id': id } })
+  assert.equal(codecLabel({ codecs: [h264('640034'), { mimeType: 'video/rtx' }] }), 'H264 High')
+  assert.equal(codecLabel({ codecs: [h264('420034')] }), 'H264')
+  assert.equal(codecLabel({ codecs: [h264('640c1f')] }), 'H264')
+  assert.equal(codecLabel({ codecs: [{ mimeType: 'video/H264' }] }), 'H264')
+})
+
 test('outbound video samples aggregate simulcast deltas without mixing layers', () => {
   const previous = new Map()
   const first = report(

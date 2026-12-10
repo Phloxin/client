@@ -1,8 +1,8 @@
 // Composer DOM checks: what node tests cannot show (sizing, scroll, IME
 // composition, clipboard, drag and drop, focus). The real ComposerEditor and
-// ChatPanel with the app's CSS, driven through real input
-// (Chrome DevTools Protocol key, mouse, drag and IME events, the system clipboard)
-// in the dev shell's Electron under Xvfb. No backend, no account, no sound.
+// ChatPanel with the app's CSS, driven through real input (Chrome DevTools
+// Protocol key, mouse, drag and IME events, the system clipboard) in the dev
+// shell's Electron under Xvfb. No backend, no account, no sound.
 //
 // From the client root:
 //

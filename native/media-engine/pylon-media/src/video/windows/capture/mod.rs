@@ -1,7 +1,6 @@
-// Screen capture on Windows: Windows Graphics
-// Capture of the monitor or the window the host names (no dialog, the client's own picker chose),
-// its frames handed to the encoder as the capture's own BGRA textures on the encoder's D3D11
-// device, with no copy.
+// Screen capture on Windows: Windows Graphics Capture of the monitor or the window the host names
+// (no dialog, the client's own picker chose), its frames handed to the encoder as the capture's
+// own BGRA textures on the encoder's D3D11 device, with no copy.
 //
 // One thread of its own makes the item, the device, the frame pool and the session
 // (`session.rs`) and then waits for the stop. Frames arrive on the pool's own threads (it is free
@@ -23,7 +22,10 @@ use super::{D3d11Encoder, D3d11Frame, device::Device};
 use crate::{
     Error,
     source::{CaptureReport, SourceControl, check_fps},
-    video::{EncoderConfig, FrameProducer, Produced, VideoPipeline, bucket::TokenBucket},
+    video::{
+        EncoderConfig, FrameProducer, Produced, VideoPipeline,
+        bucket::{Pace, TokenBucket},
+    },
 };
 
 pub use session::{init_runtime, make_dpi_aware};
@@ -136,13 +138,13 @@ impl ScreenCapture {
         })
     }
 
-    /// The hardware encoder on the capture's device, for frames up to `max_width` by
+    /// The hardware encoder on the capture's device in `codec`, for frames up to `max_width` by
     /// `max_height`, opened for the item's size. Only once the capture has started.
-    pub fn encoder(&self, fps: u32, max_width: u32, max_height: u32, max_bitrate: u64) -> Result<D3d11Encoder, Error> {
+    pub fn encoder(&self, fps: u32, max_width: u32, max_height: u32, max_bitrate: u64, codec: crate::VideoCodec) -> Result<D3d11Encoder, Error> {
         let started = self.shared.started.lock().map_err(|_| Error::Media("capture state poisoned".into()))?.clone();
         let (device, size) = started.ok_or_else(|| Error::Media("the capture has not started".into()))?;
         let config = EncoderConfig { width: max_width, height: max_height, fps, start_bitrate: max_bitrate, filler: false };
-        D3d11Encoder::new(config, device, size)
+        D3d11Encoder::new(config, device, size, codec)
     }
 
     /// Tells the capture to stop without waiting for it. Its producers end at their next call.
@@ -184,15 +186,11 @@ fn finish(shared: &Shared) {
     shared.changed.notify_all();
 }
 
-/// The longest a wait goes without looking at the stop flag.
-const WAIT_STEP: Duration = Duration::from_millis(20);
-
 /// The capture's frames for one pipeline: the newest wins, no more than `fps` a second (as on
 /// Linux).
 pub struct CaptureProducer {
     shared: Arc<Shared>,
     interval: Duration,
-    /// A token bucket that fills at `fps`.
     bucket: TokenBucket,
 }
 
@@ -224,26 +222,17 @@ impl FrameProducer for CaptureProducer {
             if self.stopped(control, &state) {
                 return Ok(Produced::End);
             }
-            let now = Instant::now();
-            self.bucket.refill(now);
-            if state.pending.is_some() && self.bucket.tokens >= 1.0 {
-                let frame = state.pending.take().expect("checked above");
-                state.taken += 1;
-                Self::report(&state, control);
-                drop(state);
-                self.bucket.tokens -= 1.0;
-                return Ok(Produced::Frame(frame));
-            }
-            let wake = if state.pending.is_some() {
-                // A frame waits for its token. Newer ones may replace it meanwhile.
-                now + Duration::from_secs_f64((1.0 - self.bucket.tokens) / self.bucket.fps)
-            } else {
-                if now >= until {
-                    return Ok(Produced::Idle);
+            let wait = match self.bucket.pace(Instant::now(), state.pending.is_some(), until) {
+                Pace::Take => {
+                    let frame = state.pending.take().expect("checked above");
+                    state.taken += 1;
+                    Self::report(&state, control);
+                    drop(state);
+                    return Ok(Produced::Frame(frame));
                 }
-                until
+                Pace::Idle => return Ok(Produced::Idle),
+                Pace::Wait(wait) => wait,
             };
-            let wait = wake.saturating_duration_since(now).min(WAIT_STEP).max(Duration::from_micros(100));
             state = shared
                 .changed
                 .wait_timeout(state, wait)
@@ -263,7 +252,7 @@ impl FrameProducer for CaptureProducer {
 
 /// The screen source of the protocol: the capture through the hardware encoder, scaled down to
 /// fit `max_width` by `max_height` (and up to the least size), at most `fps` frames a second.
-/// H264 only.
+/// H264 only, in either profile.
 pub fn capture_source(
     capture: &ScreenCapture,
     fps: u32,
@@ -274,7 +263,7 @@ pub fn capture_source(
 ) -> Result<Box<dyn crate::Source>, Error> {
     super::refuse_other_than_h264(codec)?;
     let producer = capture.producer(fps)?;
-    let encoder = capture.encoder(fps, max_width, max_height, max_bitrate)?;
+    let encoder = capture.encoder(fps, max_width, max_height, max_bitrate, codec)?;
     Ok(Box::new(VideoPipeline::new(producer, encoder)))
 }
 
@@ -399,7 +388,7 @@ mod tests {
         };
         eprintln!("ready: {info:?}");
         let source = capture.producer(60).unwrap();
-        let encoder = capture.encoder(60, 1920, 1080, 4_000_000).unwrap();
+        let encoder = capture.encoder(60, 1920, 1080, 4_000_000, crate::VideoCodec::H264).unwrap();
         let mut pipeline = VideoPipeline::new(source, encoder);
         let control = SourceControl::default();
         control.set_target_bitrate(4_000_000);

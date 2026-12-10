@@ -2,6 +2,8 @@
 // across that user's devices, last-write-wins. The server is authoritative — we
 // seed from Ready, patch on PresenceUpdate, and can resync via GET /presences.
 
+import { codePointLength } from './messageLength.js'
+
 export const STATUSES = ['online', 'away', 'do_not_disturb', 'offline']
 const STATUS_SET = new Set(STATUSES)
 
@@ -20,8 +22,6 @@ export function statusLabel(status, isSelf = false) {
 // astral characters — emoji — count as one the way the server counts them.
 export const STATUS_MESSAGE_MAX = 128
 
-const messageLength = (s) => [...s].length
-
 // A client with no presence entry has never announced one: treat as offline.
 // Anything we don't recognise degrades to offline rather than rendering blank.
 export function statusOf(presence) {
@@ -36,7 +36,7 @@ export function validateMessage(raw) {
   if (raw == null) return { message: null }
   const message = raw.trim()
   if (!message) return { error: 'Status message cannot be blank' }
-  if (messageLength(message) > STATUS_MESSAGE_MAX) {
+  if (codePointLength(message) > STATUS_MESSAGE_MAX) {
     return { error: `Status message is limited to ${STATUS_MESSAGE_MAX} characters` }
   }
   return { message }

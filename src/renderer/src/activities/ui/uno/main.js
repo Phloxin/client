@@ -2,14 +2,17 @@
 // (cards.js): the other players around the table as fans of card backs, the deck and the pile in
 // the middle, the viewer's hand along the bottom (or, for a watcher, a hand a player shows), and
 // the moves the change from the snapshot before calls for, as steps.js works them out. Sends sit,
-// stand, start, play, draw and reveal.
+// stand, shuffle_seats, start, play, draw and reveal.
 /* global bridge, room, casino, unofaces, unosteps */
 ;(() => {
   const $ = (id) => document.getElementById(id)
   const { same, kindOf, playable, sorted } = unosteps
+  const { TROPHY, span } = casino
   const AWAY_TURN_MS = 3000
   const FLY_MS = 360
   const DRAW_GAP_MS = 170
+  // How long a pod takes to its new place when the seats are shuffled.
+  const RESEAT_MS = 420
   // The most card backs a fan shows; the number beside it is the count.
   const FAN_MAX = 8
   const PILE_MAX = 5
@@ -19,8 +22,6 @@
   const POD_GAP = 6
   const DECK = 108
   const BITS = ['#f3c552', '#dc3b35', '#2f9f57', '#2b72e0', '#f2bb22', '#ffffff']
-  const TROPHY =
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10v2h3v3a4 4 0 0 1-3.4 3.95A5 5 0 0 1 13 14.9V18h3v3H8v-3h3v-3.1a5 5 0 0 1-3.6-2.95A4 4 0 0 1 4 8V5h3zm0 4H6v1a2 2 0 0 0 1 1.73zm10 0v2.73A2 2 0 0 0 18 8V7z"/></svg>'
   const LEGEND = [
     [
       [
@@ -50,7 +51,7 @@
   ]
 
   room.rejections({
-    not_leader: 'Only the leader can start',
+    not_leader: 'Only the leader can do that',
     does_not_match: "That card doesn't match",
     not_in_hand: "You don't have that card",
     bad_color: 'Pick a colour',
@@ -67,6 +68,7 @@
   const table = $('table')
   const layer = $('fx')
   const fx = casino.stage(layer)
+  const { cue, settle, pop, bits, confetti } = casino.effects(fx, layer, BITS)
   const around = $('around')
   const podsEl = $('pods')
   const centre = $('centre')
@@ -76,12 +78,6 @@
   const mineEl = $('mine')
   const handEl = $('hand')
   const colors = $('colors')
-  const span = (className, text) => {
-    const el = document.createElement('span')
-    el.className = className
-    if (text != null) el.textContent = text
-    return el
-  }
 
   // ── Reading a snapshot ────────────────────────────────────────────────────
 
@@ -229,9 +225,7 @@
       wrap.prepend(room.avatarEl(id))
     }
     // The crown sits on the avatar and the wins hang from it, so the name keeps the plate.
-    const crown = wrap.querySelector('.crown')
-    if (same(view.leader, id) && !crown) wrap.appendChild(casino.crown())
-    if (!same(view.leader, id)) crown?.remove()
+    casino.setCrown(wrap, same(view.leader, id))
     const wins = view.wins?.[String(id)] ?? 0
     seat.wins.hidden = wins === 0
     seat.wins.lastElementChild.textContent = String(wins)
@@ -657,9 +651,9 @@
     for (const b of podsEl.querySelectorAll('.sit')) b.disabled = !act
 
     const leads = same(view.leader, me) && !playing(view)
-    $('start').hidden = !leads
+    $('start').hidden = $('shuffle').hidden = !leads
     $('start').textContent = kindOf(view) === 'over' ? 'Next round' : 'Start'
-    $('start').disabled = $('again').disabled = !act || seatCount(view) < 2
+    $('start').disabled = $('again').disabled = $('shuffle').disabled = !act || seatCount(view) < 2
 
     $('draw').hidden = !myTurn(view)
     $('draw').disabled = deck.disabled = !(turn && act)
@@ -695,46 +689,6 @@
 
   // ── Moves ─────────────────────────────────────────────────────────────────
 
-  // Ends every move, the ones a move's end started included.
-  function settle() {
-    for (const id of cues) clearTimeout(id)
-    cues.clear()
-    for (let i = 0; i < 8 && fx.busy; i++) fx.snap()
-  }
-
-  // Sounds go by the clock alone, so moves that are cut short play none of what was left.
-  const cues = new Set()
-  function cue(name, delay = 0) {
-    const id = setTimeout(() => {
-      cues.delete(id)
-      bridge.sound(name)
-    }, delay)
-    cues.add(id)
-  }
-
-  const POP = [
-    { opacity: 0, transform: 'translate(-50%, -50%) scale(0.5)' },
-    { opacity: 1, transform: 'translate(-50%, -50%) scale(1.12)', offset: 0.16 },
-    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.26 },
-    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.8 },
-    { opacity: 0, transform: 'translate(-50%, -75%) scale(1)' }
-  ]
-  const BLINK = [
-    { opacity: 0 },
-    { opacity: 1, offset: 0.15 },
-    { opacity: 1, offset: 0.8 },
-    { opacity: 0 }
-  ]
-
-  // Shows `el` in `parent` for `ms` from `delay`, then takes it out.
-  function pop(parent, el, delay, ms) {
-    fx.at(delay, () => {
-      parent.appendChild(el)
-      el.animate(casino.motion.reduced ? BLINK : POP, { duration: ms, fill: 'both' })
-      fx.at(ms, () => el.remove())
-    })
-  }
-
   // A word over a seat.
   function flash(seat, text, kind, delay = 0) {
     if (!seat) return
@@ -743,39 +697,14 @@
   }
 
   // A word over the middle of the table, or with `above` a smaller one on the mat's upper edge.
-  function banner(text, kind, delay, ms, above = false) {
+  // `on` is what it goes on when the mat is covered.
+  function banner(text, kind, delay, ms, above = false, on = mat) {
     const el = span(`banner ${kind}${above ? ' note' : ''}`, text)
     const base = layer.getBoundingClientRect()
-    const mid = mat.getBoundingClientRect()
+    const mid = on.getBoundingClientRect()
     el.style.left = `${mid.left + mid.width / 2 - base.left}px`
     el.style.top = `${mid.top + (above ? 0 : mid.height / 2) - base.top}px`
     pop(layer, el, delay, ms)
-  }
-
-  // Small pieces thrown over the table; make(i, base) gives each its start and its frames.
-  function bits(n, make) {
-    if (casino.motion.reduced) return
-    const base = layer.getBoundingClientRect()
-    const els = []
-    let longest = 0
-    for (let i = 0; i < n; i++) {
-      const { x, y, frames, duration, delay = 0 } = make(i, base)
-      const el = document.createElement('i')
-      el.className = i % 3 === 0 ? 'bit round' : 'bit'
-      el.style.left = `${x - base.left}px`
-      el.style.top = `${y - base.top}px`
-      el.style.background = BITS[i % BITS.length]
-      layer.appendChild(el)
-      el.animate(frames, {
-        duration,
-        delay,
-        fill: 'both',
-        easing: 'cubic-bezier(0.15, 0.7, 0.3, 1)'
-      })
-      els.push(el)
-      longest = Math.max(longest, duration + delay)
-    }
-    fx.at(longest, () => els.forEach((el) => el.remove()))
   }
 
   function sparkle(target) {
@@ -802,25 +731,6 @@
             transform: `translate(calc(-50% + ${dx * 1.08}px), calc(-50% + ${dy * 1.08 + 16}px)) rotate(${spin}deg)`,
             opacity: 0
           }
-        ]
-      }
-    })
-  }
-
-  function confetti() {
-    bits(80, (_i, base) => {
-      const fall = base.height * (0.65 + Math.random() * 0.4)
-      const drift = Math.round((Math.random() - 0.5) * 140)
-      const spin = Math.round((Math.random() - 0.5) * 1080)
-      return {
-        x: base.left + Math.random() * base.width,
-        y: base.top - 12,
-        delay: Math.random() * 600,
-        duration: 1700 + Math.random() * 1300,
-        frames: [
-          { transform: 'translate(0, 0) rotate(0deg)', opacity: 1 },
-          { opacity: 1, offset: 0.8 },
-          { transform: `translate(${drift}px, ${fall}px) rotate(${spin}deg)`, opacity: 0 }
         ]
       }
     })
@@ -862,14 +772,15 @@
     return new DOMRect(r.left + r.width / 2 - w / 2, r.top + r.height / 2 - h / 2, w, h)
   }
 
-  // Marks a card the viewer has just drawn, once it has landed, for a moment.
+  // Marks a card the viewer has just drawn, once it has landed, for a moment. On the stage's
+  // clock, so a snapshot that lands the card early marks it then, not later on a newer table.
   function markNew(id, delay) {
-    setTimeout(() => {
+    fx.at(delay, () => {
       const el = handEl.querySelector(`[data-key="${id}"]`)
       if (!el) return
       el.classList.add('new')
       setTimeout(() => el.classList.remove('new'), 2400)
-    }, delay)
+    })
   }
 
   // Before the table is redrawn: what leaves it in this change, with where it lies now.
@@ -1182,7 +1093,15 @@
       // The moves first: they measure where things lie, which a slide in progress would shift.
       moves(view, d, m)
     }
-    slide?.()
+    // A shuffle can leave every pod where it was, since they lie in the order of play after the
+    // viewer. So a word says it, and the pods that do move slide slower than usual.
+    const reseated = unosteps.reseated(a, view)
+    if (reseated) {
+      // An open sheet covers the mat, so the word goes on the sheet's upper edge.
+      const sheet = [$('rules'), $('results')].find((el) => !el.hidden)
+      banner('Seats shuffled', '', 0, 1300, true, sheet?.firstElementChild ?? mat)
+    }
+    slide?.(reseated ? { duration: RESEAT_MS } : {})
     prev = view
   }
 
@@ -1194,7 +1113,13 @@
 
   // ── Input ─────────────────────────────────────────────────────────────────
 
-  const sends = { leave: 'stand', sit: 'sit', start: 'start', again: 'start' }
+  const sends = {
+    leave: 'stand',
+    sit: 'sit',
+    shuffle: 'shuffle_seats',
+    start: 'start',
+    again: 'start'
+  }
   for (const [id, type] of Object.entries(sends)) {
     $(id).addEventListener('click', () => room.send({ type }))
   }
@@ -1273,13 +1198,12 @@
   })
 
   for (const [cards, name, text] of LEGEND) {
-    const dt = document.createElement('dt')
-    dt.append(...cards.map((c) => unofaces.card(c)))
-    const dd = document.createElement('dd')
-    const b = document.createElement('b')
-    b.textContent = name
-    dd.append(b, text)
-    $('legend').append(dt, dd)
+    casino.legendEntry(
+      $('legend'),
+      cards.map((c) => unofaces.card(c)),
+      name,
+      text
+    )
   }
   for (const color of unofaces.COLORS) {
     const chip = span(`shape ${color}`)

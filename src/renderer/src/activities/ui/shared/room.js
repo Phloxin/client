@@ -1,7 +1,7 @@
 // The layer every activity bundle uses, seats or not: who the viewer is, every client seen and
-// the ones connected now, the clock offset, the connection, the one pending action, the notice line and the latest
-// snapshot. It subscribes to the bridge itself; the layers above and the bundle redraw from
-// onRender, and a bundle that takes deltas applies them in onDelta.
+// the ones connected now, the clock offset, the connection, the one pending action, the notice
+// line and the latest snapshot. It subscribes to the bridge itself; the layers above and the
+// bundle redraw from onRender, and a bundle that takes deltas applies them in onDelta.
 /* global bridge */
 ;(() => {
   const NOTICE_MS = 3000

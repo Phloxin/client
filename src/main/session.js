@@ -48,39 +48,32 @@ let refreshTimer = null
 const expiredListeners = new Set()
 const updateRequiredListeners = new Set()
 
+function subscribe(listeners, cb) {
+  listeners.add(cb)
+  return () => listeners.delete(cb)
+}
+
+function notify(listeners, label) {
+  for (const cb of [...listeners]) {
+    try {
+      cb()
+    } catch (err) {
+      console.error(`[Session] ${label} listener failed:`, err)
+    }
+  }
+}
+
 // Called when the server rejects our refresh token (session revoked/expired):
 // the app must drop to the disconnected state and require a fresh login.
 // Returns an unsubscribe.
 export function onExpired(cb) {
-  expiredListeners.add(cb)
-  return () => expiredListeners.delete(cb)
-}
-
-function sessionExpired() {
-  for (const cb of [...expiredListeners]) {
-    try {
-      cb()
-    } catch (err) {
-      console.error('[Session] Expiry listener failed:', err)
-    }
-  }
+  return subscribe(expiredListeners, cb)
 }
 
 // Called when the server answers 426: it no longer accepts this client's API
 // version. Returns an unsubscribe.
 export function onUpdateRequired(cb) {
-  updateRequiredListeners.add(cb)
-  return () => updateRequiredListeners.delete(cb)
-}
-
-function updateRequired() {
-  for (const cb of [...updateRequiredListeners]) {
-    try {
-      cb()
-    } catch (err) {
-      console.error('[Session] Update-required listener failed:', err)
-    }
-  }
+  return subscribe(updateRequiredListeners, cb)
 }
 
 // Start (or replace) the session: `auth` is a login, register, or refresh
@@ -164,7 +157,7 @@ function scheduleProactiveRefresh(delay) {
     () => {
       refresh().catch((err) => {
         // Network blip: try again shortly. A server-side rejection has already
-        // cleared the session (and fired sessionExpired) inside refresh().
+        // cleared the session (and told the expiry listeners) inside refresh().
         if (err.transient && tokens) scheduleProactiveRefresh(REFRESH_RETRY_MS)
       })
     },
@@ -212,7 +205,7 @@ async function doRefresh() {
   }
   if (res.status === 426) {
     // Not transient, so the proactive timer does not retry it.
-    updateRequired()
+    notify(updateRequiredListeners, 'Update-required')
     throw new Error(data.message || 'Update required')
   }
   if (res.status === 401 || res.status === 403) {
@@ -220,7 +213,7 @@ async function doRefresh() {
     // gone (expired, revoked, reused, or banned). A proxy/server failure must
     // not turn a temporary outage into a local logout.
     clearSession()
-    sessionExpired()
+    notify(expiredListeners, 'Expiry')
     throw new Error(data.message || `Refresh failed (${res.status})`)
   }
   if (

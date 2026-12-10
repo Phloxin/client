@@ -1,14 +1,20 @@
 import { Slice } from '@tiptap/pm/model'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 
-import { inlineWireLength, lineToWire, linesFromWire, normalizeLineEndings } from './wire.js'
+import {
+  contentOffsetAt,
+  inlineWireLength,
+  lineToWire,
+  linesFromWire,
+  normalizeLineEndings
+} from './wire.js'
 
 // The document is always in wire normal form: doc ≡ fromWire(toWire(doc)).
-// A standalone `@everyone` or a `<@123>` typed or pasted as text
-// becomes its node, an @everyone node that stops being standalone and a mention
-// whose id has no token become text, and line breaks inside a line split it.
-// Each line is re-read through the same parser fromWire uses, so there is no
-// second token rule.
+// A standalone `@everyone` or a `<@123>` typed or pasted as text becomes its
+// node, an @everyone node that stops being standalone and a mention whose id
+// has no token become text, and line breaks inside a line split it. Each line
+// is re-read through the same parser fromWire uses, so there is no second
+// token rule.
 
 export const normalFormKey = new PluginKey('composerNormalForm')
 
@@ -67,7 +73,7 @@ function mapThrough(tr, changes, pos) {
   let at = tr.mapping.map(change.pos, -1)
   for (const line of change.lines) {
     const length = lineToWire(line).length
-    if (offset <= length) return at + 1 + offsetInLine(line, offset)
+    if (offset <= length) return at + 1 + contentOffsetAt(line, offset, 1)
     offset -= length + 1
     at += line.nodeSize
   }
@@ -84,22 +90,6 @@ function wireOffsetAt(para, parentOffset) {
     at += child.nodeSize
   }
   return wire
-}
-
-function offsetInLine(line, wireOffset) {
-  let wire = 0
-  let at = 0
-  for (let i = 0; i < line.childCount; i++) {
-    const child = line.child(i)
-    const length = inlineWireLength(child)
-    if (wireOffset <= wire + length) {
-      if (child.isText) return at + (wireOffset - wire)
-      return wireOffset === wire ? at : at + child.nodeSize
-    }
-    wire += length
-    at += child.nodeSize
-  }
-  return at
 }
 
 // The part of `after` that differs from `before`, in `after`'s positions.

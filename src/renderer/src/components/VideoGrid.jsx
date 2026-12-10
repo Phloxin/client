@@ -17,7 +17,6 @@ import {
   IconExternalLink,
   IconPlayerPauseFilled,
   IconPlayerPlayFilled,
-  IconPlayerStopFilled,
   IconScreenShare,
   IconEye,
   IconMovie,
@@ -26,7 +25,13 @@ import {
   IconHeadphones,
   IconHeadphonesOff
 } from '@tabler/icons-react'
-import { setVideoStreamRoles, startStreamDebugStats, subscribeStreamViewers } from '../lib/soup'
+import {
+  getAllStreamAudioState,
+  setVideoStreamRoles,
+  startStreamDebugStats,
+  subscribeStreamAudio,
+  subscribeStreamViewers
+} from '../lib/soup'
 import { useImageColors } from '../lib/imageColors'
 import { useWheelSlider } from '../lib/useWheelSlider'
 import { syncSelfPreviewPlayback } from '../lib/selfPreviewPlayback'
@@ -38,6 +43,7 @@ import {
   resolveStreamFocus
 } from '../lib/streamView'
 import { sortTiles } from '../lib/streamTiles'
+import { useSpeaking } from '../lib/speakingStore'
 import { spring } from '../lib/motionPresets'
 import { useAnimationCategory } from '../context/SettingsContext'
 import {
@@ -48,13 +54,11 @@ import {
 import StreamContextMenu from './StreamContextMenu'
 import StreamDebugOverlay from './StreamDebugOverlay'
 
-// Stable empty default so the role effect doesn't churn when no watched set is
-// passed (e.g. the popout's first render before the bridge data arrives).
+// Stable empty defaults, so nothing keyed on these props churns while the popout
+// lacks them: the watched set and audio map until the bridge data arrives, the
+// theatre-mode props always.
 const EMPTY_WATCHED = new Set()
-// Same idea for the theatre-mode props the popout window never supplies.
 const EMPTY_LIST = []
-const EMPTY_SPEAKING = {}
-// ...and for the per-stream audio map before the bridge data arrives.
 const EMPTY_AUDIO = {}
 // A stream with no audio override plays at 100%, unmuted.
 const DEFAULT_STREAM_AUDIO = { volume: 1, muted: false }
@@ -72,6 +76,8 @@ const NO_ZOOM = { z: 1, x: 0, y: 0 }
 const TILE_TRANSITION = { layout: spring }
 
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v))
+
+const stopPropagation = (e) => e.stopPropagation()
 
 // Volume glyph for a 0..200 percentage (already 0 while muted).
 function volumeGlyph(percent, size) {
@@ -174,6 +180,18 @@ function StreamPausedOverlay({ compact = false, isSelf = false }) {
   )
 }
 
+// A theatre rail participant. Its own component so a speaking ring flip
+// redraws only this chip.
+// eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+function TheatreParticipant({ speaking, clientId, title, children }) {
+  const speakingNow = useSpeaking(speaking, clientId)
+  return (
+    <div className={`theatre-participant${speakingNow ? ' speaking' : ''}`} data-tooltip={title}>
+      {children}
+    </div>
+  )
+}
+
 // The stream view. The main area shows what you are looking at and a strip of
 // thumbnails below it holds every other stream (partitionStreamView): the
 // focused stream fills the main area alone, or with nothing focused the watched
@@ -206,8 +224,9 @@ function VideoGrid({
   // Per-stream screen-share audio, { [clientId]: { volume (gain, 1 = 100%),
   // muted } }; a client without an entry is at 100%. Every watched stream is
   // audible at once, each at its own level. onSetStreamAudio(clientId, patch)
-  // changes one (routed to the opener's soup when popped out).
-  streamAudio = EMPTY_AUDIO,
+  // changes one (routed to the opener's soup when popped out). Given only in
+  // the pop-out; the app's own window reads playback's levels itself.
+  streamAudio: streamAudioProp,
   onSetStreamAudio,
   // Theatre mode: fills the window with participant icons + voice controls
   // overlaid. Only the main window supplies these (the popout omits them, so
@@ -215,7 +234,8 @@ function VideoGrid({
   theatre = false,
   onToggleTheatre,
   voiceClients = EMPTY_LIST,
-  speakingClients = EMPTY_SPEAKING,
+  // Who is speaking (lib/speakingStore), for the rail's rings.
+  speaking,
   selfId,
   micMuted = false,
   deafened = false,
@@ -253,7 +273,7 @@ function VideoGrid({
   const swallowClickRef = useRef(false)
   // Overlay chrome (control bar, stream name, viewer count) rides the pointer:
   // shown while it's over the viewer and moving, gone once it's been still for
-  // IDLE_MS or has left entirely.
+  // CHROME_IDLE_MS or has left entirely.
   const [chromeAwake, setChromeAwake] = useState(false)
   const idleTimerRef = useRef(null)
   const wakeChrome = () => {
@@ -324,8 +344,7 @@ function VideoGrid({
   // up with that client's channel move. A camera tile says so; a screen
   // share's carries the name alone.
   const resolveLabel = (s) => {
-    const name =
-      clients?.find((c) => c.id === s.clientId)?.name || s.fallbackLabel || `Stream ${s.consumerId}`
+    const name = clientOf(s.clientId)?.name || s.fallbackLabel || `Stream ${s.consumerId}`
     return s.source === 'camera' ? `${name} · Camera` : name
   }
 
@@ -339,6 +358,19 @@ function VideoGrid({
     return subscribeStreamViewers(setLocalStreamViewers)
   }, [streamViewersProp])
   const streamViewers = streamViewersProp ?? localStreamViewers
+  // A level change renders the grid, not the app around it. A plain state
+  // update from playback's listener, so it renders when and with what Main's
+  // copy of the levels did.
+  const [localStreamAudio, setLocalStreamAudio] = useState(() =>
+    streamAudioProp ? EMPTY_AUDIO : getAllStreamAudioState()
+  )
+  useEffect(() => {
+    if (streamAudioProp) return
+    const update = () => setLocalStreamAudio(getAllStreamAudioState())
+    update()
+    return subscribeStreamAudio(update)
+  }, [streamAudioProp])
+  const streamAudio = streamAudioProp ?? localStreamAudio
   const [viewersOpen, setViewersOpen] = useState(false)
 
   const sortedStreams = sortTiles(streams)
@@ -365,7 +397,7 @@ function VideoGrid({
   const focusedViewers = (streamViewers.get(focusedStream?.producerId) ?? [])
     .filter((id) => id !== focusedStream?.clientId)
     .map((id) => {
-      const viewer = clients?.find((c) => c.id === id)
+      const viewer = clientOf(id)
       return { id, name: viewer?.name || 'Unknown', avatar: viewer?.avatar }
     })
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -696,12 +728,6 @@ function VideoGrid({
     }
   }
 
-  // The top-right watch/close button: stop consuming a stream, or resume it.
-  const toggleStopped = (s, e) => {
-    e.stopPropagation()
-    setWatched(s, isStopped(s)) // currently stopped → play it; currently playing → stop it
-  }
-
   // Focus toggling only exists with two or more streams: a grid tile or
   // thumbnail focuses, the focused tile goes back to the grid. The focused tile
   // only does so while that changes the view (canUnfocus): the sole stream and
@@ -828,20 +854,36 @@ function VideoGrid({
             />
           )}
         </motion.div>
-        {s.paused ? (
-          <StreamPausedOverlay compact={compact} isSelf={s.isSelf} />
-        ) : (
-          s.isSelf && selfPreviewPaused && <SelfPreviewPausedOverlay compact={compact} />
+        {/* Not watching: a play button over the sharer's avatar, on hover. The
+            way back out (stop watching / stop previewing) is the right-click
+            menu — there is no stop button over the picture. */}
+        {isStopped(s) && (
+          <button
+            type="button"
+            className="stream-play-overlay"
+            aria-label={s.isSelf ? 'Preview your stream' : 'Watch stream'}
+            onClick={(e) => {
+              e.stopPropagation()
+              setWatched(s, true)
+            }}
+          >
+            <IconPlayerPlayFilled size={compact ? 18 : 32} />
+          </button>
         )}
+        {/* Why the picture is frozen — only worth saying over an actual picture.
+            With the stream closed the placeholder avatar already explains the
+            lack of one, and the overlay just lands on top of it. */}
+        {!stopped &&
+          (s.paused ? (
+            <StreamPausedOverlay compact={compact} isSelf={s.isSelf} />
+          ) : (
+            s.isSelf && selfPreviewPaused && <SelfPreviewPausedOverlay compact={compact} />
+          ))}
         {/* Zoom minimap: the full frame with the visible region outlined.
             Shown only while zoomed and hovering (same hover gate as the
             other controls, via CSS). */}
         {zoomed && (
-          <div
-            className="zoom-minimap"
-            onClick={(e) => e.stopPropagation()}
-            onMouseDown={handleMapPanStart}
-          >
+          <div className="zoom-minimap" onClick={stopPropagation} onMouseDown={handleMapPanStart}>
             <StreamVideo
               stream={s.stream}
               isSelf={s.isSelf}
@@ -861,23 +903,27 @@ function VideoGrid({
         {/* Debug Information, on the main area's tiles while there's a picture
             (a strip thumbnail is too small for it). */}
         {debugInfo && !compact && !stopped && <StreamDebugOverlay store={debugStore} stream={s} />}
-        {/* Top-right: the focused stream's viewer count (with the chrome), then
-            start watching, or close the stream once we are (on hover). */}
-        <div className="stream-tile-actions" onClick={(e) => e.stopPropagation()}>
-          {isFocused && (
+        {/* Top-right of the focused stream: who is watching it, with the chrome. */}
+        {isFocused && (
+          <div className="stream-tile-actions" onClick={stopPropagation}>
             <div className="focus-viewers">
               <button
                 type="button"
                 className="vid-btn focus-viewers-btn"
                 onClick={() => setViewersOpen((v) => !v)}
-                title={
+                data-tooltip={
+                  focusedViewers.length === 0
+                    ? 'Nobody is watching this stream'
+                    : `${focusedViewers.length} watching`
+                }
+                aria-label={
                   focusedViewers.length === 0
                     ? 'Nobody is watching this stream'
                     : `${focusedViewers.length} watching`
                 }
                 aria-expanded={viewersOpen}
               >
-                <IconEye size={18} />
+                <IconEye size={16} />
                 <span className="focus-viewers-count">{focusedViewers.length}</span>
               </button>
               {viewersOpen && (
@@ -895,34 +941,8 @@ function VideoGrid({
                 </div>
               )}
             </div>
-          )}
-          {/* On our own share, watching only means previewing it locally (the
-              stream stays live either way), so it's worded as a preview. */}
-          {isStopped(s) ? (
-            <button
-              type="button"
-              className="stream-watch-cta"
-              title={s.isSelf ? 'Preview your stream' : 'Play stream'}
-              onClick={(e) => {
-                e.stopPropagation()
-                setWatched(s, true)
-              }}
-            >
-              <IconPlayerPlayFilled size={compact ? 13 : 15} />
-              {!compact && <span>{s.isSelf ? 'Preview' : 'Play'}</span>}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="stream-toggle-btn stop"
-              title={s.isSelf ? 'Stop previewing' : 'Close stream'}
-              onClick={(e) => toggleStopped(s, e)}
-            >
-              <IconPlayerStopFilled size={compact ? 13 : 15} />
-              {!compact && <span>{s.isSelf ? 'Stop Preview' : 'Stop'}</span>}
-            </button>
-          )}
-        </div>
+          </div>
+        )}
         {/* Name plate (the owner's avatar, then their name), plus a speaker-off
             badge when we've muted this stream's audio. The focused stream's
             fades with the chrome. */}
@@ -947,15 +967,14 @@ function VideoGrid({
     )
   }
 
-  // The theatre-mode toggle, shown in both the focus and grid control clusters.
-  // Only rendered when a toggle is supplied (the main window; never the popout,
-  // which is already its own window).
+  // The theatre-mode toggle, only when one is supplied: the main window, never
+  // the popout, which is already its own window.
   const theatreBtn = onToggleTheatre ? (
     <button
       type="button"
       className={`vid-btn${theatre ? ' active' : ''}`}
       onClick={() => onToggleTheatre()}
-      title={theatre ? 'Exit theatre mode' : 'Theatre mode'}
+      aria-label={theatre ? 'Exit theatre mode' : 'Theatre mode'}
     >
       <IconMovie size={18} />
     </button>
@@ -968,18 +987,13 @@ function VideoGrid({
   // a speaking ring, a mute/deafen badge, a streaming marker, and the name.
   const renderParticipant = (c) => {
     const isSelfC = c.id === selfId
-    const speaking = !!speakingClients[c.id]
     // Our own live toggles beat the roster echo; others come from their voice
     // state (a server gag reads as muted, matching the sidebar indicator).
     const cDeaf = isSelfC ? deafened : !!c.self_deaf
     const cMic = isSelfC ? micMuted : !!c.self_mute || !!c.server_mute
     const initial = c.name?.charAt(0).toUpperCase() ?? '?'
     return (
-      <div
-        key={c.id}
-        className={`theatre-participant${speaking ? ' speaking' : ''}`}
-        title={c.name}
-      >
+      <TheatreParticipant key={c.id} speaking={speaking} clientId={c.id} title={c.name}>
         <span className="theatre-avatar">
           {c.avatar ? (
             <img className="theatre-avatar-img" src={c.avatar} alt="" aria-hidden="true" />
@@ -1000,7 +1014,7 @@ function VideoGrid({
         {streamingClientIds.has(c.id) && (
           <IconVideoFilled size={14} className="theatre-streaming-icon" aria-label="Streaming" />
         )}
-      </div>
+      </TheatreParticipant>
     )
   }
 
@@ -1009,24 +1023,20 @@ function VideoGrid({
   const theatreOverlays = theatre ? (
     <>
       {voiceClients.length > 0 && (
-        <div
-          className="theatre-rail"
-          onClick={(e) => e.stopPropagation()}
-          onMouseDown={(e) => e.stopPropagation()}
-        >
+        <div className="theatre-rail" onClick={stopPropagation} onMouseDown={stopPropagation}>
           {voiceClients.map(renderParticipant)}
         </div>
       )}
       <div
         className="theatre-voice-controls"
-        onClick={(e) => e.stopPropagation()}
-        onMouseDown={(e) => e.stopPropagation()}
+        onClick={stopPropagation}
+        onMouseDown={stopPropagation}
       >
         <button
           type="button"
           className={`vid-btn${micMuted ? ' danger' : ''}`}
           onClick={() => onToggleMic?.()}
-          title={micMuted ? 'Unmute microphone' : 'Mute microphone'}
+          aria-label={micMuted ? 'Unmute microphone' : 'Mute microphone'}
         >
           {micMuted ? <IconMicrophoneOff size={18} /> : <IconMicrophone size={18} />}
         </button>
@@ -1034,7 +1044,7 @@ function VideoGrid({
           type="button"
           className={`vid-btn${deafened ? ' danger' : ''}`}
           onClick={() => onToggleDeafen?.()}
-          title={deafened ? 'Undeafen' : 'Deafen'}
+          aria-label={deafened ? 'Undeafen' : 'Deafen'}
         >
           {deafened ? <IconHeadphonesOff size={18} /> : <IconHeadphones size={18} />}
         </button>
@@ -1069,7 +1079,7 @@ function VideoGrid({
           type="button"
           className="carousel-toggle"
           onClick={() => setCarouselCollapsed((prev) => !prev)}
-          title={carouselCollapsed ? 'Show stream list' : 'Hide stream list'}
+          aria-label={carouselCollapsed ? 'Show stream list' : 'Hide stream list'}
         >
           {carouselCollapsed ? <IconChevronUp size={18} /> : <IconChevronDown size={18} />}
         </button>
@@ -1088,7 +1098,8 @@ function VideoGrid({
                 value={barPercent}
                 onChange={handleBarVolumeChange}
                 onDoubleClick={() => resetStreamVolume(barAudioClientId)}
-                title="Volume — 100% is normal, drag right to boost (double-click to reset)"
+                data-tooltip="Volume — 100% is normal, drag right to boost (double-click to reset)"
+                aria-label="Volume — 100% is normal, drag right to boost (double-click to reset)"
               />
             </div>
             <span className="volume-value">{barPercent}%</span>
@@ -1096,14 +1107,14 @@ function VideoGrid({
               type="button"
               className="vid-btn"
               onClick={() => toggleStreamMute(barAudioClientId)}
-              title={barAudio.muted ? 'Unmute' : 'Mute'}
+              aria-label={barAudio.muted ? 'Unmute' : 'Mute'}
             >
               {volumeGlyph(barPercent, 18)}
             </button>
           </div>
         )}
         {onPopout && (
-          <button type="button" className="vid-btn" onClick={onPopout} title="Pop out to window">
+          <button type="button" className="vid-btn" onClick={onPopout} data-tooltip="Pop out to window" aria-label="Pop out to window">
             <IconExternalLink size={18} />
           </button>
         )}
@@ -1112,7 +1123,7 @@ function VideoGrid({
           type="button"
           className="vid-btn"
           onClick={toggleFullscreen}
-          title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+          aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
         >
           {isFullscreen ? <IconMinimize size={18} /> : <IconMaximize size={18} />}
         </button>

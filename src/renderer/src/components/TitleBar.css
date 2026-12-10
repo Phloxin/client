@@ -24,7 +24,6 @@ html[data-transparency='true'] .title-bar:not(.title-bar-bare) {
     var(--color-background) var(--transparency-opacity, 85%),
     transparent
   );
-  backdrop-filter: blur(var(--transparency-blur, 20px));
 }
 
 /* Left region balancing the right controls so the title sits at true center.
@@ -95,6 +94,19 @@ html[data-transparency='true'] .title-bar:not(.title-bar-bare) {
   align-items: center;
   gap: 2px;
   padding-right: 6px;
+  -webkit-app-region: no-drag;
+}
+
+/* Close only (minimize + maximize hidden under a window manager): the container
+   keeps the full controls width so the left region and the title stay balanced.
+   The empty part drags the window; the close button opts out. */
+.title-bar-controls-close-only {
+  flex: 0 0 var(--title-bar-controls-width);
+  justify-content: flex-end;
+  -webkit-app-region: drag;
+}
+
+.title-bar-controls-close-only .title-bar-btn {
   -webkit-app-region: no-drag;
 }
 

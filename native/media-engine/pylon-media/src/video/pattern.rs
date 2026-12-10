@@ -4,6 +4,16 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::font;
+use crate::{Error, source::check_fps};
+
+/// What both producers take: a frame rate `check_fps` allows and even sides of 16 to 4096.
+pub(super) fn check_pattern(width: u32, height: u32, fps: u32) -> Result<(), Error> {
+    check_fps(fps)?;
+    if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(Error::invalid(format!("pattern size {width}x{height}: even, 16 to 4096")));
+    }
+    Ok(())
+}
 
 /// Seconds between full changes of the picture.
 pub(super) const SCENE_SECONDS: u64 = 10;

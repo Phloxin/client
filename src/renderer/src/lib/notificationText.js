@@ -1,50 +1,36 @@
 // The words in a desktop notification (lib/osNotifications.js): a message's
 // preview for the body, and the title for each kind of event. Pure.
 //
-// The preview strips the same inline markdown the chat renders (lib/markdown.jsx),
-// by parsing with the same simple-markdown rules and keeping only the text, so a
-// marker is dropped exactly when the chat would draw it and kept when it would
-// show it as is (snake_case stays snake_case). Block syntax (headings, quotes,
-// tables) is left as written, apart from fenced code.
+// The preview strips the same inline markdown the chat renders, by parsing with
+// the chat's own simple-markdown rules (markdownParse.js) and keeping only the
+// text, so a marker is dropped exactly when the chat would draw it and kept when
+// it would show it as is (snake_case stays snake_case). Block syntax (headings,
+// quotes, tables) is left as written, apart from fenced code.
 import SimpleMarkdown from 'simple-markdown'
-
-const d = SimpleMarkdown.defaultRules
+import { rules } from './markdownParse.js'
 
 // Main refuses a longer title (src/main/osNotifications.js), so titles are cut to it.
 export const TITLE_MAX = 120
 
-// `<@id>` and bare `@everyone`, matched as markdown.jsx matches them.
-const mention = {
-  order: d.autolink.order - 0.5,
-  match: SimpleMarkdown.inlineRegex(/^<@(\d+)>/),
-  parse: (capture, _parse, state) => ({
-    name: state.nameOf?.(capture[1]) || 'unknown'
-  })
-}
-
-const everyone = {
-  order: mention.order,
-  match: (source, _state, prevCapture) =>
-    /(?:^|\s)$/.test(prevCapture) ? /^@everyone(?=\s|$)/.exec(source) : null,
-  parse: () => ({})
-}
-
-// The inline rules of markdown.jsx.
-const parseInline = SimpleMarkdown.parserFor({
-  mention,
-  everyone,
-  escape: d.escape,
-  autolink: d.autolink,
-  url: d.url,
-  link: d.link,
-  strong: d.strong,
-  em: d.em,
-  u: d.u,
-  del: d.del,
-  inlineCode: d.inlineCode,
-  br: d.br,
-  text: d.text
-})
+// The chat's inline rules; `mention` reads `resolveMention` from the parse state.
+const INLINE_RULES = [
+  'mention',
+  'everyone',
+  'escape',
+  'autolink',
+  'url',
+  'link',
+  'strong',
+  'em',
+  'u',
+  'del',
+  'inlineCode',
+  'br',
+  'text'
+]
+const parseInline = SimpleMarkdown.parserFor(
+  Object.fromEntries(INLINE_RULES.map((type) => [type, rules[type]]))
+)
 
 // A fenced code block, as simple-markdown's fence rule opens and closes one.
 const FENCE = /^ *(`{3,}|~{3,}) *(?:(\S+) *)?\n[\s\S]+?\n?\1 *(?=\n|$)/gm
@@ -95,7 +81,7 @@ export function messagePreview(content, { nameOf, attachments, max = 120 } = {})
   const source = String(content ?? '').replace(FENCE, (_block, _fence, lang) =>
     lang?.toLowerCase() === 'mermaid' ? '[diagram]' : '[code]'
   )
-  const text = plainText(parseInline(source, { inline: true, nameOf }))
+  const text = plainText(parseInline(source, { inline: true, resolveMention: nameOf }))
     .replace(/\s+/g, ' ')
     .trim()
   if (text) return clipText(text, max)

@@ -3,6 +3,7 @@ import { MotionConfig } from 'motion/react'
 import Main from './pages/Main'
 import Settings from './pages/Settings'
 import Popout from './pages/Popout'
+import TooltipLayer from './components/TooltipLayer'
 
 function App() {
   return (
@@ -14,6 +15,8 @@ function App() {
         <Route path="/settings" element={<Settings />} />
         <Route path="/popout" element={<Popout />} />
       </Routes>
+      {/* Serves every `data-tooltip` in whichever window this App is. */}
+      <TooltipLayer />
     </MotionConfig>
   )
 }

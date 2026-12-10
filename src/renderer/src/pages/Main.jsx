@@ -1,3 +1,4 @@
+// #region ─── Imports ───────────────────────────────────────────────
 import {
   useState,
   useEffect,
@@ -15,7 +16,7 @@ import '../App.css'
 import { useAuth } from '../context/AuthContext'
 import { ClientActionsProvider } from '../context/ClientActionsContext'
 import { VoiceSessionProvider } from '../context/VoiceSessionContext'
-import { useVoiceSessionOwner } from '../lib/useVoiceSessionOwner'
+import { SELF_SPEAKING, useVoiceSessionOwner } from '../lib/useVoiceSessionOwner'
 import SideBar from '../components/SideBar'
 import VideoGrid from '../components/VideoGrid'
 import ChatPanel from '../components/ChatPanel'
@@ -39,7 +40,7 @@ import IdleAnimation from '../components/IdleAnimation'
 import { DmCallBarSlot } from '../components/DmCallBar'
 import IncomingCallOverlay from '../components/IncomingCallOverlay'
 import PaneLayout from '../components/PaneLayout'
-import ActivityView, { ActivityLeaveDialog } from '../components/ActivityView'
+import ActivityView, { ActivityEndDialog, ActivityLeaveDialog } from '../components/ActivityView'
 import ActivityHostLayer from '../components/ActivityHostLayer'
 import Settings from './Settings'
 import {
@@ -68,6 +69,7 @@ import {
 } from '../lib/soup'
 import { resolveStreamFocus } from '../lib/streamView'
 import { preferredTileOf } from '../lib/streamTiles'
+import { JOIN_WATCH_TIMEOUT_MS, pendingWatchStep } from '../lib/clientProfile'
 import { selfScreenTileSeen, selfScreenTileWatched } from '../lib/selfPreviewPlayback'
 import { usePreviewWindow } from '../lib/useSelfPreviewWindow'
 import { playUiSound, isToastEnabled, setSoundsDeafened } from '../lib/sounds'
@@ -104,6 +106,7 @@ import {
 } from '../lib/serverConfig'
 import { validateMessage, statusOf } from '../lib/presence'
 import { useAutoIdle } from '../lib/useAutoIdle'
+import { useLatestHandlers } from '../lib/useLatestHandlers'
 import { authFetch, getFreshToken, setOnSessionExpired, setOnUpdateRequired } from '../lib/auth'
 import {
   CloseAction,
@@ -112,8 +115,9 @@ import {
   classifyClose,
   isEndOfGoneStream
 } from '../lib/soup/protocol'
-import { httpFetch } from '../lib/http'
+import { httpFetch, jsonInit } from '../lib/http'
 import { setServerLimits, previewKind } from '../lib/attachments'
+import { clearDraft, setDraftScope } from '../lib/drafts'
 import { isCallMessage } from '../lib/callMessages'
 import { activityAlertText, isActivityMessage } from '../lib/activities/cards'
 import {
@@ -130,6 +134,39 @@ import { activitySessions } from '../lib/activities/sessionStore'
 import { WATCH_TOGETHER, addVideo } from '../lib/activities/watchTogether'
 import { dmDisplayName, dmOthers, inCallText } from '../lib/dm'
 import { callBarEntries, callStartedAt, dmCallState } from '../lib/dmCall'
+import {
+  createdFold,
+  deletedFold,
+  foldChannels,
+  foldPending,
+  isChannelUnread,
+  mergeChannelUpserts,
+  newerMessageId
+} from '../lib/channelCursor'
+import {
+  appendLive,
+  applyAroundPage,
+  applyLatestPage,
+  applyNewerPage,
+  applyOlderPage,
+  dropWindow,
+  EMPTY_CHAT_FEED,
+  failLoad,
+  isFullPage,
+  newestIdIn,
+  oldestIdIn,
+  PAGE_SIZE,
+  startLoad,
+  windowOf
+} from '../lib/messageWindow'
+import {
+  caughtUpChats,
+  heldChats,
+  nextMarkers,
+  withMarkerSeen,
+  withoutMarker,
+  withPanelAtBottom
+} from '../lib/unreadMarker'
 import {
   applyReady,
   applyRingEnded,
@@ -176,6 +213,7 @@ import {
   IconInfoCircle,
   IconLayoutColumns,
   IconLayoutRows,
+  IconPlayerStop,
   IconMessage,
   IconPhoneOff,
   IconPin,
@@ -189,9 +227,13 @@ import {
   IconX
 } from '@tabler/icons-react'
 
-//Various Timing Definitions
+// #endregion
+
+// #region ─── Constants and timing ──────────────────────────────────
 const MAX_LOG_ENTRIES = 500
-const HISTORY_LIMIT = 50
+// Rounds of catching up after a load that reaches the present (see
+// catchUpToPresent).
+const CATCH_UP_ROUNDS = 3
 // Used until op 15 names the server's interval.
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10000
 const RECONNECT_BASE_DELAY_MS = 1000
@@ -234,6 +276,9 @@ const ROOM_OPEN_ERRORS = new Map([
 // The tab actions that can take a room's last tab with them.
 const CLOSE_ACTIONS = new Set(['close', 'closeOthers', 'closeToRight', 'closePane'])
 
+// #endregion
+
+// #region ─── Module helpers (pure) ─────────────────────────────────
 // Room ids with a tab in `layout`.
 function activityRefs(layout) {
   const refs = new Set()
@@ -295,10 +340,11 @@ const filesSource = (tab) => `${tab.id}|${tabKey(tab)}`
 // One more tick for `id` in a revision map.
 const bumpRevision = (id) => (prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 })
 
-// Append an entry to the feed, dropping the oldest entries once the cap is hit.
-function appendFeed(prev, entry) {
-  const next = [...prev, entry]
-  return next.length > MAX_LOG_ENTRIES ? next.slice(next.length - MAX_LOG_ENTRIES) : next
+// A chat-feed state update that changes rows in place (by id) and leaves the
+// history windows as they are.
+const patchFeed = (update) => (state) => {
+  const feed = update(state.feed)
+  return feed === state.feed ? state : { ...state, feed }
 }
 
 // Build a chat-feed entry from a MessageApiObject (POST response or MessageCreated event)
@@ -317,6 +363,7 @@ function messageFromApi(msg) {
     attachments: (msg.attachments || []).map((a) => ({
       id: a.id,
       name: a.filename,
+      description: a.description ?? null,
       kind: kindFromContentType(a.content_type),
       contentType: a.content_type,
       size: a.size,
@@ -353,10 +400,9 @@ function messageFromApi(msg) {
           message: msg.referenced_message ? messageFromApi(msg.referenced_message) : null
         }
       : null,
-    // Server timestamp is seconds since the UNIX epoch; JS Date wants ms.
+    // Milliseconds since the UNIX epoch, as is the last edit's (null if never
+    // edited), which drives the "(edited)" marker and is refreshed via MessageUpdated.
     ts: msg.timestamp,
-    // Milliseconds since the UNIX epoch of the last edit, or null if never
-    // edited. Drives the "(edited)" marker; set/refreshed via MessageUpdated.
     editedTs: msg.edited_timestamp ?? null
   }
 }
@@ -412,6 +458,20 @@ async function fetchChannelMessages(channelId, params) {
   return res.json()
 }
 
+// A channel's history-request bookkeeping in Main's `historyRef` map, made on
+// first use.
+function historyEntry(history, channelId) {
+  let entry = history.get(channelId)
+  if (!entry) {
+    entry = { gen: 0, arrivals: 0, loading: null }
+    history.set(channelId, entry)
+  }
+  return entry
+}
+
+// Whether a history request made under `gen` may still change the channel's window.
+const isCurrentLoad = (history, channelId, gen) => history.get(channelId)?.gen === gen
+
 // Embeds with their media resolved for rendering. A file uploaded with the
 // message comes back as its root-relative /files/... URL, resolved here like
 // attachment URLs so ChatPanel can match the two; external URLs pass through.
@@ -428,12 +488,8 @@ function embedsFromApi(embeds) {
 function kindFromContentType(type) {
   if (type?.startsWith('image/')) return 'image'
   if (type?.startsWith('video/')) return 'video'
+  if (type?.startsWith('audio/')) return 'audio'
   return 'file'
-}
-
-function byChronology(a, b) {
-  if (a.ts !== b.ts) return a.ts - b.ts
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
 
 // The other party in a 1:1 DM channel, given our own id (the first of them in
@@ -480,8 +536,51 @@ function normalizeClientVoice(c, voiceState = null) {
   }
 }
 
+const OS_NAMES = { linux: 'Linux', win32: 'Windows', darwin: 'macOS' }
+// The server refuses Identify outright when the version label is longer than this.
+const MAX_CLIENT_VERSION_CHARS = 32
+
+// The Identify version label with the OS name appended, e.g. "0.1.8 (Linux)".
+// Left as the bare version when the platform is unknown or the label would not fit.
+function withOsName(version) {
+  const os = OS_NAMES[window.api?.platform]
+  if (!version || !os) return version
+  const labeled = `${version} (${os})`
+  return labeled.length <= MAX_CLIENT_VERSION_CHARS ? labeled : version
+}
+
+// One chat tab's ChatPanel callbacks, bound to the tab and its channel, over
+// `h`: Main's chat handlers, which always run the latest render's code.
+function bindChatHandlers(h, tabId, channelId) {
+  return {
+    onSend: (...args) => h.send(tabId, ...args),
+    onEditMessage: (messageId, content) => h.edit(channelId, messageId, content),
+    onDeleteMessage: (messageId) => h.deleteMessage(channelId, messageId),
+    onSetFilePublic: (_messageId, fileId, isPublic) => h.setFilePublic(channelId, fileId, isPublic),
+    onDeleteFile: (_messageId, fileId) => h.deleteFile(channelId, fileId),
+    onCopyLink: h.copyLink,
+    onReactMessage: h.react,
+    onLoadReactors: h.loadReactors,
+    onTyping: () => h.typing(channelId),
+    onLoadOlder: () => h.loadOlder(channelId),
+    onLoadNewer: () => h.loadNewer(channelId),
+    onRetry: (edge) => h.retry(channelId, edge),
+    onJumpToPresent: () => h.jumpToPresent(channelId),
+    onLanded: (nonce) => h.landed(channelId, nonce),
+    onJumpToUnread: (afterId) => h.jumpTo(channelId, afterId, 'unread'),
+    onDismissUnread: () => h.dismissUnread(channelId),
+    onUnreadSeen: (afterId) => h.unreadSeen(channelId, afterId),
+    onAtBottom: (atBottom) => h.atBottom(tabId, channelId, atBottom),
+    onStartActivity: (activityId) => h.startActivity(channelId, activityId),
+    onJoinRoom: h.joinRoom,
+    onWatchTogether: (videoId, title) => h.watchTogether(channelId, videoId, title)
+  }
+}
+
+// #endregion
+
 function Main() {
-  //Server Connection State Hooks
+  // #region ─── State: session, roster and presence ───────────────────
   const { token, applyAuthResponse, clearAuth, client } = useAuth()
   const [channels, setChannels] = useState([])
   const [clients, setClients] = useState([])
@@ -512,7 +611,18 @@ function Main() {
       ].slice(0, MAX_LOG_ENTRIES)
     )
   }, [])
-  const [feed, setFeed] = useState([])
+  // #endregion
+
+  // #region ─── State: chat feed, tabs and panes ──────────────────────
+  // Every loaded message of every channel, and per channel which part of its
+  // history that is (lib/messageWindow). One state, so a live message and the
+  // trim it causes land together.
+  const [chatFeed, setChatFeed] = useState(EMPTY_CHAT_FEED)
+  const { feed, windows: feedWindows } = chatFeed
+  // Where each chat is to land once a jump's messages are on screen:
+  // { [channelId]: { channelId, messageId, mode, replaced, nonce } }, each
+  // nonce handled once and cleared on landing or when the chat leaves screen.
+  const [landings, setLandings] = useState({})
   // The canvas's tabs (lib/tabs): chats, the joined channel's Chat + Streams
   // group, summaries, traffic, files and bans.
   const [layout, dispatchTabs] = useReducer(tabsReducer, undefined, createLayout)
@@ -532,6 +642,9 @@ function Main() {
   // A stream was asked for before the connected group existed; land the group
   // on Streams when it does.
   const streamsFocusPendingRef = useRef(false)
+  // #endregion
+
+  // #region ─── State: servers, roles, vanity and activities ──────────
   const [servers, setServers] = useState([])
   // The server's roles minus @everyone, whose permissions every member holds.
   const [roles, setRoles] = useState([])
@@ -549,6 +662,9 @@ function Main() {
   // Rooms whose player plays with sound while their tab is not shown.
   const [speakerRooms, setSpeakerRooms] = useState(() => new Set())
 
+  // #endregion
+
+  // #region ─── Derived: permissions and visible channels ─────────────
   // Our effective permissions: the OR of every role we hold (explicit role_ids
   // plus the implicit @everyone). ADMINISTRATOR implies all. Computed from the
   // live roster entry so it tracks role changes via ClientModified.
@@ -569,6 +685,8 @@ function Main() {
   }, [roles, everyonePermissions, clients, client])
 
   const isAdmin = (myPermissions & PERM_ADMINISTRATOR) !== 0n
+  // Whether we hold any of `bits`, or ADMINISTRATOR.
+  const hasPermission = (bits) => isAdmin || (myPermissions & bits) !== 0n
 
   // Channels minus the ones an overwrite explicitly denies us VIEW_CHANNEL on.
   // The server pushes a channel to a client the moment it becomes visible, but a
@@ -584,6 +702,9 @@ function Main() {
       (ch) => viewChannelOverride(ch.overwrites, { roleIds, userId: client?.id }) !== false
     )
   }, [channels, isAdmin, clients, client])
+  // #endregion
+
+  // #region ─── State: panels, viewers and connected server ───────────
   // 'Roles and Groups' popup, opened from a client context menu.
   const [rolesGroupsOpen, setRolesGroupsOpen] = useState(false)
   const [bans, setBans] = useState([])
@@ -601,6 +722,8 @@ function Main() {
   // The server's own name (GET /server), distinct from the list entry's local
   // nickname. Shown in the title bar and lurking header once connected.
   const [serverName, setServerName] = useState(null)
+  // The version label this app last identified with, for our own profile.
+  const [identifiedVersion, setIdentifiedVersion] = useState(null)
   // The server's name in desktop notifications (kicked, banned, connection lost),
   // read inside the socket handler: serverDisplayName without its "Connected"
   // placeholder, which the notification text replaces with "the server".
@@ -611,6 +734,9 @@ function Main() {
   // Ids of the messages a desktop notification was considered for, so a replay
   // never pops up twice (rememberNotified keeps the newest 200).
   const osNotifiedIdsRef = useRef(new Set())
+  // #endregion
+
+  // #region ─── State: connection status and toasts ───────────────────
   // Overall health, including voice recovery: 'reconnecting' while either the
   // events link is down or voice is rebuilding after an outage.
   const [connectionStatus, setConnectionStatus] = useState('connected')
@@ -625,6 +751,9 @@ function Main() {
   // True while a connect attempt is in flight (login → token), so the idle view
   // can say so. Cleared on success (we leave the idle view) or failure.
   const [connecting, setConnecting] = useState(false)
+  // #endregion
+
+  // #region ─── Toasts and error reporting ────────────────────────────
   // Raise a toast, unless it belongs to a soundpack notification whose banner the
   // user turned off in Settings → Notifications. `soundId` is that notification's
   // sound id (see TOAST_SOUNDS in lib/sounds); omit it for toasts with no
@@ -660,6 +789,9 @@ function Main() {
   )
   const dismissToast = useCallback(() => setToast(null), [])
 
+  // #endregion
+
+  // #region ─── State: streams, watch intent and voice self-state ─────
   //Client UI Hooks
   // Logical stream intent is keyed by tile id (client + source, lib/streamTiles).
   // A codec downgrade creates a new producer/consumer id for the same stream;
@@ -667,10 +799,6 @@ function Main() {
   // hard-mute stream audio.
   const [selectedTileId, setSelectedTileId] = useState(null)
   const [poppedOut, setPoppedOut] = useState(false)
-  // Per-stream screen-share audio ({ [clientId]: { volume, muted } }), owned and
-  // persisted per server by playback; this mirrors it for the stream view and
-  // the popout bridge (see the subscribeStreamAudio effect below).
-  const [streamAudio, setStreamAudioSnapshot] = useState(() => getAllStreamAudioState())
   const [watchedTileIds, setWatchedTileIds] = useState(() => new Set())
 
   // Voice self-state (mic mute / deafen). Owned here rather than in SideBar so
@@ -688,6 +816,9 @@ function Main() {
   useEffect(() => {
     deafenedRef.current = deafened
   }, [deafened])
+  // #endregion
+
+  // #region ─── Mic mute / deafen toggles ─────────────────────────────
   const toggleMic = useCallback(() => {
     const next = !micMutedRef.current
     micMutedRef.current = next
@@ -714,12 +845,28 @@ function Main() {
     setSoundsDeafened(deafened)
   }, [deafened])
 
+  // #endregion
+
+  // #region ─── State: notifications, read state and typing ───────────
   const [notifications, setNotifications] = useState([])
   const [dmNotifications, setDmNotifications] = useState([])
   const [readStates, setReadStates] = useState({})
+  // Where each chat's "new messages" divider sits (lib/unreadMarker).
+  const [unreadMarkers, setUnreadMarkers] = useState({})
+  // The chat tabs whose list is at the bottom of a window that reaches the
+  // present, as their panels report it: { [tabId]: channelId }.
+  const [chatsAtBottom, setChatsAtBottom] = useState({})
+  // Chats are read, and acknowledged, only while the window has focus. Under
+  // the e2e harness (window.pylonTest) it always counts as focused: its
+  // clients run side by side and read what they show whichever has the focus.
+  const [windowFocused, setWindowFocused] = useState(
+    () => !!window.pylonTest || document.hasFocus()
+  )
   const [typingEntries, setTypingEntries] = useState([])
 
-  //Broad Server Ref Hooks
+  // #endregion
+
+  // #region ─── Refs: sockets, roster and stream mirrors ──────────────
   const eventsWsRef = useRef(null)
   const channelsRef = useRef([])
   const clientsRef = useRef([])
@@ -744,6 +891,9 @@ function Main() {
   const streamViewersRef = useRef(new Map())
   const watchedTileIdsRef = useRef(new Set())
 
+  // #endregion
+
+  // #region ─── Refs: voice session and recovery ──────────────────────
   // Channel id -> when we last told the server we were typing there.
   const lastTypingSentRef = useRef(new Map())
   const lastEventSeqRef = useRef(null)
@@ -765,10 +915,6 @@ function Main() {
   // while our action's own specific cue still plays.
   const lastSelfChannelActionAtRef = useRef(0)
   const SELF_CHANNEL_ACTION_MS = 2000
-  // Timestamp of our last reconnect handshake. Channel changes that arrive right
-  // after (the server dropped us from voice during the outage, or the rejoin
-  // re-adds us) are recovery, not a live kick/move, so their self chimes are
-  // suppressed within this window.
   // The voice channel we were in when a drop began (or null). After the events
   // link is back we hold off declaring "connected" until we've actually rejoined
   // this channel — that's the moment the user is truly reconnected.
@@ -801,6 +947,9 @@ function Main() {
   // would never re-evaluate when the rejoin times out — leaving the UI claiming
   // we're in a channel the server says we left. This is that wake-up signal.
   const [recoveryEpoch, setRecoveryEpoch] = useState(0)
+  // #endregion
+
+  // #region ─── Voice recovery ────────────────────────────────────────
   const [voiceMediaRecovery, setVoiceMediaRecovery] = useState({
     channelId: null,
     state: 'idle'
@@ -896,18 +1045,29 @@ function Main() {
     },
     [failRecovery]
   )
+  // #endregion
+
+  // #region ─── Refs: chat and stream sounds ──────────────────────────
   // Mirrors of chatChannelIds, visibleChatChannelIds and visibleFilesChannelIds
   // for the socket handler.
   const chatChannelIdsRef = useRef(new Set())
   const visibleChatChannelIdsRef = useRef(new Set())
   const visibleFilesChannelIdsRef = useRef(new Set())
   const feedRef = useRef([])
-  // Channels with an older page on its way.
-  const loadingOlderRef = useRef(new Set())
-  const [exhaustedChannels, setExhaustedChannels] = useState(() => new Set())
+  const feedWindowsRef = useRef({})
+  // History requests per channel: { gen, arrivals, loading }. `gen` goes up
+  // when a load that replaces the window starts, and an answer from an older
+  // one is dropped. `arrivals` counts live messages, so a load can tell whether
+  // one came in while it was out. `loading` is the request on its way ('latest',
+  // 'older', 'newer' or 'jump'), set at once so a second one is not started
+  // before the window's own flag renders.
+  const historyRef = useRef(new Map())
   const prevStreamIdsRef = useRef(new Set())
   const streamSoundsArmedRef = useRef(false)
 
+  // #endregion
+
+  // #region ─── Voice session: join, declare, reset ───────────────────
   // Single source of truth for our outbound voice state. The server's
   // VoiceStateUpdate (op 5) is partial: an omitted field is left unchanged and
   // `channel_id: null` leaves voice. So we send only the fields that changed,
@@ -969,10 +1129,11 @@ function Main() {
     onError: showError
   })
   const allVideoStreams = voice.videoStreams
-  // Live per-client speaking map for the theatre participant rail's rings.
-  const speakingClients = voice.speakingClients
   const resetVoice = voice.reset
 
+  // #endregion
+
+  // #region ─── Theatre mode and share control ────────────────────────
   // Theatre mode: the stream view fills the window with the voice-channel
   // participant icons and mic/deafen controls overlaid. It's a property of the
   // stream view, so the effect below clears it whenever that view goes away
@@ -1000,18 +1161,27 @@ function Main() {
 
   // Drive the Windows system-tray mic indicator. Deafen outranks mute outranks
   // talking; mute/deafen show even when not in a channel (they're global toggles),
-  // matching TeamSpeak. No-op off Windows (main ignores the message).
+  // matching TeamSpeak. No-op off Windows (main ignores the message). Our own
+  // speaking is read from its store, so it does not render Main as it flips.
+  const selfSpeakingStore = voice.selfSpeakingStore
   useEffect(() => {
-    const state = deafened
-      ? 'deafened'
-      : micMuted
-        ? 'muted'
-        : voice.selfSpeaking
-          ? 'talking'
-          : 'idle'
-    window.electron?.ipcRenderer?.send('tray:voice-state', state)
-  }, [micMuted, deafened, voice.selfSpeaking])
+    const send = () => {
+      const state = deafened
+        ? 'deafened'
+        : micMuted
+          ? 'muted'
+          : selfSpeakingStore.get(SELF_SPEAKING)
+            ? 'talking'
+            : 'idle'
+      window.electron?.ipcRenderer?.send('tray:voice-state', state)
+    }
+    send()
+    return selfSpeakingStore.subscribe(send)
+  }, [micMuted, deafened, selfSpeakingStore])
 
+  // #endregion
+
+  // #region ─── DM calls, rings and missed calls ──────────────────────
   // Who is screen streaming in each channel (channel id -> owner ids), for the
   // DM call bar. SideBar keeps its own copy for its rows.
   const [liveStreams, setLiveStreams] = useState(() => new Map())
@@ -1076,19 +1246,21 @@ function Main() {
       ...prev.filter((n) => n.channelId !== channelId)
     ])
     if (!dndRef.current) playUiSound('you_were_poked')
-    setFeed((prev) => {
-      for (let i = prev.length - 1; i >= 0; i--) {
-        const e = prev[i]
-        if (e.type !== 'message' || e.channelId !== channelId || e.kind !== 'call_started') {
-          continue
+    setChatFeed(
+      patchFeed((prev) => {
+        for (let i = prev.length - 1; i >= 0; i--) {
+          const e = prev[i]
+          if (e.type !== 'message' || e.channelId !== channelId || e.kind !== 'call_started') {
+            continue
+          }
+          if (e.missed) return prev
+          const next = prev.slice()
+          next[i] = { ...e, missed: true }
+          return next
         }
-        if (e.missed) return prev
-        const next = prev.slice()
-        next[i] = { ...e, missed: true }
-        return next
-      }
-      return prev
-    })
+        return prev
+      })
+    )
   }, [])
   // One clock for both ring maps while either has entries: incoming rings run
   // out (missed), outgoing ones settle.
@@ -1109,6 +1281,9 @@ function Main() {
   useEffect(() => {
     channelsRef.current = channels
   }, [channels])
+  // #endregion
+
+  // #region ─── Ref mirrors and small sync effects ────────────────────
   const rolesRef = useRef([])
   useEffect(() => {
     rolesRef.current = roles
@@ -1132,16 +1307,21 @@ function Main() {
     selectedTileIdRef.current = selectedTileId
   }, [selectedTileId])
   useEffect(() => {
-    streamAudioRef.current = streamAudio
-  }, [streamAudio])
-  useEffect(() => {
     watchedTileIdsRef.current = watchedTileIds
   }, [watchedTileIds])
 
-  // Mirror playback's per-stream audio state. The callback fires after every
+  // Mirror playback's per-stream audio state ({ [clientId]: { volume, muted } })
+  // for the popout bridge, and tell the popout. The callback fires after every
   // change (from either window) and whenever the overrides reload for a new
-  // server host.
-  useEffect(() => subscribeStreamAudio(() => setStreamAudioSnapshot(getAllStreamAudioState())), [])
+  // server host. Held in a ref: the stream view reads playback itself, so a
+  // slider tick does not render Main.
+  useEffect(() => {
+    streamAudioRef.current = getAllStreamAudioState()
+    return subscribeStreamAudio(() => {
+      streamAudioRef.current = getAllStreamAudioState()
+      popoutListenersRef.current.forEach((cb) => cb())
+    })
+  }, [])
   // Playback reloads its per-host overrides lazily, on the next read, so read
   // once when the connected server changes; that reload is what notifies the
   // subscription above with the new server's levels.
@@ -1170,7 +1350,7 @@ function Main() {
   // Notify the popout window whenever the data it mirrors changes.
   useEffect(() => {
     popoutListenersRef.current.forEach((cb) => cb())
-  }, [allVideoStreams, clients, selectedTileId, streamAudio, watchedTileIds])
+  }, [allVideoStreams, clients, selectedTileId, watchedTileIds])
 
   // Consumer lifetime follows the watch set: watching a stream subscribes to it,
   // stopping unsubscribes. Driven here rather than in VideoGrid because the
@@ -1186,6 +1366,9 @@ function Main() {
     setWatchedProducers(watchedProducerKey ? watchedProducerKey.split(',') : [])
   }, [watchedProducerKey])
 
+  // #endregion
+
+  // #region ─── Streams: watch, focus, tiles and popout ───────────────
   // Toggle whether a stream is watched (consumed); shared with the popout.
   const handleSetStreamWatched = (tileId, watched) =>
     setWatchedTileIds((prev) => {
@@ -1309,6 +1492,10 @@ function Main() {
     setNotifications([])
     setDmNotifications([])
     setReadStates({})
+    setUnreadMarkers({})
+    readingChatIdsRef.current = new Set()
+    caughtUpChatIdsRef.current = new Set()
+    heldChatIdsRef.current = new Set()
     setTraffic([])
   }, [token])
 
@@ -1385,6 +1572,9 @@ function Main() {
     return () => clearInterval(id)
   }, [poppedOut])
 
+  // #endregion
+
+  // #region ─── Derived: self channel, chat channels, moderation reach ───
   // The channel the local client currently has joined (chat is scoped to it)
   const selfChannelId = clients.find((c) => c.id === client?.id)?.channel_id ?? null
 
@@ -1408,9 +1598,7 @@ function Main() {
   // Asked per chat or Files tab, for its channel.
   const canModerateIn = (channelId) => {
     const type = channels.find((c) => c.id === channelId)?.type
-    return (
-      type != null && type !== 'dm' && (isAdmin || (myPermissions & PERM_MANAGE_MESSAGES) !== 0n)
-    )
+    return type != null && type !== 'dm' && hasPermission(PERM_MANAGE_MESSAGES)
   }
 
   // Do Not Disturb silences interruptions (notification/inbox toasts, the new
@@ -1426,6 +1614,9 @@ function Main() {
   useEffect(() => {
     selfChannelIdRef.current = selfChannelId
   }, [selfChannelId])
+  // #endregion
+
+  // #region ─── Read state, unread and notifications ──────────────────
   // A recovered roster is necessary but not sufficient: only finish after soup
   // has authenticated and rebuilt a live local mic producer for that same
   // channel. This prevents the especially confusing "connected, but nobody can
@@ -1472,15 +1663,16 @@ function Main() {
   }, [dnd])
   useEffect(() => {
     feedRef.current = feed
-  }, [feed])
+    feedWindowsRef.current = feedWindows
+  }, [feed, feedWindows])
 
   // Unread is derived, not stored: a channel is unread when its newest message
-  // (last_message_id) differs from our acknowledged cursor. A null===null pair
-  // (empty channel, never acked) is correctly read. Drives the sidebar dot.
+  // (last_message_id) is newer than our acknowledged cursor. Drives the
+  // sidebar dot.
   const unreadChannelIds = useMemo(() => {
     const set = new Set()
     for (const ch of channels) {
-      if ((ch.last_message_id ?? null) !== (readStates[ch.id] ?? null)) set.add(ch.id)
+      if (isChannelUnread(ch.last_message_id, readStates[ch.id])) set.add(ch.id)
     }
     return set
   }, [channels, readStates])
@@ -1489,36 +1681,118 @@ function Main() {
   const markChannelRead = useCallback(
     (channelId, messageId) => {
       if (!token || channelId == null) return
-      authFetch(`${apiBase()}/channels/${channelId}/read-state`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ last_acknowledged_message_id: messageId ?? null })
-      }).catch((err) => console.error('Failed to mark channel read:', err))
+      authFetch(
+        `${apiBase()}/channels/${channelId}/read-state`,
+        jsonInit('PUT', { last_acknowledged_message_id: messageId ?? null })
+      ).catch((err) => console.error('Failed to mark channel read:', err))
     },
     [token]
   )
 
-  // A chat on screen in any pane acks its latest message and clears the unread
-  // dot, optimistically updating the local cursor. Re-runs when a new message
-  // lands in an open chat.
+  // Focus moving into an iframe of this window (an activity, a video embed)
+  // blurs the window while the app keeps the focus, so a blur is checked
+  // once focus has settled.
   useEffect(() => {
-    if (!visibleChatChannelIds.size) return
-    // Reading a DM also clears its inbox alert.
-    setDmNotifications((prev) =>
-      prev.some((n) => visibleChatChannelIds.has(n.channelId))
-        ? prev.filter((n) => !visibleChatChannelIds.has(n.channelId))
-        : prev
+    if (window.pylonTest) return
+    let settle = null
+    const sync = () => {
+      clearTimeout(settle)
+      setWindowFocused(document.hasFocus())
+    }
+    const onBlur = () => {
+      clearTimeout(settle)
+      settle = setTimeout(sync)
+    }
+    window.addEventListener('focus', sync)
+    window.addEventListener('blur', onBlur)
+    sync()
+    return () => {
+      window.removeEventListener('focus', sync)
+      window.removeEventListener('blur', onBlur)
+      clearTimeout(settle)
+    }
+  }, [])
+
+  // The chats being read on the previous pass of the effect below.
+  const readingChatIdsRef = useRef(new Set())
+  // The chats caught up on its last pass while the window had focus, so as of
+  // the moment the window lost it.
+  const caughtUpChatIdsRef = useRef(new Set())
+  // The chats whose acknowledgement was held on its last pass (lib/unreadMarker
+  // heldChats); none while the window has no focus.
+  const heldChatIdsRef = useRef(new Set())
+  const atBottomChannelIds = useMemo(() => new Set(Object.values(chatsAtBottom)), [chatsAtBottom])
+
+  // A chat on screen in any pane, while the window has focus, acks its latest
+  // message and clears the unread dot once it is caught up: its list is at the
+  // bottom of a window that reaches the present and its divider has been seen
+  // (lib/unreadMarker). At the bottom with the divider not seen yet, the ack is
+  // held: it goes when the divider is seen or the chat leaves the screen from
+  // there, and is dropped once the list leaves the bottom. The local cursor is
+  // updated optimistically. Re-runs when a new message lands in an open chat.
+  // Before that, the unread markers are moved on from the cursors as they were.
+  useEffect(() => {
+    const reading = new Set()
+    if (windowFocused) {
+      for (const id of visibleChatChannelIds) {
+        if (channels.some((c) => c.id === id)) reading.add(id)
+      }
+    }
+    const wasReading = readingChatIdsRef.current
+    readingChatIdsRef.current = reading
+    const lastMessageIds = Object.fromEntries(channels.map((c) => [c.id, c.last_message_id]))
+    const pass = {
+      visible: visibleChatChannelIds,
+      reading,
+      wasReading,
+      wasCaughtUp: caughtUpChatIdsRef.current,
+      readStates,
+      lastMessageIds
+    }
+    setUnreadMarkers((prev) => nextMarkers(prev, pass))
+    // Judged on this pass's markers: a divider placed just now is not seen yet.
+    const place = {
+      reading,
+      atBottom: atBottomChannelIds,
+      markers: nextMarkers(unreadMarkers, pass)
+    }
+    const caughtUp = caughtUpChats(place)
+    if (windowFocused) caughtUpChatIdsRef.current = caughtUp
+    // A held acknowledgement is sent when its chat leaves the screen from the
+    // bottom; one left from anywhere else is dropped.
+    const released = [...heldChatIdsRef.current].filter(
+      (id) => !visibleChatChannelIds.has(id) && channels.some((c) => c.id === id)
     )
+    heldChatIdsRef.current = heldChats(place)
+    if (visibleChatChannelIds.size) {
+      // Reading a DM also clears its inbox alert.
+      setDmNotifications((prev) =>
+        prev.some((n) => visibleChatChannelIds.has(n.channelId))
+          ? prev.filter((n) => !visibleChatChannelIds.has(n.channelId))
+          : prev
+      )
+    }
     if (!token) return
     const acks = []
-    for (const id of visibleChatChannelIds) {
+    for (const id of windowFocused ? [...caughtUp, ...released] : released) {
       const latest = channels.find((c) => c.id === id)?.last_message_id ?? null
+      // Follow the newest id down as well as up. After a delete the id we
+      // acked may be gone, and the server refused it if the delete got there first.
       if (latest !== (readStates[id] ?? null)) acks.push([id, latest])
     }
     if (!acks.length) return
     setReadStates((prev) => ({ ...prev, ...Object.fromEntries(acks) }))
     for (const [id, latest] of acks) markChannelRead(id, latest)
-  }, [visibleChatChannelIds, channels, readStates, token, markChannelRead])
+  }, [
+    visibleChatChannelIds,
+    channels,
+    readStates,
+    token,
+    markChannelRead,
+    windowFocused,
+    unreadMarkers,
+    atBottomChannelIds
+  ])
 
   // (Re)baseline stream-sound detection on connect / channel change / recovery:
   // snapshot the streams in view (by tile id, so re-consumed streams after a
@@ -1563,6 +1837,9 @@ function Main() {
     prevStreamIdsRef.current = curIds
   }, [allVideoStreams])
 
+  // #endregion
+
+  // #region ─── Activities and rooms ──────────────────────────────────
   // Sidebar clicks, notifications and the header shortcuts open their view in
   // the active pane's preview tab; content already open there is activated.
   const openTab = (kind, ref = null) => dispatchTabs({ type: 'open', content: { kind, ref } })
@@ -1586,12 +1863,15 @@ function Main() {
   const activityAccessIn = (channelId) => {
     if (!roomsSupported) return 'unsupported'
     const dm = channels.find((c) => c.id === channelId)?.type === 'dm'
-    return dm || isAdmin || (myPermissions & PERM_CREATE_ACTIVITY) !== 0n ? 'ok' : 'forbidden'
+    return dm || hasPermission(PERM_CREATE_ACTIVITY) ? 'ok' : 'forbidden'
   }
 
   // The server's name for a room's activity, or its id when the catalog lacks it.
   const activityNameOf = (room) =>
     activityCatalog.find((a) => a.id === room?.activity_id)?.name ?? room?.activity_id ?? ''
+
+  // A room by id: our session's live copy when we are in it, else the room list's.
+  const roomOf = (roomId) => activitySessions.get(roomId)?.state.room ?? findRoom(rooms, roomId)
 
   // Opened pinned: a preview tab goes when another tab is chosen, and that
   // would leave the room.
@@ -1663,7 +1943,16 @@ function Main() {
   // Force closes a room. Success needs nothing here: the closed frame and
   // ActivityRoomClosed bring the banner.
   const handleEndActivity = (roomId) => endRoom(roomId).catch((err) => showError(err.message, err))
+  // The room whose End activity is waiting on its confirmation.
+  const [endingRoom, setEndingRoom] = useState(null)
+  const cancelEndActivity = useCallback(() => setEndingRoom(null), [])
+  // Whether the viewer may end a room: its creator, or a moderator of its channel (never a DM).
+  const canEndRoom = (room) =>
+    room != null && (String(room.creator) === String(client?.id) || canModerateIn(room.channel_id))
 
+  // #endregion
+
+  // #region ─── Tab close guard and navigation ────────────────────────
   // Tab closes go through here: one that would take the last tab of a room the
   // viewer is seated in mid-round asks first. The room's bundle says when that
   // is (its `status` message), since the shell does not read the view.
@@ -1780,6 +2069,9 @@ function Main() {
     dispatchTabs({ type: 'setConnected', channelId: selfChannelId, focus })
   }, [selfChannelId, recoveryEpoch, isReconnectRecovering])
 
+  // #endregion
+
+  // #region ─── Tab persistence ───────────────────────────────────────
   // Restore this server's saved tabs on connect; a disconnect starts over.
   // `tabsHost` holds saving back until the restored layout is in place.
   const [tabsHost, setTabsHost] = useState(null)
@@ -1814,18 +2106,19 @@ function Main() {
     setFilesViewerFile(keep)
   }, [shownFilesSources])
 
+  // #endregion
+
+  // #region ─── DMs: open, poke, call, decline ────────────────────────
   // Get-or-create the 1:1 DM channel with another user and make it known to
-  // `channels`, returning its id. Used by handleOpenDm. Idempotent
-  // server-side.
+  // `channels`, returning its id. Idempotent server-side.
   const ensureDmChannel = useCallback(
     async (userId) => {
-      const res = await authFetch(`${apiBase()}/channels/dm`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        // Array so the same endpoint creates a group chat later; today opening a
-        // DM only ever sends one recipient.
-        body: JSON.stringify({ recipient_ids: [userId] })
-      })
+      // Array so the same endpoint creates a group chat later; today opening a
+      // DM only ever sends one recipient.
+      const res = await authFetch(
+        `${apiBase()}/channels/dm`,
+        jsonInit('POST', { recipient_ids: [userId] })
+      )
       await throwIfError(res)
       const channel = await res.json()
       if (channel?.id == null) return null
@@ -1834,9 +2127,17 @@ function Main() {
       // any existing entry: the server's Ready/ChannelCreated may have already added
       // this channel in its bare shape, and our stamp needs to win.
       const dm = { ...channel, type: 'dm', recipients: [client?.id, userId] }
+      // The response was composed before whatever the socket has delivered
+      // since, so a channel the socket already gave us keeps its own newest
+      // message id.
       setChannels((prev) =>
         prev.some((c) => c.id === dm.id)
-          ? prev.map((c) => (c.id === dm.id ? { ...c, ...dm } : c))
+          ? prev.map((c) => {
+              if (c.id !== dm.id) return c
+              const last_message_id =
+                'last_message_id' in c ? c.last_message_id : dm.last_message_id
+              return { ...c, ...dm, last_message_id }
+            })
           : [...prev, dm]
       )
       return dm.id
@@ -1868,11 +2169,10 @@ function Main() {
     async (userId, message) => {
       if (!userId || userId === client?.id) return
       try {
-        const res = await authFetch(`${apiBase()}/clients/${userId}/poke`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content: (message || '').trim() || null })
-        })
+        const res = await authFetch(
+          `${apiBase()}/clients/${userId}/poke`,
+          jsonInit('POST', { content: (message || '').trim() || null })
+        )
         await throwIfError(res)
         const poke = await res.json()
         if (poke?.channel_id == null) return
@@ -1904,15 +2204,75 @@ function Main() {
     voice.join(dm.id)
   }
 
+  // Call a client from their context menu: open our 1:1 DM with them (created on
+  // first use) and start its call, or join it if one is already running. The
+  // chat tab opens pinned, as starting a call from a preview tab pins it.
+  const handleCallUser = async (userId) => {
+    if (!userId || userId === client?.id) return
+    let id
+    try {
+      id = await ensureDmChannel(userId)
+    } catch (err) {
+      showError(`Failed to start the call: ${err.message}`, err)
+      return
+    }
+    if (id == null) return
+    dispatchTabs({ type: 'open', content: { kind: 'chat', ref: id }, pinned: true })
+    // Already in (or joining) this call: the open tab is all there is to do.
+    // While another switch is in flight the composer's call button is disabled
+    // too, since a second move would race it.
+    if (voice.channelId === id || voice.pendingChannelId != null) return
+    handleJoinDmCall({ id, type: 'dm', recipients: [client?.id, userId] })
+  }
+
+  // Watch someone's screen share from outside its channel (their profile's
+  // "Join and watch"). The tile only exists inside the channel, so this joins
+  // it, as the sidebar's double-click or a DM's call button would, and the
+  // effect below focuses the tile once the session is there and has it. The
+  // wait ends early when the session heads anywhere else or the stream ends
+  // (pendingWatchStep), and after JOIN_WATCH_TIMEOUT_MS at the latest.
+  const pendingWatchRef = useRef(null)
+  const dropPendingWatch = () => {
+    clearTimeout(pendingWatchRef.current?.timer)
+    pendingWatchRef.current = null
+  }
+  const handleJoinAndWatch = (channelId, clientId) => {
+    const channel = visibleChannels.find((c) => c.id === channelId)
+    if (!channel) return
+    dropPendingWatch()
+    pendingWatchRef.current = {
+      channelId,
+      clientId,
+      timer: setTimeout(dropPendingWatch, JOIN_WATCH_TIMEOUT_MS)
+    }
+    if (channel.type === 'dm') handleJoinDmCall(channel)
+    else voice.join(channelId)
+  }
+  useEffect(() => {
+    const pending = pendingWatchRef.current
+    if (!pending) return
+    const step = pendingWatchStep(pending, {
+      sessionChannelId: voice.pendingChannelId ?? voice.channelId,
+      connectedChannelId: layout.connected?.channelId ?? null,
+      liveStreams,
+      streams: allVideoStreams
+    })
+    if (step === 'wait') return
+    dropPendingWatch()
+    if (step !== 'drop') focusTile(step.tileId)
+    // Re-checked when what the wait depends on moves; focusTile is a fresh
+    // closure every render and would re-run this on each one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voice.channelId, voice.pendingChannelId, layout, liveStreams, allVideoStreams])
+
   // Ring one participant who isn't in the DM's call (the call bar's Ring).
   const handleRingParticipant = async (dmId, userId) => {
     const name = clients.find((c) => c.id === userId)?.name || 'Someone'
     try {
-      const res = await authFetch(`${apiBase()}/channels/${dmId}/call/ring`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ recipient_ids: [userId] })
-      })
+      const res = await authFetch(
+        `${apiBase()}/channels/${dmId}/call/ring`,
+        jsonInit('POST', { recipient_ids: [userId] })
+      )
       await throwIfError(res)
       const rung = (await res.json())?.rung || []
       if (rung.length) {
@@ -1949,26 +2309,9 @@ function Main() {
     }
   }
 
-  // Admin moderation. The backend designates the first user to enter a server as
-  // admin and enforces these; non-admins just get an error toast. The kicked/
-  // banned user leaving is broadcast back as a normal roster removal.
-  const handleKickUser = useCallback(
-    async (userId, reason) => {
-      if (!userId || userId === client?.id) return
-      try {
-        const res = await authFetch(`${apiBase()}/clients/${userId}/kick`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reason ? { reason } : {})
-        })
-        await throwIfError(res)
-      } catch (err) {
-        showError(`Failed to kick user: ${err.message}`, err)
-      }
-    },
-    [client, token, showError]
-  )
+  // #endregion
 
+  // #region ─── Roster upkeep effects ─────────────────────────────────
   // Load the server's role list once per connection. It feeds both the Assign
   // Role menu and our own permission computation (which gates kick/ban below).
   // The list includes @everyone, which every member holds: its permissions are
@@ -2024,55 +2367,23 @@ function Main() {
     activitySessions.syncRooms(rooms)
   }, [rooms])
 
-  const canKickMembers = isAdmin || (myPermissions & PERM_KICK_MEMBERS) !== 0n
-  const canBanMembers = isAdmin || (myPermissions & PERM_BAN_MEMBERS) !== 0n
-  const canMuteMembers = isAdmin || (myPermissions & PERM_MUTE_MEMBERS) !== 0n
-  const canCreateInvites = isAdmin || (myPermissions & PERM_CREATE_INVITES) !== 0n
+  // #endregion
+
+  // #region ─── Derived: moderation permissions ───────────────────────
+  const canKickMembers = hasPermission(PERM_KICK_MEMBERS)
+  const canBanMembers = hasPermission(PERM_BAN_MEMBERS)
+  const canMuteMembers = hasPermission(PERM_MUTE_MEMBERS)
+  // Giving and taking roles and server groups both need MANAGE_ROLES.
+  const canManageRoles = hasPermission(PERM_MANAGE_ROLES)
+  const canCreateInvites = hasPermission(PERM_CREATE_INVITES)
   // The Server settings tab: its registration section needs ADMINISTRATOR, its
   // invites CREATE_INVITES.
   const canManageServer = isAdmin || canCreateInvites
   // Editing a channel's permission overwrites needs MANAGE_CHANNELS or
   // MANAGE_ROLES (or admin). The server is authoritative; this only gates the UI.
-  const canManageChannels =
-    isAdmin || (myPermissions & (PERM_MANAGE_CHANNELS | PERM_MANAGE_ROLES)) !== 0n
-
-  // The current ban list (BanApiObject[] = { reason, user }). Banned users are
-  // surfaced in the Users roster so they can be unbanned; refreshed after our
-  // own ban/unban actions since those change the list. Gated on canBanMembers —
-  // the server 403s the fetch for anyone else, so don't fire a guaranteed-
-  // forbidden request on every join (it re-runs if our roles later allow it).
-  const refreshBans = useCallback(() => {
-    if (!token || !canBanMembers) {
-      setBans([])
-      return
-    }
-    authFetch(`${apiBase()}/bans`)
-      .then((res) => res.json())
-      .then((data) => setBans(Array.isArray(data) ? data : []))
-      .catch((err) => console.error('Failed to load bans:', err))
-  }, [token, canBanMembers])
-
-  useEffect(() => {
-    refreshBans()
-  }, [refreshBans])
-
-  // Bans with each user's avatar resolved against the active host, for the Ban
-  // List popup.
-  const resolvedBans = useMemo(
-    () => bans.map((b) => ({ ...b, user: { ...b.user, avatar: assetUrl(b.user.avatar) } })),
-    [bans]
-  )
-
-  // Banned users, shaped like roster clients (resolved avatar) so ClientIndicator
-  // can render them. Marked via the returned id set below.
-  const bannedUsers = useMemo(() => resolvedBans.map((b) => b.user), [resolvedBans])
-
-  // Open the Ban List, refetching so it reflects bans made by other moderators
-  // (only our own ban/unban actions and ClientBanned events update it otherwise).
-  const handleOpenBanList = useCallback(() => {
-    refreshBans()
-    dispatchTabs({ type: 'open', content: { kind: 'bans' } })
-  }, [refreshBans])
+  const canManageChannels = hasPermission(PERM_MANAGE_CHANNELS | PERM_MANAGE_ROLES)
+  // Renaming, the user limit and deleting need MANAGE_CHANNELS itself.
+  const canEditChannels = hasPermission(PERM_MANAGE_CHANNELS)
 
   const handleOpenServerAdmin = useCallback(() => {
     dispatchTabs({ type: 'open', content: { kind: 'server-admin' } })
@@ -2097,6 +2408,9 @@ function Main() {
     dispatchTabs({ type: 'pruneBy', predicate: gone, fallback })
   }, [rosterReady, visibleChannels, clients, rolesLoaded, canBanMembers, canManageServer])
 
+  // #endregion
+
+  // #region ─── Moderation: roles and vanity ──────────────────────────
   // Assign / remove a role. role_ids is updated on success (not optimistically),
   // so a server rejection — e.g. missing MANAGE_ROLES — doesn't leave a stale
   // checkmark in the menu. The server may also broadcast ClientModified with
@@ -2163,11 +2477,10 @@ function Main() {
   const handleCreateVanityGroup = useCallback(
     async (name, avatar) => {
       try {
-        const res = await authFetch(`${apiBase()}/vanity`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'group', name, ...(avatar ? { avatar } : {}) })
-        })
+        const res = await authFetch(
+          `${apiBase()}/vanity`,
+          jsonInit('POST', { type: 'group', name, ...(avatar ? { avatar } : {}) })
+        )
         await throwIfError(res)
         showSuccess(`Created group "${name}"`)
       } catch (err) {
@@ -2209,6 +2522,66 @@ function Main() {
     [token, vanity, clients, showError, showSuccess]
   )
 
+  // #endregion
+
+  // #region ─── Moderation: kick, ban, unban ──────────────────────────
+  // Admin moderation. The backend designates the first user to enter a server as
+  // admin and enforces these; non-admins just get an error toast. The kicked/
+  // banned user leaving is broadcast back as a normal roster removal.
+  const handleKickUser = useCallback(
+    async (userId, reason) => {
+      if (!userId || userId === client?.id) return
+      try {
+        const res = await authFetch(
+          `${apiBase()}/clients/${userId}/kick`,
+          jsonInit('POST', reason ? { reason } : {})
+        )
+        await throwIfError(res)
+      } catch (err) {
+        showError(`Failed to kick user: ${err.message}`, err)
+      }
+    },
+    [client, token, showError]
+  )
+
+  // The current ban list (BanApiObject[] = { reason, user }). Banned users are
+  // surfaced in the Users roster so they can be unbanned; refreshed after our
+  // own ban/unban actions since those change the list. Gated on canBanMembers —
+  // the server 403s the fetch for anyone else, so don't fire a guaranteed-
+  // forbidden request on every join (it re-runs if our roles later allow it).
+  const refreshBans = useCallback(() => {
+    if (!token || !canBanMembers) {
+      setBans([])
+      return
+    }
+    authFetch(`${apiBase()}/bans`)
+      .then((res) => res.json())
+      .then((data) => setBans(Array.isArray(data) ? data : []))
+      .catch((err) => console.error('Failed to load bans:', err))
+  }, [token, canBanMembers])
+
+  useEffect(() => {
+    refreshBans()
+  }, [refreshBans])
+
+  // Bans with each user's avatar resolved against the active host, for the Ban
+  // List popup.
+  const resolvedBans = useMemo(
+    () => bans.map((b) => ({ ...b, user: { ...b.user, avatar: assetUrl(b.user.avatar) } })),
+    [bans]
+  )
+
+  // Banned users, shaped like roster clients (resolved avatar) so ClientIndicator
+  // can render them. Marked via the returned id set below.
+  const bannedUsers = useMemo(() => resolvedBans.map((b) => b.user), [resolvedBans])
+
+  // Open the Ban List, refetching so it reflects bans made by other moderators
+  // (only our own ban/unban actions and ClientBanned events update it otherwise).
+  const handleOpenBanList = useCallback(() => {
+    refreshBans()
+    dispatchTabs({ type: 'open', content: { kind: 'bans' } })
+  }, [refreshBans])
+
   // durationSeconds 0 = permanent (server default); reason optional. The API takes ms.
   const handleBanUser = useCallback(
     async (userId, { durationSeconds = 0, reason } = {}) => {
@@ -2216,11 +2589,7 @@ function Main() {
       try {
         const body = { duration_ms: durationSeconds * 1000 }
         if (reason) body.reason = reason
-        const res = await authFetch(`${apiBase()}/bans/${userId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        })
+        const res = await authFetch(`${apiBase()}/bans/${userId}`, jsonInit('PUT', body))
         await throwIfError(res)
         refreshBans()
       } catch (err) {
@@ -2249,19 +2618,20 @@ function Main() {
     [token, showError, refreshBans]
   )
 
-  // Edit our own profile: PATCH /clients/self //Update locally -> Server broadcasts ClientModified to others.
-  // `patch` is { avatar } and/or { nickname }; `local` is how it maps onto our
-  // client row (the server calls it nickname, the roster renders it as `name`).
+  // #endregion
+
+  // #region ─── Own profile (avatar, nickname) ────────────────────────
+  // Edit our own profile: our row changes at once, then PATCH /clients/self, which
+  // the server broadcasts to everyone else as ClientModified.
+  // `patch` is { avatar }, { nickname } and/or { about }; `local` is how it maps
+  // onto our client row (the server calls it nickname, the roster renders it as
+  // `name`).
   const patchSelf = useCallback(
     async (patch, local, label) => {
       const selfId = client?.id
       setClients((prev) => prev.map((c) => (c.id === selfId ? { ...c, ...local } : c)))
       try {
-        const res = await authFetch(`${apiBase()}/clients/self`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch)
-        })
+        const res = await authFetch(`${apiBase()}/clients/self`, jsonInit('PATCH', patch))
         await throwIfError(res)
       } catch (err) {
         showError(`Failed to set ${label}: ${err.message}`, err)
@@ -2289,83 +2659,310 @@ function Main() {
     [patchSelf]
   )
 
-  // Fetch a channel's recent history and replace that channel's feed entries with it.
-  // `shouldApply` bails if the result is stale (user switched channels before it
-  // arrived).
-  const loadChannelHistory = useCallback(
-    (channelId, shouldApply = () => true) => {
-      if (!token || channelId == null) return Promise.resolve()
-      return fetchChannelMessages(channelId, { limit: HISTORY_LIMIT })
-        .then((messages) => {
-          if (!shouldApply()) return
-          const history = (messages || []).map(messageFromApi).sort(byChronology)
-          // We just replaced this channel's messages with the recent page, so
-          // it's no longer scrolled to the start — let scroll-up paginate again.
-          setExhaustedChannels((prev) => {
-            if (!prev.has(channelId)) return prev
-            const next = new Set(prev)
-            next.delete(channelId)
-            return next
-          })
-          if (!history.length) return
-          setFeed((prev) => {
-            const rest = prev.filter((e) => !(e.type === 'message' && e.channelId === channelId))
-            return [...history, ...rest]
-          })
-        })
-        .catch((err) => console.error('Failed to load chat history:', err))
+  // The About me on our profile: its text, or null to remove it.
+  const handleSetAbout = useCallback(
+    (about) => {
+      if (about === undefined) return
+      patchSelf({ about }, { about }, 'about')
     },
-    [token]
+    [patchSelf]
   )
 
-  // Scroll-up pagination, per chat: fetch the page of messages older than the oldest one held for `channelId` and prepend it
-  // The server returns at most HISTORY_LIMIT; a short page means we've reached the start -> mark the channel exhausted and stop asking.
+  // #endregion
+
+  // #region ─── Chat history ──────────────────────────────────────────
+  // Empty the feed (a new connection, or none): every request still out is
+  // dropped with it.
+  const clearLanding = (channelId, nonce = null) => {
+    setLandings((prev) => {
+      const current = prev[channelId]
+      if (!current || (nonce != null && current.nonce !== nonce)) return prev
+      const next = { ...prev }
+      delete next[channelId]
+      return next
+    })
+  }
+
+  const clearChatFeed = () => {
+    for (const entry of historyRef.current.values()) {
+      entry.gen++
+      entry.loading = null
+    }
+    setChatFeed(EMPTY_CHAT_FEED)
+    setLandings({})
+  }
+
+  // After a load that reaches the present: a live message that came in while it
+  // was out may be missing from it, so when any did, page forward from
+  // `afterStart` until a page comes back empty (at most CATCH_UP_ROUNDS).
+  // A full page would leave the window short of the present, where live
+  // messages are not taken; `reload` (a fresh newest page) is asked for instead.
+  const catchUpToPresent = async (channelId, gen, arrivalsBefore, afterStart, reload) => {
+    if (historyEntry(historyRef.current, channelId).arrivals === arrivalsBefore) return
+    let after = afterStart
+    if (after == null) return reload()
+    for (let round = 0; round < CATCH_UP_ROUNDS && after != null; round++) {
+      const messages = await fetchChannelMessages(channelId, { limit: PAGE_SIZE, after })
+      if (!isCurrentLoad(historyRef.current, channelId, gen)) return
+      const page = (messages || []).map(messageFromApi)
+      if (isFullPage(page)) return reload()
+      const from = after
+      setChatFeed((state) => applyNewerPage(state, channelId, page, from).state)
+      if (!page.length) return
+      after = newerMessageId(after, newestIdIn(page, channelId))
+    }
+  }
+
+  // The newest page of a channel's history. It replaces what the feed holds
+  // for the channel, apart from messages that arrive live meanwhile.
+  const loadChannelHistory = useCallback(
+    (channelId) => {
+      if (!token || channelId == null) return
+      const load = () => {
+        const entry = historyEntry(historyRef.current, channelId)
+        const gen = ++entry.gen
+        const { arrivals } = entry
+        const heldNewest = newestIdIn(feedRef.current, channelId)
+        entry.loading = 'latest'
+        setChatFeed((state) => startLoad(state, channelId, 'latest'))
+        fetchChannelMessages(channelId, { limit: PAGE_SIZE })
+          .then((messages) => {
+            if (!isCurrentLoad(historyRef.current, channelId, gen)) return
+            entry.loading = null
+            const page = (messages || []).map(messageFromApi)
+            setChatFeed((state) => applyLatestPage(state, channelId, page, heldNewest))
+            const newest = newerMessageId(
+              newestIdIn(page, channelId),
+              newestIdIn(feedRef.current, channelId)
+            )
+            catchUpToPresent(channelId, gen, arrivals, newest, load).catch((err) =>
+              console.error('Failed to catch up on chat history:', err)
+            )
+          })
+          .catch((err) => {
+            console.error('Failed to load chat history:', err)
+            if (!isCurrentLoad(historyRef.current, channelId, gen)) return
+            entry.loading = null
+            const hasRows = newestIdIn(feedRef.current, channelId) != null
+            setChatFeed((state) => failLoad(state, channelId, hasRows ? null : 'latest'))
+            if (hasRows) showError("Couldn't load the latest messages.", err)
+          })
+      }
+      load()
+    },
+    [token, showError]
+  )
+
+  // Scroll-up paging: the page before the oldest message held for the channel.
+  // One request per channel at a time.
   const loadOlderMessages = useCallback(
     (channelId) => {
-      if (!token || channelId == null || loadingOlderRef.current.has(channelId)) {
-        return Promise.resolve()
-      }
-      const oldest = feedRef.current.reduce((min, e) => {
-        if (e.type !== 'message' || e.channelId !== channelId) return min
-        return !min || byChronology(e, min) < 0 ? e : min
-      }, null)
-      if (!oldest) return Promise.resolve()
-      loadingOlderRef.current.add(channelId)
-      return fetchChannelMessages(channelId, { limit: HISTORY_LIMIT, before: oldest.id })
+      if (!token || channelId == null) return
+      const entry = historyEntry(historyRef.current, channelId)
+      if (entry.loading) return
+      const before = oldestIdIn(feedRef.current, channelId)
+      if (before == null) return
+      const { gen } = entry
+      entry.loading = 'older'
+      setChatFeed((state) => startLoad(state, channelId, 'older'))
+      fetchChannelMessages(channelId, { limit: PAGE_SIZE, before })
         .then((messages) => {
-          const older = (messages || []).map(messageFromApi)
-          if (older.length < HISTORY_LIMIT) {
-            setExhaustedChannels((prev) => new Set(prev).add(channelId))
-          }
-          const have = new Set(feedRef.current.map((e) => e.id))
-          const fresh = older.filter((m) => !have.has(m.id)).sort(byChronology)
-          if (fresh.length) setFeed((prev) => [...fresh, ...prev])
-          return fresh.length
+          if (!isCurrentLoad(historyRef.current, channelId, gen)) return
+          entry.loading = null
+          const page = (messages || []).map(messageFromApi)
+          setChatFeed((state) => applyOlderPage(state, channelId, page, before).state)
         })
         .catch((err) => {
           console.error('Failed to load older messages:', err)
-          return 0
-        })
-        .finally(() => {
-          loadingOlderRef.current.delete(channelId)
+          if (!isCurrentLoad(historyRef.current, channelId, gen)) return
+          entry.loading = null
+          setChatFeed((state) => failLoad(state, channelId, 'older'))
         })
     },
     [token]
   )
 
+  // Scroll-down paging in a window that stops short of the present: the page
+  // after the newest message held. A short page reaches the present, so what
+  // came in live while it was out is caught up on.
+  const loadNewerMessages = (channelId) => {
+    if (!token || channelId == null) return
+    const entry = historyEntry(historyRef.current, channelId)
+    if (entry.loading) return
+    const after = newestIdIn(feedRef.current, channelId)
+    if (after == null) return
+    const { gen, arrivals } = entry
+    entry.loading = 'newer'
+    setChatFeed((state) => startLoad(state, channelId, 'newer'))
+    fetchChannelMessages(channelId, { limit: PAGE_SIZE, after })
+      .then((messages) => {
+        if (!isCurrentLoad(historyRef.current, channelId, gen)) return
+        entry.loading = null
+        const page = (messages || []).map(messageFromApi)
+        setChatFeed((state) => applyNewerPage(state, channelId, page, after).state)
+        if (isFullPage(page)) return
+        const newest = newerMessageId(after, newestIdIn(page, channelId))
+        catchUpToPresent(channelId, gen, arrivals, newest, () =>
+          loadChannelHistory(channelId)
+        ).catch((err) => console.error('Failed to catch up on chat history:', err))
+      })
+      .catch((err) => {
+        console.error('Failed to load newer messages:', err)
+        if (!isCurrentLoad(historyRef.current, channelId, gen)) return
+        entry.loading = null
+        setChatFeed((state) => failLoad(state, channelId, 'newer'))
+      })
+  }
+
+  // Back to the present from a window that stops short of it (the pill, or a
+  // send): the newest page replaces the window.
+  const jumpToPresent = (channelId) => {
+    if (historyEntry(historyRef.current, channelId).loading === 'latest') return
+    loadChannelHistory(channelId)
+  }
+
+  // Open a channel's chat at a message, or with `mode` 'unread' where its
+  // unread part starts: `messageId` is then the read cursor, which may have
+  // been deleted since. A message not held comes with the page around it,
+  // which replaces the chat's window; the chat lands on it once it is shown.
+  const landingNonceRef = useRef(0)
+  const jumpToMessage = (channelId, messageId, mode = 'message') => {
+    if (!channels.some((c) => c.id === channelId)) {
+      showWarning("That message is in a channel you can't open.")
+      return
+    }
+    if (!token || channelId == null) return
+    // A chat already on screen (the unread bar's) stays in its own pane.
+    if (!visibleChatChannelIds.has(channelId)) {
+      dispatchTabs({ type: 'open', content: { kind: 'chat', ref: channelId } })
+    }
+    const land = (replaced) => {
+      const next = { channelId, messageId, mode, replaced, nonce: ++landingNonceRef.current }
+      setLandings((prev) => ({ ...prev, [channelId]: next }))
+    }
+    const held = feedRef.current.some(
+      (e) => e.type === 'message' && e.channelId === channelId && e.id === messageId
+    )
+    const canUseHeld =
+      held &&
+      chatChannelIdsRef.current.has(channelId) &&
+      (visibleChatChannelIds.has(channelId) || windowOf(feedWindowsRef.current, channelId).atLatest)
+    if (canUseHeld) {
+      land(false)
+      return
+    }
+    const entry = historyEntry(historyRef.current, channelId)
+    const gen = ++entry.gen
+    const { arrivals } = entry
+    // The chat's newest page, if one was on its way, was dropped for the jump.
+    const reloadAfterFailure =
+      entry.loading === 'latest' || !chatChannelIdsRef.current.has(channelId)
+    // Also for whatever cancels the jump: a send, or the chat leaving the screen.
+    entry.reloadAfterJump = reloadAfterFailure
+    entry.loading = 'jump'
+    setChatFeed((state) => startLoad(state, channelId, 'jump'))
+    const giveUp = () => {
+      entry.loading = null
+      setChatFeed((state) => failLoad(state, channelId, null))
+      if (reloadAfterFailure) loadChannelHistory(channelId)
+    }
+    fetchChannelMessages(channelId, { limit: PAGE_SIZE, around: messageId })
+      .then((messages) => {
+        if (!isCurrentLoad(historyRef.current, channelId, gen)) return
+        const page = (messages || []).map(messageFromApi)
+        if (mode !== 'unread' && !page.some((m) => m.id === messageId)) {
+          giveUp()
+          showWarning('That message no longer exists.')
+          return
+        }
+        entry.loading = null
+        const arrivedLive = entry.arrivals !== arrivals
+        setChatFeed(
+          (state) =>
+            applyAroundPage(state, channelId, page, messageId, { anyTarget: true, arrivedLive })
+              .state
+        )
+        if (page.length) land(true)
+        if (isFullPage(page)) return
+        catchUpToPresent(channelId, gen, arrivals, newestIdIn(page, channelId), () =>
+          loadChannelHistory(channelId)
+        ).catch((err) => console.error('Failed to catch up on chat history:', err))
+      })
+      .catch((err) => {
+        console.error('Failed to load the messages around a jump:', err)
+        if (!isCurrentLoad(historyRef.current, channelId, gen)) return
+        giveUp()
+        if (err?.status === 404) showWarning("That message is in a channel you can't open.")
+        else showError("Couldn't load that message.", err)
+      })
+  }
+
+  // A failed load's Retry: 'latest' (the first page), 'older' or 'newer'.
+  const retryHistory = (channelId, edge) => {
+    if (edge === 'older') loadOlderMessages(channelId)
+    else if (edge === 'newer') loadNewerMessages(channelId)
+    else loadChannelHistory(channelId)
+  }
+
   // Load a chat's recent messages as it goes live (chatChannelIds: on screen,
   // or the joined channel's), so opening a channel shows what was said before;
-  // every one again when the token changes. A load lands only while its chat
-  // is still live.
-  const historyLoadedRef = useRef({ ids: new Set(), load: null })
+  // every one again when the token changes. A new token is a new connection:
+  // the feed is emptied first, before these loads start, so it never holds
+  // the old connection's messages and never drops the new loads.
+  const historyLoadedRef = useRef({ ids: new Set(), visible: new Set(), load: null })
   useEffect(() => {
     const prev = historyLoadedRef.current
-    const before = prev.load === loadChannelHistory ? prev.ids : new Set()
-    historyLoadedRef.current = { ids: chatChannelIds, load: loadChannelHistory }
-    for (const id of chatChannelIds) {
-      if (!before.has(id)) loadChannelHistory(id, () => chatChannelIdsRef.current.has(id))
+    const newConnection = prev.load !== loadChannelHistory
+    historyLoadedRef.current = {
+      ids: chatChannelIds,
+      visible: visibleChatChannelIds,
+      load: loadChannelHistory
     }
-  }, [chatChannelIds, loadChannelHistory])
+    if (newConnection) clearChatFeed()
+    // Drop a detached window, a jump still on its way and any pending landing
+    // as soon as its chat leaves the screen, so re-opening it never flashes
+    // the old window.
+    for (const id of prev.visible) {
+      if (visibleChatChannelIds.has(id)) continue
+      const entry = historyEntry(historyRef.current, id)
+      // A jump that had dropped a newest-page load leaves a live chat to load it again.
+      const reload = entry.loading === 'jump' && entry.reloadAfterJump
+      if (entry.loading === 'jump') {
+        entry.gen++
+        entry.loading = null
+        setChatFeed((state) => failLoad(state, id, null))
+      }
+      clearLanding(id)
+      if (!windowOf(feedWindowsRef.current, id).atLatest) {
+        entry.gen++
+        entry.loading = null
+        setChatFeed((state) =>
+          windowOf(state.windows, id).atLatest ? state : dropWindow(state, id)
+        )
+        if (chatChannelIds.has(id)) loadChannelHistory(id)
+      } else if (reload && chatChannelIds.has(id)) {
+        loadChannelHistory(id)
+      }
+    }
+    for (const id of chatChannelIds) {
+      const enteredChat = newConnection || !prev.ids.has(id)
+      const enteredScreen = visibleChatChannelIds.has(id) && !prev.visible.has(id)
+      if (!enteredChat && !enteredScreen) continue
+      // A jump on its way brings its own window.
+      if (historyEntry(historyRef.current, id).loading === 'jump') continue
+      const detached = !windowOf(feedWindowsRef.current, id).atLatest
+      if (!enteredChat && !detached) continue
+      // A window left short of the present is not shown again: the chat opens
+      // on its newest page, with no landing left over from before.
+      if (detached) {
+        setChatFeed((state) =>
+          windowOf(state.windows, id).atLatest ? state : dropWindow(state, id)
+        )
+      }
+      clearLanding(id)
+      loadChannelHistory(id)
+    }
+  }, [chatChannelIds, visibleChatChannelIds, loadChannelHistory])
 
   // Load the saved server list from the main process on mount
   useEffect(() => {
@@ -2374,7 +2971,9 @@ function Main() {
     })
   }, [])
 
-  // Persist a server list change and keep local state in sync
+  // #endregion
+
+  // #region ─── Saved servers and invite links ────────────────────────
   const saveServers = (list) => {
     setServers(list)
     window.electron.ipcRenderer.send('store-servers', list)
@@ -2413,12 +3012,31 @@ function Main() {
   }, [])
   const handleJoinConsumed = useCallback(() => setJoinRequest(null), [])
 
-  // Open the suppression window just before a self channel action, so the echoed
-  // ChannelUpdated (which can arrive before the HTTP response resolves) doesn't
-  // also fire the "your current channel was edited" cue.
-  const markSelfChannelAction = () => {
+  // #endregion
+
+  // #region ─── Channel administration ────────────────────────────────
+  // One of our edits to an existing channel, sent by `request`. The server
+  // broadcasts ChannelUpdated for every channel it changed, so nothing is applied
+  // locally; success plays `sound` and toasts `success` under it. Resolves to
+  // whether the server took the edit, so an inline editor knows to close.
+  const editChannel = async (request, sound, success, failure) => {
+    // Open the suppression window before sending, so the echoed ChannelUpdated
+    // (which can arrive before the HTTP response resolves) doesn't also fire the
+    // "your current channel was edited" cue.
     lastSelfChannelActionAtRef.current = Date.now()
+    try {
+      await throwIfError(await request())
+      playUiSound(sound)
+      showSuccess(success, sound)
+      return true
+    } catch (err) {
+      showError(`${failure}: ${err.message}`, err)
+      return false
+    }
   }
+
+  const patchChannel = (id, fields) =>
+    authFetch(`${apiBase()}/channels/${id}`, jsonInit('PATCH', fields))
 
   // Create a channel on the server directly below the channel `after`, or last
   // when `after` is undefined (JSON.stringify drops it, which the server reads as
@@ -2429,11 +3047,10 @@ function Main() {
     if (!trimmed) return
 
     try {
-      const res = await authFetch(`${apiBase()}/channels`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: trimmed, user_limit, after })
-      })
+      const res = await authFetch(
+        `${apiBase()}/channels`,
+        jsonInit('POST', { name: trimmed, user_limit, after })
+      )
       await throwIfError(res)
       const created = await res.json().catch(() => null)
       if (created && created.id != null) {
@@ -2461,99 +3078,80 @@ function Main() {
   }
 
   // Move a channel directly below the channel `after` (null = top) for
-  // drag-to-reorder. The server reindexes the rest and broadcasts ChannelUpdated
-  // for the affected channels, so we don't mutate locally on success.
-  const handleReorderChannel = async (id, after) => {
-    markSelfChannelAction()
-    try {
-      const res = await authFetch(`${apiBase()}/channels/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ after })
-      })
-      await throwIfError(res)
-      playUiSound('channel_moved')
-      showSuccess('Channel moved', 'channel_moved')
-    } catch (err) {
-      showError(`Failed to reorder channel: ${err.message}`, err)
-    }
-  }
+  // drag-to-reorder. The server reindexes the rest.
+  const handleReorderChannel = (id, after) =>
+    editChannel(
+      () => patchChannel(id, { after }),
+      'channel_moved',
+      'Channel moved',
+      'Failed to reorder channel'
+    )
 
-  // Set a channel's description (edited from the Channel Details view). Like
-  // reorder, the server broadcasts ChannelUpdated, so we don't mutate locally on
-  // success.
-  const handleSetChannelDescription = async (id, description) => {
-    markSelfChannelAction()
-    try {
-      const res = await authFetch(`${apiBase()}/channels/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ description })
-      })
-      await throwIfError(res)
-      playUiSound('channel_edited')
-      showSuccess('Channel description updated', 'channel_edited')
-    } catch (err) {
-      showError(`Failed to update channel description: ${err.message}`, err)
-    }
-  }
+  // Set a channel's description (edited from the Channel Details view).
+  const handleSetChannelDescription = (id, description) =>
+    editChannel(
+      () => patchChannel(id, { description }),
+      'channel_edited',
+      'Channel description updated',
+      'Failed to update channel description'
+    )
+
+  // Rename a channel (from the Channel Details view).
+  const handleRenameChannel = (id, name) =>
+    editChannel(
+      () => patchChannel(id, { name }),
+      'channel_edited',
+      'Channel renamed',
+      'Failed to rename channel'
+    )
+
+  // Set a channel's user limit, 0 for unlimited (from the Channel Details view).
+  const handleSetChannelUserLimit = (id, user_limit) =>
+    editChannel(
+      () => patchChannel(id, { user_limit }),
+      'channel_edited',
+      'User limit updated',
+      'Failed to update user limit'
+    )
 
   // Set a channel's icon (from the channel's right-click menu). channel_icon is
-  // a `data:image/...;base64,...` string, same pipeline as client avatars. The
-  // server broadcasts ChannelUpdated, so no local mutate here.
-  const handleSetChannelIcon = async (id, channel_icon) => {
-    markSelfChannelAction()
-    try {
-      const res = await authFetch(`${apiBase()}/channels/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel_icon })
-      })
-      await throwIfError(res)
-      playUiSound('channel_edited')
-      showSuccess(channel_icon ? 'Channel icon updated' : 'Channel icon removed', 'channel_edited')
-    } catch (err) {
-      showError(`Failed to set channel icon: ${err.message}`, err)
-    }
-  }
+  // a `data:image/...;base64,...` string, same pipeline as client avatars.
+  const handleSetChannelIcon = (id, channel_icon) =>
+    editChannel(
+      () => patchChannel(id, { channel_icon }),
+      'channel_edited',
+      channel_icon ? 'Channel icon updated' : 'Channel icon removed',
+      'Failed to set channel icon'
+    )
 
   // Upsert a channel permission overwrite for a role or user (allow/deny are
-  // decimal bitfield strings). Like description/reorder, the server broadcasts
-  // ChannelUpdated with the new overwrites, so we don't mutate locally
-  // on success.
-  const handleSetChannelOverwrite = async (channelId, targetId, targetType, allow, deny) => {
-    markSelfChannelAction()
-    try {
-      const res = await authFetch(`${apiBase()}/channels/${channelId}/permissions/${targetId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: targetType, allow, deny })
-      })
-      await throwIfError(res)
-      playUiSound('channel_edited')
-      showSuccess('Channel permissions updated', 'channel_edited')
-    } catch (err) {
-      showError(`Failed to update channel permissions: ${err.message}`, err)
-    }
-  }
+  // decimal bitfield strings).
+  const handleSetChannelOverwrite = (channelId, targetId, targetType, allow, deny) =>
+    editChannel(
+      () =>
+        authFetch(
+          `${apiBase()}/channels/${channelId}/permissions/${targetId}`,
+          jsonInit('PUT', { type: targetType, allow, deny })
+        ),
+      'channel_edited',
+      'Channel permissions updated',
+      'Failed to update channel permissions'
+    )
 
   // The server needs `?type=role|user` to resolve the target id (a bare id is
   // ambiguous); without it the Query extractor rejects the request with a 400.
-  const handleDeleteChannelOverwrite = async (channelId, targetId, targetType) => {
-    markSelfChannelAction()
-    try {
-      const query = new URLSearchParams({ type: targetType })
-      const res = await authFetch(
-        `${apiBase()}/channels/${channelId}/permissions/${targetId}?${query}`,
-        { method: 'DELETE' }
-      )
-      await throwIfError(res)
-      playUiSound('channel_edited')
-      showSuccess('Channel permission removed', 'channel_edited')
-    } catch (err) {
-      showError(`Failed to remove channel permission: ${err.message}`, err)
-    }
-  }
+  const handleDeleteChannelOverwrite = (channelId, targetId, targetType) =>
+    editChannel(
+      () => {
+        const query = new URLSearchParams({ type: targetType })
+        return authFetch(`${apiBase()}/channels/${channelId}/permissions/${targetId}?${query}`, {
+          method: 'DELETE'
+        })
+      },
+      'channel_edited',
+      'Channel permission removed',
+      'Failed to remove channel permission'
+    )
 
   // Move another client into a channel (drag their entry onto a channel header).
   // The server enforces permissions and broadcasts VoiceStateUpdate (the PATCH
@@ -2567,11 +3165,10 @@ function Main() {
       if (current && current.channel_id === channelId) return
 
       try {
-        const res = await authFetch(`${apiBase()}/voice-states/${userId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ channel_id: channelId })
-        })
+        const res = await authFetch(
+          `${apiBase()}/voice-states/${userId}`,
+          jsonInit('PATCH', { channel_id: channelId })
+        )
         await throwIfError(res)
         // Clearing their channel (channel_id null) is a kick from it. If they were
         // in our channel, that's "someone was kicked from your channel". Only we,
@@ -2599,11 +3196,10 @@ function Main() {
   const handleGagUser = useCallback(
     async (userId, gag) => {
       try {
-        const res = await authFetch(`${apiBase()}/voice-states/${userId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ server_mute: gag })
-        })
+        const res = await authFetch(
+          `${apiBase()}/voice-states/${userId}`,
+          jsonInit('PATCH', { server_mute: gag })
+        )
         await throwIfError(res)
       } catch (err) {
         showError(`Failed to ${gag ? 'gag' : 'ungag'} user: ${err.message}`, err)
@@ -2612,6 +3208,9 @@ function Main() {
     [token, showError]
   )
 
+  // #endregion
+
+  // #region ─── Connect / disconnect lifecycle ────────────────────────
   // The steps before login, shared by connect and password recovery. Returns GET
   // /server's answer and throws when the server cannot give one.
   const prepareConnect = async (server) => {
@@ -2636,6 +3235,10 @@ function Main() {
 
   // The steps after login, from a login-shaped response.
   const finishConnect = async (server, info, authResponse) => {
+    // Drafts are kept per account on a server, the same scope as auto idle;
+    // set before the session state, so no composer mounts without it.
+    const selfId = authResponse.client?.id
+    setDraftScope(selfId != null ? JSON.stringify([server.host, selfId]) : null)
     await applyAuthResponse(authResponse)
     setConnectedServer(server)
     setServerName(info.name ?? null)
@@ -2652,11 +3255,10 @@ function Main() {
       device_name: 'Pylon Desktop'
     }
     const login = () =>
-      httpFetch(`${apiBase()}/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(credentials)
-      }).then(async (res) => ({ response: res, data: await res.json().catch(() => ({})) }))
+      httpFetch(`${apiBase()}/auth/login`, jsonInit('POST', credentials)).then(async (res) => ({
+        response: res,
+        data: await res.json().catch(() => ({}))
+      }))
 
     try {
       const info = await prepareConnect(server)
@@ -2666,11 +3268,10 @@ function Main() {
       // Preserve the existing first-connect experience: an unauthorized login
       // may be a first-time account, so try registration and then retry login.
       if (result.response.status === 401) {
-        const registerResponse = await httpFetch(`${apiBase()}/auth/register`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(credentials)
-        })
+        const registerResponse = await httpFetch(
+          `${apiBase()}/auth/register`,
+          jsonInit('POST', credentials)
+        )
         if (registerResponse.ok) {
           result = await login()
           data = result.data
@@ -2698,6 +3299,7 @@ function Main() {
     } catch {
       setServerHost(null)
       setServerLimits(null)
+      setDraftScope(null)
       showError(`Failed to connect to ${server.nickname}: could not reach server`)
     } finally {
       setConnecting(false)
@@ -2712,6 +3314,7 @@ function Main() {
     } catch {
       setServerHost(null)
       setServerLimits(null)
+      setDraftScope(null)
       showError(`Failed to connect to ${server.nickname}: could not reach server`)
     } finally {
       setConnecting(false)
@@ -2755,15 +3358,20 @@ function Main() {
       setChannels([])
       setClients([])
       setPresences({})
-      setFeed([])
+      clearChatFeed()
       setSelectedTileId(null)
       setWatchedTileIds(new Set())
       setConnectedServer(null)
       setServerName(null)
       setServerHost(null)
       setServerLimits(null)
+      setDraftScope(null)
       setRosterReady(false)
       setReadStates({})
+      setUnreadMarkers({})
+      readingChatIdsRef.current = new Set()
+      caughtUpChatIdsRef.current = new Set()
+      heldChatIdsRef.current = new Set()
       setRooms([])
       setRoomProtocols([])
       setConnectionStatus('connected')
@@ -2797,8 +3405,7 @@ function Main() {
 
   // Warn when we speak while our mic is muted. soup detects this downstream of
   // noise reduction and the volume gate, so it only fires on audio peers would
-  // actually have received — quiet enough to chime for, unlike the old raw-stream
-  // detector. soup also throttles the callback, so no extra rate limiting here.
+  // actually have received, and throttles the callback, so no rate limiting here.
   useEffect(() => {
     setTalkingWhileMutedHandler(() => {
       showWarning('Your microphone is muted', 'stop_talking')
@@ -2807,7 +3414,11 @@ function Main() {
     return () => setTalkingWhileMutedHandler(null)
   }, [showWarning])
 
-  // Fetch channels/clients and set up WebSocket + IPC listeners on mount
+  // #endregion
+
+  // #region ─── Event socket: transport and dispatch ──────────────────
+  // The event socket of a session (one per token): handshake, heartbeat,
+  // reconnects, and every server event applied to state.
   useEffect(() => {
     if (!token) return
 
@@ -2824,6 +3435,8 @@ function Main() {
     // here we only need to reload the live chats' message history, which Ready
     // does not include.
     const reloadHistory = () => {
+      readingChatIdsRef.current = new Set()
+      setLandings({})
       for (const id of chatChannelIdsRef.current) loadChannelHistory(id)
     }
 
@@ -2833,7 +3446,7 @@ function Main() {
     const seedUnreadDms = (chans, reads, clientList) => {
       const self = selfIdRef.current
       const seeded = chans
-        .filter((c) => c.type === 'dm' && (c.last_message_id ?? null) !== (reads[c.id] ?? null))
+        .filter((c) => c.type === 'dm' && isChannelUnread(c.last_message_id, reads[c.id]))
         .map((c) => {
           const o = dmOther(c, self)
           const name =
@@ -3031,15 +3644,17 @@ function Main() {
       channelFlushTimer = setTimeout(() => {
         const pending = pendingChannelUpserts
         pendingChannelUpserts = new Map()
-        setChannels((prev) => {
-          const merged = prev.map((ch) =>
-            pending.has(ch.id) ? { ...ch, ...pending.get(ch.id) } : ch
-          )
-          const existing = new Set(prev.map((ch) => ch.id))
-          const added = [...pending.values()].filter((ch) => !existing.has(ch.id))
-          return added.length ? [...merged, ...added] : merged
-        })
+        setChannels((prev) => mergeChannelUpserts(prev, pending))
       }, 150)
+    }
+
+    // A message event moves a channel's newest message id. The channel may
+    // still be waiting in the batch above (a brand-new DM, or one edited a
+    // moment ago), so that copy moves too: otherwise the flush would add the
+    // channel without this message, or put the older id back.
+    const foldLastMessageId = (channelId, fold) => {
+      foldPending(pendingChannelUpserts, channelId, fold)
+      setChannels((prev) => foldChannels(prev, channelId, fold))
     }
 
     // The voice channel the roster has a client in. Client objects carry no
@@ -3047,12 +3662,40 @@ function Main() {
     const rosterChannelOf = (clientId) =>
       clientsRef.current.find((c) => c.id === clientId)?.channel_id ?? null
 
+    // Add a bell notification; the bell keeps the newest 50.
+    const pushNotification = (entry) => setNotifications((prev) => [entry, ...prev].slice(0, 50))
+
+    // Toast, chime and pop up a change someone else made to our roles or groups:
+    // the first id gained (`after` minus `before`), else the first one lost.
+    // `nameOf` may answer undefined; the texts supply their own fallback.
+    const announceOwnGroupChange = (before, after, nameOf, gainedText, lostText) => {
+      const added = [...after].find((id) => !before.has(id))
+      const removed = [...before].find((id) => !after.has(id))
+      if (added != null) {
+        showSuccess(gainedText(added), 'servergroup_assigned')
+        playUiSound('servergroup_assigned')
+        notifyOs('servergroup_assigned', {
+          key: 'roles',
+          title: roleTitle(nameOf(added), { given: true })
+        })
+      } else if (removed != null) {
+        showError(lostText(removed), { silent: true, soundId: 'servergroup_revoked' })
+        playUiSound('servergroup_revoked')
+        notifyOs('servergroup_revoked', {
+          key: 'roles',
+          title: roleTitle(nameOf(removed), { given: false })
+        })
+      }
+    }
+
     // Apply a dispatched event to local state.
     const handleEvent = (ev, data) => {
       // Initial snapshot pushed by the server right after a fresh, non-resuming
-      // auth. Replaces (not merges) the lists with the authoritative state — this
-      // is the websocket's equivalent of the old REST baseline fetch.
+      // auth. Replaces (not merges) the lists with the authoritative state.
       if (ev === 'Ready') {
+        // Channel events still batched predate this snapshot.
+        clearTimeout(channelFlushTimer)
+        pendingChannelUpserts = new Map()
         setChannels(data.channels)
         // Authoritative presence snapshot. Keyed by client_id; absent = offline.
         setPresences(Object.fromEntries((data.presences || []).map((p) => [p.client_id, p])))
@@ -3225,82 +3868,46 @@ function Main() {
         // the server (Ready already seeded everyone present at connect), so this
         // catches people lurking before they enter any channel.
         const now = Date.now()
-        setNotifications((prev) =>
-          [
-            {
-              id: `join-${data.id}-${now}`,
-              message: `${data.name || 'Someone'} joined the server.`,
-              timestamp: now
-            },
-            ...prev
-          ].slice(0, 50)
-        )
+        pushNotification({
+          id: `join-${data.id}-${now}`,
+          message: `${data.name || 'Someone'} joined the server.`,
+          timestamp: now
+        })
       } else if (ev === 'ClientModified') {
         // Someone changed OUR roles: diff old vs new ids and toast. When we
         // changed them ourselves, handleAssignRole/handleRemoveRole already
         // updated local state (and toasted), so the diff here is empty and
         // this stays silent — no double toast.
         if (data.id === selfIdRef.current && 'role_ids' in data) {
-          const before = new Set(clientsRef.current.find((c) => c.id === data.id)?.role_ids || [])
-          const after = new Set(data.role_ids || [])
           const roleNameOf = (id) => rolesRef.current.find((r) => r.id === id)?.name
-          const roleName = (id) => roleNameOf(id) ?? 'a role'
-          const added = [...after].find((id) => !before.has(id))
-          const removed = [...before].find((id) => !after.has(id))
-          if (added != null) {
-            showSuccess(`You were given the "${roleName(added)}" role`, 'servergroup_assigned')
-            playUiSound('servergroup_assigned')
-            notifyOs('servergroup_assigned', {
-              key: 'roles',
-              title: roleTitle(roleNameOf(added), { given: true })
-            })
-          } else if (removed != null) {
-            showError(`Your "${roleName(removed)}" role was revoked`, {
-              silent: true,
-              soundId: 'servergroup_revoked'
-            })
-            playUiSound('servergroup_revoked')
-            notifyOs('servergroup_revoked', {
-              key: 'roles',
-              title: roleTitle(roleNameOf(removed), { given: false })
-            })
-          }
+          announceOwnGroupChange(
+            new Set(clientsRef.current.find((c) => c.id === data.id)?.role_ids || []),
+            new Set(data.role_ids || []),
+            roleNameOf,
+            (id) => `You were given the "${roleNameOf(id) ?? 'a role'}" role`,
+            (id) => `Your "${roleNameOf(id) ?? 'a role'}" role was revoked`
+          )
         }
         // Same for OUR vanity groups: green when another user adds us to one,
         // red when they remove us. Our own toggles were already applied (and
         // toasted green) by handleToggleVanity, so the diff here stays empty.
         if (data.id === selfIdRef.current && 'vanity' in data) {
-          const before = new Set(clientsRef.current.find((c) => c.id === data.id)?.vanity_ids || [])
-          const after = new Set((data.vanity || []).map((v) => v.id))
           const groupNameOf = (id) =>
             (data.vanity || []).find((v) => v.id === id)?.name ??
             vanityRef.current.find((v) => v.id === id)?.name
-          const groupName = (id) => groupNameOf(id) ?? 'a group'
-          const added = [...after].find((id) => !before.has(id))
-          const removed = [...before].find((id) => !after.has(id))
-          if (added != null) {
-            showSuccess(`You were added to the "${groupName(added)}" group`, 'servergroup_assigned')
-            playUiSound('servergroup_assigned')
-            notifyOs('servergroup_assigned', {
-              key: 'roles',
-              title: roleTitle(groupNameOf(added), { given: true })
-            })
-          } else if (removed != null) {
-            showError(`You were removed from the "${groupName(removed)}" group`, {
-              silent: true,
-              soundId: 'servergroup_revoked'
-            })
-            playUiSound('servergroup_revoked')
-            notifyOs('servergroup_revoked', {
-              key: 'roles',
-              title: roleTitle(groupNameOf(removed), { given: false })
-            })
-          }
+          announceOwnGroupChange(
+            new Set(clientsRef.current.find((c) => c.id === data.id)?.vanity_ids || []),
+            new Set((data.vanity || []).map((v) => v.id)),
+            groupNameOf,
+            (id) => `You were added to the "${groupNameOf(id) ?? 'a group'}" group`,
+            (id) => `You were removed from the "${groupNameOf(id) ?? 'a group'}" group`
+          )
         }
-        // ClientModified also carries profile changes (avatar / nickname). Merge
-        // whatever fields are present so we don't clobber the others; `in` guards
-        // keep an event that omits a field from wiping it. Voice state is never
-        // in it (VoiceStateUpdate).
+        // ClientModified also carries profile changes (avatar / nickname / about
+        // me). Merge whatever fields are present so we don't clobber the others;
+        // `in` guards keep an event that omits a field from wiping it. The about
+        // me is always sent, null when they have none. Voice state is never in
+        // it (VoiceStateUpdate).
         setClients((prev) =>
           prev.map((c) => {
             if (c.id !== data.id) return c
@@ -3308,6 +3915,7 @@ function Main() {
             if ('role_ids' in data) next.role_ids = data.role_ids
             if ('vanity' in data) next.vanity_ids = (data.vanity || []).map((v) => v.id)
             if ('avatar' in data) next.avatar = assetUrl(data.avatar)
+            next.about = data.about
             if (data.nickname != null) next.name = data.nickname
             if (data.name != null) next.name = data.name
             return next
@@ -3321,7 +3929,8 @@ function Main() {
         // Written by the server when an activity room opens. It chimes and
         // alerts like a message, but does not mean the author is done typing.
         const activityKind = isActivityMessage(data)
-        setFeed((prev) => appendFeed(prev, messageFromApi(data)))
+        historyEntry(historyRef.current, data.channel_id).arrivals++
+        setChatFeed((state) => appendLive(state, data.channel_id, messageFromApi(data)))
         // New files: refresh a file browser on screen for this channel.
         if (data.attachments?.length && visibleFilesChannelIdsRef.current.has(data.channel_id)) {
           setFilesRevisions(bumpRevision(data.channel_id))
@@ -3329,21 +3938,20 @@ function Main() {
         // Advance the channel's newest-message pointer — unread is derived from
         // this vs. our read cursor. (The server does not auto-ack the sender, so
         // our own sends rely on the view→ack effect to mark them read.)
-        setChannels((prev) =>
-          prev.map((c) => (c.id === data.channel_id ? { ...c, last_message_id: data.id } : c))
-        )
+        foldLastMessageId(data.channel_id, createdFold(data.id))
         // Sending a message ends that author's typing indicator immediately,
         // leaving anyone else still typing untouched.
         if (!callKind && !activityKind) {
           setTypingEntries((prev) => prev.filter((t) => t.clientId !== data.author))
         }
+        const fromOther = data.author !== selfIdRef.current
         // Chime for messages arriving in a live chat (on screen, or the joined
         // channel's while none is), from anyone but ourselves. A poke has its
         // own cue below.
         if (
           !callKind &&
           kind !== 'poke' &&
-          data.author !== selfIdRef.current &&
+          fromOther &&
           chatChannelIdsRef.current.has(data.channel_id) &&
           !dndRef.current
         ) {
@@ -3353,7 +3961,7 @@ function Main() {
         // does DND.
         if (
           kind === 'poke' &&
-          data.author !== selfIdRef.current &&
+          fromOther &&
           Math.abs(Date.now() - data.timestamp) <= 5000 &&
           !dndRef.current
         ) {
@@ -3362,26 +3970,21 @@ function Main() {
         // A DM message from someone else, while we're not reading it, raises a
         // clickable inbox alert (deduped to the latest message per DM channel).
         const readingHere = visibleChatChannelIdsRef.current.has(data.channel_id)
+        const knownChannel = channelsRef.current.find((c) => c.id === data.channel_id)
         // Being mentioned (directly or via @everyone) rings the bell — even
         // while viewing that channel. Snowflakes compared as strings since
         // JSON may carry them as numbers.
         const mentioned =
           data.mention_everyone ||
           (data.mentions || []).some((id) => String(id) === String(selfIdRef.current))
-        if (mentioned && data.author !== selfIdRef.current) {
-          const channel = channelsRef.current.find((c) => c.id === data.channel_id)
+        if (mentioned && fromOther) {
           const now = Date.now()
-          setNotifications((prev) =>
-            [
-              {
-                id: `mention-${data.id ?? now}`,
-                channelId: data.channel_id,
-                message: `You were mentioned in ${channel?.name || 'a channel'}`,
-                timestamp: now
-              },
-              ...prev
-            ].slice(0, 50)
-          )
+          pushNotification({
+            id: `mention-${data.id ?? now}`,
+            channelId: data.channel_id,
+            message: `You were mentioned in ${knownChannel?.name || 'a channel'}`,
+            timestamp: now
+          })
         }
         // A call that ended raises nothing, and one that started only while
         // we're not in it.
@@ -3389,9 +3992,11 @@ function Main() {
           kind === 'call_started'
             ? data.channel_id !== serverVoiceChannelRef.current
             : kind !== 'call_ended'
-        if (data.author !== selfIdRef.current && !readingHere && alerts) {
-          const dmChannel = channelsRef.current.find((c) => c.id === data.channel_id)
-          if (dmChannel?.type === 'dm') {
+        // A channel still in the 150 ms ChannelCreated batch counts too, so the
+        // first message of a brand-new DM is found.
+        const messageChannel = knownChannel ?? pendingChannelUpserts.get(data.channel_id)
+        if (fromOther && !readingHere && alerts) {
+          if (messageChannel?.type === 'dm') {
             const name = clientsRef.current.find((c) => c.id === data.author)?.name || 'Someone'
             setDmNotifications((prev) => [
               {
@@ -3413,14 +4018,10 @@ function Main() {
           }
         }
         // A desktop notification for a DM, a mention or a poke (lib/osNotifyEvents
-        // says which; notifyOs applies the settings, DND and deafen). A channel
-        // still in the 150 ms ChannelCreated batch counts too, so the first message
-        // of a brand-new DM pops up.
+        // says which; notifyOs applies the settings, DND and deafen).
         const popup = messagePopup(data, {
           selfId: selfIdRef.current,
-          channel:
-            channelsRef.current.find((c) => c.id === data.channel_id) ??
-            pendingChannelUpserts.get(data.channel_id),
+          channel: messageChannel,
           nameOf: (id) => clientNameIn(clientsRef.current, id),
           now: Date.now(),
           notified: osNotifiedIdsRef.current
@@ -3467,20 +4068,22 @@ function Main() {
         // { channel_id, message_id, user_id, emoji } — one user's toggle.
         if (data.emoji?.type === 'basic') {
           const added = ev === 'ReactionAdded'
-          setFeed((prev) =>
-            prev.map((e) =>
-              e.type === 'message' && e.id === data.message_id
-                ? {
-                    ...e,
-                    reactions: applyReaction(
-                      e.reactions || [],
-                      data.emoji.value,
-                      data.user_id,
-                      added,
-                      selfIdRef.current
-                    )
-                  }
-                : e
+          setChatFeed(
+            patchFeed((prev) =>
+              prev.map((e) =>
+                e.type === 'message' && e.id === data.message_id
+                  ? {
+                      ...e,
+                      reactions: applyReaction(
+                        e.reactions || [],
+                        data.emoji.value,
+                        data.user_id,
+                        added,
+                        selfIdRef.current
+                      )
+                    }
+                  : e
+              )
             )
           )
         }
@@ -3490,11 +4093,13 @@ function Main() {
         // { message_id, embeds }. Patch the matching feed entry in place by id.
         const isFull = data.content !== undefined && data.author !== undefined
         const targetId = data.id ?? data.message_id
-        setFeed((prev) =>
-          prev.map((e) => {
-            if (e.type !== 'message' || e.id !== targetId) return e
-            return isFull ? messageFromApi(data) : { ...e, embeds: embedsFromApi(data.embeds) }
-          })
+        setChatFeed(
+          patchFeed((prev) =>
+            prev.map((e) => {
+              if (e.type !== 'message' || e.id !== targetId) return e
+              return isFull ? messageFromApi(data) : { ...e, embeds: embedsFromApi(data.embeds) }
+            })
+          )
         )
         // A file made public/private or deleted lands here too: refresh a
         // file browser on screen for this channel.
@@ -3505,15 +4110,13 @@ function Main() {
         // Tolerate either a full message object or a bare { message_id } / id.
         const removedId =
           data !== null && typeof data === 'object' ? (data.id ?? data.message_id) : data
-        setFeed((prev) => prev.filter((e) => !(e.type === 'message' && e.id === removedId)))
+        setChatFeed(
+          patchFeed((prev) => prev.filter((e) => !(e.type === 'message' && e.id === removedId)))
+        )
         // The event carries the channel's new newest-message id (null if now
         // empty); keep last_message_id in sync so unread derivation stays correct.
         if (data !== null && typeof data === 'object' && 'last_message_id' in data) {
-          setChannels((prev) =>
-            prev.map((c) =>
-              c.id === data.channel_id ? { ...c, last_message_id: data.last_message_id } : c
-            )
-          )
+          foldLastMessageId(data.channel_id, deletedFold(data.last_message_id))
         }
         if (data?.channel_id != null && visibleFilesChannelIdsRef.current.has(data.channel_id)) {
           setFilesRevisions(bumpRevision(data.channel_id))
@@ -3543,7 +4146,10 @@ function Main() {
         if (removed?.type !== 'dm') {
           logTraffic(removedId, removed?.name || data?.name || 'A channel', 'was deleted', null)
         }
+        // A channel event still batched for it would add it back on the flush.
+        pendingChannelUpserts.delete(removedId)
         setChannels((prev) => prev.filter((ch) => ch.id !== removedId))
+        clearDraft(removedId)
         // Its activity rooms go with it; no ActivityRoomClosed follows.
         setRooms((prev) => channelRoomsDeleted(prev, removedId))
       } else if (ev === 'ActivityRoomOpened') {
@@ -3652,10 +4258,11 @@ function Main() {
       }
       // App version to report in the Identify handshake (server attaches it to
       // our client record). Best-effort — null if the IPC isn't available.
-      const appVersion = await window.electron?.ipcRenderer
-        ?.invoke('get-app-version')
-        .catch(() => null)
+      const appVersion = withOsName(
+        await window.electron?.ipcRenderer?.invoke('get-app-version').catch(() => null)
+      )
       if (closedByUs) return
+      setIdentifiedVersion(appVersion ?? null)
       ws = new WebSocket(eventSocketUrl())
       eventsWsRef.current = ws
       // True between sending a heartbeat (op 2) and receiving its ack (op 4). If a
@@ -3871,7 +4478,6 @@ function Main() {
     // First connection. The first IDENTIFY is always fresh (session refs were
     // cleared above), so the server's Ready event — pushed right after the
     // Authenticated handshake — is our starting channel/client state.
-    setFeed([])
     connect()
 
     return () => {
@@ -3896,6 +4502,9 @@ function Main() {
     noteMissedCall
   ])
 
+  // #endregion
+
+  // #region ─── Messages: typing, send, edit, react, files ────────────
   // Drop typing entries as they expire. Re-scheduled to the soonest expiry each
   // time the set changes (no always-on interval); a fresh TypingStarted bumps an
   // entry's expiry and re-runs this.
@@ -3925,21 +4534,41 @@ function Main() {
   }
 
   // Send a chat message (with any attachments) from a chat tab to its channel.
-  // `options.public` (the composer's "Create public link") mints a share token
-  // for every attachment at upload; the field is left off otherwise.
-  const handleSendMessage = async (tab, text, attachments, replyToId, options = {}) => {
+  // Each attachment goes up under the name and description set in the
+  // composer. `public` mints a share token for that file at upload and is
+  // left off for a private one.
+  const handleSendMessage = async (tab, text, attachments, replyToId) => {
     const channelId = tab.ref
     if (channelId == null) return
     // Sending from a preview tab pins it.
     if (!tab.pinned) dispatchTabs({ type: 'pin', tabId: tab.id })
+    // Answering means the conversation has been caught up on.
+    setUnreadMarkers((prev) => withoutMarker(prev, channelId))
+    // From a window short of the present, the chat goes back to it first, so
+    // the message lands in view (it is started before the send, so the echo
+    // counts as arriving during that load and is caught up on). An in-flight
+    // jump is cancelled so it cannot yank the view away after sending; one that
+    // had dropped a newest-page load gives way to that load again.
+    if (!windowOf(feedWindows, channelId).atLatest) {
+      jumpToPresent(channelId)
+    } else if (historyEntry(historyRef.current, channelId).loading === 'jump') {
+      const entry = historyEntry(historyRef.current, channelId)
+      if (entry.reloadAfterJump) {
+        loadChannelHistory(channelId)
+      } else {
+        entry.gen++
+        entry.loading = null
+        setChatFeed((state) => failLoad(state, channelId, null))
+      }
+    }
 
     const payload = {
       content: text || undefined,
       attachments: attachments.map((a, i) => ({
         ref: i,
-        filename: a.file.name,
-        description: null,
-        ...(options.public ? { public: true } : {})
+        filename: a.name,
+        description: a.description.trim() || null,
+        ...(a.public ? { public: true } : {})
       })),
       // Replies are same-channel only, so `channel_id` is left off (the server
       // rejects it when it names another channel). `fail_if_not_exists` keeps
@@ -3953,7 +4582,7 @@ function Main() {
       'payload_json',
       new Blob([JSON.stringify(payload)], { type: 'application/json' })
     )
-    attachments.forEach((a, i) => formData.append(`files[${i}]`, a.file, a.file.name))
+    attachments.forEach((a, i) => formData.append(`files[${i}]`, a.file, a.name))
     attachments.forEach((a) => URL.revokeObjectURL(a.url))
 
     try {
@@ -3987,11 +4616,10 @@ function Main() {
     if (channelId == null) return
 
     try {
-      const res = await authFetch(`${apiBase()}/channels/${channelId}/messages/${messageId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: trimmed })
-      })
+      const res = await authFetch(
+        `${apiBase()}/channels/${channelId}/messages/${messageId}`,
+        jsonInit('PATCH', { content: trimmed })
+      )
       await throwIfError(res)
       // The server broadcasts MessageUpdated back to us, patching the feed entry.
     } catch (err) {
@@ -4002,13 +4630,15 @@ function Main() {
   // Flip our own reaction in the local feed (add / bump / un-react).
   const toggleReactionLocal = (messageId, emoji) => {
     const self = selfIdRef.current
-    setFeed((prev) =>
-      prev.map((e) => {
-        if (e.type !== 'message' || e.id !== messageId) return e
-        const reactions = e.reactions || []
-        const had = !!reactions.find((r) => r.emoji === emoji)?.me
-        return { ...e, reactions: applyReaction(reactions, emoji, self, !had, self) }
-      })
+    setChatFeed(
+      patchFeed((prev) =>
+        prev.map((e) => {
+          if (e.type !== 'message' || e.id !== messageId) return e
+          const reactions = e.reactions || []
+          const had = !!reactions.find((r) => r.emoji === emoji)?.me
+          return { ...e, reactions: applyReaction(reactions, emoji, self, !had, self) }
+        })
+      )
     )
   }
 
@@ -4053,19 +4683,25 @@ function Main() {
     reactorRequestsRef.current.add(key)
     try {
       const fetched = await fetchReactors(entry.channelId, messageId, emoji, limit)
-      setFeed((prev) =>
-        prev.map((e) =>
-          e.type === 'message' && e.id === messageId
-            ? {
-                ...e,
-                reactions: (e.reactions || []).map((r) => {
-                  if (r.emoji !== emoji || r.count !== chip.count) return r
-                  const known = new Set((r.userIds || []).map(String))
-                  const added = fetched.filter((id) => !known.has(String(id)))
-                  return { ...r, userIds: [...(r.userIds || []), ...added], reactorsLoaded: true }
-                })
-              }
-            : e
+      setChatFeed(
+        patchFeed((prev) =>
+          prev.map((e) =>
+            e.type === 'message' && e.id === messageId
+              ? {
+                  ...e,
+                  reactions: (e.reactions || []).map((r) => {
+                    if (r.emoji !== emoji || r.count !== chip.count) return r
+                    const known = new Set((r.userIds || []).map(String))
+                    const added = fetched.filter((id) => !known.has(String(id)))
+                    return {
+                      ...r,
+                      userIds: [...(r.userIds || []), ...added],
+                      reactorsLoaded: true
+                    }
+                  })
+                }
+              : e
+          )
         )
       )
     } catch (err) {
@@ -4088,7 +4724,9 @@ function Main() {
         method: 'DELETE'
       })
       await throwIfError(res)
-      setFeed((prev) => prev.filter((e) => !(e.type === 'message' && e.id === messageId)))
+      setChatFeed(
+        patchFeed((prev) => prev.filter((e) => !(e.type === 'message' && e.id === messageId)))
+      )
     } catch (err) {
       showError(`Failed to delete message: ${err.message}`, err)
     }
@@ -4139,11 +4777,10 @@ function Main() {
   // FileApiObject, or null on failure.
   const handleSetFilePublic = async (channelId, fileId, isPublic) => {
     try {
-      const res = await authFetch(`${apiBase()}/channels/${channelId}/files/${fileId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ public: isPublic })
-      })
+      const res = await authFetch(
+        `${apiBase()}/channels/${channelId}/files/${fileId}`,
+        jsonInit('PATCH', { public: isPublic })
+      )
       await throwIfError(res)
       return await res.json()
     } catch (err) {
@@ -4167,8 +4804,6 @@ function Main() {
     }
   }
 
-  // Copy a file's share link: the absolute URL, which is what someone without
-  // a session needs.
   // A reset code is shown once, in a small modal with a Copy button.
   const [resetCode, setResetCode] = useState(null)
   const handleIssueResetCode = async (clientId) => {
@@ -4190,6 +4825,8 @@ function Main() {
       (err) => console.error('Copy reset code failed:', err)
     )
 
+  // Copy a file's share link: the absolute URL, which is what someone without
+  // a session needs.
   const handleCopyLink = (publicUrl) => {
     const url = assetUrl(publicUrl)
     if (!url) return
@@ -4210,11 +4847,13 @@ function Main() {
     }
   }
 
+  // #endregion
+
+  // #region ─── Presence and auto-idle ────────────────────────────────
   // Broadcast our mic-mute / deafen status, keeping our current channel.
   const sendStatus = (selfMute, selfDeaf) =>
     sendVoiceState({ self_mute: selfMute, self_deaf: selfDeaf })
 
-  // Let other clients know our mic-mute / deafen status
   useEffect(() => {
     sendStatus(micMuted, deafened)
   }, [micMuted, deafened])
@@ -4280,7 +4919,8 @@ function Main() {
     status: statusOf(presences[client?.id]),
     send: sendAutoPresence,
     // Talking unmuted in voice counts as activity (no mouse/keyboard needed).
-    speaking: voice.selfTalking && !micMuted && !deafened
+    talking: voice.selfTalkingStore,
+    muted: micMuted || deafened
   })
 
   // Manual presence (op 6) is a patch: omitted fields are preserved server-side.
@@ -4329,6 +4969,9 @@ function Main() {
     refreshPresencesRef.current = refreshPresences
   }, [refreshPresences])
 
+  // #endregion
+
+  // #region ─── Settings overlay and app shortcuts ────────────────────
   const [showSettings, setShowSettings] = useState(false)
   // Exit animation is handled by AnimatePresence in the JSX below, so open/
   // close are plain state flips — closing never blocks on a timer.
@@ -4388,6 +5031,9 @@ function Main() {
     poppedOut
   ])
 
+  // #endregion
+
+  // #region ─── Tab navigation helpers ────────────────────────────────
   // In-app tab shortcuts (Settings → Keybinds), off while Settings is open so
   // nothing changes behind it.
   const { appShortcutSettings } = useSettings()
@@ -4426,6 +5072,9 @@ function Main() {
     !!token && !showSettings
   )
 
+  // #endregion
+
+  // #region ─── Display helpers: names, icons, call bar ───────────────
   const connected = !!token
   const serverDisplayName = serverName ?? connectedServer?.nickname ?? 'Connected'
   const titleText = connectedServer
@@ -4500,6 +5149,17 @@ function Main() {
     if (dm) return <IconUser size={17} stroke={2} />
     return fallback
   }
+  // What a chat's beginning-of-history marker shows: the channel's or DM's
+  // name, and its icon (a 1:1 DM's partner avatar), or null for the fallback.
+  const chatChannelInfo = (channelId) => {
+    const ch = channelOf(channelId)
+    const dm = ch?.type === 'dm'
+    return {
+      type: dm ? 'dm' : 'channel',
+      name: channelName(ch),
+      icon: (dm ? dmAvatarOf(ch) : assetUrl(ch?.channel_icon)) || null
+    }
+  }
 
   // A DM chat's call button beside its composer; a channel's chat has none.
   const chatCallAction = (tab) => {
@@ -4555,20 +5215,23 @@ function Main() {
       : []
     return {
       channelId: dm.id,
-      entries: callBarEntries({
-        channelId: dm.id,
-        participants: [{ id: client?.id }, ...dmOthers(dm, client?.id)],
-        selfId: client?.id,
-        joined,
-        clientsById: new Map(clients.map((c) => [c.id, c])),
-        speaking: speakingClients,
-        selfMuted: micMuted,
-        selfDeafened: deafened,
-        streamers: new Set(liveStreams.get(dm.id) ?? []),
-        tileOwners: new Set(tileOwners),
-        ringing: new Set(outgoingRings.channelId === dm.id ? outgoingRings.rings.keys() : []),
-        isOffline: (id) => statusOf(presences[id]) === 'offline'
-      }),
+      // The bar reads who is speaking from the store and builds its entries with it.
+      speaking: voice.speaking,
+      entriesFor: (speaking) =>
+        callBarEntries({
+          channelId: dm.id,
+          participants: [{ id: client?.id }, ...dmOthers(dm, client?.id)],
+          selfId: client?.id,
+          joined,
+          clientsById: new Map(clients.map((c) => [c.id, c])),
+          speaking,
+          selfMuted: micMuted,
+          selfDeafened: deafened,
+          streamers: new Set(liveStreams.get(dm.id) ?? []),
+          tileOwners: new Set(tileOwners),
+          ringing: new Set(outgoingRings.channelId === dm.id ? outgoingRings.rings.keys() : []),
+          isOffline: (id) => statusOf(presences[id]) === 'offline'
+        }),
       joined,
       startedAt: callStartedAt(feed, dm.id),
       compact: tab.kind === 'streams',
@@ -4584,44 +5247,124 @@ function Main() {
     if (popoutWindowRef.current && !popoutWindowRef.current.closed) popoutWindowRef.current.focus()
   }
 
+  // #endregion
+
+  // #region ─── Tab chrome: render, describe, menus ───────────────────
+  // Each chat's rows, filtered once per change of the feed rather than on
+  // every render, so a chat's feed keeps its identity while the feed does.
+  const chatFeedOf = useMemo(() => {
+    const byChannel = new Map()
+    return (channelId) => {
+      if (!byChannel.has(channelId)) {
+        byChannel.set(
+          channelId,
+          feed.filter((e) => e.type === 'system' || e.channelId === channelId)
+        )
+      }
+      return byChannel.get(channelId)
+    }
+  }, [feed])
+
+  // What a chat's callbacks run: this render's code, behind wrappers that keep
+  // one identity, so ChatPanel's callbacks stay the same from render to render.
+  const chatHandlers = useLatestHandlers({
+    send: (tabId, ...args) => handleSendMessage(layout.tabs[tabId], ...args),
+    edit: handleEditMessage,
+    deleteMessage: handleDeleteMessage,
+    setFilePublic: handleSetFilePublic,
+    deleteFile: handleDeleteFile,
+    copyLink: handleCopyLink,
+    react: handleReactMessage,
+    loadReactors: handleLoadReactors,
+    typing: handleTyping,
+    loadOlder: loadOlderMessages,
+    loadNewer: loadNewerMessages,
+    retry: retryHistory,
+    jumpToPresent,
+    landed: clearLanding,
+    jumpTo: jumpToMessage,
+    // "Mark as read" is a command, so it acks at once wherever the list is
+    // scrolled; left to the caught-up rule, a refocus while scrolled up would
+    // bring the divider back at the old cursor.
+    dismissUnread: (channelId) => {
+      setUnreadMarkers((prev) => withoutMarker(prev, channelId))
+      const latest = channels.find((c) => c.id === channelId)?.last_message_id ?? null
+      if (!token || latest === (readStates[channelId] ?? null)) return
+      setReadStates((prev) => ({ ...prev, [channelId]: latest }))
+      markChannelRead(channelId, latest)
+    },
+    unreadSeen: (channelId, afterId) =>
+      setUnreadMarkers((prev) => withMarkerSeen(prev, channelId, afterId)),
+    atBottom: (tabId, channelId, atBottom) =>
+      setChatsAtBottom((prev) => withPanelAtBottom(prev, tabId, channelId, atBottom)),
+    startActivity: handleStartActivity,
+    joinRoom: handleJoinRoom,
+    watchTogether: handleWatchTogether
+  })
+  // Each chat tab's callbacks, bound once to its tab and channel; a tab that
+  // moves to another channel gets a new set.
+  const [chatHandlerSets] = useState(() => new Map())
+  const chatHandlersOf = (tab) => {
+    const held = chatHandlerSets.get(tab.id)
+    if (held?.channelId === tab.ref) return held.handlers
+    const handlers = bindChatHandlers(chatHandlers, tab.id, tab.ref)
+    chatHandlerSets.set(tab.id, { channelId: tab.ref, handlers })
+    return handlers
+  }
+  useEffect(() => {
+    for (const tabId of chatHandlerSets.keys()) {
+      if (!layout.tabs[tabId]) chatHandlerSets.delete(tabId)
+    }
+  }, [layout, chatHandlerSets])
+
   // A pane's view of its active tab; with no tab, the home view (the server
   // traffic log). A chat or Files view works on its own tab's channel.
   const renderTab = (tab) => {
     switch (tab?.kind) {
       case 'chat': {
         const channelId = tab.ref
+        const on = chatHandlersOf(tab)
         return (
           <ChatPanel
-            feed={feed.filter((e) => e.type === 'system' || e.channelId === channelId)}
+            feed={chatFeedOf(channelId)}
             clients={clients}
             selfId={client?.id}
-            onSend={(...args) => handleSendMessage(tab, ...args)}
-            onEditMessage={(messageId, content) => handleEditMessage(channelId, messageId, content)}
-            onDeleteMessage={(messageId) => handleDeleteMessage(channelId, messageId)}
-            onSetFilePublic={(_messageId, fileId, isPublic) =>
-              handleSetFilePublic(channelId, fileId, isPublic)
-            }
-            onDeleteFile={(_messageId, fileId) => handleDeleteFile(channelId, fileId)}
-            onCopyLink={handleCopyLink}
-            onReactMessage={handleReactMessage}
-            onLoadReactors={handleLoadReactors}
-            onTyping={() => handleTyping(channelId)}
+            onSend={on.onSend}
+            onEditMessage={on.onEditMessage}
+            onDeleteMessage={on.onDeleteMessage}
+            onSetFilePublic={on.onSetFilePublic}
+            onDeleteFile={on.onDeleteFile}
+            onCopyLink={on.onCopyLink}
+            onReactMessage={on.onReactMessage}
+            onLoadReactors={on.onLoadReactors}
+            onTyping={on.onTyping}
             onError={showError}
             typingUsers={typingUsersIn(channelId)}
             disabled={channelId == null}
             canModerate={canModerateIn(channelId)}
             channelKey={channelId}
-            onLoadOlder={() => loadOlderMessages(channelId)}
-            hasMoreOlder={channelId != null && !exhaustedChannels.has(channelId)}
+            window={windowOf(feedWindows, channelId)}
+            channelInfo={chatChannelInfo(channelId)}
+            onLoadOlder={on.onLoadOlder}
+            onLoadNewer={on.onLoadNewer}
+            onRetry={on.onRetry}
+            onJumpToPresent={on.onJumpToPresent}
+            landing={landings[channelId] ?? null}
+            onLanded={on.onLanded}
+            unreadMarker={unreadMarkers[channelId] ?? null}
+            onJumpToUnread={on.onJumpToUnread}
+            onDismissUnread={on.onDismissUnread}
+            onUnreadSeen={on.onUnreadSeen}
+            onAtBottom={on.onAtBottom}
             pokeTargetName={dmNameOf(channelId)}
             callAction={chatCallAction(tab)}
             activityCatalog={activityCatalog}
             channelRooms={roomsInChannel(rooms, channelId)}
             roomTabs={activityTabRefs}
             activityAccess={activityAccessIn(channelId)}
-            onStartActivity={(activityId) => handleStartActivity(channelId, activityId)}
-            onJoinRoom={handleJoinRoom}
-            onWatchTogether={(videoId, title) => handleWatchTogether(channelId, videoId, title)}
+            onStartActivity={on.onStartActivity}
+            onJoinRoom={on.onJoinRoom}
+            onWatchTogether={on.onWatchTogether}
           />
         )
       }
@@ -4645,14 +5388,13 @@ function Main() {
             onSetStreamWatched={handleSetStreamWatched}
             onStopSharing={shareControl.stop}
             shareControl={shareControl}
-            streamAudio={streamAudio}
             onSetStreamAudio={setStreamAudioState}
             theatre={theatre}
             onToggleTheatre={toggleTheatre}
             voiceClients={clients
               .filter((c) => c.channel_id === selfChannelId)
               .sort((a, b) => (a.name || '').localeCompare(b.name || ''))}
-            speakingClients={speakingClients}
+            speaking={voice.speaking}
             selfId={client?.id}
             micMuted={micMuted}
             deafened={deafened}
@@ -4669,6 +5411,20 @@ function Main() {
             vanity={vanity}
             isSelf={shown?.id === client?.id}
             onSetAvatar={handleSetAvatar}
+            onSetAbout={handleSetAbout}
+            appVersion={identifiedVersion}
+            selfId={client?.id}
+            selfChannelId={selfChannelId}
+            channels={visibleChannels}
+            rooms={rooms}
+            roomTabs={activityTabRefs}
+            liveStreams={liveStreams}
+            activityNameOf={activityNameOf}
+            onJoinChannel={voice.join}
+            onJoinDmCall={handleJoinDmCall}
+            onJoinAndWatch={handleJoinAndWatch}
+            onJoinRoom={handleJoinRoom}
+            onOpenChannel={handlePreviewChannel}
           />
         )
       }
@@ -4685,6 +5441,9 @@ function Main() {
             canManagePermissions={canManageChannels}
             onSetOverwrite={handleSetChannelOverwrite}
             onDeleteOverwrite={handleDeleteChannelOverwrite}
+            canEdit={canEditChannels}
+            onRename={handleRenameChannel}
+            onSetUserLimit={handleSetChannelUserLimit}
           />
         ) : null
       case 'server-summary':
@@ -4712,8 +5471,8 @@ function Main() {
         ) : null
       }
       case 'bans':
-        // Gated like the old popup: nothing renders without BAN_MEMBERS (the
-        // tab is pruned once the roles say so).
+        // Nothing renders without BAN_MEMBERS (the tab is pruned once the roles
+        // say so).
         return canBanMembers ? <BanListMenu bans={resolvedBans} onUnban={handleUnbanUser} /> : null
       case 'server-admin':
         return canManageServer ? (
@@ -4727,23 +5486,22 @@ function Main() {
           />
         ) : null
       case 'connection-info':
-        return <StreamDebugPanel clients={clients} selfId={client?.id} />
+        return (
+          <StreamDebugPanel
+            clients={clients}
+            selfId={client?.id}
+            mediaState={
+              voiceMediaRecovery.channelId === voice.channelId
+                ? voiceMediaRecovery.state
+                : undefined
+            }
+          />
+        )
       case 'activity': {
         const controller = activitySessions.get(tab.ref)
         const room = controller?.state.room ?? findRoom(rooms, tab.ref)
-        // The creator, or a moderator of the channel (never in a DM).
-        const isCreator = room != null && String(room.creator) === String(client?.id)
         return (
-          <ActivityView
-            controller={controller}
-            activityId={room?.activity_id}
-            activityName={activityNameOf(room)}
-            channelName={channelName(channelOf(room?.channel_id))}
-            roster={clients}
-            onLeave={() => guardedDispatchTabs({ type: 'close', tabId: tab.id })}
-            canEnd={room != null && (isCreator || canModerateIn(room.channel_id))}
-            onEnd={() => handleEndActivity(tab.ref)}
-          />
+          <ActivityView controller={controller} activityId={room?.activity_id} roster={clients} />
         )
       }
       default:
@@ -4772,6 +5530,8 @@ function Main() {
     let title = serverDisplayName
     let icon = glyph(tab.kind === 'server-summary' ? IconServer : IconUsersGroup)
     let call = null
+    let closeIcon = null
+    let closeTitle = null
     if (tab.kind === 'chat') {
       const ch = channelOf(tab.ref)
       title = channelName(ch)
@@ -4800,8 +5560,11 @@ function Main() {
       title = 'Connection Info'
       icon = glyph(IconActivity)
     } else if (tab.kind === 'activity') {
-      title = activityNameOf(activitySessions.get(tab.ref)?.state.room ?? findRoom(rooms, tab.ref))
+      title = activityNameOf(roomOf(tab.ref))
       icon = glyph(speakerRooms.has(tab.ref) ? IconVolume : IconDeviceGamepad2)
+      // Closing an activity's tab leaves its room, so the tab says so.
+      closeIcon = <IconDoorExit size={16} stroke={2} />
+      closeTitle = 'Leave activity'
     }
     return {
       id: tab.id,
@@ -4816,7 +5579,9 @@ function Main() {
       // Streams extends its channel's tab rather than standing on its own.
       narrow: tab.kind === 'streams',
       closable: !group && !isHomeTab(layout, tab.id),
-      pinnable: !group && tab.kind !== 'activity'
+      pinnable: !group && tab.kind !== 'activity',
+      closeIcon,
+      closeTitle
     }
   }
 
@@ -4862,7 +5627,11 @@ function Main() {
                     ? item('unpin', 'Unpin', IconPinnedOff, act('unpin'))
                     : item('pin', 'Pin', IconPin, act('pin'))
                 ]),
-            ...(home ? [] : [item('close', 'Close', IconX, act('close'))])
+            ...(home
+              ? []
+              : tab.kind === 'activity'
+                ? [item('leave-activity', 'Leave activity', IconDoorExit, act('close'))]
+                : [item('close', 'Close', IconX, act('close'))])
           ]),
       item('close-others', 'Close Others', IconSquareX, act('closeOthers')),
       item('close-right', 'Close to the Right', IconArrowBarToRight, act('closeToRight')),
@@ -4885,6 +5654,12 @@ function Main() {
         : []),
       ...(tab.kind === 'streams'
         ? [item('popout', 'Pop Out', IconExternalLink, handlePopout)]
+        : []),
+      ...(tab.kind === 'activity' && canEndRoom(roomOf(tab.ref))
+        ? [
+            'divider',
+            item('end-activity', 'End activity', IconPlayerStop, () => setEndingRoom(tab.ref), true)
+          ]
         : []),
       ...(group && groupLeave
         ? ['divider', item('leave', groupLeave.title, LeaveIcon, groupLeave.onLeave, true)]
@@ -4916,13 +5691,16 @@ function Main() {
       })
     : null
 
+  // #endregion
+
+  // #region ─── Client actions (context value) ────────────────────────
   // Handed to ClientActionsProvider so a client context menu can be opened from
-  // anywhere (currently the sidebar roster and chat message authors).
-  const clientActions = {
-    // The live roster, so an open context menu re-reads its client each render
-    // instead of showing the snapshot it was opened with.
-    clients,
+  // anywhere (currently the sidebar roster and chat message authors). The
+  // handlers keep one identity and run the latest render's code, so the value
+  // changes only with the data it carries.
+  const clientHandlers = useLatestHandlers({
     onOpenDm: handleOpenDm,
+    onCall: handleCallUser,
     onPoke: handlePoke,
     onKick: handleKickUser,
     onKickFromChannel: handleKickFromChannel,
@@ -4931,24 +5709,66 @@ function Main() {
     onUnban: handleUnbanUser,
     onSetAvatar: handleSetAvatar,
     onSetNickname: handleSetNickname,
-    presences,
     onSetPresence: sendPresence,
     onShowClientSummary: handleShowClientSummary,
-    roles,
     onAssignRole: handleAssignRole,
     onRemoveRole: handleRemoveRole,
-    vanity,
     onToggleVanity: handleToggleVanity,
     onOpenRolesGroups: () => setRolesGroupsOpen(true),
     onOpenStreamDebug: () => handleConnectionInfo({ show: true }),
     onWatchStream: handleWatchStream,
-    canKickMembers,
-    canBanMembers,
-    canMuteMembers,
-    isAdmin,
     onIssueResetCode: handleIssueResetCode
-  }
+  })
+  const clientActions = useMemo(
+    () => ({
+      // The live roster, so an open context menu re-reads its client each render
+      // instead of showing the snapshot it was opened with.
+      clients,
+      onOpenDm: clientHandlers.onOpenDm,
+      onCall: clientHandlers.onCall,
+      onPoke: clientHandlers.onPoke,
+      onKick: clientHandlers.onKick,
+      onKickFromChannel: clientHandlers.onKickFromChannel,
+      onGag: clientHandlers.onGag,
+      onBan: clientHandlers.onBan,
+      onUnban: clientHandlers.onUnban,
+      onSetAvatar: clientHandlers.onSetAvatar,
+      onSetNickname: clientHandlers.onSetNickname,
+      presences,
+      onSetPresence: clientHandlers.onSetPresence,
+      onShowClientSummary: clientHandlers.onShowClientSummary,
+      roles,
+      onAssignRole: clientHandlers.onAssignRole,
+      onRemoveRole: clientHandlers.onRemoveRole,
+      vanity,
+      onToggleVanity: clientHandlers.onToggleVanity,
+      onOpenRolesGroups: clientHandlers.onOpenRolesGroups,
+      onOpenStreamDebug: clientHandlers.onOpenStreamDebug,
+      onWatchStream: clientHandlers.onWatchStream,
+      canKickMembers,
+      canBanMembers,
+      canMuteMembers,
+      canManageRoles,
+      isAdmin,
+      onIssueResetCode: clientHandlers.onIssueResetCode
+    }),
+    [
+      clients,
+      presences,
+      roles,
+      vanity,
+      canKickMembers,
+      canBanMembers,
+      canMuteMembers,
+      canManageRoles,
+      isAdmin,
+      clientHandlers
+    ]
+  )
 
+  // #endregion
+
+  // #region ─── Render ────────────────────────────────────────────────
   return (
     <ClientActionsProvider value={clientActions}>
       <VoiceSessionProvider value={voice}>
@@ -4976,7 +5796,7 @@ function Main() {
                     type="button"
                     className="rg-close"
                     onClick={() => setResetCode(null)}
-                    title="Close"
+                    aria-label="Close"
                   >
                     <IconX size={16} />
                   </button>
@@ -5065,7 +5885,6 @@ function Main() {
               onOpenServerAdmin={handleOpenServerAdmin}
               joinRequest={joinRequest}
               onJoinConsumed={handleJoinConsumed}
-              // provide a renderer-level openSettings hook
               onOpenSettings={openSettings}
               servers={servers}
               connectedServer={connectedServer}
@@ -5079,6 +5898,7 @@ function Main() {
               onNotify={showSuccess}
               onCreateChannel={handleCreateChannel}
               onDeleteChannel={handleDeleteChannel}
+              canEditChannels={canEditChannels}
               onReorderChannel={handleReorderChannel}
               onMoveClient={handleMoveClientToChannel}
               onPreviewChannel={handlePreviewChannel}
@@ -5141,7 +5961,7 @@ function Main() {
                     <button
                       className="settings-close-btn"
                       onClick={closeSettings}
-                      title="Close settings"
+                      aria-label="Close settings"
                     >
                       <IconX size={18} />
                     </button>
@@ -5165,10 +5985,21 @@ function Main() {
           {pendingTabClose && (
             <ActivityLeaveDialog onCancel={cancelTabClose} onLeave={confirmTabClose} />
           )}
+          {endingRoom != null && (
+            <ActivityEndDialog
+              name={activityNameOf(roomOf(endingRoom))}
+              onCancel={cancelEndActivity}
+              onEnd={() => {
+                setEndingRoom(null)
+                handleEndActivity(endingRoom)
+              }}
+            />
+          )}
         </div>
       </VoiceSessionProvider>
     </ClientActionsProvider>
   )
+  // #endregion
 }
 
 export default Main

@@ -7,18 +7,19 @@
 ;(() => {
   const $ = (id) => document.getElementById(id)
   const E = wbEngine
-  const { W, H, Q } = E
+  const { W, H, Q, clamp } = E
   const { icon } = wbIcons
   const { el, button, iconButton, toggle, setToggle, tip, openPop, closePop, toast, hex } =
     wbWidgets
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
-  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
+  const NS = 'http://www.w3.org/2000/svg'
 
   // How far off the board a point may lie, in px. The wire allows 64.
   const MARGIN = 60
   const NARROW_UNDER = 560
   const TINY_UNDER = 440
   const MAX_SCALE = 8
+  const ZOOM_STEP = 1.3
   const MAX_RECENTS = 6
   const MAX_TEXT_LINES = 10
   const MAX_PROMPT_CHARS = 80
@@ -306,12 +307,17 @@
     setView({ scale, x: sx - (sx - base.x) * k, y: sy - (sy - base.y) * k }, { animate })
   }
   const zoomFit = (animate = true) => setView(fitView(), { fit: true, animate })
+  const zoomIn = () => zoomAt(ZOOM_STEP, undefined, undefined, true)
+  const zoomOut = () => zoomAt(1 / ZOOM_STEP, undefined, undefined, true)
 
   const toBoard = (event) => ({
     x: (event.clientX - view.x) / view.scale,
     y: (event.clientY - view.y) / view.scale
   })
   const onBoard = (p) => p.x >= 0 && p.y >= 0 && p.x < W && p.y < H
+  // A board coordinate held to the margin.
+  const clampX = (x) => clamp(x, -MARGIN, W + MARGIN)
+  const clampY = (y) => clamp(y, -MARGIN, H + MARGIN)
 
   // The canvas shown is the room's ink with the viewer's unconfirmed ops drawn over it, and the
   // eraser stroke in progress, which can only be shown by taking ink away.
@@ -444,9 +450,14 @@
     placeRing()
   }
 
+  // A colour picked while the tool in hand draws none puts the pen in hand.
+  function penForColor() {
+    if (tool === 'eraser' || tool === 'hand' || tool === 'eyedropper') setTool('pen')
+  }
+
   function setColor(next) {
     color = next & 0xffffff
-    if (tool === 'eraser' || tool === 'hand' || tool === 'eyedropper') setTool('pen')
+    penForColor()
     if (editing) styleText()
     refresh()
   }
@@ -536,8 +547,8 @@
 
   function keepPoint(x, y, factor) {
     const g = gesture
-    const qx = Math.round(clamp(x, -MARGIN, W + MARGIN) * Q)
-    const qy = Math.round(clamp(y, -MARGIN, H + MARGIN) * Q)
+    const qx = Math.round(clampX(x) * Q)
+    const qy = Math.round(clampY(y) * Q)
     const first = g.lives[0].live
     if (first.count && first.lastX() === qx && first.lastY() === qy) return
     for (const { flip, live } of g.lives)
@@ -630,8 +641,8 @@
         dy = Math.sign(dy || 1) * side
       }
     }
-    g.x1 = clamp(g.x0 + dx, -MARGIN, W + MARGIN)
-    g.y1 = clamp(g.y0 + dy, -MARGIN, H + MARGIN)
+    g.x1 = clampX(g.x0 + dx)
+    g.y1 = clampY(g.y0 + dy)
     liveCtx.clearRect(0, 0, W, H)
     for (const d of shapeCorners(g)) {
       E.paintShape(
@@ -678,8 +689,8 @@
 
   // A stamp's copies: where each mirror image sits and how it is turned.
   function stampCopies(x, y, rot) {
-    const qx = Math.round(clamp(x, -MARGIN, W + MARGIN) * Q)
-    const qy = Math.round(clamp(y, -MARGIN, H + MARGIN) * Q)
+    const qx = Math.round(clampX(x) * Q)
+    const qy = Math.round(clampY(y) * Q)
     return flipsNow().map(([fx, fy]) => {
       let turned = rot
       if (fx) turned = 360 - turned
@@ -771,8 +782,8 @@
       previews.set(g.key, trail)
     }
     const p = at ?? toBoard(event)
-    const x = clamp(p.x, -MARGIN, W + MARGIN)
-    const y = clamp(p.y, -MARGIN, H + MARGIN)
+    const x = clampX(p.x)
+    const y = clampY(p.y)
     const now = performance.now()
     trail.pts.push(x, y)
     trail.times.push(now)
@@ -795,7 +806,7 @@
     if (!editing) return
     const size = sizes.text
     const lines = textInput.value.split('\n')
-    textInput.style.font = `${E.TEXT_WEIGHT} ${size}px ${E.FONT}`
+    textInput.style.font = E.fontOf(size)
     textInput.style.lineHeight = E.LINE_HEIGHT
     textInput.style.color = E.css(color)
     textInput.style.caretColor = E.css(color)
@@ -977,11 +988,7 @@
   function hoverMove(event) {
     if (event.pointerType === 'touch') return
     const p = toBoard(event)
-    if (canDraw())
-      wbNet.cursor(
-        Math.round(clamp(p.x, -MARGIN, W + MARGIN) * Q),
-        Math.round(clamp(p.y, -MARGIN, H + MARGIN) * Q)
-      )
+    if (canDraw()) wbNet.cursor(Math.round(clampX(p.x) * Q), Math.round(clampY(p.y) * Q))
     if (tool === 'stamp' && canDraw() && !lapse.open) paintStamps(p.x, p.y, 0, 0.45)
     if (tool === 'eyedropper') {
       const seen = colorAt(p)
@@ -1078,7 +1085,6 @@
   function cursorFor(id) {
     let c = cursors.get(id)
     if (c) return c
-    const NS = 'http://www.w3.org/2000/svg'
     const arrow = document.createElementNS(NS, 'svg')
     arrow.setAttribute('viewBox', '0 0 16 16')
     const path = document.createElementNS(NS, 'path')
@@ -1192,15 +1198,17 @@
     // where two overlap.
     fxCtx.lineCap = 'butt'
     const css = E.css(pv.color)
+    // Each piece is a glow, the colour and a white core: [width, style, alpha].
+    const layers = [
+      [pv.size * 2.2, css, 0.28],
+      [pv.size, css, 0.9],
+      [pv.size * 0.4, '#fff', 0.9]
+    ]
     for (let i = 1; i < times.length; i++) {
       const left = 1 - (now - times[i]) / LASER_MS
       if (left <= 0) continue
       const j = i * 2
-      for (const [width, style, alpha] of [
-        [pv.size * 2.2, css, 0.28],
-        [pv.size, css, 0.9],
-        [pv.size * 0.4, '#fff', 0.9]
-      ]) {
+      for (const [width, style, alpha] of layers) {
         fxCtx.beginPath()
         fxCtx.moveTo(pts[j - 2], pts[j - 1])
         fxCtx.lineTo(pts[j], pts[j + 1])
@@ -1294,7 +1302,6 @@
     ui.redo = iconButton('redo', 'Redo', redo, 'Ctrl Shift Z')
     ui.mirror = iconButton('mirror-off', 'Mirror', () => openMirror(), 'V')
     ui.ink = button('icon-btn ink-btn', null, () => openInk(), 'Ink')
-    const NS = 'http://www.w3.org/2000/svg'
     const gauge = document.createElementNS(NS, 'svg')
     gauge.setAttribute('viewBox', '0 0 24 24')
     gauge.classList.add('gauge')
@@ -1320,9 +1327,9 @@
       el(
         'span',
         'zoom-group',
-        iconButton('minus', 'Zoom out', () => zoomAt(1 / 1.3, undefined, undefined, true), '-'),
+        iconButton('minus', 'Zoom out', zoomOut, '-'),
         ui.zoomLevel,
-        iconButton('plus', 'Zoom in', () => zoomAt(1.3, undefined, undefined, true), '+'),
+        iconButton('plus', 'Zoom in', zoomIn, '+'),
         el('span', 'sep')
       ),
       ui.people,
@@ -1532,12 +1539,21 @@
 
   const title = (text, aside) => el('p', 'pop-title', el('span', null, text), aside)
   const label = (text) => el('span', 'label', text)
+  // A slider from 0 to 1000; what it stands for is the caller's.
+  const slider = (name) => {
+    const range = el('input', 'range')
+    range.type = 'range'
+    range.min = 0
+    range.max = 1000
+    range.setAttribute('aria-label', name)
+    return range
+  }
 
   function openColor() {
     pop('color', ui.color, 'color', (card) => {
       const picker = wbWidgets.colorPicker((picked) => {
         color = picked
-        if (tool === 'eraser' || tool === 'hand' || tool === 'eyedropper') setTool('pen')
+        penForColor()
         if (editing) styleText()
         refreshDock()
         mark()
@@ -1583,11 +1599,7 @@
       const [lo, hi] = sizeRange(key)
       const dot = el('span', 'size-dot')
       const value = el('small')
-      const range = el('input', 'range')
-      range.type = 'range'
-      range.min = 0
-      range.max = 1000
-      range.setAttribute('aria-label', 'Size')
+      const range = slider('Size')
       // The slider runs on a curve, so the small sizes have most of its travel.
       const toSize = (v) => lo + (hi - lo) * (v / 1000) ** 2
       const toSlider = (size) => Math.round(1000 * Math.sqrt((size - lo) / (hi - lo)))
@@ -1963,9 +1975,9 @@
       const zoomRow = el(
         'div',
         'seg zoom-row',
-        button(null, icon('minus'), () => zoomAt(1 / 1.3, undefined, undefined, true), 'Zoom out'),
+        button(null, icon('minus'), zoomOut, 'Zoom out'),
         button(null, 'Fit', () => zoomFit(), 'Fit the board'),
-        button(null, icon('plus'), () => zoomAt(1.3, undefined, undefined, true), 'Zoom in')
+        button(null, icon('plus'), zoomIn, 'Zoom in')
       )
       card.append(prompt, lapseRow, el('hr'), paper, clear, zoomRow)
       const update = () => {
@@ -2197,12 +2209,8 @@
     $('view').after(lapse.canvas)
     app.classList.add('lapsing')
 
-    const range = el('input', 'range')
-    range.type = 'range'
-    range.min = 0
-    range.max = 1000
+    const range = slider('Position')
     range.value = 0
-    range.setAttribute('aria-label', 'Position')
     range.addEventListener('input', () => {
       lapse.playing = false
       lapse.pos = (Number(range.value) / 1000) * lapse.total
@@ -2422,8 +2430,8 @@
       if (key === 'z') event.shiftKey ? redo() : undo()
       else if (key === 'y') redo()
       else if (key === 's') openSave()
-      else if (key === '=' || key === '+') zoomAt(1.3, undefined, undefined, true)
-      else if (key === '-') zoomAt(1 / 1.3, undefined, undefined, true)
+      else if (key === '=' || key === '+') zoomIn()
+      else if (key === '-') zoomOut()
       else if (key === '0') zoomFit()
       else return
       event.preventDefault()
@@ -2449,8 +2457,8 @@
     if (event.repeat && key !== '[' && key !== ']') return
     if (key === '[') stepSize(-1)
     else if (key === ']') stepSize(1)
-    else if (key === '=' || key === '+') zoomAt(1.3, undefined, undefined, true)
-    else if (key === '-') zoomAt(1 / 1.3, undefined, undefined, true)
+    else if (key === '=' || key === '+') zoomIn()
+    else if (key === '-') zoomOut()
     else if (key === '0') zoomFit()
     else if (key === 'v') cycleMirror()
     else if (lapse.open) return
@@ -2494,5 +2502,8 @@
   layout()
   refresh()
   addEventListener('resize', layout)
-  new ResizeObserver(layout).observe(app)
+  const resized = new ResizeObserver(layout)
+  resized.observe(app)
+  // The dock's border only shows once the theme arrives, after the first layout.
+  resized.observe($('dock'), { box: 'border-box' })
 })()

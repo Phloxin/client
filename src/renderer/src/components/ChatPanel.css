@@ -135,7 +135,8 @@
     color 0.15s ease;
 }
 
-.chat-jump-pill:hover {
+.chat-jump-pill:hover:not([aria-busy='true']),
+.chat-jump-pill:focus-visible {
   background: var(--color-surface);
   color: var(--color-text);
 }
@@ -144,6 +145,280 @@
   background: var(--color-primary);
   border-color: var(--color-primary);
   color: var(--color-accent-contrast);
+}
+
+.chat-jump-pill.has-new:hover:not([aria-busy='true']),
+.chat-jump-pill.has-new:focus-visible {
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
+  color: var(--color-accent-contrast);
+}
+
+/* The pill while the present's messages load: a second press does nothing. */
+.chat-jump-pill[aria-busy='true'] {
+  cursor: progress;
+}
+
+/* ── Unread messages ─────────────────────────────────────────────────── */
+
+/* The "New" line above the first unread message, in the accent of the unread
+   dot, with its tag at the right end. */
+.chat-unread-divider {
+  display: flex;
+  align-items: center;
+  padding: 6px 24px;
+}
+
+.chat-unread-divider-line {
+  flex: 1;
+  height: 1px;
+  background: var(--color-primary);
+  /* Drawn in from the tag when a jump lands on it. */
+  transform-origin: right center;
+}
+
+.chat-unread-divider-tag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--color-primary);
+  color: var(--color-accent-contrast);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-bold);
+  line-height: 1.4;
+}
+
+/* The unread bar's place: first in the list, stuck to the top of the view. It
+   has no height, so the bar adds nothing to the list's. */
+.chat-unread-bar-slot {
+  position: sticky;
+  top: 8px;
+  z-index: 5;
+  flex-shrink: 0;
+  height: 0;
+  display: flex;
+  justify-content: center;
+  padding: 0 16px;
+}
+
+.chat-unread-bar {
+  display: flex;
+  max-width: min(420px, 100%);
+  border-radius: 999px;
+  box-shadow: var(--shadow-2);
+  transition: transform 0.15s ease;
+}
+
+.chat-unread-bar button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 14px;
+  border: none;
+  background: var(--color-primary);
+  color: var(--color-accent-contrast);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.3;
+  white-space: nowrap;
+  transition: background 0.15s ease;
+}
+
+.chat-unread-bar .chat-unread-bar-jump {
+  border-radius: 999px 0 0 999px;
+}
+
+.chat-unread-bar .chat-unread-bar-dismiss {
+  border-radius: 0 999px 999px 0;
+}
+
+/* The hairline between the two parts. */
+.chat-unread-bar-dismiss::before {
+  content: '';
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 0;
+  width: 1px;
+  background: color-mix(in srgb, var(--color-accent-contrast) 30%, transparent);
+}
+
+.chat-unread-bar button:hover:not([aria-busy='true']),
+.chat-unread-bar button:focus-visible {
+  background: var(--color-primary-hover);
+}
+
+.chat-unread-bar button:focus-visible {
+  z-index: 1;
+}
+
+/* The jump while its messages load: no hover, and a second press does nothing. */
+.chat-unread-bar button[aria-busy='true'] {
+  cursor: progress;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-anim-overlays='on'] .chat-unread-bar:has(button:active:not([aria-busy='true'])) {
+    transform: scale(0.97);
+  }
+}
+
+/* ── Ends of the loaded history (ChatFeedEdge) ───────────────────────── */
+
+/* A loader or a failed page at one end of the list, else an empty row of the
+   same height, so either appearing moves nothing. */
+.chat-feed-edge {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 24px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.chat-feed-edge-failed {
+  color: var(--color-text-secondary);
+}
+
+/* Retry inside an edge row: a text button. */
+.chat-feed-retry {
+  display: inline-block;
+  padding: 2px 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--color-primary);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  transition:
+    color 0.15s ease,
+    transform 0.15s ease;
+}
+
+.chat-feed-retry:hover,
+.chat-feed-retry:focus-visible {
+  text-decoration: underline;
+}
+
+/* The start of the channel: who or what it is, then a hairline above the
+   first day divider. */
+.chat-feed-start {
+  flex-shrink: 0;
+  padding: 32px 24px 8px;
+}
+
+.chat-feed-start-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--color-background-mute);
+  color: var(--color-text-tertiary);
+}
+
+html[data-transparency='true'] .chat-feed-start-icon {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) var(--transparency-opacity, 85%),
+    transparent
+  );
+}
+
+.chat-feed-start-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.chat-feed-start-title {
+  margin-top: 12px;
+  font-size: var(--font-size-xl);
+  font-weight: var(--font-weight-bold);
+  line-height: 1.25;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.chat-feed-start-line {
+  margin-top: 4px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-secondary);
+}
+
+.chat-feed-start-rule {
+  height: 1px;
+  margin-top: 16px;
+  background: var(--hairline);
+}
+
+/* A chat with nothing to show yet: centred in the list. */
+.chat-feed-first-load {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 24px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.chat-feed-first-load-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-feed-first-load .chat-feed-edge-failed {
+  font-size: var(--font-size-sm);
+}
+
+/* The first load's Retry: a bordered secondary button. */
+.chat-feed-retry-btn {
+  padding: 7px 16px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    transform 0.15s ease;
+}
+
+.chat-feed-retry-btn:hover,
+.chat-feed-retry-btn:focus-visible {
+  color: var(--color-text);
+  background: var(--color-border-light);
+}
+
+html[data-transparency='true'] .chat-feed-retry-btn {
+  background: color-mix(
+    in srgb,
+    var(--color-surface) var(--transparency-opacity, 85%),
+    transparent
+  );
+}
+
+html[data-transparency='true'] .chat-feed-retry-btn:hover,
+html[data-transparency='true'] .chat-feed-retry-btn:focus-visible {
+  background: color-mix(
+    in srgb,
+    var(--color-border-light) var(--transparency-opacity, 85%),
+    transparent
+  );
 }
 
 /* System notices: quiet centered service lines. */
@@ -556,8 +831,8 @@
   margin-left: 6px;
 }
 
-/* Right-click menu on own messages. Shell/item styling comes from the shared
-   client-context-menu classes (VoiceChannel.css); just size it for two items. */
+/* Right-click menu on a message. Shell/item styling comes from the shared
+   client-context-menu classes (VoiceChannel.css); this only sizes it. */
 .client-context-menu.chat-message-menu {
   min-width: 170px;
   padding: var(--spacing-xs);
@@ -743,6 +1018,61 @@
   height: auto;
 }
 
+/* A large diagram: a bounded preview plus a button to the lightbox. The frame
+   hugs the preview but stays wide enough that the button text never wraps, and
+   never wider than the column. */
+.chat-mermaid.collapsed {
+  width: fit-content;
+  min-width: 180px;
+  max-width: min(640px, 100%);
+}
+
+/* The preview width sets the scale and the viewBox gives the height, so there
+   are no letterbox bars. It sits on this wrapper rather than the svg because
+   Mermaid's inline max-width on the svg would beat a max-width set here, and
+   a narrow column must still shrink the preview. */
+.chat-mermaid-preview {
+  width: var(--chat-mermaid-preview-width);
+  max-width: 100%;
+  max-height: var(--chat-mermaid-preview-height);
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+.chat-mermaid.collapsed svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* Cut off at the bottom: fade out so it reads as "continues below" on any
+   theme's background. */
+.chat-mermaid-preview.cropped {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 48px), transparent);
+}
+
+.chat-mermaid-more {
+  display: block;
+  margin-top: 6px;
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  color: var(--color-primary);
+  cursor: pointer;
+}
+
+.chat-mermaid-more:hover {
+  text-decoration: underline;
+}
+
+.chat-mermaid-more:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
 .chat-mermaid-error {
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
@@ -899,6 +1229,80 @@
   cursor: default;
 }
 
+/* Inline preview of a text attachment, under its card. */
+.chat-attachment-text {
+  display: flex;
+  flex-direction: column;
+  width: 380px;
+  max-width: 100%;
+  margin-top: 4px;
+  background: var(--color-background-mute);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.chat-attachment-text-body {
+  margin: 0;
+  padding: 8px 12px;
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  white-space: pre;
+  tab-size: 4;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.chat-attachment-text.expanded .chat-attachment-text-body {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+/* The height of a collapsed preview, held while the text loads. */
+.chat-attachment-text-loading {
+  box-sizing: content-box;
+  height: 6lh;
+}
+
+.chat-attachment-text-note {
+  padding: 6px 12px;
+  border-top: 1px solid var(--hairline);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.chat-attachment-text-link {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: var(--color-primary);
+  cursor: pointer;
+}
+
+.chat-attachment-text-link:hover {
+  text-decoration: underline;
+}
+
+.chat-attachment-text-toggle {
+  padding: 4px 12px 6px;
+  border: none;
+  border-top: 1px solid var(--hairline);
+  background: transparent;
+  font: inherit;
+  font-size: var(--font-size-xs);
+  text-align: left;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.chat-attachment-text-toggle:hover {
+  color: var(--color-text);
+}
+
 /* ── Link/media embeds: card with an accent signal bar. ────────────────── */
 
 .chat-embed {
@@ -952,7 +1356,6 @@ a.chat-embed-title:hover {
   filter: brightness(1.08);
 }
 
-/* YouTube click-to-play facade. */
 /* Watch together on a YouTube embed, in the look of an activity card's Join. */
 .chat-embed-watch {
   display: block;
@@ -983,6 +1386,7 @@ a.chat-embed-title:hover {
   opacity: 0.5;
 }
 
+/* YouTube click-to-play facade. */
 .chat-embed-play {
   position: relative;
   display: block;
@@ -1133,6 +1537,15 @@ button.chat-reply-preview:focus-visible {
   font-size: var(--font-size-sm);
 }
 
+/* Background Transparency: fades with the opacity setting, like the composer below it. */
+html[data-transparency='true'] .chat-replying-bar {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) var(--transparency-opacity, 85%),
+    transparent
+  );
+}
+
 .chat-replying-text {
   flex: 1;
   min-width: 0;
@@ -1154,90 +1567,6 @@ button.chat-reply-preview:focus-visible {
 
 .chat-replying-cancel:hover {
   background: var(--color-background-soft);
-  color: var(--color-text);
-}
-
-/* ── Pending attachment previews (above the composer) ──────────────────── */
-
-.chat-attachment-previews {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-sm);
-  padding: 8px 20px 0;
-}
-
-.chat-attachment-preview {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
-  background: var(--color-background-mute);
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-sm);
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-sm);
-  max-width: 240px;
-}
-
-.chat-attachment-preview img {
-  width: 30px;
-  height: 30px;
-  object-fit: cover;
-  border-radius: var(--radius-xs);
-}
-
-.chat-attachment-preview-name {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-
-.chat-attachment-remove {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  flex-shrink: 0;
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--color-text-tertiary);
-  cursor: pointer;
-  transition:
-    background 0.12s ease,
-    color 0.12s ease;
-}
-
-.chat-attachment-remove:hover {
-  background: color-mix(in srgb, var(--color-danger) 15%, transparent);
-  color: var(--color-danger);
-}
-
-/* "Create public link" row under the pending attachments: one quiet line in
-   the reply bar's tone, applying to every file in the message. */
-.chat-share-public {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  align-self: flex-start;
-  margin: 6px 20px 0;
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-sm);
-  white-space: nowrap;
-  cursor: pointer;
-  user-select: none;
-}
-
-.chat-share-public input {
-  margin: 0;
-  accent-color: var(--color-primary);
-  cursor: pointer;
-}
-
-.chat-share-public:hover {
   color: var(--color-text);
 }
 
@@ -1314,11 +1643,13 @@ button.chat-reply-preview:focus-visible {
   margin: 8px 20px 16px;
 }
 
+/* The box: pending attachments (ComposerAttachments) on top when there are
+   any, then the text row. The box grows upward as the strip opens, since the
+   composer is docked at the bottom. */
 .chat-input-bar {
   position: relative; /* anchors the @mention autocomplete popup */
   display: flex;
-  align-items: flex-end;
-  gap: 4px;
+  flex-direction: column;
   flex: 1 1 auto;
   min-width: 0;
   padding: 6px;
@@ -1333,6 +1664,22 @@ button.chat-reply-preview:focus-visible {
 .chat-input-bar:focus-within {
   border-color: color-mix(in srgb, var(--color-primary) 55%, transparent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 12%, transparent);
+}
+
+/* Background Transparency: the composer's own alpha, scaled by the opacity setting. */
+html[data-transparency='true'] .chat-input-bar {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) calc(0.85 * var(--transparency-opacity, 85%)),
+    transparent
+  );
+}
+
+.chat-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 0;
 }
 
 /* The composer's editor (ComposerEditor): one text layer that grows to its

@@ -9,20 +9,24 @@ import { frameJitterMs, interFrameSnapshot } from './streamStats'
 let getRemoteConsumers = () => new Map()
 let getProducers = () => []
 let getShareContexts = () => []
+let getAttenuation = () => null
 let dropVoiceSocket = () => {}
 
 export function configureTestHooks(dependencies = {}) {
   if (dependencies.getRemoteConsumers) getRemoteConsumers = dependencies.getRemoteConsumers
   if (dependencies.getProducers) getProducers = dependencies.getProducers
   if (dependencies.getShareContexts) getShareContexts = dependencies.getShareContexts
+  if (dependencies.getAttenuation) getAttenuation = dependencies.getAttenuation
   if (dependencies.dropVoiceSocket) dropVoiceSocket = dependencies.dropVoiceSocket
 }
+
+const ownerOf = (entry) => (entry.clientId == null ? null : String(entry.clientId))
 
 function consumers() {
   return [...getRemoteConsumers().values()].map((entry) => ({
     consumerId: entry.consumerId,
     kind: entry.kind,
-    owner: entry.clientId == null ? null : String(entry.clientId),
+    owner: ownerOf(entry),
     sourceKind: entry.consumer?.appData?.source?.kind ?? null,
     sinkNode: entry.sinkNode
   }))
@@ -44,11 +48,7 @@ const interFrameBefore = new Map()
 const NO_FRAMES = { totalInterFrameDelay: 0, totalSquaredInterFrameDelay: 0, framesDecoded: 0 }
 
 async function consumerStats(entry) {
-  const base = {
-    consumerId: entry.consumerId,
-    kind: entry.kind,
-    owner: entry.clientId == null ? null : String(entry.clientId)
-  }
+  const base = { consumerId: entry.consumerId, kind: entry.kind, owner: ownerOf(entry) }
   try {
     const report = await entry.consumer.getStats()
     for (const s of report.values()) {
@@ -188,6 +188,11 @@ if (typeof window !== 'undefined' && window.api?.isTestHarness) {
     rtcStats,
     nativeShare,
     nativePreview,
+    // Stream attenuation (soup/playback.js), read only: { settings, selfTalking, target,
+    // busGain, talkers: [{ clientId, talking }] }. selfTalking is already masked by mute,
+    // target is the gain the streams head for, busGain the stream bus's gain now (null
+    // without one), talkers every remote mic.
+    attenuation: () => getAttenuation(),
     setStreamPreviewBehind: (value) => setStreamPreviewBehind(value === true),
     dropVoiceSocket: () => dropVoiceSocket(),
     // Desktop notifications (main/osNotifications.js), which main records instead of showing

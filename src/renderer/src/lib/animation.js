@@ -12,7 +12,6 @@ function sameEntries(a, b) {
   return true
 }
 
-// True when the OS prefers reduced motion.
 export function prefersReducedMotion() {
   return (
     typeof window !== 'undefined' &&
@@ -34,7 +33,14 @@ export function prefersReducedMotion() {
 // `items` array reference (e.g. the self-join cascade re-running this effect)
 // would demote a just-added key to 'present' before the browser ever painted
 // 'entering' — so the animation would silently not play.
-export function useAnimatedPresence(items, getKey, { enabled = true, enterDuration = 320 } = {}) {
+//
+// An update that brings more than `maxEntering` new keys at once (a whole page
+// of history, say) tags none of them: they simply appear.
+export function useAnimatedPresence(
+  items,
+  getKey,
+  { enabled = true, enterDuration = 320, maxEntering = Infinity } = {}
+) {
   const [rendered, setRendered] = useState(() =>
     items.map((item) => ({ key: getKey(item), item, status: 'present' }))
   )
@@ -52,12 +58,15 @@ export function useAnimatedPresence(items, getKey, { enabled = true, enterDurati
   useLayoutEffect(() => {
     const timers = enterTimersRef.current
     const prevKeys = new Set(renderedRef.current.map((r) => r.key))
+    const keys = items.map((item) => getKeyRef.current(item))
+    const isNew = (key) => !prevKeys.has(key) && !timers.has(key)
+    const animate = enabled && keys.filter(isNew).length <= maxEntering
 
-    const next = items.map((item) => {
-      const key = getKeyRef.current(item)
+    const next = items.map((item, i) => {
+      const key = keys[i]
       // Begin the enter phase for a brand-new key: tag it 'entering' and start
       // the timer that will demote it once the animation has played.
-      if (enabled && !prevKeys.has(key) && !timers.has(key)) {
+      if (animate && isNew(key)) {
         const id = setTimeout(() => {
           timers.delete(key)
           const demoted = renderedRef.current.map((r) =>
@@ -83,9 +92,8 @@ export function useAnimatedPresence(items, getKey, { enabled = true, enterDurati
     if (sameEntries(next, renderedRef.current)) return
     renderedRef.current = next
     setRendered(next)
-  }, [items, enabled, enterDuration])
+  }, [items, enabled, enterDuration, maxEntering])
 
-  // Clear any pending timers on unmount.
   useLayoutEffect(
     () => () => {
       for (const id of enterTimersRef.current.values()) clearTimeout(id)

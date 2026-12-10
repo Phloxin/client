@@ -1,10 +1,21 @@
 import { getServerHost } from '../serverConfig'
 import { configureMediaDevices, shortDeviceId, subscribeDeviceChange } from '../mediaDevices'
+import {
+  applyRamp,
+  detectorsNeeded,
+  duckTarget,
+  normalizeAttenuation,
+  rampPlan
+} from '../streamAttenuation'
 
 let getRemoteConsumers = () => new Map()
+// (stream, { audioContext, sourceNode, onTalkingChange }) -> stop. Handed in by
+// soup so this module doesn't pull in the mic chain (RNNoise, the mic context).
+let createTalkingDetector = null
 
 export function configurePlayback(dependencies = {}) {
   if (dependencies.getRemoteConsumers) getRemoteConsumers = dependencies.getRemoteConsumers
+  if (dependencies.createTalkingDetector) createTalkingDetector = dependencies.createTalkingDetector
 }
 
 let soundMuted = false
@@ -29,36 +40,48 @@ const STREAM_AUDIO_OVERRIDES_KEY = 'streamAudioOverrides'
 const DEFAULT_AUDIO_STATE = { volume: 1, muted: false }
 // Stream-audio state is shown in the UI (the stream view's sliders and mute
 // badges), so changes and per-host reloads are broadcast to subscribers.
-const streamAudioListeners = new Set()
+const streamAudioListeners = createListeners('stream audio')
+// A client's mic level has more than one control (the sidebar row's menu, the
+// profile page), so its changes are broadcast too. A reload for a new server
+// host is not: no control for a client outlives the connection to its server.
+const clientAudioListeners = createListeners('client audio')
 const clientAudioOverrides = createAudioOverrideStore(CLIENT_AUDIO_OVERRIDES_KEY)
-const streamAudioOverrides = createAudioOverrideStore(
-  STREAM_AUDIO_OVERRIDES_KEY,
-  notifyStreamAudioListeners
-)
+// What getAllStreamAudioState returns, kept until the overrides change so a
+// subscriber can tell a change by identity; null once they have.
+let streamAudioSnapshot = null
+const streamAudioOverrides = createAudioOverrideStore(STREAM_AUDIO_OVERRIDES_KEY, () => {
+  streamAudioSnapshot = null
+  streamAudioListeners.notify()
+})
 
 // ─── Rebuildable remote-audio Web Audio graph ────────────────────
 // Given an audio entry (carries stream / clientId / producedType), build the
 // playback graph: one source node off entry.stream on the shared playback
-// context -> gain (per-client volume, may exceed 1) -> destination. Speaking
-// rings come from the server's Speakers event, so nothing here analyses the
-// received audio. Gain starts at 0; callers must run
-// applyAllAudioState() afterwards to set the real volume. Isolated from the
-// <audio> element so the graph can be torn down and rebuilt (health self-heal)
-// without dropping the WebRTC track pull.
+// context -> gain (per-client volume, may exceed 1) -> destination. Stream
+// audio passes through the context's stream bus on the way (see Stream
+// attenuation). Speaking rings come from the server's Speakers event; the only
+// analysis of received audio is the talking detector a mic entry carries while
+// stream attenuation needs one, tapped off the same source node. Gain starts at
+// 0; callers must run applyAllAudioState() afterwards to set the real volume.
+// Isolated from the <audio> element so the graph can be torn down and rebuilt
+// (health self-heal) without dropping the WebRTC track pull.
 export function buildAudioGraph(entry) {
   const ctx = getPlaybackContext()
   const srcNode = ctx.createMediaStreamSource(entry.stream)
   const gainNode = ctx.createGain()
-  gainNode.gain.value = 0 // start silent; applyAllAudioState() sets the real value
+  gainNode.gain.value = 0
   srcNode.connect(gainNode)
-  gainNode.connect(ctx.destination)
+  gainNode.connect(entry.producedType === 'ScreenShareAudio' ? streamBusFor(ctx) : ctx.destination)
 
   entry.srcNode = srcNode
   entry.gain = gainNode
 }
 
 // Tear down only the rebuildable graph nodes (leaves the <audio> element alone).
+// Every way a graph goes (removal, a heal rebuild, a context replacement, a
+// session reset, a failed build) passes here, so the talking detector goes too.
 export function teardownAudioGraph(entry) {
+  stopTalkDetector(entry)
   try {
     entry.srcNode?.disconnect()
   } catch {
@@ -71,6 +94,8 @@ export function teardownAudioGraph(entry) {
   }
   entry.srcNode = null
   entry.gain = null
+  // A talker whose graph just went must not hold the duck.
+  applyStreamDuck()
 }
 
 // Lazily create (and resume) the shared playback AudioContext. Created on the
@@ -272,7 +297,7 @@ export function setMasterVolume(volume) {
   applyAllAudioState()
 }
 
-// Mutes/unmutes playback of all remote audio (deafen).
+// Deafen. Mutes remote mic audio only; stream audio keeps its own level (applyAllAudioState).
 export function setSoundMuted(muted) {
   soundMuted = muted
   applyAllAudioState()
@@ -320,6 +345,165 @@ export function applyAllAudioState() {
     }
     rampGainTo(entry.gain, gain)
   }
+  // Every build, deafen and override change ends here, and each can change who
+  // is heard talking.
+  syncAttenuation()
+}
+
+// ─── Stream attenuation ──────────────────────────────────────────
+// While someone talks, every watched stream plays quieter by the user's amount
+// (streamAttenuation.js). Talking is decided here from each remote mic's
+// decoded audio, by a detector tapped off the entry's own source node: the
+// speaking flag on the wire is "sound", which steady noise keeps lit.
+//
+// The duck is automation on one bus per playback context that all stream audio
+// passes through after its own gain, so it never fights the user-volume ramp,
+// and per-stream, per-client and master levels compose with it unchanged. A
+// default GainNode mixes mono and stereo exactly as the destination does.
+let attenuation = normalizeAttenuation()
+// Our own talking, already masked by mute and the settings mic test.
+let selfTalking = false
+// { context, node, scheduledTarget }, made only by a stream entry's build. The
+// last scheduled target lives on the bus because only a bus has one: kept
+// beside it, it would move while there's no bus to apply it to, and the next
+// real change would then be skipped as already scheduled.
+let streamBus = null
+
+// The bus on `ctx`, made on first use at the gain this moment calls for. No
+// ramp: nothing plays through it yet.
+function streamBusFor(ctx) {
+  if (streamBus?.context !== ctx) {
+    const target = currentDuckTarget()
+    const node = ctx.createGain()
+    node.gain.value = target
+    node.connect(ctx.destination)
+    streamBus = { context: ctx, node, scheduledTarget: target }
+  }
+  return streamBus.node
+}
+
+function isMicEntry(entry) {
+  return entry.kind === 'audio' && entry.producedType !== 'ScreenShareAudio'
+}
+
+// Read off the entries each time, with no talker list of its own, so nothing
+// can go stale: an entry's state goes with the entry.
+function remoteTalkers() {
+  const talkers = []
+  for (const entry of getRemoteConsumers().values()) {
+    if (isMicEntry(entry)) talkers.push({ clientId: entry.clientId, talking: !!entry.talking })
+  }
+  return talkers
+}
+
+// A client muted or turned to 0 here can't be heard, so their talking doesn't
+// duck anything.
+function isClientAudible(clientId) {
+  const override = clientAudioOverrides.get(clientId)
+  return !override?.muted && (override?.volume ?? 1) > 0
+}
+
+function currentDuckTarget() {
+  return duckTarget({
+    settings: attenuation,
+    deafened: soundMuted,
+    selfTalking,
+    talkers: remoteTalkers(),
+    isClientAudible
+  })
+}
+
+// Moves the bus toward the current target. Never calls getPlaybackContext(),
+// which creates and resumes one: without a bus there is nothing to duck, and
+// the next stream's bus starts at the right gain.
+function applyStreamDuck() {
+  // A dropped or replaced context's bus would keep the closed context alive.
+  if (streamBus && streamBus.context !== playbackContext) streamBus = null
+  if (!streamBus) return
+  const plan = rampPlan(streamBus.scheduledTarget, currentDuckTarget())
+  if (!plan) return
+  applyRamp(streamBus.node.gain, streamBus.context.currentTime, plan)
+  streamBus.scheduledTarget = plan.target
+}
+
+function attachTalkDetector(entry) {
+  if (!createTalkingDetector) return
+  // The token is in place before the factory runs: the detector reads once
+  // synchronously before it returns its stop.
+  const detector = {}
+  entry.talkDetector = detector
+  try {
+    detector.stop = createTalkingDetector(entry.stream, {
+      audioContext: entry.srcNode.context,
+      sourceNode: entry.srcNode,
+      onTalkingChange: (on) => {
+        // A stopped or replaced detector's last word (its final "not talking").
+        if (entry.talkDetector !== detector) return
+        entry.talking = on
+        applyStreamDuck()
+      }
+    })
+  } catch (err) {
+    console.error('[Soup] stream attenuation talking detector failed:', err)
+    entry.talkDetector = null
+    entry.talking = false
+  }
+}
+
+// The token goes first, so the detector's final "not talking" is ignored and
+// the caller decides when the duck is re-applied.
+function stopTalkDetector(entry) {
+  const detector = entry.talkDetector
+  entry.talkDetector = null
+  entry.talking = false
+  try {
+    detector?.stop?.()
+  } catch (err) {
+    console.warn('[Soup] stream attenuation talking detector stop failed:', err)
+  }
+}
+
+// Detectors run whenever ducking for others can happen, not only while a stream
+// is heard: attaching on watch or undeafen would restart the noise floor
+// exactly when the duck becomes audible, and the target already covers both.
+function syncTalkDetectors() {
+  const needed = detectorsNeeded(attenuation)
+  for (const entry of getRemoteConsumers().values()) {
+    if (!isMicEntry(entry) || !entry.srcNode) continue
+    if (needed && !entry.talkDetector) attachTalkDetector(entry)
+    else if (!needed && entry.talkDetector) stopTalkDetector(entry)
+  }
+}
+
+function syncAttenuation() {
+  syncTalkDetectors()
+  applyStreamDuck()
+}
+
+// { enabled, amount, others, self } from the audio settings: enabled is the
+// on/off switch, amount the percentage to lower streams by (0 lowers nothing),
+// others and self pick whose talking ducks them.
+export function setStreamAttenuation(settings) {
+  attenuation = normalizeAttenuation(settings)
+  syncAttenuation()
+}
+
+// Whether we are talking, already masked by mute and the settings mic test.
+export function setSelfTalking(talking) {
+  selfTalking = !!talking
+  applyStreamDuck()
+}
+
+// A read-only view for the test harness.
+export function getAttenuationSnapshot() {
+  const bus = streamBus?.context === playbackContext ? streamBus : null
+  return {
+    settings: { ...attenuation },
+    selfTalking,
+    target: currentDuckTarget(),
+    busGain: bus ? bus.node.gain.value : null,
+    talkers: remoteTalkers()
+  }
 }
 
 // A per-host override map persisted to localStorage under `storageKey` as
@@ -333,7 +517,6 @@ function createAudioOverrideStore(storageKey, onReload) {
   // Undefined (not null) until the first ensure(), so that one always loads.
   let loadedHost
 
-  // Read the full persisted blob.
   function readPersisted() {
     try {
       return JSON.parse(localStorage.getItem(storageKey) || '{}') || {}
@@ -398,9 +581,10 @@ function createAudioOverrideStore(storageKey, onReload) {
   }
 }
 
-// Called by the sidebar's per-client right-click controls to locally
-// lower the volume of, or fully mute, a specific client's mic audio. The new
-// value is persisted per server so it survives app restarts.
+// Called by the per-client volume controls (the sidebar row's right-click menu,
+// the profile page) to locally lower the volume of, or fully mute, a specific
+// client's mic audio. The new value is persisted per server so it survives app
+// restarts.
 export function setClientAudioState(clientId, { volume, muted } = {}) {
   const current = clientAudioOverrides.get(clientId) || DEFAULT_AUDIO_STATE
   clientAudioOverrides.set(clientId, {
@@ -408,10 +592,17 @@ export function setClientAudioState(clientId, { volume, muted } = {}) {
     muted: muted != null ? muted : current.muted
   })
   applyAllAudioState()
+  clientAudioListeners.notify()
 }
 
 export function getClientAudioState(clientId) {
   return clientAudioOverrides.get(clientId) || { volume: 1, muted: false }
+}
+
+// `cb()` runs after any change to a client's mic volume or mute. Returns the
+// unsubscribe function.
+export function subscribeClientAudio(cb) {
+  return clientAudioListeners.subscribe(cb)
 }
 
 // Called by the stream view's per-stream controls (the bottom bar's volume and
@@ -425,6 +616,7 @@ export function setStreamAudioState(clientId, { volume, muted } = {}) {
     muted: muted != null ? muted : current.muted
   }
   streamAudioOverrides.set(clientId, next)
+  streamAudioSnapshot = null
   // Unmuting or raising a stream is the user asking to hear it now, so wake a
   // suspended playback context. (Building an audio graph resumes the context
   // too, via getPlaybackContext; this covers one that has suspended since.)
@@ -433,7 +625,7 @@ export function setStreamAudioState(clientId, { volume, muted } = {}) {
     playbackContext.resume().catch(() => {})
   }
   applyAllAudioState()
-  notifyStreamAudioListeners()
+  streamAudioListeners.notify()
 }
 
 export function getStreamAudioState(clientId) {
@@ -442,30 +634,45 @@ export function getStreamAudioState(clientId) {
 
 // Plain-object snapshot of the current host's stream-audio overrides,
 // { [clientId]: { volume, muted } }. A client without an entry is at the
-// default (100%, unmuted).
+// default (100%, unmuted). The same object until the next change or reload,
+// so callers must not write to it.
 export function getAllStreamAudioState() {
-  const snapshot = {}
-  for (const [clientId, state] of streamAudioOverrides.entries()) {
-    snapshot[clientId] = { ...state }
+  // Reading is what reloads the overrides for a new server host.
+  streamAudioOverrides.ensure()
+  if (!streamAudioSnapshot) {
+    const snapshot = {}
+    for (const [clientId, state] of streamAudioOverrides.entries()) {
+      snapshot[clientId] = { ...state }
+    }
+    streamAudioSnapshot = snapshot
   }
-  return snapshot
+  return streamAudioSnapshot
 }
 
 // `cb()` runs after any stream-audio change and after the overrides reload for
 // a new server host. Returns the unsubscribe function.
 export function subscribeStreamAudio(cb) {
-  streamAudioListeners.add(cb)
-  return () => {
-    streamAudioListeners.delete(cb)
-  }
+  return streamAudioListeners.subscribe(cb)
 }
 
-function notifyStreamAudioListeners() {
-  for (const cb of streamAudioListeners) {
-    try {
-      cb()
-    } catch (err) {
-      console.error('[Soup] stream audio listener failed:', err)
+// Callbacks run in turn on notify(); one that throws is logged and the rest still run.
+function createListeners(label) {
+  const listeners = new Set()
+  return {
+    subscribe(cb) {
+      listeners.add(cb)
+      return () => {
+        listeners.delete(cb)
+      }
+    },
+    notify() {
+      for (const cb of listeners) {
+        try {
+          cb()
+        } catch (err) {
+          console.error(`[Soup] ${label} listener failed:`, err)
+        }
+      }
     }
   }
 }

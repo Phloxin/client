@@ -1,6 +1,5 @@
-// Colour conversion and scaling on the GPU with our own D3D11 video processor
-// (FFmpeg's scale_d3d11 does not work
-// on some machines): BGRA full range in, NV12 BT.709 limited range out.
+// Colour conversion and scaling on the GPU with our own D3D11 video processor (FFmpeg's
+// scale_d3d11 does not work on some machines): BGRA full range in, NV12 BT.709 limited range out.
 
 use std::sync::Arc;
 

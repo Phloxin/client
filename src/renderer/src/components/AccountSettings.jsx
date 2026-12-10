@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { authFetch } from '../lib/auth'
+import { jsonInit } from '../lib/http'
 import { apiBase, throwIfError } from '../lib/serverConfig'
 import './AccountSettings.css'
 
@@ -34,11 +35,10 @@ function AccountSettings({ username, onChangePassword }) {
     setError(null)
     setSaving(true)
     try {
-      const res = await authFetch(`${apiBase()}/auth/password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ current_password: current, new_password: next })
-      })
+      const res = await authFetch(
+        `${apiBase()}/auth/password`,
+        jsonInit('POST', { current_password: current, new_password: next })
+      )
       await throwIfError(res)
       setCurrent('')
       setNext('')

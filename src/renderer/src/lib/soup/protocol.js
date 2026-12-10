@@ -9,7 +9,7 @@
 // `node --test` (see protocol.test.mjs) and the soup layer stays a pure
 // mediasoup-client driver.
 //
-// Contract: .plans/HANDOFF-voice-protocol-v1.md. Server source of truth:
+// Server source of truth:
 // server/backend crates/pylon-voice/src/signal/proto/v2.rs (voice socket),
 // crates/pylon-sfu/src/session.rs and session/{message,pending,id_space}.rs
 // (what answers what), crates/pylon-sfu/src/node/ids.rs (ids), and
@@ -162,8 +162,8 @@ export const Request = Object.freeze({
 })
 
 // The server can't parse a LocalId that isn't a u32 or a NodeId that isn't a
-// string, and closes the socket for it (4004). Refuse one here, where the
-// caller is, rather than lose the session to it.
+// string, and closes the socket for it (4001 InvalidPayload). Refuse one here,
+// where the caller is, rather than lose the session to it.
 function seqNumber(name, value) {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new TypeError(`${name} must be a seq (an integer from 0), got ${value}`)
@@ -171,18 +171,19 @@ function seqNumber(name, value) {
   return value
 }
 
-function localId(name, value) {
+function u32(name, value, what) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-    throw new TypeError(`${name} must be a LocalId (a u32 this client picked), got ${value}`)
+    throw new TypeError(`${name} must be ${what}, got ${value}`)
   }
   return value
 }
 
+function localId(name, value) {
+  return u32(name, value, 'a LocalId (a u32 this client picked)')
+}
+
 function flagBits(name, value) {
-  if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-    throw new TypeError(`${name} must be flags (a u32), got ${value}`)
-  }
-  return value
+  return u32(name, value, 'flags (a u32)')
 }
 
 function nodeId(name, value) {
@@ -257,22 +258,61 @@ export const SpeakingFlags = Object.freeze({ MICROPHONE: 1 })
 
 // The server's video codec ladder (VideoCodec), best first, with each codec's
 // mime type. Channel/Codecs list a channel's allowed codecs in this order.
+// H264High and H264 share a mime type: the router lists H264 twice, told apart
+// by the entry's profile-level-id (videoCodecOf).
 const VIDEO_CODEC_MIME = Object.freeze({
   Av1: 'video/av1',
   Vp9: 'video/vp9',
+  H264High: 'video/h264',
   H264: 'video/h264',
   Vp8: 'video/vp8'
 })
 
 // mediasoup mime type ("video/AV1") → VideoCodec, or null for one off the ladder.
+// A mime type alone names the plain codec: video/h264 is H264, never H264High,
+// which only a codec entry's profile can say (videoCodecOf).
 export function videoCodecForMime(mimeType) {
   const mime = typeof mimeType === 'string' ? mimeType.toLowerCase() : ''
-  return Object.keys(VIDEO_CODEC_MIME).find((codec) => VIDEO_CODEC_MIME[codec] === mime) ?? null
+  return (
+    Object.keys(VIDEO_CODEC_MIME).find(
+      (codec) => codec !== 'H264High' && VIDEO_CODEC_MIME[codec] === mime
+    ) ?? null
+  )
 }
 
 // VideoCodec → lowercase mime type, or null.
 export function videoCodecMime(codec) {
-  return VIDEO_CODEC_MIME[codec] ?? null
+  return Object.hasOwn(VIDEO_CODEC_MIME, codec) ? VIDEO_CODEC_MIME[codec] : null
+}
+
+// Whether an H264 profile-level-id ("640034") is the High profile: profile_idc
+// 0x64 with constraint flags other than Constrained High's 0x0c, which mediasoup
+// does not pair with High.
+export function isH264HighProfileLevelId(profileLevelId) {
+  if (typeof profileLevelId !== 'string' || !/^[0-9a-f]{6}$/i.test(profileLevelId)) return false
+  const id = profileLevelId.toLowerCase()
+  return id.startsWith('64') && id.slice(2, 4) !== '0c'
+}
+
+// The VideoCodec of one codec entry ({ mimeType, parameters }: a device's or
+// router's capability, or one of a producer's or consumer's RTP codecs), or null
+// for one off the ladder. H264 whose profile is High is H264High, any other
+// H264 is H264.
+export function videoCodecOf(codec) {
+  const name = videoCodecForMime(codec?.mimeType)
+  if (name === 'H264' && isH264HighProfileLevelId(codec?.parameters?.['profile-level-id'])) {
+    return 'H264High'
+  }
+  return name
+}
+
+// The VideoCodec RTP parameters carry: that of their first codec that is not
+// RTX, or null.
+export function videoCodecOfRtpParameters(rtpParameters) {
+  const codec = rtpParameters?.codecs?.find(
+    (entry) => typeof entry?.mimeType === 'string' && !entry.mimeType.toLowerCase().endsWith('/rtx')
+  )
+  return codec ? videoCodecOf(codec) : null
 }
 
 // The externally tagged variant name of an encoded message.
@@ -1100,11 +1140,12 @@ export class VoiceChannelState {
     return this.codecs
   }
 
-  // Would the server take video in this codec right now? A codec off its
-  // ladder isn't checked, and nothing is before the first snapshot.
-  allowsVideo(mimeType) {
-    const codec = videoCodecForMime(mimeType)
-    return codec == null || this.codecs == null || this.codecs.allowed.includes(codec)
+  // Would the server take video in this codec (a VideoCodec name: videoCodecOf
+  // tells H264High from H264) right now? A codec off its ladder isn't checked,
+  // and nothing is before the first snapshot.
+  allowsVideoCodec(codec) {
+    if (videoCodecMime(codec) == null) return true
+    return this.codecs == null || this.codecs.allowed.includes(codec)
   }
 
   // Speakers is always the full set (including this client). Replace, then
@@ -1375,7 +1416,7 @@ export function createStreamRequests({
 }) {
   const pending = new Map() // nonce -> { op, streamKey, promise, resolve, reject, timer }
 
-  // Take an entry out of the map. False if something else already did.
+  // Take an entry out of the map. Null if something else already did.
   const take = (nonce) => {
     const entry = pending.get(nonce)
     if (!entry) return null

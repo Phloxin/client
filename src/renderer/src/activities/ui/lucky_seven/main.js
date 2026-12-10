@@ -6,15 +6,15 @@
 ;(() => {
   const $ = (id) => document.getElementById(id)
   const { same, kindOf, inGame, tally, arrange, repeats, GOAL, SEVEN } = l7steps
+  const { TROPHY, span } = casino
   const TURN_MS = 30000
   const AWAY_TURN_MS = 3000
   const NEXT_ROUND_MS = 5000
+  const OPEN_SLACK_MS = 30
   const FLY_MS = 400
   // How long a card that is on its way out is shown before it goes.
   const LEAVE_MS = 520
   const BITS = ['#f3c552', '#86d4ff', '#ff7fa8', '#46d483', '#ff8a4a', '#ffffff']
-  const TROPHY =
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10v2h3v3a4 4 0 0 1-3.4 3.95A5 5 0 0 1 13 14.9V18h3v3H8v-3h3v-3.1a5 5 0 0 1-3.6-2.95A4 4 0 0 1 4 8V5h3zm0 4H6v1a2 2 0 0 0 1 1.73zm10 0v2.73A2 2 0 0 0 18 8V7z"/></svg>'
   const POINTS = { active: '', stayed: 'banked', frozen: 'iced', busted: 'bust', seven: 'gold' }
   const LEGEND = [
     [
@@ -57,6 +57,8 @@
     not_your_turn: 'Not your turn',
     not_your_choice: 'That card is not yours to play',
     bad_target: "You can't pick that player",
+    // A press that came a moment early is dropped without a word.
+    too_soon: '',
     not_leader: 'Only the leader can start',
     need_two_players: 'Two players are needed',
     not_seated: 'Take a seat first',
@@ -68,14 +70,9 @@
   const table = $('table')
   const layer = $('fx')
   const fx = casino.stage(layer)
+  const { cue, settle, pop, bits, confetti } = casino.effects(fx, layer, BITS)
   const grid = $('others-grid')
   const mineEl = $('mine')
-  const span = (className, text) => {
-    const el = document.createElement('span')
-    el.className = className
-    if (text != null) el.textContent = text
-    return el
-  }
 
   // ── Reading a snapshot ────────────────────────────────────────────────────
 
@@ -87,6 +84,13 @@
   const isAway = (view, id) => !!view.away?.some((c) => same(c, id))
   const choiceOf = (view) => (playing(view) ? (view.round.choice ?? null) : null)
   const waitingOn = (view) => (playing(view) ? (view.round.choice?.by ?? view.round.turn) : null)
+  // After every change the server takes no hit, stay or pick for a beat, so the change is seen
+  // before the next move: how long that still lasts, 0 once the table is open. A little is added
+  // for a local clock that runs ahead of the server's.
+  const shutFor = (view) =>
+    playing(view) && view.round.open_ms != null
+      ? Math.max(0, view.round.open_ms + OPEN_SLACK_MS - (Date.now() + room.clockOffsetMs))
+      : 0
   const who = (id) => (same(id, room.you) ? 'You' : room.nameOf(id))
 
   // The snapshot drawn last.
@@ -96,6 +100,8 @@
   // The result sheet the viewer closed, so it stays closed until another game ends.
   let dismissed = null
   let choosingKey = ''
+  // Draws the controls again when the table opens.
+  let openTimer = 0
 
   // ── Boards ────────────────────────────────────────────────────────────────
 
@@ -211,9 +217,7 @@
       b.avatar = avatar
       b.el.querySelector('.avatar').replaceWith(room.avatarEl(b.id))
     }
-    const crown = b.name.querySelector('.crown')
-    if (same(view.leader, b.id) && !crown) b.name.insertBefore(casino.crown(), b.dealer)
-    if (!same(view.leader, b.id)) crown?.remove()
+    casino.setCrown(b.name, same(view.leader, b.id), b.dealer)
     b.dealer.hidden = !(inGame(view) && same(view.round.dealer, b.id))
     b.tag.hidden = !isAway(view, b.id)
     const wins = view.wins?.[b.id] ?? 0
@@ -459,6 +463,11 @@
     const seated = seatedIn(view, me)
     const mine = inGame(view) ? playerOf(view, me) : null
     const act = room.canAct()
+    // Hit, Stay and the picks stay dead until the table opens, the H and S keys with them.
+    const shut = shutFor(view)
+    const move = act && shut === 0
+    clearTimeout(openTimer)
+    if (shut > 0) openTimer = setTimeout(drawControls, shut)
     const choice = choiceOf(view)
     const myChoice = !!choice && same(choice.by, me)
     const myTurn = playing(view) && !choice && same(view.round.turn, me)
@@ -478,9 +487,9 @@
     $('choosing').hidden = !myChoice
     $('idle').hidden = myTurn || myChoice
     $('idle').textContent = idleText(view, mine)
-    $('hit').disabled = $('stay').disabled = !act
+    $('hit').disabled = $('stay').disabled = !move
     $('stay-text').textContent = mine?.score ? `Stay on ${mine.score}` : 'Stay'
-    drawTargets(myChoice ? choice : null, act)
+    drawTargets(myChoice ? choice : null, move)
 
     const clock = myTurn || myChoice ? (view.round.until_ms ?? null) : null
     if ($('clock').dataset.until !== String(clock)) {
@@ -494,7 +503,7 @@
       const can = myChoice && choice.targets.some((id) => same(id, b.id))
       b.el.classList.toggle('can-pick', can)
       b.pick.hidden = !can
-      b.pick.disabled = !act
+      b.pick.disabled = !move
       if (can) {
         const verb = l7faces.kinds[choice.card.face].verb
         b.pick.firstElementChild.textContent = same(b.id, me) ? `${verb} myself` : verb
@@ -512,23 +521,6 @@
 
   const cardEl = (id) => table.querySelector(`.board .card[data-key="${id}"]`)
 
-  // Ends every move, the ones a move's end started included.
-  function settle() {
-    for (const id of cues) clearTimeout(id)
-    cues.clear()
-    for (let i = 0; i < 8 && fx.busy; i++) fx.snap()
-  }
-
-  // Sounds go by the clock alone, so moves that are cut short play none of what was left.
-  const cues = new Set()
-  function cue(name, delay = 0) {
-    const id = setTimeout(() => {
-      cues.delete(id)
-      bridge.sound(name)
-    }, delay)
-    cues.add(id)
-  }
-
   // What leaves the table in this draw, with where it is now.
   function measure(d) {
     const m = { sweep: [], play: null, spent: new Map() }
@@ -545,29 +537,6 @@
     return m
   }
 
-  const POP = [
-    { opacity: 0, transform: 'translate(-50%, -50%) scale(0.5)' },
-    { opacity: 1, transform: 'translate(-50%, -50%) scale(1.12)', offset: 0.16 },
-    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.26 },
-    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.8 },
-    { opacity: 0, transform: 'translate(-50%, -75%) scale(1)' }
-  ]
-  const BLINK = [
-    { opacity: 0 },
-    { opacity: 1, offset: 0.15 },
-    { opacity: 1, offset: 0.8 },
-    { opacity: 0 }
-  ]
-
-  // Shows `el` in `parent` for `ms` from `delay`, then takes it out.
-  function pop(parent, el, delay, ms) {
-    fx.at(delay, () => {
-      parent.appendChild(el)
-      el.animate(casino.motion.reduced ? BLINK : POP, { duration: ms, fill: 'both' })
-      fx.at(ms, () => el.remove())
-    })
-  }
-
   // A word over a board.
   function flash(b, text, kind, delay = 0) {
     fx.at(delay, () => b.panel.querySelector('.flash')?.remove())
@@ -581,32 +550,6 @@
     const mid = table.querySelector('.middle').getBoundingClientRect()
     el.style.top = `${mid.top + mid.height / 2 - base.top}px`
     pop(layer, el, delay, ms)
-  }
-
-  // Small pieces thrown over the table; make(i, base) gives each its start and its frames.
-  function bits(n, make) {
-    if (casino.motion.reduced) return
-    const base = layer.getBoundingClientRect()
-    const els = []
-    let longest = 0
-    for (let i = 0; i < n; i++) {
-      const { x, y, frames, duration, delay = 0 } = make(i, base)
-      const el = document.createElement('i')
-      el.className = i % 3 === 0 ? 'bit round' : 'bit'
-      el.style.left = `${x - base.left}px`
-      el.style.top = `${y - base.top}px`
-      el.style.background = BITS[i % BITS.length]
-      layer.appendChild(el)
-      el.animate(frames, {
-        duration,
-        delay,
-        fill: 'both',
-        easing: 'cubic-bezier(0.15, 0.7, 0.3, 1)'
-      })
-      els.push(el)
-      longest = Math.max(longest, duration + delay)
-    }
-    fx.at(longest, () => els.forEach((el) => el.remove()))
   }
 
   function sparkle(target) {
@@ -633,25 +576,6 @@
             transform: `translate(calc(-50% + ${dx * 1.08}px), calc(-50% + ${dy * 1.08 + 16}px)) rotate(${spin}deg)`,
             opacity: 0
           }
-        ]
-      }
-    })
-  }
-
-  function confetti() {
-    bits(80, (_i, base) => {
-      const fall = base.height * (0.65 + Math.random() * 0.4)
-      const drift = Math.round((Math.random() - 0.5) * 140)
-      const spin = Math.round((Math.random() - 0.5) * 1080)
-      return {
-        x: base.left + Math.random() * base.width,
-        y: base.top - 12,
-        delay: Math.random() * 600,
-        duration: 1700 + Math.random() * 1300,
-        frames: [
-          { transform: 'translate(0, 0) rotate(0deg)', opacity: 1 },
-          { opacity: 1, offset: 0.8 },
-          { transform: `translate(${drift}px, ${fall}px) rotate(${spin}deg)`, opacity: 0 }
         ]
       }
     })
@@ -1002,13 +926,12 @@
   })
 
   for (const [cards, name, text] of LEGEND) {
-    const dt = document.createElement('dt')
-    dt.append(...cards.map((c) => l7faces.card(c)))
-    const dd = document.createElement('dd')
-    const b = document.createElement('b')
-    b.textContent = name
-    dd.append(b, text)
-    $('legend').append(dt, dd)
+    casino.legendEntry(
+      $('legend'),
+      cards.map((c) => l7faces.card(c)),
+      name,
+      text
+    )
   }
 
   new ResizeObserver(() => requestAnimationFrame(fit)).observe($('others'))

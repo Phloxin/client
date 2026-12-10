@@ -1,40 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { prefersReducedMotion } from '../lib/animation'
+import { TOWER, TOWER_MID, measureCell, ringChar } from '../lib/pylonArt'
 import './IdleAnimation.css'
 
 // ASCII pylon tower broadcasting into the disconnected chat area. A lattice
-// tower stands on a "Pylon" wordmark above the caption and its tip sends out
-// radio waves in bursts of three rings that expand across the whole area and
-// fade with distance. The grid is sized to the container (measured cell ×
+// tower (lib/pylonArt) stands on a "Pylon" wordmark above the caption and its
+// tip sends out radio waves in bursts of three rings that expand across the
+// whole area and fade with distance. The grid is sized to the container (measured cell ×
 // ResizeObserver); waves dim as they pass behind the caption (wordmark
 // included) and never cross the tower's silhouette. The <pre> is updated
 // imperatively so there's no per-tick React render.
 const TICK_MS = 70
 const GAP = 2 // cells around the caption over which waves fade back in
 const HOLE_DIM = 0.6 // wave opacity factor behind the caption itself
-
-// Tower art: antenna + beacon on a zig-zag lattice mast that flares into a
-// braced base. The 'o' on row 0 is the emitter; every row is centered on it.
-const TOWER = [
-  '          o',
-  '          |',
-  '          |',
-  '         _|_',
-  '         |\\|',
-  '         |/|',
-  '         |\\|',
-  '         |/|',
-  '         |\\|',
-  '         |/|',
-  '        /___\\',
-  '       /\\   /\\',
-  '      /  \\ /  \\',
-  '     /    X    \\',
-  '    /    / \\    \\',
-  '   /    /   \\    \\',
-  '  /____/_____\\____\\'
-]
-const TOWER_MID = TOWER[0].indexOf('o')
 
 // Wordmark under the tower, rendered at the top of the caption in a smaller
 // font than the wave grid, so it sits inside the caption's dimmed patch.
@@ -52,15 +30,6 @@ const RING_GAP_MS = 420 // between rings within a burst
 const BURST_PERIOD_MS = 3200 // between the first rings of consecutive bursts
 const SPEED = 0.2 // px per ms a ring's radius grows
 const FLASH_MS = 180 // tip shows '*' this long after each ring leaves
-
-// Ring glyph by the cell's angle around the emitter (pixel space, y down),
-// eight 45° sectors starting at "right": the char follows the ring's tangent.
-const RING_CHARS = [')', '/', '-', '\\', '(', '/', '-', '\\']
-
-function ringChar(dx, dy) {
-  const a = Math.atan2(dy, dx) // -π..π, 0 = right, π/2 = down
-  return RING_CHARS[Math.round(a / (Math.PI / 4)) & 7]
-}
 
 const lit = (ch, op) => `<span style="opacity:${op}">${ch}</span>`
 
@@ -181,15 +150,7 @@ export default function IdleAnimation({ connecting = false, hasBookmarks = false
     const pre = preRef.current
     if (!root || !pre) return
 
-    // Measure one monospace cell in the pre's font.
-    const probe = document.createElement('span')
-    probe.textContent = '0'.repeat(20)
-    probe.style.visibility = 'hidden'
-    pre.appendChild(probe)
-    const box = probe.getBoundingClientRect()
-    const charW = box.width / 20
-    const lineH = box.height
-    pre.removeChild(probe)
+    const { charW, lineH } = measureCell(pre)
 
     // Reduced motion: one still frame with a full burst in flight.
     const reduced = prefersReducedMotion()

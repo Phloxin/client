@@ -8,32 +8,7 @@ import { EditorState, TextSelection } from '@tiptap/pm/state'
 import { boxKeysExtension, boxKeysKey, boxKeysPlugin } from './boxKeys.js'
 import { composerExtensions } from './extensions.js'
 import { mentionPopup } from './mentionPopup.js'
-import { stateFrom } from './testkit.mjs'
-
-const KEY_CODES = { Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40, Tab: 9, Backspace: 8 }
-
-function keydown(key, { ctrl = false, shift = false, alt = false, meta = false } = {}) {
-  return {
-    type: 'keydown',
-    key,
-    keyCode: KEY_CODES[key] ?? key.toUpperCase().charCodeAt(0),
-    ctrlKey: ctrl,
-    shiftKey: shift,
-    altKey: alt,
-    metaKey: meta,
-    preventDefault() {}
-  }
-}
-
-const viewOf = (state) => {
-  const view = {
-    state,
-    composing: false,
-    editable: true,
-    dispatch: (tr) => (view.state = view.state.apply(tr))
-  }
-  return view
-}
+import { keydown, standInView, stateFrom } from './testkit.mjs'
 
 // The box handlers, recording each call and answering `answer`.
 function handlers(answer = true) {
@@ -55,7 +30,7 @@ function handlers(answer = true) {
 function press(marked, event, answer = true) {
   const h = handlers(answer)
   const handled = boxKeysPlugin(() => h.current).props.handleKeyDown(
-    viewOf(stateFrom(marked)),
+    standInView(stateFrom(marked)),
     event
   )
   return { handled, calls: h.calls }
@@ -115,7 +90,7 @@ test('other keys are not taken and call nothing', () => {
 test('handlers are read at key time, so the box can change them without rebuilding', () => {
   const h = handlers()
   const plugin = boxKeysPlugin(() => h.current)
-  const view = viewOf(stateFrom('hi‸'))
+  const view = standInView(stateFrom('hi‸'))
   plugin.props.handleKeyDown(view, keydown('Enter'))
   h.current = { onEnter: () => (h.calls.push('later'), true) }
   plugin.props.handleKeyDown(view, keydown('Enter'))
@@ -161,7 +136,9 @@ function takers({ plugins, state }, event) {
   const out = []
   plugins.forEach((plugin, index) => {
     const handler = plugin.props.handleKeyDown
-    if (handler && handler.call(plugin, viewOf(state), event)) out.push({ index, key: plugin.key })
+    if (handler && handler.call(plugin, standInView(state), event)) {
+      out.push({ index, key: plugin.key })
+    }
   })
   return out
 }

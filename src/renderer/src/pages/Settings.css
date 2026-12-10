@@ -277,16 +277,13 @@
   font-weight: var(--font-weight-semibold);
   cursor: pointer;
   transition: filter 0.12s ease;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .settings-restart-btn:hover {
   filter: brightness(1.1);
-}
-
-.settings-restart-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 
 .settings-restart-btn:disabled {
@@ -401,9 +398,19 @@
   flex-shrink: 0;
 }
 
-.os-notify-row .toggle-switch input:disabled + .toggle-slider {
+/* Greyed while unavailable: the Desktop notifications switch (no notification service), and
+   stream attenuation's "when others / I speak" switches and amount slider while it is switched
+   off. The slider's thumb sets its own cursor and grows on hover. */
+.os-notify-row .toggle-switch input:disabled + .toggle-slider,
+.stream-attenuation-row .toggle-switch input:disabled + .toggle-slider,
+.stream-attenuation-row .settings-volume-slider:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.stream-attenuation-row .settings-volume-slider:disabled::-webkit-slider-thumb {
+  cursor: not-allowed;
+  transform: none;
 }
 
 /* Header row of a notification-sound section: section title + master toggle. */
@@ -412,8 +419,6 @@
   font-weight: var(--font-weight-bold, 700);
 }
 
-/* Per-sound tri-state: Off (X) / Enabled (check) / Pinned (always heard). Mirrors
-   the channel-permission overwrite segments. */
 .sound-unwired {
   margin-left: 8px;
   padding: 1px 6px;
@@ -429,6 +434,8 @@
   vertical-align: middle;
 }
 
+/* Per-sound tri-state: Off (X) / Enabled (check) / Pinned (always heard). Mirrors
+   the channel-permission overwrite segments. */
 .sound-state {
   display: inline-flex;
   flex-shrink: 0;
@@ -906,8 +913,6 @@
   border-color: var(--color-danger) !important;
 }
 
-/* ── Volume gate meter ─────────────────────────────────────────────────── */
-
 .keybind-registration-success {
   color: var(--color-success);
 }
@@ -915,6 +920,8 @@
 .keybind-registration-error {
   color: var(--color-danger);
 }
+
+/* ── Volume gate meter ─────────────────────────────────────────────────── */
 
 .volume-gate-meter {
   display: flex;
@@ -999,7 +1006,7 @@
   border-radius: 4px;
   background: var(--color-danger);
   /* Background-colored ring + drop shadow read the pill as a raised handle over
-     the success→primary level fill (matches the pre-slider marker styling). */
+     the success→primary level fill. */
   border: 2px solid var(--color-background);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
   cursor: pointer;

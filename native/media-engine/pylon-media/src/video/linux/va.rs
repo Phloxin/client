@@ -2,7 +2,7 @@
 // the render node, surfaces exported as DMA-BUFs, the driver's size limits, DRM descriptors.
 
 use std::{
-    ffi::{CStr, c_void},
+    ffi::{CStr, c_char, c_void},
     os::fd::{FromRawFd, OwnedFd},
     ptr,
 };
@@ -59,6 +59,7 @@ pub(crate) fn export_surface(surface: &Frame, width: u32, height: u32, capture_t
 
 // The few libva calls the size limits need. The values are from va.h (libva 2.24).
 const VA_PROFILE_H264_CONSTRAINED_BASELINE: i32 = 13;
+const VA_PROFILE_H264_HIGH: i32 = 7;
 const VA_PROFILE_AV1_PROFILE0: i32 = 32;
 const VA_ENTRYPOINT_ENC_SLICE: i32 = 6;
 const VA_ENTRYPOINT_ENC_SLICE_LP: i32 = 8;
@@ -86,13 +87,43 @@ unsafe extern "C" {
         config: *mut u32,
     ) -> i32;
     fn vaDestroyConfig(display: *mut c_void, config: u32) -> i32;
+    fn vaQueryVendorString(display: *mut c_void) -> *const c_char;
+}
+
+/// The VA driver's vendor string for the VA display of `va`, empty when it gives none.
+pub(crate) fn vendor_string(va: &Buffer) -> String {
+    // SAFETY: `va` is a VA-API device context, the string belongs to the display and is copied.
+    unsafe {
+        let device = (*va.0).data as *mut ff::AVHWDeviceContext;
+        let display = (*((*device).hwctx as *mut ff::AVVAAPIDeviceContext)).display;
+        let vendor = vaQueryVendorString(display);
+        if vendor.is_null() { String::new() } else { CStr::from_ptr(vendor).to_string_lossy().into_owned() }
+    }
+}
+
+/// The chip families radeonsi encodes on with the older VCE block, as its vendor string names them.
+const VCE_FAMILIES: [&str; 22] = [
+    "tahiti", "pitcairn", "verde", "oland", "hainan", "bonaire", "kaveri", "kabini", "hawaii", "mullins", "tonga", "iceland",
+    "carrizo", "fiji", "stoney", "polaris10", "polaris11", "polaris12", "vegam", "vega10", "vega12", "vega20",
+];
+
+/// Whether a VA vendor string names Mesa's radeonsi driver on a chip that encodes with VCN
+/// ("... (radeonsi, navi31, ...)"): radeonsi, and not one of the VCE families.
+pub(crate) fn is_radeonsi_vcn(vendor: &str) -> bool {
+    let vendor = vendor.to_ascii_lowercase();
+    let Some((_, after)) = vendor.split_once("radeonsi") else {
+        return false;
+    };
+    let family = after.trim_start_matches([',', ' ']).split([',', ')', ' ']).next().unwrap_or("");
+    !VCE_FAMILIES.contains(&family)
 }
 
 /// The driver's `EncodeLimits` for `codec` on the VA display of `va`: Constrained Baseline for
-/// H264, Profile 0 for AV1.
+/// H264, High for H264High, Profile 0 for AV1.
 pub(crate) fn encode_limits(va: &Buffer, codec: VideoCodec) -> Result<EncodeLimits, Error> {
     let (profile, name) = match codec {
         VideoCodec::H264 => (VA_PROFILE_H264_CONSTRAINED_BASELINE, "H264"),
+        VideoCodec::H264High => (VA_PROFILE_H264_HIGH, "H264 High"),
         VideoCodec::Av1 => (VA_PROFILE_AV1_PROFILE0, "AV1"),
     };
     // SAFETY: `va` is a VA-API device context, the config is destroyed before returning.
@@ -168,4 +199,21 @@ pub(crate) fn descriptor_buffer(descriptor: Box<ff::AVDRMFrameDescriptor>) -> Re
         return Err(Error::Media("av_buffer_create failed".into()));
     }
     Ok((raw, buffer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radeonsi_with_vcn_is_told_from_its_vendor_string() {
+        assert!(is_radeonsi_vcn("Mesa Gallium driver 26.3.1 for AMD Radeon RX 7900 XTX (radeonsi, navi31, ACO, DRM 3.64, 7.3.6)"));
+        assert!(is_radeonsi_vcn("MESA GALLIUM DRIVER FOR AMD RADEON (RADEONSI, NAVI31)"));
+        assert!(is_radeonsi_vcn("Mesa Gallium driver 25.0.1 for AMD Ryzen 5 5600G with Radeon Graphics (radeonsi, renoir, LLVM 19.1.7, DRM 3.59, 6.12.9)"));
+        assert!(!is_radeonsi_vcn("Mesa Gallium driver 25.0.1 for AMD Radeon RX 580 Series (radeonsi, polaris10, LLVM 19.1.7, DRM 3.59, 6.12.9)"));
+        assert!(!is_radeonsi_vcn("Mesa Gallium driver 25.0.1 for AMD Radeon RX Vega (radeonsi, vega10, LLVM 19.1.7, DRM 3.59, 6.12.9)"));
+        assert!(!is_radeonsi_vcn("Intel iHD driver for Intel(R) Gen Graphics - 25.2.6"));
+        assert!(!is_radeonsi_vcn("VA-API NVDEC driver [direct backend]"));
+        assert!(!is_radeonsi_vcn(""));
+    }
 }

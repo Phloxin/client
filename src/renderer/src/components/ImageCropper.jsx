@@ -75,8 +75,7 @@ function ImageCropper({ src, onDone }) {
     dragRef.current = null
   }
 
-  // Same re-encode as before (WebP keeps PNG transparency, JPEG wouldn't) —
-  // only the source rect is now the user's framing instead of the centre.
+  // WebP keeps PNG transparency, which JPEG wouldn't.
   const apply = () => {
     const canvas = document.createElement('canvas')
     canvas.width = SIZE

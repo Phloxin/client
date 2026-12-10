@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn single_nal_unit_packet() {
         let n = nal(0x41, 500);
-        let packets = packetize(&annex_b(&[n.clone()]), PAYLOAD_LIMIT);
+        let packets = packetize(&annex_b(std::slice::from_ref(&n)), PAYLOAD_LIMIT);
         assert_eq!(packets, vec![n]);
     }
 

@@ -13,6 +13,7 @@ let getConsumerTransport = () => null
 let getProducers = () => []
 let getShareContexts = () => []
 let getRemoteConsumers = () => new Map()
+let getVoiceUrl = () => null
 
 export function configureStreamDiagnostics(dependencies = {}) {
   if (dependencies.getProducerTransport) getProducerTransport = dependencies.getProducerTransport
@@ -20,6 +21,7 @@ export function configureStreamDiagnostics(dependencies = {}) {
   if (dependencies.getProducers) getProducers = dependencies.getProducers
   if (dependencies.getShareContexts) getShareContexts = dependencies.getShareContexts
   if (dependencies.getRemoteConsumers) getRemoteConsumers = dependencies.getRemoteConsumers
+  if (dependencies.getVoiceUrl) getVoiceUrl = dependencies.getVoiceUrl
 }
 
 // ─── Live per-stream debug stats (send + recv) ───────────────────
@@ -32,10 +34,6 @@ export function configureStreamDiagnostics(dependencies = {}) {
 // previous-sample maps are separate, so the two pollers never corrupt each
 // other's deltas.
 
-// Start a periodic per-stream stats poll for a diagnostics UI. onSample is called
-// once per tick with { ts, streams:[...] } (see the stream shape below). Returns a
-// stop() that clears the interval and drops this call's delta state. Each call
-// owns its closure state, so independent calls never corrupt one another.
 // The send transport's aggregate bandwidth estimate. availableOutgoingBitrate is
 // exposed ONLY on the ICE candidate-pair report, which RTCRtpSender.getStats()
 // never includes (it returns just the sender-relevant subset: outbound-rtp,
@@ -61,6 +59,9 @@ async function readOutgoingBitrate() {
   }
 }
 
+// onSample is called once per tick with { ts, streams: [...] }. Returns a stop() that clears
+// the interval and drops this call's delta state. Each call owns its closure state, so
+// independent calls never corrupt one another.
 export function startStreamDebugStats(onSample, intervalMs = 1000) {
   // send/video only: key -> the per-producer previousByOutboundId map that
   // computeOutboundVideoSample() mutates. Never shared across streams or with the
@@ -84,10 +85,9 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
       // read (only ever stamped onto send-video rows) is skipped otherwise.
       let hasSendVideo = false
 
-      // Module state is read LIVE here: producers is reassigned on reset and
-      // the share contexts / remoteConsumers churn constantly, so a captured reference
-      // would go stale. Referencing the module bindings each tick always sees the
-      // current media state (a mid-tick resetMediaState just yields fewer streams).
+      // The getters are called each tick: producers is reassigned on reset and the share
+      // contexts and remoteConsumers churn constantly, so a captured reference would go
+      // stale (a mid-tick resetMediaState just yields fewer streams).
       // A native screen share has no RTCRtpSender: its numbers are the engine's
       // latest statistics, read synchronously off the producer.
       const pushNativeSend = (producer, producedType) => {
@@ -135,8 +135,6 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
             try {
               const report = await sender.getStats()
               if (kind === 'video') {
-                // One previousByOutboundId map per stream key (created on first use);
-                // computeOutboundVideoSample owns/mutates it.
                 let perStreamMap = outboundPrevByKey.get(key)
                 if (!perStreamMap) {
                   perStreamMap = new Map()
@@ -212,7 +210,6 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
           pushSend(ctx.audioProducer, 'audio', 'ScreenShareAudio')
         }
       }
-      // Consumed remote streams.
       for (const [producerId, entry] of getRemoteConsumers()) {
         if (entry.consumer?.closed) continue
         pushRecv(producerId, entry)
@@ -263,14 +260,27 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
   }
 }
 
-// ─── Voice connection health (sidebar indicator) ─────────────────
+// ─── Voice connection health (sidebar indicator, Connection Info) ─
+// The voice server's own address: the socket URL without the path and protocol
+// version we append to it, which say nothing about which server this is.
+function voiceServerUrl() {
+  const url = getVoiceUrl()
+  if (!url) return null
+  try {
+    return new URL(url).origin
+  } catch {
+    return url
+  }
+}
+
 // A much lighter poll than startStreamDebugStats: one transport-level getStats()
 // per transport per tick, reduced to the numbers the connection indicator shows.
 // Read-only like the per-stream poller, with its own delta state.
 //
-// onSample receives { ts, rttMs, inboundLoss, outboundLoss }. RTT prefers the
-// send transport's selected ICE pair (our mic is always on it) and falls back
-// to the receive transport's. Returns stop().
+// onSample receives { ts, serverUrl, rttMs, inboundLoss, outboundLoss }. RTT
+// prefers the send transport's selected ICE pair (our mic is always on it) and
+// falls back to the receive transport's. serverUrl is the voice server the
+// session's socket is on, null without a session. Returns stop().
 export function startVoiceConnectionStats(onSample, intervalMs = 2000) {
   const prevByLabel = new Map()
   let stopped = false
@@ -305,6 +315,7 @@ export function startVoiceConnectionStats(onSample, intervalMs = 2000) {
       if (stopped) return
       onSample?.({
         ts: Date.now(),
+        serverUrl: voiceServerUrl(),
         rttMs: send?.rttMs ?? recv?.rttMs ?? null,
         inboundLoss: recv?.inboundLoss ?? null,
         outboundLoss: send?.outboundLoss ?? null

@@ -25,7 +25,7 @@
 
 export const SHARE_RATE_INTERVAL_MS = 5_000
 
-const finite = (value) => typeof value === 'number' && Number.isFinite(value)
+const finite = Number.isFinite
 
 function sizeText(width, height) {
   return finite(width) && finite(height) && width > 0 && height > 0 ? `${width}x${height}` : '?x?'

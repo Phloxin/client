@@ -19,8 +19,8 @@ const THUMB_INSET = 7
 // The wave runs out over this many pixels before the thumb.
 const TAPER_PX = 12
 // The wave's speed in radians a second (per second, so a faster monitor does not make a
-// faster wave): SPEED_MIN at the lowest stop, SPEED_MIN + SPEED_GAIN (about 8) at the top.
-// The lowest is the handoff's; the gain is raised so each stop is plainly faster than the last.
+// faster wave): SPEED_MIN at the lowest stop, SPEED_MIN + SPEED_GAIN (about 18) at the top.
+// The gain is high so each stop is plainly faster than the last.
 const SPEED_MIN = 0.9
 const SPEED_GAIN = 17
 // How fast the drawn strength follows a change of the stop, per second.

@@ -1,11 +1,6 @@
-/**
- * Theme Switcher Utility
- *
- * Provides functions to switch between available themes.
- * Theme choice persists to localStorage and is broadcast to all Electron
- * windows over IPC; each window applies it via the data-theme attribute,
- * which selects a CSS custom-property block in styles/themes.css.
- */
+// Theme choice persists to localStorage and is broadcast to all Electron
+// windows over IPC; each window applies it via the data-theme attribute,
+// which selects a CSS custom-property block in styles/themes.css.
 
 const THEME_KEY = 'app-theme'
 const DEFAULT_THEME = 'studio'
@@ -96,10 +91,7 @@ function resolveThemeId(themeId) {
   return LEGACY_THEME_MAP.get(themeId) ?? null
 }
 
-/**
- * Apply a theme to the document without persisting or broadcasting.
- * @param {string} themeId
- */
+// Without persisting or broadcasting.
 function applyTheme(themeId) {
   document.documentElement.setAttribute('data-theme', themeId)
   document.body.setAttribute('data-theme', themeId)
@@ -107,10 +99,6 @@ function applyTheme(themeId) {
   window.dispatchEvent(new CustomEvent('theme-changed', { detail: { theme: themeId } }))
 }
 
-/**
- * Broadcast theme change to all Electron windows via IPC.
- * @param {string} themeId
- */
 function notifyThemeChange(themeId) {
   try {
     if (window?.electron?.ipcRenderer?.send) {
@@ -121,11 +109,8 @@ function notifyThemeChange(themeId) {
   }
 }
 
-/**
- * Set the current theme, persist to localStorage, and broadcast via IPC.
- * @param {string} themeId - The ID of the theme to set
- * @returns {boolean} - True if theme was set successfully
- */
+// Apply, persist and broadcast. False for an id that is neither a theme nor a
+// legacy one.
 export function setTheme(themeId) {
   const resolved = resolveThemeId(themeId)
   if (!resolved) {
@@ -146,19 +131,12 @@ export function setTheme(themeId) {
   return true
 }
 
-/**
- * Get the current theme ID from the document attribute.
- * @returns {string}
- */
 export function getTheme() {
   return document.documentElement.getAttribute('data-theme') || DEFAULT_THEME
 }
 
-/**
- * Initialize theme from localStorage on app start.
- * Falls back to the default theme if nothing (or an unknown id) is saved;
- * legacy ids are migrated to their nearest new theme.
- */
+// On app start: the saved theme, else the default for nothing (or an unknown id)
+// saved. A legacy id is migrated to its nearest new theme.
 export function initializeTheme() {
   let theme = DEFAULT_THEME
 
@@ -176,9 +154,7 @@ export function initializeTheme() {
   applyTheme(theme)
 }
 
-/**
- * Listen for theme changes broadcast from other Electron windows via IPC.
- */
+// Theme changes broadcast from other windows.
 export function listenForThemeUpdates() {
   try {
     if (window?.electron?.ipcRenderer?.on) {
@@ -194,19 +170,10 @@ export function listenForThemeUpdates() {
   }
 }
 
-/**
- * Get all available themes.
- * @returns {Array}
- */
 export function getAvailableThemes() {
   return AVAILABLE_THEMES
 }
 
-/**
- * Get a theme object by ID.
- * @param {string} themeId
- * @returns {Object|null}
- */
 export function getThemeById(themeId) {
   return THEMES_BY_ID.get(themeId) ?? null
 }
