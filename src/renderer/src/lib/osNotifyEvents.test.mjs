@@ -71,6 +71,63 @@ test('an activity card in a DM: the DM popup with the alert text', () => {
   assert.equal(unknown.body, 'Someone started Uno')
 })
 
+const poll = (question) => ({
+  kind: 'interactable',
+  content: '',
+  interactable: {
+    type: 'poll',
+    version: 1,
+    question,
+    answers: [],
+    total_voters: 0,
+    expires_at: NOW + 3_600_000,
+    closed_at: null,
+    my_answer_ids: []
+  }
+})
+
+test('a poll in a DM: the DM popup with the poll as its body', () => {
+  const popup = messagePopup(message(poll('Where should we eat?')), context(dm))
+  assert.deepEqual(popup, {
+    row: 'dm_received',
+    key: 'dm:50',
+    title: 'Alice',
+    body: 'Poll: Where should we eat?',
+    target: { kind: 'dm', channelId: '50', authorId: '2' }
+  })
+})
+
+test('a poll that comes without its poll still reads as one, and a long one is cut', () => {
+  const bare = messagePopup(message({ kind: 'interactable', content: '' }), context(dm))
+  assert.equal(bare.body, 'Poll')
+  const long = messagePopup(message(poll('x'.repeat(300))), context(dm))
+  assert.equal([...long.body].length, 120)
+  assert.ok(long.body.endsWith('…'))
+})
+
+test('an interactable that is not a poll pops up nothing, as any unknown kind', () => {
+  const quiz = {
+    kind: 'interactable',
+    content: '',
+    interactable: { type: 'quiz', question: 'Capital of France?' }
+  }
+  assert.equal(messagePopup(message(quiz), context(dm)), null)
+  const mention = message({ ...quiz, channel_id: general.id, mentions: ['1'] })
+  assert.equal(messagePopup(mention, context(general)), null)
+})
+
+test('a poll replying to us in a server channel: the mention popup', () => {
+  const data = message({ ...poll('Lunch?'), channel_id: general.id, mentions: ['1'] })
+  const popup = messagePopup(data, context(general))
+  assert.equal(popup.row, 'mentioned')
+  assert.equal(popup.body, 'Poll: Lunch?')
+  // Without a mention a poll in a channel stays quiet, as a message does.
+  assert.equal(
+    messagePopup(message({ ...poll('Lunch?'), channel_id: general.id }), context(general)),
+    null
+  )
+})
+
 test('a DM that mentions us gives the DM popup only', () => {
   const data = message({ mentions: ['1'], mention_everyone: true })
   const popup = messagePopup(data, context(dm))

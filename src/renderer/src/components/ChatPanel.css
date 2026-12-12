@@ -865,6 +865,13 @@ html[data-transparency='true'] .chat-feed-retry-btn:focus-visible {
   font-size: var(--font-size-md);
   color: var(--color-text-secondary);
   line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* What the question is about, such as the poll option to remove. */
+.chat-confirm-subject {
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
 }
 
 .chat-confirm-footer {

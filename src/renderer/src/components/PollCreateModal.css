@@ -1,0 +1,256 @@
+/* ============================================================================
+   POLL DIALOG: making a poll, or changing the one waiting in the composer. The
+   shell, fields and footer are the attachment dialog's (AttachmentEditModal.css)
+   and the delete confirmation's (ChatPanel.css); this adds the option rows,
+   the durations and the settings box.
+   ============================================================================ */
+
+.chat-confirm-modal.poll-create {
+  width: min(480px, calc(100vw - 48px));
+}
+
+.poll-create .attachment-edit-field {
+  margin-top: 16px;
+}
+
+.poll-create .attachment-edit-field.poll-create-first {
+  margin-top: 0;
+}
+
+.poll-create-question {
+  display: block;
+  resize: none;
+  line-height: 1.45;
+}
+
+/* ── Options ───────────────────────────────────────────────────────────── */
+
+.poll-create-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.poll-create-option {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.poll-create-option-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The emoji button and the text field share one input-looking box. */
+.poll-create-option-box {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 3px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--color-background-mute);
+  transition: border-color 0.15s ease;
+}
+
+.poll-create-option-box:focus-within {
+  border-color: var(--color-primary);
+}
+
+.poll-create-option-box.invalid {
+  border-color: var(--color-danger);
+}
+
+.poll-create-emoji {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--color-text) 6%, transparent);
+  color: var(--color-text-tertiary);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.poll-create-emoji:hover,
+.poll-create-emoji[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--color-text) 12%, transparent);
+  color: var(--color-text-secondary);
+}
+
+.poll-create-emoji:focus-visible {
+  outline-offset: 0;
+}
+
+.poll-create-emoji-glyph {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.poll-create-option-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-base);
+  outline: none;
+}
+
+.poll-create-option-input::placeholder {
+  color: var(--color-text-muted);
+}
+
+.poll-create-remove,
+.poll-create-remove-spacer {
+  flex: none;
+  width: 32px;
+  height: 32px;
+}
+
+.poll-create-remove {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+}
+
+.poll-create-remove:hover {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.poll-create-add {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px dashed var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-base);
+  text-align: left;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.poll-create-add:hover {
+  border-color: color-mix(in srgb, var(--color-primary) 55%, transparent);
+  background: color-mix(in srgb, var(--color-text) 4%, transparent);
+  color: var(--color-text);
+}
+
+/* ── Duration ──────────────────────────────────────────────────────────── */
+
+.poll-create-durations .seg-tab {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 0;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* ── Settings ──────────────────────────────────────────────────────────── */
+
+.poll-create-settings {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-background-mute) 30%, transparent);
+}
+
+.poll-create-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-lg);
+  padding: 10px 12px;
+}
+
+.poll-create-setting-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.poll-create-setting-copy label {
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
+}
+
+.poll-create-setting.is-locked .poll-create-setting-copy label {
+  color: var(--color-text-secondary);
+}
+
+.poll-create-setting-help {
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  color: var(--color-text-tertiary);
+}
+
+.poll-create-setting-why {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  color: var(--color-text-secondary);
+}
+
+.poll-create-setting-why svg {
+  flex: none;
+}
+
+.poll-create-switch input:disabled + .toggle-slider {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.poll-create-divider {
+  height: 1px;
+  margin: 0 12px;
+  background: var(--hairline);
+}
+
+/* "Add poll" while mistakes are showing: it only points at them. */
+.poll-create .chat-confirm-btn.primary.is-blocked {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.poll-create .chat-confirm-btn.primary.is-blocked:hover {
+  background: var(--gradient-primary);
+}
+
+.poll-create .chat-confirm-btn.primary.is-blocked:active {
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .poll-create-option-box,
+  .poll-create-add {
+    transition: none;
+  }
+}

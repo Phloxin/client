@@ -1,4 +1,13 @@
-import { useState, useRef, useEffect, useLayoutEffect, useMemo, memo } from 'react'
+import {
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  memo,
+  useId,
+  useSyncExternalStore
+} from 'react'
 import {
   IconMoodSmile,
   IconX,
@@ -24,7 +33,8 @@ import {
   IconPhoneCall,
   IconPhoneEnd,
   IconPhoneOff,
-  IconHandFinger
+  IconHandFinger,
+  IconClockStop
 } from '@tabler/icons-react'
 import { motion, AnimatePresence } from 'motion/react'
 import ImageViewer from './ImageViewer'
@@ -42,7 +52,24 @@ import { findRoom } from '../lib/activities/rooms'
 import ActivityCard from './ActivityCard'
 import { WATCH_TOGETHER } from '../lib/activities/watchTogether'
 import { isUnknownMessage, UNKNOWN_MESSAGE_TEXT } from '../lib/messageKinds'
-import { fitAttachments, formatBytes, previewKind } from '../lib/attachments'
+import PollCard from './PollCard'
+import PollCreateModal from './PollCreateModal'
+import ComposerPoll from './ComposerPoll'
+import { canManagePoll, isPollClosed, isPollMessage } from '../lib/polls/model'
+import { draftToWire, durationChoices, pollLimits } from '../lib/polls/draft'
+import {
+  clearPendingPoll,
+  forgetPendingPoll,
+  getPendingPoll,
+  isPendingPollSending,
+  setPendingPoll,
+  setPendingPollSending,
+  subscribePendingPolls
+} from '../lib/polls/pending'
+import { CLOSE_POLL_PROMPT, pollLabel, removeOptionPrompt } from '../lib/polls/text'
+import { durationWords } from '../lib/polls/time'
+import { serverNow } from '../lib/serverClock'
+import { fitAttachments, formatBytes, getServerLimits, previewKind } from '../lib/attachments'
 import { messageCharLimit, messageTooLong } from '../lib/messageLength'
 import TextAttachmentPreview from './TextAttachmentPreview'
 import AudioAttachment from './AudioAttachment'
@@ -726,10 +753,10 @@ async function copyImageToClipboard(url) {
 // One-line summary of a message for a reply preview. Markdown is left as-is
 // (a preview isn't the place to render it), but `<@id>` tokens are resolved the
 // same way the message body resolves them, and newlines collapse so a
-// multi-line quote can't push the preview open — CSS truncates the rest. Call
-// and activity messages and pokes read as their label, a poke's note after it.
+// multi-line quote can't push the preview open — CSS truncates the rest. Call,
+// activity and poll messages and pokes read as their label, a poke's note after it.
 function previewText(msg, resolveMention, label) {
-  if (isCallMessage(msg) || isActivityMessage(msg)) return label
+  if (isCallMessage(msg) || isActivityMessage(msg) || isPollMessage(msg)) return label
   const text = (msg.text || '')
     .replace(/<@(\d+)>/g, (raw, id) => `@${resolveMention(id) ?? 'unknown'}`)
     .replace(/\s+/g, ' ')
@@ -856,6 +883,9 @@ const MessageRow = memo(function MessageRow({
   // (disabled) channel still gets a menu, just without Reply.
   const canReply = !disabled && !isEditing
   const hasMenu = canReply || canEdit || canDelete || entry.text || imageUrl
+  // A poll's author or a moderator may close it early while it is open.
+  const pollEntry = isPollMessage(entry)
+  const managesPoll = pollEntry && !disabled && canManagePoll(entry, selfId, canModerate)
   // Who may make a file public/private or delete it: the uploader (the
   // message author) or a moderator. The server enforces the real rule.
   const canManageFiles = (isOwn || canModerate) && !disabled
@@ -872,6 +902,8 @@ const MessageRow = memo(function MessageRow({
       imageUrl,
       canEdit,
       canDelete,
+      // Judged at the click, so a poll that expired meanwhile is not offered.
+      closePoll: managesPoll && !!entry.poll && !isPollClosed(entry.poll, serverNow()),
       // The whole entry, so Reply can seed the composer bar
       // with the author's name as well as the id.
       entry: canReply ? entry : null,
@@ -1017,6 +1049,17 @@ const MessageRow = memo(function MessageRow({
             />
           ) : removed ? (
             <div className="chat-message-removed">File removed</div>
+          ) : pollEntry ? (
+            <PollCard
+              entry={entry}
+              selfId={selfId}
+              canModerate={canModerate}
+              disabled={disabled}
+              lookup={lookup}
+              onPoll={handlers.poll}
+              onConfirm={handlers.confirmPoll}
+              anim={msgAnim}
+            />
           ) : entry.kind === 'activity' ? (
             <ActivityCard
               entry={entry}
@@ -1259,7 +1302,15 @@ function ChatPanel({
   onStartActivity,
   onJoinRoom,
   // Watch together on a YouTube embed (MessageEmbed).
-  onWatchTogether
+  onWatchTogether,
+  // Polls: 'ok', 'forbidden' (no CREATE_POLLS here) or 'unsupported' (the
+  // server has none), and the poll actions of a poll message:
+  // onPoll(messageId, action, payload) for 'vote', 'unvote', 'add', 'remove',
+  // 'close' and 'voters', a promise of the poll (or a page of voter ids).
+  // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+  pollAccess = 'unsupported',
+  // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+  onPoll
 }) {
   // The server has Watch Together, rooms protocol 1 is there, and the channel
   // has a Watch Together room (one this client is in, or one to join) or the viewer may start one.
@@ -1273,6 +1324,20 @@ function ChatPanel({
   // only shows while that file is still pending.
   const [editingAttachmentId, setEditingAttachmentId] = useState(null)
   const editingAttachment = attachments.find((a) => a.id === editingAttachmentId) ?? null
+  // The poll waiting to go with this channel's next message (a draft from the
+  // poll dialog). It is kept per channel in lib/polls/pending rather than in
+  // this panel, which a tab switch remounts, so it is still there on coming
+  // back, as the text draft is. A message carries a poll or files, never both.
+  const pendingPoll = useSyncExternalStore(subscribePendingPolls, () => getPendingPoll(channelKey))
+  // The poll dialog: 'new', 'edit' (the pending poll) or null.
+  const [pollDialog, setPollDialog] = useState(null)
+  // The poll is on its way: the composer keeps it and the text until the
+  // server takes them, so a refused send loses nothing. Kept with the poll, so
+  // a panel remounted meanwhile cannot send it a second time.
+  const sendingPoll = useSyncExternalStore(subscribePendingPolls, () =>
+    isPendingPollSending(pendingPoll)
+  )
+  const limitsOfPolls = pollLimits(getServerLimits())
   // Feed entry this message will reply to, or null. Declared before the
   // channel-swap block below, which clears it during render.
   const [replyTo, setReplyTo] = useState(null)
@@ -1305,6 +1370,8 @@ function ChatPanel({
     setReplyTo(null)
     setReplyCheckKey(channelKey)
     setSearch(null)
+    // A poll dialog saves to the channel shown; the new one has its own poll.
+    setPollDialog(null)
   }
 
   // A draft's reply target is restored once per channel open, when the first
@@ -1366,9 +1433,14 @@ function ChatPanel({
   const [viewerFile, setViewerFile] = useState(null)
   // Id of the message currently being edited inline (only one at a time).
   const [editingId, setEditingId] = useState(null)
-  // What's pending a delete confirmation (drives the in-app dialog), or null:
-  // { kind: 'message', id } or { kind: 'file', messageId, fileId, name }.
+  // What's pending a confirmation (drives the in-app dialog), or null:
+  // { kind: 'message', id }, { kind: 'file', messageId, fileId, name },
+  // { kind: 'removeOption', messageId, answerId, text, count } (a poll option
+  // someone added, `count` its votes) or { kind: 'closePoll', messageId }.
   const [pendingDelete, setPendingDelete] = useState(null)
+  // The confirmation's text, which describes the dialog; unique per panel, as
+  // two panels can each have one open.
+  const confirmBodyId = useId()
   // Right-click menu on a message: { id, x, y } while open, else null.
   // Opened from an attachment it also carries `attachment` (the feed attachment
   // plus `canManage`), which adds the per-file actions.
@@ -1772,7 +1844,11 @@ function ChatPanel({
     const q = search?.trim().toLowerCase()
     if (!q) return []
     return feed
-      .filter((e) => e.type === 'message' && e.text?.toLowerCase().includes(q))
+      .filter(
+        (e) =>
+          e.type === 'message' &&
+          (e.text?.toLowerCase().includes(q) || e.poll?.question.toLowerCase().includes(q))
+      )
       .map((e) => e.id)
   }, [feed, search])
 
@@ -1792,8 +1868,19 @@ function ChatPanel({
 
   // Queue files on the composer (picker, paste, or drop). Anything over the
   // server's upload limits is turned away here with a toast, before any bytes
-  // are sent.
+  // are sent. Every way in comes through here, so a waiting poll, which a
+  // message cannot carry files with, turns them all away.
   const addFiles = (files) => {
+    if (!files.length) return
+    // The poll dialog counts too: a poll saved from it would join the files.
+    if (pendingPoll || pollDialog) {
+      onError?.(
+        pendingPoll
+          ? "A poll can't be sent with files. Remove the poll to attach."
+          : 'Finish or cancel the poll before attaching files.'
+      )
+      return
+    }
     const { accepted, rejected } = fitAttachments(attachments, files)
     if (rejected.length === 1) {
       onError?.(`Couldn't attach file: ${rejected[0].reason}`)
@@ -1862,6 +1949,24 @@ function ChatPanel({
     composerRef.current?.insertText(emoji)
   }
 
+  // The waiting poll's duration as its card says it ("24 h").
+  const pollDurationLabel = pendingPoll
+    ? ((limitsOfPolls &&
+        durationChoices(limitsOfPolls).find((c) => c.ms === pendingPoll.durationMs)?.label) ??
+      durationWords(pendingPoll.durationMs))
+    : ''
+
+  // The poll dialog closes back to the message box, where the poll now waits.
+  const closePollDialog = () => {
+    setPollDialog(null)
+    composerRef.current?.focus()
+  }
+
+  const removePoll = () => {
+    clearPendingPoll(channelKey)
+    composerRef.current?.focus()
+  }
+
   // Images pasted into the composer become attachments.
   const handlePasteFiles = (blobs) => {
     addFiles(
@@ -1874,14 +1979,58 @@ function ChatPanel({
 
   // Pasted text too long for one message is attached as a file instead.
   const handlePasteLongText = (text) => {
+    if (pendingPoll) {
+      onError?.("That text is too long for one message, and a poll can't carry it as a file.")
+      return
+    }
     addFiles([new File([text], 'message.txt', { type: 'text/plain' })])
+  }
+
+  // The channel shown now, for a poll send that finishes after a switch.
+  const channelKeyRef = useRef(channelKey)
+  useLayoutEffect(() => {
+    channelKeyRef.current = channelKey
+  }, [channelKey])
+
+  // A poll and the text with it. The composer holds both until the server has
+  // taken them: a refused send (toasted by Main) leaves them as they were to
+  // fix and send again, kept by their stores even if a tab switch has
+  // unmounted this panel meanwhile. Once sent, each is cleared only if it is
+  // still what was sent, so anything typed or chosen meanwhile stays.
+  const sendPoll = async (wire, poll) => {
+    const sentKey = channelKey
+    const reply = replyTo
+    setPendingPollSending(poll, true)
+    let sent = false
+    try {
+      sent = await onSend?.(wire, [], reply?.id, draftToWire(poll))
+    } finally {
+      setPendingPollSending(poll, false)
+    }
+    if (!sent) return
+    // Through the store, so a panel remounted on the channel meanwhile sees it
+    // go too; a poll saved in its place stays.
+    forgetPendingPoll(poll)
+    const editor = composerRef.current
+    if (channelKeyRef.current === sentKey && editor) {
+      if (editor.getWire().trim() === wire) {
+        editor.clear()
+        clearDraft(sentKey)
+      }
+      if (reply && getDraft(sentKey)?.replyToId === reply.id) setDraftReply(sentKey, null)
+      setReplyTo((current) => (reply && current?.id === reply.id ? null : current))
+    } else if ((getDraft(sentKey)?.text ?? '').trim() === wire) {
+      clearDraft(sentKey)
+    }
   }
 
   // Enter in the composer. It never makes a new line, so the key is always taken.
   const handleSend = () => {
     const editor = composerRef.current
     if (disabled || !editor) return true
-    if (editor.isBlank() && !attachments.length) return true
+    if (editor.isBlank() && !attachments.length && !pendingPoll) return true
+    // One poll send at a time; Enter again would send it twice.
+    if (sendingPoll) return true
     const wire = editor.getWire().trim()
     // The server would reject it, and the box is cleared before that answer
     // comes back, so the text would be lost.
@@ -1895,6 +2044,11 @@ function ChatPanel({
     if (!feedWindow.atLatest) {
       scrollRef.current.returning = true
       scrollRef.current.returningStarted = false
+    }
+    if (pendingPoll) {
+      setShowEmoji(false)
+      sendPoll(wire, pendingPoll)
+      return true
     }
     onSend?.(wire, attachments, replyTo?.id)
     editor.clear()
@@ -1917,7 +2071,7 @@ function ChatPanel({
   // recent message (matching Discord/Slack). Only fires when the last message
   // in the feed is ours, so we never steal caret navigation from a draft.
   const editLastMessage = () => {
-    if (attachments.length || disabled) return false
+    if (attachments.length || pendingPoll || disabled) return false
     const last = [...feed].reverse().find((entry) => entry.type === 'message')
     if (!last || selfId == null || last.authorId !== selfId || last.kind !== 'default') return false
     setEditingId(last.id)
@@ -1979,9 +2133,11 @@ function ChatPanel({
 
   const lookupClient = useMemo(() => clientLookup(clients), [clients])
 
-  // The sentence a call or activity message or a poke reads as, from the
-  // viewer's side.
+  // The sentence a call, activity or poll message or a poke reads as, from the
+  // viewer's side. A reply's copy of a poll never carries the poll: its
+  // question comes from the feed when the poll is loaded.
   const kindLabel = (entry) => {
+    if (isPollMessage(entry)) return pollLabel(entry.poll ?? feedMessage(feed, entry.id)?.poll)
     if (isCallMessage(entry)) return callMessageLabel(entry, resolveName(entry))
     if (isActivityMessage(entry)) {
       const isOwn = selfId != null && entry.authorId === selfId
@@ -2089,6 +2245,15 @@ function ChatPanel({
       onDeleteFile?.(target.messageId, target.fileId)
       return
     }
+    // A refusal is toasted where the request is made.
+    if (target.kind === 'removeOption') {
+      onPoll?.(target.messageId, 'remove', { answerId: target.answerId })?.catch(() => {})
+      return
+    }
+    if (target.kind === 'closePoll') {
+      onPoll?.(target.messageId, 'close')?.catch(() => {})
+      return
+    }
     if (editingId === target.id) setEditingId(null)
     onDeleteMessage?.(target.id)
   }
@@ -2123,7 +2288,11 @@ function ChatPanel({
       }),
     showAuthor: (authorId) => clientActions.onShowClientSummary?.(authorId),
     joinRoom: (roomId) => onJoinRoom(roomId),
-    watchTogether: (videoId, title) => onWatchTogether(videoId, title)
+    watchTogether: (videoId, title) => onWatchTogether(videoId, title),
+    poll: (messageId, action, payload) =>
+      onPoll ? onPoll(messageId, action, payload) : Promise.reject(new Error('Polls are off')),
+    // Removing an added option asks first, in the delete confirmation's dialog.
+    confirmPoll: setPendingDelete
   })
   const joinRoom = onJoinRoom ? rowHandlers.joinRoom : undefined
   const utcOffset = new Date().getTimezoneOffset()
@@ -2140,7 +2309,9 @@ function ChatPanel({
       {authorMenu}
       {dragging && (
         <div className="chat-drop-overlay">
-          <div className="chat-drop-overlay-inner">Drop files to attach</div>
+          <div className="chat-drop-overlay-inner">
+            {pendingPoll ? "A poll can't be sent with files" : 'Drop files to attach'}
+          </div>
         </div>
       )}
       {search !== null && (
@@ -2296,7 +2467,7 @@ function ChatPanel({
               kindText={callEntry || entry.kind === 'poke' ? kindLabel(entry) : undefined}
               room={activity ? findRoom(channelRooms, entry.activity?.room_id) : undefined}
               hasTab={activity ? !!roomTabs?.has(entry.activity?.room_id) : undefined}
-              lookup={activity ? lookupClient : undefined}
+              lookup={activity || isPollMessage(entry) ? lookupClient : undefined}
               editClients={editingId === entry.id ? clients : undefined}
               resolveMention={resolveMention}
               selfId={selfId}
@@ -2374,6 +2545,13 @@ function ChatPanel({
 
       <div className="chat-composer">
         <div className="chat-input-bar">
+          <ComposerPoll
+            draft={pendingPoll}
+            durationLabel={pollDurationLabel}
+            sending={sendingPoll}
+            onEdit={() => setPollDialog('edit')}
+            onRemove={removePoll}
+          />
           <ComposerAttachments
             ref={attachmentStripRef}
             attachments={attachments}
@@ -2401,6 +2579,13 @@ function ChatPanel({
               nameOf={resolveMention}
               onStartActivity={onStartActivity}
               onJoinRoom={onJoinRoom}
+              pollAccess={limitsOfPolls ? pollAccess : 'unsupported'}
+              pollPending={!!pendingPoll}
+              filesPending={attachments.length > 0}
+              onPoll={() => {
+                // The poll on its way can no longer change.
+                if (!sendingPoll) setPollDialog(pendingPoll ? 'edit' : 'new')
+              }}
             />
             <ComposerEditor
               // A channel switch remounts it on that channel's draft.
@@ -2515,10 +2700,23 @@ function ChatPanel({
               Copy Image
             </button>
           )}
-          {(msgMenu.canEdit || msgMenu.canDelete) && (
+          {(msgMenu.canEdit || msgMenu.canDelete || msgMenu.closePoll) && (
             <>
               {(msgMenu.entry || msgMenu.text || msgMenu.imageUrl) && (
                 <div className="client-context-menu-divider" aria-hidden="true" />
+              )}
+              {msgMenu.closePoll && (
+                <button
+                  type="button"
+                  className="client-context-menu-item"
+                  onClick={() => {
+                    setPendingDelete({ kind: 'closePoll', messageId: msgMenu.id })
+                    setMsgMenu(null)
+                  }}
+                >
+                  <IconClockStop size={16} />
+                  Close Poll
+                </button>
               )}
               {msgMenu.canEdit && (
                 <button
@@ -2678,6 +2876,18 @@ function ChatPanel({
       </AnimatePresence>
 
       <AnimatePresence>
+        {pollDialog && limitsOfPolls && (
+          <PollCreateModal
+            key="poll-dialog"
+            initial={pollDialog === 'edit' ? pendingPoll : null}
+            limits={limitsOfPolls}
+            onSave={(poll) => setPendingPoll(channelKey, poll)}
+            onClose={closePollDialog}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
         {pendingDelete != null && (
           <motion.div
             className="chat-confirm-overlay"
@@ -2689,14 +2899,33 @@ function ChatPanel({
               className="chat-confirm-modal"
               role="dialog"
               aria-modal="true"
-              aria-labelledby="chat-confirm-title"
+              aria-label={
+                pendingDelete.kind === 'file'
+                  ? 'Delete file'
+                  : pendingDelete.kind === 'removeOption'
+                    ? 'Remove option'
+                    : pendingDelete.kind === 'closePoll'
+                      ? 'Close poll'
+                      : 'Delete message'
+              }
+              aria-describedby={confirmBodyId}
               onClick={(e) => e.stopPropagation()}
               {...overlayPop(overlayAnim)}
             >
-              <div className="chat-confirm-body">
-                {pendingDelete.kind === 'file'
-                  ? `Are you sure you want to delete ${pendingDelete.name}? This cannot be undone.`
-                  : 'Are you sure you want to delete this message? This cannot be undone.'}
+              <div className="chat-confirm-body" id={confirmBodyId}>
+                {pendingDelete.kind === 'file' ? (
+                  `Are you sure you want to delete ${pendingDelete.name}? This cannot be undone.`
+                ) : pendingDelete.kind === 'removeOption' ? (
+                  <>
+                    {removeOptionPrompt(pendingDelete.count).before}{' '}
+                    <strong className="chat-confirm-subject">“{pendingDelete.text}”</strong>
+                    {removeOptionPrompt(pendingDelete.count).after}
+                  </>
+                ) : pendingDelete.kind === 'closePoll' ? (
+                  CLOSE_POLL_PROMPT
+                ) : (
+                  'Are you sure you want to delete this message? This cannot be undone.'
+                )}
               </div>
               <div className="chat-confirm-footer">
                 <button
@@ -2712,7 +2941,11 @@ function ChatPanel({
                   onClick={confirmDelete}
                   autoFocus
                 >
-                  Delete
+                  {pendingDelete.kind === 'removeOption'
+                    ? 'Remove'
+                    : pendingDelete.kind === 'closePoll'
+                      ? 'Close Poll'
+                      : 'Delete'}
                 </button>
               </div>
             </motion.div>

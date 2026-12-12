@@ -116,10 +116,30 @@ import {
   isEndOfGoneStream
 } from '../lib/soup/protocol'
 import { httpFetch, jsonInit } from '../lib/http'
-import { setServerLimits, previewKind } from '../lib/attachments'
+import { getServerLimits, setServerLimits, previewKind } from '../lib/attachments'
 import { clearDraft, setDraftScope } from '../lib/drafts'
 import { isCallMessage } from '../lib/callMessages'
 import { activityAlertText, isActivityMessage } from '../lib/activities/cards'
+import * as pollApi from '../lib/polls/api'
+import { addOptionErrorText, pollLimits } from '../lib/polls/draft'
+import {
+  applyViewerState,
+  isPollComment,
+  isPollMessage,
+  keepNewerPolls,
+  markPollClosed,
+  mergePoll,
+  messageKindFromApi,
+  messagePollFromApi,
+  patchPoll,
+  pollFromApi,
+  rememberPoll,
+  withHeldPoll,
+  withoutAnswer
+} from '../lib/polls/model'
+import { clearPendingPoll, setPendingPollScope } from '../lib/polls/pending'
+import { pollActionErrorText, pollAlertText, pollSendErrorText } from '../lib/polls/text'
+import { serverNow } from '../lib/serverClock'
 import {
   channelRoomsDeleted,
   findRoom,
@@ -265,6 +285,7 @@ const PERM_MANAGE_CHANNELS = 1n << 5n
 const PERM_MANAGE_ROLES = 1n << 12n
 const PERM_CREATE_INVITES = 1n << 19n
 const PERM_CREATE_ACTIVITY = permBit('CREATE_ACTIVITY')
+const PERM_CREATE_POLLS = permBit('CREATE_POLLS')
 const PERM_ADMINISTRATOR = 1n << 62n
 
 // The toast for a refused room open, by error code; anything else shows the server's message.
@@ -273,6 +294,15 @@ const ROOM_OPEN_ERRORS = new Map([
   ['too_many_rooms', 'This channel already has the most activities it can have open'],
   ['missing_permission', "You can't start activities here"]
 ])
+// The poll changes a chat can ask for (handlePollAction), each answering with the poll.
+const POLL_REQUESTS = {
+  vote: (channelId, messageId, { answerId }) => pollApi.vote(channelId, messageId, answerId),
+  unvote: (channelId, messageId, { answerId }) => pollApi.unvote(channelId, messageId, answerId),
+  add: (channelId, messageId, option) => pollApi.addOption(channelId, messageId, option),
+  remove: (channelId, messageId, { answerId }) =>
+    pollApi.removeOption(channelId, messageId, answerId),
+  close: (channelId, messageId) => pollApi.closePoll(channelId, messageId)
+}
 // The tab actions that can take a room's last tab with them.
 const CLOSE_ACTIONS = new Set(['close', 'closeOthers', 'closeToRight', 'closePane'])
 
@@ -354,11 +384,15 @@ function messageFromApi(msg) {
     type: 'message',
     channelId: msg.channel_id,
     authorId: msg.author,
-    // 'default' | 'poke' | 'call_started' | 'call_ended' | 'activity';
-    // `call` only on call_ended, `activity` (an ActivityCard) only on activity.
-    kind: msg.kind ?? 'default',
+    // 'default' | 'poke' | 'call_started' | 'call_ended' | 'activity' |
+    // 'interactable'; `call` only on call_ended, `activity` (an ActivityCard)
+    // only on activity, `poll` (lib/polls/model) on an interactable that
+    // carries one (a reply's copy never does). An interactable that is not a
+    // poll gets a kind of its own that draws as an unknown message.
+    kind: messageKindFromApi(msg),
     call: msg.call ?? null,
     activity: msg.activity ?? null,
+    poll: messagePollFromApi(msg),
     text: msg.content,
     attachments: (msg.attachments || []).map((a) => ({
       id: a.id,
@@ -573,8 +607,16 @@ function bindChatHandlers(h, tabId, channelId) {
     onAtBottom: (atBottom) => h.atBottom(tabId, channelId, atBottom),
     onStartActivity: (activityId) => h.startActivity(channelId, activityId),
     onJoinRoom: h.joinRoom,
-    onWatchTogether: (videoId, title) => h.watchTogether(channelId, videoId, title)
+    onWatchTogether: (videoId, title) => h.watchTogether(channelId, videoId, title),
+    onPoll: (messageId, action, payload) => h.poll(channelId, messageId, action, payload)
   }
+}
+
+// What the composers keep per channel, the text drafts and the polls waiting
+// to be sent, belongs to one account on one server: null while logged out.
+function setComposerScope(scope) {
+  setDraftScope(scope)
+  setPendingPollScope(scope)
 }
 
 // #endregion
@@ -734,6 +776,10 @@ function Main() {
   // Ids of the messages a desktop notification was considered for, so a replay
   // never pops up twice (rememberNotified keeps the newest 200).
   const osNotifiedIdsRef = useRef(new Set())
+  // The newest poll message that arrived in each channel (rememberPoll), so
+  // the text sent with it, which arrives right after as its own message, does
+  // not chime or alert again.
+  const lastPollsRef = useRef(new Map())
   // #endregion
 
   // #region ─── State: connection status and toasts ───────────────────
@@ -2730,7 +2776,10 @@ function Main() {
             if (!isCurrentLoad(historyRef.current, channelId, gen)) return
             entry.loading = null
             const page = (messages || []).map(messageFromApi)
-            setChatFeed((state) => applyLatestPage(state, channelId, page, heldNewest))
+            // A poll the page replaces keeps any newer state that came in live.
+            setChatFeed((state) =>
+              applyLatestPage(state, channelId, keepNewerPolls(page, state.feed), heldNewest)
+            )
             const newest = newerMessageId(
               newestIdIn(page, channelId),
               newestIdIn(feedRef.current, channelId)
@@ -2879,8 +2928,10 @@ function Main() {
         const arrivedLive = entry.arrivals !== arrivals
         setChatFeed(
           (state) =>
-            applyAroundPage(state, channelId, page, messageId, { anyTarget: true, arrivedLive })
-              .state
+            applyAroundPage(state, channelId, keepNewerPolls(page, state.feed), messageId, {
+              anyTarget: true,
+              arrivedLive
+            }).state
         )
         if (page.length) land(true)
         if (isFullPage(page)) return
@@ -3235,10 +3286,11 @@ function Main() {
 
   // The steps after login, from a login-shaped response.
   const finishConnect = async (server, info, authResponse) => {
-    // Drafts are kept per account on a server, the same scope as auto idle;
-    // set before the session state, so no composer mounts without it.
+    // Drafts and pending polls are kept per account on a server, the same
+    // scope as auto idle; set before the session state, so no composer mounts
+    // without it.
     const selfId = authResponse.client?.id
-    setDraftScope(selfId != null ? JSON.stringify([server.host, selfId]) : null)
+    setComposerScope(selfId != null ? JSON.stringify([server.host, selfId]) : null)
     await applyAuthResponse(authResponse)
     setConnectedServer(server)
     setServerName(info.name ?? null)
@@ -3299,7 +3351,7 @@ function Main() {
     } catch {
       setServerHost(null)
       setServerLimits(null)
-      setDraftScope(null)
+      setComposerScope(null)
       showError(`Failed to connect to ${server.nickname}: could not reach server`)
     } finally {
       setConnecting(false)
@@ -3314,7 +3366,7 @@ function Main() {
     } catch {
       setServerHost(null)
       setServerLimits(null)
-      setDraftScope(null)
+      setComposerScope(null)
       showError(`Failed to connect to ${server.nickname}: could not reach server`)
     } finally {
       setConnecting(false)
@@ -3365,7 +3417,7 @@ function Main() {
       setServerName(null)
       setServerHost(null)
       setServerLimits(null)
-      setDraftScope(null)
+      setComposerScope(null)
       setRosterReady(false)
       setReadStates({})
       setUnreadMarkers({})
@@ -3945,12 +3997,17 @@ function Main() {
           setTypingEntries((prev) => prev.filter((t) => t.clientId !== data.author))
         }
         const fromOther = data.author !== selfIdRef.current
+        // The text sent with a poll comes as its own message right after the
+        // poll, which has already chimed and alerted for both.
+        const pollComment = isPollComment(data, lastPollsRef.current.get(String(data.channel_id)))
+        if (isPollMessage(data)) rememberPoll(lastPollsRef.current, data)
         // Chime for messages arriving in a live chat (on screen, or the joined
         // channel's while none is), from anyone but ourselves. A poke has its
         // own cue below.
         if (
           !callKind &&
           kind !== 'poke' &&
+          !pollComment &&
           fromOther &&
           chatChannelIdsRef.current.has(data.channel_id) &&
           !dndRef.current
@@ -3995,7 +4052,7 @@ function Main() {
         // A channel still in the 150 ms ChannelCreated batch counts too, so the
         // first message of a brand-new DM is found.
         const messageChannel = knownChannel ?? pendingChannelUpserts.get(data.channel_id)
-        if (fromOther && !readingHere && alerts) {
+        if (fromOther && !readingHere && alerts && !pollComment) {
           if (messageChannel?.type === 'dm') {
             const name = clientsRef.current.find((c) => c.id === data.author)?.name || 'Someone'
             setDmNotifications((prev) => [
@@ -4010,7 +4067,9 @@ function Main() {
                       ? `${name} poked you`
                       : kind === 'activity'
                         ? activityAlertText(data, name)
-                        : `${name} sent you a direct message`,
+                        : isPollMessage(data)
+                          ? pollAlertText(name)
+                          : `${name} sent you a direct message`,
                 timestamp: Date.now()
               },
               ...prev.filter((n) => n.channelId !== data.channel_id)
@@ -4026,7 +4085,9 @@ function Main() {
           now: Date.now(),
           notified: osNotifiedIdsRef.current
         })
-        if (popup) {
+        // A poll's text would replace the poll's own DM popup with less; a
+        // mention in it still pops up.
+        if (popup && !(pollComment && popup.row === 'dm_received')) {
           rememberNotified(osNotifiedIdsRef.current, data.id)
           const { row, ...shown } = popup
           notifyOs(row, shown)
@@ -4087,6 +4148,26 @@ function Main() {
             )
           )
         }
+      } else if (ev === 'InteractableUpdated') {
+        // A poll's shared state changed (votes, options, closing). Applied only
+        // when newer than what the feed holds (lib/polls/model).
+        const poll = data.interactable?.type === 'poll' ? pollFromApi(data.interactable) : null
+        if (poll) {
+          setChatFeed(
+            patchFeed((prev) => patchPoll(prev, data.message_id, (held) => mergePoll(held, poll)))
+          )
+        }
+      } else if (ev === 'InteractableViewerUpdated') {
+        // Our own votes on a poll, from any of our devices.
+        if (data.state?.type === 'poll') {
+          setChatFeed(
+            patchFeed((prev) =>
+              patchPoll(prev, data.message_id, (held) =>
+                applyViewerState(held, data.generation, data.state.my_answer_ids)
+              )
+            )
+          )
+        }
       } else if (ev === 'MessageUpdated') {
         // An edit, or async work such as link-unfurl embeds; never a reaction.
         // Carries either the full updated message, or a partial
@@ -4097,7 +4178,10 @@ function Main() {
           patchFeed((prev) =>
             prev.map((e) => {
               if (e.type !== 'message' || e.id !== targetId) return e
-              return isFull ? messageFromApi(data) : { ...e, embeds: embedsFromApi(data.embeds) }
+              // A poll keeps whichever of its states is newer.
+              return isFull
+                ? withHeldPoll(messageFromApi(data), e)
+                : { ...e, embeds: embedsFromApi(data.embeds) }
             })
           )
         )
@@ -4150,6 +4234,7 @@ function Main() {
         pendingChannelUpserts.delete(removedId)
         setChannels((prev) => prev.filter((ch) => ch.id !== removedId))
         clearDraft(removedId)
+        clearPendingPoll(removedId)
         // Its activity rooms go with it; no ActivityRoomClosed follows.
         setRooms((prev) => channelRoomsDeleted(prev, removedId))
       } else if (ev === 'ActivityRoomOpened') {
@@ -4536,10 +4621,12 @@ function Main() {
   // Send a chat message (with any attachments) from a chat tab to its channel.
   // Each attachment goes up under the name and description set in the
   // composer. `public` mints a share token for that file at upload and is
-  // left off for a private one.
-  const handleSendMessage = async (tab, text, attachments, replyToId) => {
+  // left off for a private one. `poll`, an `interactable` (lib/polls/draft
+  // draftToWire), sends a poll instead, with the text as its comment and no
+  // files. Resolves to whether the server took the message.
+  const handleSendMessage = async (tab, text, attachments, replyToId, poll = null) => {
     const channelId = tab.ref
-    if (channelId == null) return
+    if (channelId == null) return false
     // Sending from a preview tab pins it.
     if (!tab.pinned) dispatchTabs({ type: 'pin', tabId: tab.id })
     // Answering means the conversation has been caught up on.
@@ -4564,12 +4651,16 @@ function Main() {
 
     const payload = {
       content: text || undefined,
-      attachments: attachments.map((a, i) => ({
-        ref: i,
-        filename: a.name,
-        description: a.description.trim() || null,
-        ...(a.public ? { public: true } : {})
-      })),
+      ...(poll
+        ? { interactable: poll }
+        : {
+            attachments: attachments.map((a, i) => ({
+              ref: i,
+              filename: a.name,
+              description: a.description.trim() || null,
+              ...(a.public ? { public: true } : {})
+            }))
+          }),
       // Replies are same-channel only, so `channel_id` is left off (the server
       // rejects it when it names another channel). `fail_if_not_exists` keeps
       // its default: replying to a message that's since been deleted fails
@@ -4593,7 +4684,12 @@ function Main() {
       await throwIfError(res)
       playUiSound('chat_message_outbound')
       // The server broadcasts MessageCreated back to us too, which appends it to the feed
+      return true
     } catch (err) {
+      if (poll) {
+        showError(pollSendErrorText(err), err)
+        return false
+      }
       // fetch rejects with a TypeError when the connection drops. Mid-upload
       // that is usually the server (or a proxy in front of it) refusing the
       // body and closing the socket before its error response could be read.
@@ -4602,7 +4698,48 @@ function Main() {
           ? 'the server closed the connection during the upload. The attachment may be larger than it accepts.'
           : err.message
       showError(`Failed to send message: ${reason}`, err)
+      return false
     }
+  }
+
+  // Run a poll action from a chat (`action`: 'vote', 'unvote', 'add',
+  // 'remove', 'close', or 'voters' for a page of voter ids). A changed poll
+  // comes back whole and goes through the same merge as the live events, so
+  // a late answer never rolls the card back. Refusals are explained here and
+  // rethrown for the card: a closed poll shows closed, a removed option goes,
+  // and a refused new option is left to the card to explain beside its field.
+  const handlePollAction = async (channelId, messageId, action, payload = {}) => {
+    if (action === 'voters') {
+      const { answerId, after, limit } = payload
+      return pollApi.listVoters(channelId, messageId, answerId, { after, limit })
+    }
+    const patch = (update) => setChatFeed(patchFeed((prev) => patchPoll(prev, messageId, update)))
+    try {
+      const poll = await POLL_REQUESTS[action](channelId, messageId, payload)
+      patch((held) => mergePoll(held, poll))
+      return poll
+    } catch (err) {
+      if (err.code === 'poll_closed') {
+        patch((held) => markPollClosed(held, serverNow()))
+        showWarning('This poll has closed.')
+      } else if (err.code === 'poll_answer_not_found') {
+        patch((held) => withoutAnswer(held, payload.answerId))
+        // Removing an option someone else already removed is done, not a problem.
+        if (action !== 'remove') showWarning('That option was removed from the poll.')
+      } else if (!(action === 'add' && addOptionErrorText(err.code))) {
+        showError(pollActionErrorText(action, err), err)
+      }
+      throw err
+    }
+  }
+
+  // A poll's access in a channel, as activityAccessIn: 'unsupported' on a
+  // server without polls, 'forbidden' without CREATE_POLLS (a DM participant
+  // always may). The server also applies channel overwrites and answers 403.
+  const pollAccessIn = (channelId) => {
+    if (!pollLimits(getServerLimits())) return 'unsupported'
+    const dm = channels.find((c) => c.id === channelId)?.type === 'dm'
+    return dm || hasPermission(PERM_CREATE_POLLS) ? 'ok' : 'forbidden'
   }
 
   // Edit one of our own messages. The server validates ownership (only the
@@ -5299,7 +5436,8 @@ function Main() {
       setChatsAtBottom((prev) => withPanelAtBottom(prev, tabId, channelId, atBottom)),
     startActivity: handleStartActivity,
     joinRoom: handleJoinRoom,
-    watchTogether: handleWatchTogether
+    watchTogether: handleWatchTogether,
+    poll: handlePollAction
   })
   // Each chat tab's callbacks, bound once to its tab and channel; a tab that
   // moves to another channel gets a new set.
@@ -5365,6 +5503,8 @@ function Main() {
             onStartActivity={on.onStartActivity}
             onJoinRoom={on.onJoinRoom}
             onWatchTogether={on.onWatchTogether}
+            pollAccess={pollAccessIn(channelId)}
+            onPoll={on.onPoll}
           />
         )
       }

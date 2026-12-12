@@ -4,7 +4,9 @@
 import { activityAlertText } from './activities/cards.js'
 import { isCallMessage } from './callMessages.js'
 import { dmDisplayName, dmOthers } from './dm.js'
-import { dmTitle, mentionTitle, messagePreview, pokeTitle } from './notificationText.js'
+import { clipText, dmTitle, mentionTitle, messagePreview, pokeTitle } from './notificationText.js'
+import { isPollMessage, messagePollFromApi } from './polls/model.js'
+import { pollLabel } from './polls/text.js'
 
 // Older than this, a message is a replay (a resume or a history reload), not news.
 export const MESSAGE_FRESH_MS = 60_000
@@ -37,8 +39,9 @@ export function groupDmName(channel, selfId, nameOf) {
 //   • nothing of ours, no call_started / call_ended (the ring pops up for a call),
 //     nothing older than MESSAGE_FRESH_MS, nothing already handled;
 //   • a poke: "author poked you", within POKE_FRESH_MS of now;
-//   • a DM message (default or activity kind): the DM popup only, even when it
-//     mentions us;
+//   • a DM message (default, activity or poll kind): the DM popup only, even when
+//     it mentions us; a poll reads as "Poll: <question>";
+//   • any other kind, an interactable that is not a poll among them: nothing;
 //   • a server channel's message that mentions us or @everyone: the mention popup;
 //   • a channel Main doesn't know yet: nothing (but a poke, which is always a DM).
 export function messagePopup(data, { selfId, channel, nameOf, now, notified } = {}) {
@@ -50,7 +53,10 @@ export function messagePopup(data, { selfId, channel, nameOf, now, notified } = 
   const kind = data.kind ?? 'default'
   const author = nameOf?.(data.author)
   const channelId = data.channel_id
-  const preview = () => messagePreview(data.content, { nameOf, attachments: data.attachments })
+  const preview = () =>
+    isPollMessage(data)
+      ? clipText(pollLabel(messagePollFromApi(data)), 120)
+      : messagePreview(data.content, { nameOf, attachments: data.attachments })
   const dmTarget = { kind: 'dm', channelId, authorId: data.author }
 
   if (kind === 'poke') {
@@ -63,7 +69,7 @@ export function messagePopup(data, { selfId, channel, nameOf, now, notified } = 
       target: dmTarget
     }
   }
-  if (kind !== 'default' && kind !== 'activity') return null
+  if (kind !== 'default' && kind !== 'activity' && !isPollMessage(data)) return null
   if (channel == null) return null
 
   if (channel.type === 'dm') {

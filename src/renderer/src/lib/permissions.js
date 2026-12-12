@@ -17,7 +17,8 @@ export const PERMISSIONS = [
   ['SPEAK', 'Speak', 'Speak in the voice channel'],
   ['STREAM', 'Stream', 'Stream / Go Live in voice'],
   ['DEAFEN_MEMBERS', 'Deafen Members', 'Server-deafen members in voice'],
-  ['CREATE_ACTIVITY', 'Start Activities', 'Open activity rooms in the channel']
+  ['CREATE_ACTIVITY', 'Start Activities', 'Open activity rooms in the channel'],
+  ['CREATE_POLLS', 'Create Polls', 'Send polls in the voice channel chat']
 ]
 
 // Bit index per flag, matching the server's `1 << n`.
@@ -40,6 +41,7 @@ const BITS = {
   DEAFEN_MEMBERS: 15,
   CREATE_INVITES: 19,
   CREATE_ACTIVITY: 20,
+  CREATE_POLLS: 21,
   ADMINISTRATOR: 62
 }
 

@@ -1,0 +1,124 @@
+/* ============================================================================
+   PENDING POLL: the poll waiting to go with the next message, inside the
+   message box above the text row, where pending files sit
+   (ComposerAttachments.css shares the divider under it).
+   ============================================================================ */
+
+/* Clips the card while its height opens and closes. */
+.composer-poll {
+  overflow: hidden;
+}
+
+.composer-poll-inner {
+  padding: 4px 4px 12px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.composer-poll-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 8px 10px 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-surface) 50%, var(--color-background-soft));
+  transition: opacity 0.15s ease;
+}
+
+html[data-transparency='true'] .composer-poll-card {
+  background: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--color-surface) 50%, var(--color-background-soft))
+      var(--transparency-opacity, 85%),
+    transparent
+  );
+}
+
+.composer-poll-card.is-sending {
+  opacity: 0.6;
+}
+
+.composer-poll-tile {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent);
+  color: var(--color-primary);
+}
+
+.composer-poll-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.composer-poll-question {
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.composer-poll-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.composer-poll-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
+}
+
+.composer-poll-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 3px;
+}
+
+.composer-poll-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-secondary);
+}
+
+.composer-poll-action:hover:not(:disabled) {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.composer-poll-action:disabled {
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-poll-card {
+    transition: none;
+  }
+}
