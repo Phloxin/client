@@ -448,7 +448,10 @@ function Settings({ account }) {
               <div className="settings-panel-header">
                 <div>
                   <h2>Notifications</h2>
-                  <p>Manage primary application preferences and accessibility options.</p>
+                  <p>
+                    Pick a soundpack and volume, and choose which events play a sound, show a
+                    banner or send a desktop notification.
+                  </p>
                 </div>
               </div>
 
