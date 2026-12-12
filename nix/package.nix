@@ -146,7 +146,7 @@ buildNpmPackage {
   };
 
   nodejs = nodejs_22; # matches engines in package.json
-  npmDepsHash = "sha256-yq2wyrQ/n0Ky/WekFYbll4QLh7VI+SVmRJLPeAmII9w=";
+  npmDepsHash = "sha256-t4AXKZZz5Oir33O/v+1j+SD+6JZaYEx+UlHLfwXZRAk=";
 
   # Skip npm install scripts since the native modules are built below
   npmRebuildFlags = [ "--ignore-scripts" ];
