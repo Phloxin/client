@@ -10,40 +10,12 @@ import { composerExtensions } from './extensions.js'
 import { historyIsolationKey } from './historyIsolation.js'
 import { COMPOSER_KEYS, composerKeysKey, composerKeysPlugin } from './keys.js'
 import { normalFormKey } from './normalForm.js'
-import { show, stateFrom } from './testkit.mjs'
-
-const KEY_CODES = { Backspace: 8, Delete: 46, Enter: 13, Tab: 9, Escape: 27, ArrowUp: 38 }
-
-// A keydown as the browser reports it. Tests run on Linux, where Mod is Ctrl.
-function keydown(key, { ctrl = false, shift = false, alt = false, meta = false } = {}) {
-  const keyCode = KEY_CODES[key] ?? key.toUpperCase().charCodeAt(0)
-  return {
-    type: 'keydown',
-    key: shift && key.length === 1 ? key.toUpperCase() : key,
-    keyCode,
-    ctrlKey: ctrl,
-    shiftKey: shift,
-    altKey: alt,
-    metaKey: meta,
-    preventDefault() {}
-  }
-}
-
-// A stand-in view: the state, and a dispatch that applies to it.
-function viewOf(state) {
-  const view = {
-    state,
-    composing: false,
-    editable: true,
-    dispatch: (tr) => (view.state = view.state.apply(tr))
-  }
-  return view
-}
+import { keydown, show, standInView, stateFrom } from './testkit.mjs'
 
 const keysHandler = composerKeysPlugin().props.handleKeyDown
 
 function press(marked, event) {
-  const view = viewOf(stateFrom(marked))
+  const view = standInView(stateFrom(marked))
   const handled = keysHandler(view, event)
   return { handled, after: show(view.state) }
 }
@@ -173,7 +145,9 @@ function takers({ editor, plugins }, event) {
   const out = []
   plugins.forEach((plugin, index) => {
     const handler = plugin.props.handleKeyDown
-    if (handler && handler.call(plugin, viewOf(state), event)) out.push({ index, key: plugin.key })
+    if (handler && handler.call(plugin, standInView(state), event)) {
+      out.push({ index, key: plugin.key })
+    }
   })
   return out
 }

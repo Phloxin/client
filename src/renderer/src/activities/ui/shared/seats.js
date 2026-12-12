@@ -64,23 +64,21 @@
       name.textContent = nameAt(seat)
       text.appendChild(name)
     }
-    if (id != null) {
-      if (room.view.wins && typeof room.view.wins === 'object') {
-        const wins = document.createElement('span')
-        wins.className = 'seat-wins'
-        wins.innerHTML = TROPHY
-        wins.append(String(room.view.wins[id] ?? 0))
-        text.appendChild(wins)
-      }
+    if (id != null && room.view.wins && typeof room.view.wins === 'object') {
+      const wins = document.createElement('span')
+      wins.className = 'seat-wins'
+      wins.innerHTML = TROPHY
+      wins.append(String(room.view.wins[id] ?? 0))
+      text.appendChild(wins)
     }
     plate.appendChild(text)
 
     const extra = options.extra?.(seat)
     if (extra) plate.appendChild(extra)
 
-    if (id == null && !isSeated() && options.canSit())
+    if (id == null && !isSeated() && options.canSit()) {
       plate.appendChild(button('Sit', { type: 'sit' }))
-    else if (id != null && id === room.you && options.canStand()) {
+    } else if (id != null && id === room.you && options.canStand()) {
       plate.appendChild(button('Stand', { type: 'stand' }))
     }
   }

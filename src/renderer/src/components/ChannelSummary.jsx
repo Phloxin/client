@@ -1,9 +1,16 @@
-import { useState, useRef, useEffect, useLayoutEffect } from 'react'
+import { useState, useRef, useEffect, useLayoutEffect, useId } from 'react'
 import { AnimatePresence } from 'motion/react'
 import './ClientSummary.css'
 import { IconVolume, IconPencil, IconTrash, IconPhotoUp, IconZoomIn } from '@tabler/icons-react'
 import ChannelPermissions from './ChannelPermissions'
 import ImageViewer from './ImageViewer'
+import { getServerLimits } from '../lib/attachments'
+import {
+  channelNameCounter,
+  checkChannelName,
+  checkUserLimit,
+  userLimitNote
+} from '../lib/channelEdit'
 import { assetUrl } from '../lib/serverConfig'
 import { fileToAvatarDataUrl } from '../lib/avatarFile'
 import { useImageColors, bannerGradient } from '../lib/imageColors'
@@ -66,6 +73,146 @@ function DescriptionEditor({ initialText, onSave, onCancel }) {
   )
 }
 
+// Keeps the caret in the editor when one of its hint links is clicked.
+const keepFocus = (e) => e.preventDefault()
+
+// Single-line inline editor for a channel setting. Enter saves, Escape cancels,
+// losing focus does nothing. `check` turns the text into { error },
+// { unchanged } or { value }; `onSave(value)` resolves true once the server
+// took it, and only then does the editor close. The text stays as typed
+// whatever happens to the channel meanwhile. `prefix` sits on the input's line,
+// `notes(text)` under it.
+function LineEditor({
+  initialText,
+  label,
+  check,
+  onSave,
+  onClose,
+  className = '',
+  inputClassName = '',
+  inputMode,
+  counter,
+  prefix,
+  notes
+}) {
+  const [text, setText] = useState(initialText)
+  const [error, setError] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const inputRef = useRef(null)
+  const mountedRef = useRef(false)
+  const errorId = useId()
+
+  useLayoutEffect(() => {
+    const el = inputRef.current
+    el.focus({ preventScroll: true })
+    el.select()
+    el.scrollIntoView({ block: 'nearest' })
+  }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const submit = async () => {
+    if (saving) return
+    const result = check(text)
+    if (result.error) {
+      setError(result.error)
+      inputRef.current?.focus()
+      return
+    }
+    if (result.unchanged) {
+      onClose()
+      return
+    }
+    setSaving(true)
+    const saved = await onSave(result.value)
+    if (!mountedRef.current) return
+    if (saved) {
+      onClose()
+      return
+    }
+    setSaving(false)
+    inputRef.current?.focus()
+  }
+
+  const handleKeyDown = (e) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      submit()
+    } else if (e.key === 'Escape') {
+      // Claimed even while saving, so the app's Escape doesn't act underneath.
+      e.preventDefault()
+      if (!saving) onClose()
+    }
+  }
+
+  const count = counter?.(text)
+  const input = (
+    <input
+      ref={inputRef}
+      type="text"
+      inputMode={inputMode}
+      className={`client-summary-edit-input ${inputClassName}${error ? ' invalid' : ''}${saving ? ' saving' : ''}`}
+      value={text}
+      readOnly={saving}
+      aria-label={label}
+      aria-invalid={error ? true : undefined}
+      aria-describedby={error ? errorId : undefined}
+      spellCheck={false}
+      onChange={(e) => {
+        setText(e.target.value)
+        setError(null)
+      }}
+      onKeyDown={handleKeyDown}
+    />
+  )
+
+  return (
+    <div className={`client-summary-edit client-summary-line-edit ${className}`}>
+      {prefix ? (
+        <div className="client-summary-edit-line">
+          {prefix}
+          {input}
+        </div>
+      ) : (
+        input
+      )}
+      {error && (
+        <div className="client-summary-edit-error" id={errorId} role="alert">
+          {error}
+        </div>
+      )}
+      {notes?.(text)}
+      <div className="client-summary-edit-hint">
+        {count && (
+          <span className={`client-summary-edit-counter${count.over ? ' over' : ''}`}>
+            {count.text}
+          </span>
+        )}
+        {saving ? (
+          'Saving…'
+        ) : (
+          <>
+            escape to{' '}
+            <button type="button" onMouseDown={keepFocus} onClick={onClose}>
+              cancel
+            </button>
+            {' • '}enter to{' '}
+            <button type="button" onMouseDown={keepFocus} onClick={submit}>
+              save
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
 // Channel details shown in the main area when "Channel Details" is picked from a
 // channel's right-click menu. Reuses the ClientSummary.css layout so the two
 // summary views match. The description is editable (hover → pencil).
@@ -78,10 +225,38 @@ function ChannelSummary({
   clients,
   canManagePermissions,
   onSetOverwrite,
-  onDeleteOverwrite
+  onDeleteOverwrite,
+  canEdit,
+  onRename,
+  onSetUserLimit
 }) {
   const limit = channel?.user_limit || 0
   const [editing, setEditing] = useState(false)
+  // Renaming and the user limit need MANAGE_CHANNELS; losing it (or a DM)
+  // closes their editors.
+  const editable = !!canEdit && channel?.type !== 'dm'
+  const [editingName, setEditingName] = useState(false)
+  if (editingName && !editable) setEditingName(false)
+  const [editingLimit, setEditingLimit] = useState(false)
+  if (editingLimit && !editable) setEditingLimit(false)
+  const nameEditBtnRef = useRef(null)
+  const limitEditBtnRef = useRef(null)
+  // The pencil to focus once its editor has closed and the pencil is back.
+  const focusPencilRef = useRef(null)
+  useEffect(() => {
+    if (!focusPencilRef.current) return
+    focusPencilRef.current.current?.focus({ preventScroll: true })
+    focusPencilRef.current = null
+  })
+  const closeNameEditor = () => {
+    focusPencilRef.current = nameEditBtnRef
+    setEditingName(false)
+  }
+  const closeLimitEditor = () => {
+    focusPencilRef.current = limitEditBtnRef
+    setEditingLimit(false)
+  }
+  const nameLimit = getServerLimits()?.channel_name_chars
   // Full-size icon lightbox (clicking an existing icon, like a chat image).
   const [viewerOpen, setViewerOpen] = useState(false)
   // Right-click context menu on an existing icon: { x, y } or null when closed.
@@ -153,7 +328,7 @@ function ChannelSummary({
         <button
           type="button"
           className="client-summary-avatar channel-summary-avatar-btn"
-          title={hasIcon ? 'View channel icon (right-click for options)' : 'Set channel icon'}
+          data-tooltip={hasIcon ? 'View channel icon (right-click for options)' : 'Set channel icon'}
           onClick={handleIconClick}
           onContextMenu={handleIconContextMenu}
         >
@@ -177,7 +352,35 @@ function ChannelSummary({
           style={{ display: 'none' }}
           onChange={handleIconFile}
         />
-        <span className="client-summary-name">{channel?.name ?? 'Channel'}</span>
+        <div className="client-summary-name-row">
+          {editingName && editable ? (
+            <LineEditor
+              initialText={channel.name}
+              label="Channel name"
+              inputClassName="client-summary-name-input"
+              check={(text) => checkChannelName(text, channel.name, nameLimit)}
+              counter={(text) => channelNameCounter(text, nameLimit)}
+              onSave={async (name) => (await onRename?.(channel.id, name)) === true}
+              onClose={closeNameEditor}
+            />
+          ) : (
+            <>
+              <span className="client-summary-name">{channel?.name ?? 'Channel'}</span>
+              {editable && (
+                <button
+                  ref={nameEditBtnRef}
+                  type="button"
+                  className="client-summary-edit-btn"
+                  data-tooltip="Rename channel"
+                  aria-label="Rename channel"
+                  onClick={() => setEditingName(true)}
+                >
+                  <IconPencil size={16} />
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       <section className="client-summary-section">
@@ -187,7 +390,7 @@ function ChannelSummary({
             <button
               type="button"
               className="client-summary-edit-btn"
-              title="Edit description"
+              aria-label="Edit description"
               onClick={() => setEditing(true)}
             >
               <IconPencil size={14} />
@@ -208,10 +411,46 @@ function ChannelSummary({
       </section>
 
       <section className="client-summary-section">
-        <h3 className="client-summary-heading">Users</h3>
-        <p className="client-summary-value">
-          {memberCount} / {limit === 0 ? '∞' : limit}
-        </p>
+        <div className="client-summary-heading-row">
+          <h3 className="client-summary-heading">Users</h3>
+          {editable && !editingLimit && (
+            <button
+              ref={limitEditBtnRef}
+              type="button"
+              className="client-summary-edit-btn"
+              data-tooltip="Edit user limit"
+              aria-label="Edit user limit"
+              onClick={() => setEditingLimit(true)}
+            >
+              <IconPencil size={14} />
+            </button>
+          )}
+        </div>
+        {editingLimit && editable ? (
+          <LineEditor
+            initialText={String(limit)}
+            label="User limit"
+            inputClassName="client-summary-limit-input"
+            inputMode="numeric"
+            prefix={<span className="client-summary-value">{memberCount} /</span>}
+            check={(text) => checkUserLimit(text, channel.user_limit)}
+            notes={(text) => {
+              const note = userLimitNote(text, memberCount)
+              return (
+                <>
+                  {note && <div className="client-summary-edit-note">{note}</div>}
+                  <div className="client-summary-edit-help">0 means unlimited.</div>
+                </>
+              )
+            }}
+            onSave={async (value) => (await onSetUserLimit?.(channel.id, value)) === true}
+            onClose={closeLimitEditor}
+          />
+        ) : (
+          <p className="client-summary-value">
+            {memberCount} / {limit === 0 ? '∞' : limit}
+          </p>
+        )}
       </section>
 
       {/* DMs are not impacted by server roles/overwrites*/}

@@ -1,10 +1,9 @@
 import { closeHistory } from '@tiptap/pm/history'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 
-// A programmatic edit is its own undo step on both sides.
-// closeHistory on the edit keeps it out of the typing before it; the plugin
-// closes history again right after it, so the typing that follows does not
-// join it either.
+// A programmatic edit is its own undo step on both sides. closeHistory on the
+// edit keeps it out of the typing before it; the plugin closes history again
+// right after it, so the typing that follows does not join it either.
 
 export const historyIsolationKey = new PluginKey('composerHistoryIsolation')
 

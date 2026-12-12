@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { motion, AnimatePresence } from 'motion/react'
 import { overlayPop, scrimFade } from '../lib/motionPresets'
 import VoiceChannel from './VoiceChannel'
+import ChannelDeleteDialog from './ChannelDeleteDialog'
 import ClientIndicator from './ClientIndicator'
 import ServerMenu from './ServerMenu'
 import VoiceConnectionBar from './VoiceConnectionBar'
@@ -23,7 +24,6 @@ import {
   IconScreenShareOff,
   IconVideo,
   IconVideoOff,
-  IconPlus,
   IconX,
   IconFilter,
   IconSearch,
@@ -35,7 +35,6 @@ import { RoleIcon } from '../lib/roleIcon'
 const MIN_WIDTH = 180
 const MAX_WIDTH = 550
 const DEFAULT_WIDTH = 240
-const EMPTY = {}
 const EMPTY_SET = new Set()
 
 function Sidebar({
@@ -62,6 +61,7 @@ function Sidebar({
   onJoinConsumed,
   onCreateChannel,
   onDeleteChannel,
+  canEditChannels,
   onReorderChannel,
   onMoveClient,
   onPreviewChannel,
@@ -168,6 +168,11 @@ function Sidebar({
     setShowCreateChannel(false)
   }
 
+  const handleCreateChannelKeyDown = (e) => {
+    if (e.key === 'Enter') submitCreateChannel()
+    else if (e.key === 'Escape') setShowCreateChannel(false)
+  }
+
   const channelAnimEnabled = useAnimationCategory('channelList')
   const overlayAnim = useAnimationCategory('overlays')
 
@@ -179,6 +184,19 @@ function Sidebar({
       channels.filter((c) => c.type !== 'dm').sort((a, b) => (a.position ?? 0) - (b.position ?? 0)),
     [channels]
   )
+
+  // The channel a "Delete Channel" is waiting on confirmation for. Read from the
+  // live list so the dialog follows a rename; a channel deleted or hidden from
+  // us meanwhile closes it, and it stays closed if the channel comes back.
+  const [pendingDeleteId, setPendingDeleteId] = useState(null)
+  const pendingDelete =
+    pendingDeleteId == null ? null : sortedChannels.find((c) => c.id === pendingDeleteId)
+  if (pendingDeleteId != null && !pendingDelete) setPendingDeleteId(null)
+  const closeDeleteDialog = useCallback(() => setPendingDeleteId(null), [])
+  const confirmDeleteChannel = (id) => {
+    setPendingDeleteId(null)
+    onDeleteChannel?.(id)
+  }
 
   // Channels pop in on connect / add; removals are instant (the hook has no exit
   // phase) since the bulk exit on disconnect looked bad.
@@ -463,12 +481,43 @@ function Sidebar({
               { id: 'users', label: 'Users' }
             ]}
           />
-          {connectedServer &&
-            (sidebarView === 'users' ? (
+          {/* Roster search and its filter button share the row below the tabs, so
+              the tabs have the header's full width to themselves. Adding a
+              channel is in a channel's right-click menu. */}
+          {sidebarView === 'users' && (
+            <div className="sidebar-search-row">
+              <div className="sidebar-search">
+                <IconSearch size={15} stroke={2} />
+                <input
+                  type="search"
+                  value={search}
+                  placeholder="Search users"
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && search) {
+                      // Clear before the app-level Escape closes something underneath.
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setSearch('')
+                    }
+                  }}
+                />
+                {search && (
+                  <button
+                    type="button"
+                    className="sidebar-search-clear"
+                    aria-label="Clear search"
+                    onClick={() => setSearch('')}
+                  >
+                    <IconX size={14} stroke={2.2} />
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 className={`channel-add-btn${filterIds.size > 0 ? ' active' : ''}`}
-                title={filterIds.size > 0 ? `Filtering by ${filterIds.size}` : 'Filter users'}
+                data-tooltip={filterIds.size > 0 ? `Filtering by ${filterIds.size}` : 'Filter users'}
+                aria-label={filterIds.size > 0 ? `Filtering by ${filterIds.size}` : 'Filter users'}
                 // Keep the outside-click handler from closing on mousedown only for
                 // onClick to immediately toggle it back open.
                 onMouseDown={(e) => e.stopPropagation()}
@@ -476,16 +525,8 @@ function Sidebar({
               >
                 <IconFilter size={16} stroke={2.2} />
               </button>
-            ) : (
-              <button
-                type="button"
-                className="channel-add-btn"
-                title="Add channel"
-                onClick={() => openCreateChannel()}
-              >
-                <IconPlus size={16} stroke={2.2} />
-              </button>
-            ))}
+            </div>
+          )}
           {filterOpen && sidebarView === 'users' && (
             <div className="client-context-menu user-filter-menu" ref={filterRef}>
               <div className="client-context-menu-header">Filter by</div>
@@ -571,10 +612,11 @@ function Sidebar({
             deafened={deafened}
             joined={voice.joined && voice.channelId === ch.id}
             error={voice.errorChannelId === ch.id ? voice.error : null}
-            speakingClients={voice.channelId === ch.id ? voice.speakingClients : EMPTY}
+            speaking={voice.channelId === ch.id ? voice.speaking : null}
             tileClientIds={voice.channelId === ch.id ? tileIds : EMPTY_SET}
             onJoin={voice.join}
-            onDeleteChannel={onDeleteChannel}
+            onDeleteChannel={setPendingDeleteId}
+            canEditChannels={canEditChannels}
             onRequestCreateChannel={openCreateChannel}
             onShowChannelSummary={onShowChannelSummary}
             onOpenFiles={onOpenFiles}
@@ -603,37 +645,6 @@ function Sidebar({
           />
         ))}
       </div>
-
-      {sidebarView === 'users' && (
-        <div className="sidebar-search">
-          <IconSearch size={15} stroke={2} />
-          <input
-            type="search"
-            value={search}
-            placeholder="Search users"
-            onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && search) {
-                // Clear before the app-level Escape closes something underneath.
-                e.preventDefault()
-                e.stopPropagation()
-                setSearch('')
-              }
-            }}
-          />
-          {search && (
-            <button
-              type="button"
-              className="sidebar-search-clear"
-              title="Clear search"
-              aria-label="Clear search"
-              onClick={() => setSearch('')}
-            >
-              <IconX size={14} stroke={2.2} />
-            </button>
-          )}
-        </div>
-      )}
 
       {sidebarView === 'users' && (
         <div className="sidebar-user-list">
@@ -701,7 +712,7 @@ function Sidebar({
         <div className="dock-actions">
           <button
             className={`control-btn${micMuted ? ' active' : ''}`}
-            title={micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
+            aria-label={micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
             onClick={onToggleMic}
           >
             {micMuted ? (
@@ -712,7 +723,7 @@ function Sidebar({
           </button>
           <button
             className={`control-btn${deafened ? ' active' : ''}`}
-            title={deafened ? 'Unmute Sound' : 'Mute Sound'}
+            aria-label={deafened ? 'Unmute Sound' : 'Mute Sound'}
             onClick={onToggleDeafen}
           >
             {deafened ? (
@@ -723,7 +734,7 @@ function Sidebar({
           </button>
           <button
             className={`control-btn${voice.shares.screen ? ' streaming' : ''}`}
-            title={voice.shares.screen ? 'Stop sharing screen' : 'Share screen'}
+            aria-label={voice.shares.screen ? 'Stop sharing screen' : 'Share screen'}
             disabled={!voice.joined}
             onClick={voice.toggleScreenShare}
           >
@@ -735,7 +746,7 @@ function Sidebar({
           </button>
           <button
             className={`control-btn${voice.shares.camera ? ' streaming' : ''}`}
-            title={voice.shares.camera ? 'Stop camera' : 'Start camera'}
+            aria-label={voice.shares.camera ? 'Stop camera' : 'Start camera'}
             disabled={!voice.joined}
             onClick={voice.toggleCamera}
           >
@@ -747,7 +758,7 @@ function Sidebar({
           </button>
           <button
             className="control-btn"
-            title="Settings"
+            aria-label="Settings"
             onClick={onOpenSettings}
           >
             <IconSettings size={18} />
@@ -783,10 +794,7 @@ function Sidebar({
                     value={channelName}
                     placeholder="New Channel"
                     onChange={(e) => setChannelName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') submitCreateChannel()
-                      else if (e.key === 'Escape') setShowCreateChannel(false)
-                    }}
+                    onKeyDown={handleCreateChannelKeyDown}
                     autoFocus
                   />
                 </label>
@@ -797,10 +805,7 @@ function Sidebar({
                     min={0}
                     value={channelLimit}
                     onChange={(e) => setChannelLimit(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') submitCreateChannel()
-                      else if (e.key === 'Escape') setShowCreateChannel(false)
-                    }}
+                    onKeyDown={handleCreateChannelKeyDown}
                   />
                 </label>
                 {channelError && <div className="add-server-error">{channelError}</div>}
@@ -819,6 +824,19 @@ function Sidebar({
               </div>
             </motion.div>
           </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {pendingDelete && (
+          <ChannelDeleteDialog
+            key={pendingDelete.id}
+            channel={pendingDelete}
+            clients={clients}
+            selfId={self?.id}
+            onCancel={closeDeleteDialog}
+            onConfirm={confirmDeleteChannel}
+          />
         )}
       </AnimatePresence>
     </aside>

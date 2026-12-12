@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   KEY_FRAME_ASK_MS,
+  PAINT_TIMER_MS,
+  SOFTWARE_PIXEL_RATE,
   STREAM_BEHIND,
   STREAM_BEHIND_MS,
   STREAM_QUEUE_LIMIT,
@@ -11,6 +13,7 @@ import {
   createStreamPreviewDecoder,
   h264CodecString,
   setStreamPreviewBehind,
+  streamCodecString,
   streamPreviewBehind
 } from './nativeStreamPreview.js'
 
@@ -44,6 +47,14 @@ function temporalUnit(header) {
 test('base64Bytes reads base64 and refuses what is not', () => {
   assert.deepEqual([...base64Bytes(b64([0, 1, 254, 255]))], [0, 1, 254, 255])
   for (const bad of ['', null, 42, '***']) assert.equal(base64Bytes(bad), null, String(bad))
+})
+
+test('base64Bytes decodes a preview JPEG, and refuses what is not base64', () => {
+  assert.deepEqual([...base64Bytes('/9j/2Q==')], [0xff, 0xd8, 0xff, 0xd9])
+  assert.equal(base64Bytes(''), null)
+  assert.equal(base64Bytes(null), null)
+  assert.equal(base64Bytes(42), null)
+  assert.equal(base64Bytes('not base64 !'), null)
 })
 
 test('h264CodecString takes the SPS profile, constraint flags and level', () => {
@@ -153,7 +164,7 @@ test('av1CodecString reads the sequence header', () => {
   assert.equal(av1CodecString(new Uint8Array([0x0a, 2, 0x00, 0x00])), null)
 })
 
-test('chooseStreamPreview asks for the hardware first, then any decoder, else JPEG (P6)', async () => {
+test('chooseStreamPreview asks for the hardware first, then any decoder, else JPEG', async () => {
   const asked = []
   const decoderSaying = (yes) => ({
     isConfigSupported: async (config) => {
@@ -180,6 +191,32 @@ test('chooseStreamPreview asks for the hardware first, then any decoder, else JP
   assert.equal((await chooseStreamPreview(decoderSaying(['no-preference']), 'VP9')).mode, 'jpeg')
   const throwing = { isConfigSupported: async () => Promise.reject(new TypeError('bad')) }
   assert.equal((await chooseStreamPreview(throwing, 'H264')).mode, 'jpeg')
+})
+
+test('a High share is probed as the Constrained High its SPS says, at the level of Baseline', async () => {
+  const asked = []
+  const decoder = {
+    isConfigSupported: async (config) => {
+      asked.push(config.codec)
+      return { supported: true, config }
+    }
+  }
+  assert.deepEqual(await chooseStreamPreview(decoder, 'H264High'), {
+    mode: 'stream',
+    hardwareAcceleration: 'prefer-hardware'
+  })
+  assert.deepEqual(asked, ['avc1.640C2A'])
+})
+
+test("a High share's key frames are H264 under either name, the profile from the SPS", () => {
+  // profile_idc 100 with constraint_set4 and 5, as the sidecar's High stream writes it
+  const highIdr = [0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x2a, 0xac, ...IDR.slice(9)]
+  for (const name of ['h264', 'h264high', 'H264High']) {
+    assert.equal(streamCodecString(name, new Uint8Array(highIdr)), 'avc1.640C2A', name)
+    assert.equal(streamCodecString(name, new Uint8Array(IDR)), 'avc1.42E02A', name)
+  }
+  assert.equal(streamCodecString('vp9', new Uint8Array(IDR)), null)
+  assert.equal(streamCodecString(undefined, new Uint8Array(IDR)), null)
 })
 
 // A VideoDecoder that keeps what it is given; the test makes its pictures and errors.
@@ -288,7 +325,7 @@ function fallBehind({ decoder, fake, advance }, t) {
   decoder.offer(delta(t + 0.5))
 }
 
-test('the decoder starts at a key frame and is configured from it (P5)', () => {
+test('the decoder starts at a key frame and is configured from it', () => {
   const { decoder, fake, log, vsync } = setup()
   decoder.offer(delta(1))
   assert.equal(fake.configs.length, 0)
@@ -322,7 +359,7 @@ test('the decoder starts at a key frame and is configured from it (P5)', () => {
   assert.deepEqual(log.fallbacks, [])
 })
 
-test('the newest picture wins: the ones it replaces are closed undrawn, one draw a display frame (Q1)', () => {
+test('the newest picture wins: the ones it replaces are closed undrawn, one draw a display frame', () => {
   const { decoder, fake, log, vsync, pendingFrames } = setup()
   decoder.offer(key(0))
   const closed = []
@@ -397,12 +434,12 @@ test('closing closes the kept picture and cancels its display frame', () => {
   assert.equal(pendingFrames(), 0)
 })
 
-test('the queue limit is 30, half a second at 60 (Q2)', () => {
+test('the queue limit is 30, half a second at 60', () => {
   assert.equal(STREAM_QUEUE_LIMIT, 30)
   assert.equal(KEY_FRAME_ASK_MS, 2000)
 })
 
-test('behind once: reset and one key frame ask; behind twice: JPEG, no second ask (Q3, Q4, Q5)', () => {
+test('behind once: reset and one key frame ask; behind twice: JPEG, no second ask', () => {
   const s = setup()
   const { decoder, fake, log, advance, vsync } = s
   decoder.offer(key(0))
@@ -458,7 +495,7 @@ test('behind once: reset and one key frame ask; behind twice: JPEG, no second as
   setStreamPreviewBehind(false)
 })
 
-test('after a preview could not keep up, later shares of the run choose the JPEGs (Q5)', async () => {
+test('after a preview could not keep up, later shares of the run choose the JPEGs', async () => {
   setStreamPreviewBehind(false)
   let asked = 0
   const yes = {
@@ -501,7 +538,7 @@ test('after a preview could not keep up, later shares of the run choose the JPEG
   assert.equal(streamPreviewBehind(), false, 'only true sets it')
 })
 
-test('a decoder error falls back once, and nothing is decoded after (P6)', () => {
+test('a decoder error falls back once, and nothing is decoded after', () => {
   const { decoder, fake, log } = setup()
   decoder.offer(key(0))
   fake.error(new Error('EncodingError: decoding failed'))
@@ -514,7 +551,7 @@ test('a decoder error falls back once, and nothing is decoded after (P6)', () =>
   assert.equal(decoder.failed, 'decoder: EncodingError: decoding failed')
 })
 
-test('a refused configuration, a key frame without an SPS and bad data fall back (P6)', () => {
+test('a refused configuration, a key frame without an SPS and bad data fall back', () => {
   const refused = setup()
   refused.fake.throwOnConfigure = new TypeError('unsupported codec')
   refused.decoder.offer(key(0))
@@ -540,9 +577,8 @@ test('a closed decoder takes nothing and never falls back', () => {
   assert.equal(fake.chunks.length, 1)
 })
 
-// Behind only after the
-// queue has been over the limit for STREAM_BEHIND_MS without a break.
-test('a burst that drains within 500 ms is not behind (C3)', () => {
+// Behind only after the queue has been over the limit for STREAM_BEHIND_MS without a break.
+test('a burst that drains within 500 ms is not behind', () => {
   assert.equal(STREAM_BEHIND_MS, 500)
   const { decoder, fake, log, advance } = setup()
   decoder.offer(key(0))
@@ -575,7 +611,7 @@ test('a burst that drains within 500 ms is not behind (C3)', () => {
   assert.equal(decoder.counts.skipped, 0, 'every frame decoded')
 })
 
-test('over the limit at every frame for 500 ms is behind, counted from the first such frame (C3)', () => {
+test('over the limit at every frame for 500 ms is behind, counted from the first such frame', () => {
   const { decoder, fake, log, advance } = setup()
   decoder.offer(key(0))
   fake.decodeQueueSize = STREAM_QUEUE_LIMIT + 1
@@ -606,9 +642,7 @@ test('over the limit at every frame for 500 ms is behind, counted from the first
 })
 
 // A decoder that may be software gets the stream only up to 1080p at 60.
-import { PAINT_TIMER_MS, SOFTWARE_PIXEL_RATE } from './nativeStreamPreview.js'
-
-test('with only no-preference the stream preview is chosen up to 1080p at 60, else the JPEGs (C7)', async () => {
+test('with only no-preference the stream preview is chosen up to 1080p at 60, else the JPEGs', async () => {
   setStreamPreviewBehind(false)
   assert.equal(SOFTWARE_PIXEL_RATE, 1920 * 1080 * 60)
   const saying = (yes) => ({
@@ -655,7 +689,7 @@ test('with only no-preference the stream preview is chosen up to 1080p at 60, el
 })
 
 // The kept picture is drawn from a timer when no animation frame comes first.
-test('a kept picture is drawn after 50 ms when no animation frame comes (C9)', () => {
+test('a kept picture is drawn after 50 ms when no animation frame comes', () => {
   assert.equal(PAINT_TIMER_MS, 50)
   const { decoder, fake, log, advance, vsync, pendingFrames } = setup()
   decoder.offer(key(0))
@@ -683,7 +717,7 @@ test('a kept picture is drawn after 50 ms when no animation frame comes (C9)', (
   assert.equal(new Set(closed).size, 61)
 })
 
-test('an animation frame first: drawn once, the timer cancelled; close cancels both (C9)', () => {
+test('an animation frame first: drawn once, the timer cancelled; close cancels both', () => {
   const { decoder, fake, log, advance, vsync, pendingFrames } = setup()
   decoder.offer(key(0))
   const closed = []

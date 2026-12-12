@@ -1,6 +1,7 @@
 /* eslint-disable react/prop-types -- The renderer does not use runtime PropTypes. */
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import {
+  IconAlignLeft2,
   IconChevronRight,
   IconDeviceGamepad2,
   IconPaperclip,
@@ -23,10 +24,45 @@ function playerCount({ min, max } = {}) {
   return `${lo} to ${hi} players`
 }
 
-// The composer's + button: Attach, and Activities with the channel's open rooms and what can be
-// started. `access` is 'ok', 'unsupported' (the server has no room protocol this client speaks:
-// Activities is disabled) or 'forbidden' (no CREATE_ACTIVITY: rooms can be joined, nothing
-// started).
+// Keeps something mounted after `show` goes false until the leave animations under `ref` have
+// finished. Returns whether to render it and whether it is on its way out. With animations off
+// nothing runs under it, so it goes at once.
+function useLeaveAnimation(show) {
+  const [mounted, setMounted] = useState(show)
+  const ref = useRef(null)
+  if (show && !mounted) setMounted(true)
+  const leaving = !show && mounted
+
+  useLayoutEffect(() => {
+    if (!leaving) return
+    const anims = ref.current?.getAnimations({ subtree: true }) ?? []
+    if (anims.length === 0) {
+      setMounted(false)
+      return
+    }
+    // Settled either way: finished, or cancelled because the element went with its parent.
+    // Reopening clears `live` first, so a cancel from that keeps it mounted.
+    let live = true
+    const done = () => live && setMounted(false)
+    Promise.all(anims.map((a) => a.finished)).then(done, done)
+    return () => {
+      live = false
+    }
+  }, [leaving])
+
+  return [show || mounted, leaving, ref]
+}
+
+// A poll is sent without files and files without a poll, so each blocks the other's item.
+const ATTACH_BLOCKED = "A poll can't be sent with files. Remove the poll to attach."
+const POLL_BLOCKED = "A poll can't be sent with files. Remove the files to add one."
+const POLL_FORBIDDEN = "You can't make polls here"
+
+// The composer's + button: Attach, Poll, and Activities with the channel's open rooms and what
+// can be started. `access` is 'ok', 'unsupported' (the server has no room protocol this client
+// speaks: Activities is disabled) or 'forbidden' (no CREATE_ACTIVITY: rooms can be joined,
+// nothing started). `pollAccess` is the same for polls, except that a server without polls gets
+// no Poll item at all. `pollPending` and `filesPending` say what the message already carries.
 function ComposerPlusMenu({
   disabled,
   onAttach,
@@ -36,7 +72,11 @@ function ComposerPlusMenu({
   access = 'ok',
   nameOf,
   onStartActivity,
-  onJoinRoom
+  onJoinRoom,
+  pollAccess = 'unsupported',
+  pollPending = false,
+  filesPending = false,
+  onPoll
 }) {
   const [open, setOpen] = useState(false)
   const [sub, setSub] = useState(false)
@@ -44,7 +84,7 @@ function ComposerPlusMenu({
   const [left, setLeft] = useState(null)
   const rootRef = useRef(null)
   const buttonRef = useRef(null)
-  const menusRef = useRef(null)
+  const ids = useId()
 
   const close = () => {
     setOpen(false)
@@ -53,6 +93,9 @@ function ComposerPlusMenu({
 
   // A disabled composer shows no menu.
   const shown = open && !disabled
+  const unsupported = access === 'unsupported'
+  const [menusMounted, menusLeaving, menusRef] = useLeaveAnimation(shown && !!anchor)
+  const [subMounted, subLeaving, subRef] = useLeaveAnimation(shown && sub && !unsupported)
 
   useEffect(() => {
     if (!shown) return
@@ -76,13 +119,14 @@ function ComposerPlusMenu({
     }
   }, [shown])
 
-  // Above the button, pulled back inside the window when the submenu makes it wide.
+  // Above the button, pulled back inside the window when the submenu makes it wide. Keyed on
+  // the submenu being mounted rather than open, so the width is taken again once it has left.
   useLayoutEffect(() => {
     const el = menusRef.current
     if (!shown || !anchor || !el) return
     const width = el.offsetWidth
     setLeft(Math.max(MARGIN, Math.min(anchor.left, window.innerWidth - width - MARGIN)))
-  }, [shown, sub, anchor, rooms.length, catalog.length])
+  }, [shown, subMounted, anchor, rooms.length, catalog.length, menusRef])
 
   const toggle = () => {
     if (shown) return close()
@@ -91,8 +135,15 @@ function ComposerPlusMenu({
     setOpen(true)
   }
 
-  const unsupported = access === 'unsupported'
   const forbidden = access === 'forbidden'
+  const pollShown = pollAccess !== 'unsupported'
+  const attachBlocked = pollPending ? ATTACH_BLOCKED : null
+  const pollBlocked = filesPending
+    ? POLL_BLOCKED
+    : pollAccess === 'forbidden' && !pollPending
+      ? POLL_FORBIDDEN
+      : null
+  const buttonLabel = pollShown ? 'Attach, poll or activity' : 'Attach or start an activity'
 
   return (
     <div className="composer-plus" ref={rootRef}>
@@ -100,7 +151,8 @@ function ComposerPlusMenu({
         type="button"
         ref={buttonRef}
         className={`chat-icon-btn${shown ? ' active' : ''}`}
-        title="Attach or start an activity"
+        data-tooltip={buttonLabel}
+        aria-label={buttonLabel}
         onClick={toggle}
         disabled={disabled}
         aria-haspopup="menu"
@@ -108,9 +160,9 @@ function ComposerPlusMenu({
       >
         <IconPlus size={20} />
       </button>
-      {shown && anchor && (
+      {menusMounted && anchor && (
         <div
-          className="composer-plus-menus"
+          className={`composer-plus-menus${menusLeaving ? ' leaving' : ''}`}
           ref={menusRef}
           style={{
             left: left ?? anchor.left,
@@ -119,11 +171,17 @@ function ComposerPlusMenu({
           }}
         >
           <div className="client-context-menu composer-plus-menu" role="menu">
+            {/* aria-disabled rather than disabled, so the reason shows on hover;
+                the hidden spans give it to screen readers as the description. */}
             <button
               type="button"
               className="client-context-menu-item"
               role="menuitem"
+              aria-disabled={attachBlocked ? true : undefined}
+              aria-describedby={attachBlocked ? `${ids}-attach-why` : undefined}
+              data-tooltip={attachBlocked ?? undefined}
               onClick={() => {
+                if (attachBlocked) return
                 close()
                 onAttach?.()
               }}
@@ -131,6 +189,36 @@ function ComposerPlusMenu({
               <IconPaperclip size={16} />
               Attach
             </button>
+            {attachBlocked && (
+              <span id={`${ids}-attach-why`} hidden>
+                {attachBlocked}
+              </span>
+            )}
+            {pollShown && (
+              <button
+                type="button"
+                className="client-context-menu-item composer-poll-item"
+                role="menuitem"
+                aria-haspopup="dialog"
+                aria-disabled={pollBlocked ? true : undefined}
+                aria-describedby={pollBlocked ? `${ids}-poll-why` : undefined}
+                data-tooltip={pollBlocked ?? undefined}
+                data-tooltip-side="right"
+                onClick={() => {
+                  if (pollBlocked) return
+                  close()
+                  onPoll?.()
+                }}
+              >
+                <IconAlignLeft2 size={16} />
+                {pollPending ? 'Edit poll' : 'Poll'}
+              </button>
+            )}
+            {pollShown && pollBlocked && (
+              <span id={`${ids}-poll-why`} hidden>
+                {pollBlocked}
+              </span>
+            )}
             <button
               type="button"
               className={`client-context-menu-item${sub ? ' active' : ''}`}
@@ -146,8 +234,12 @@ function ComposerPlusMenu({
               <IconChevronRight size={14} className="client-context-menu-trailing" />
             </button>
           </div>
-          {sub && !unsupported && (
-            <div className="client-context-menu composer-activities-menu" role="menu">
+          {subMounted && (
+            <div
+              ref={subRef}
+              className={`client-context-menu composer-activities-menu${subLeaving ? ' leaving' : ''}`}
+              role="menu"
+            >
               {rooms.length > 0 && (
                 <>
                   <div className="composer-menu-heading">In this channel</div>

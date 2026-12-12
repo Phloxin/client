@@ -1,11 +1,9 @@
-// The video pipeline: a producer hands
-// raw frames over (DMA-BUFs on Linux, D3D11 textures on Windows), the encoder turns them into
-// H264, and the loops in between follow the target bitrate, key frame requests and the depth of
-// the send queue.
+// The video pipeline: a producer hands raw frames over (DMA-BUFs on Linux, D3D11 textures on
+// Windows), the encoder turns them into H264, and the loops in between follow the target bitrate,
+// key frame requests and the depth of the send queue.
 //
-// The portable parts are here and compile on any system with no features.
-// What is Linux's is in `linux/`, what is Windows'
-// in `windows/`.
+// The portable parts are here and compile on any system with no features. What is Linux's is in
+// `linux/`, what is Windows' in `windows/`.
 
 // Used by the Linux and Windows encoders, pattern producers and captures, elsewhere
 // only by their tests.
@@ -27,15 +25,17 @@ mod pattern;
 // The worker and its slot are used by the Linux and Windows encoders, elsewhere by their tests.
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
 mod preview;
-// The Windows preview's CPU half: portable, tested everywhere,
-// used by the Windows encoder only.
+// The Windows preview's CPU half: portable, tested everywhere, used by the Windows encoder only.
 #[cfg_attr(not(all(target_os = "windows", feature = "encode")), allow(dead_code))]
 mod preview_cpu;
 // Used by the Linux and Windows encoders (on Windows with fixed limits).
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
 mod sizing;
-// The compositor's time for a frame: used by the Linux and Windows captures,
-// elsewhere only by its tests.
+// The encode path's stage times, a measurement aid of the Linux and Windows encoders.
+#[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
+mod stages;
+// The compositor's time for a frame: used by the Linux and Windows captures, elsewhere only by
+// its tests.
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "capture")), allow(dead_code))]
 mod timing;
 #[cfg(all(target_os = "windows", feature = "encode"))]
@@ -59,12 +59,19 @@ use preview::PreviewRate;
 #[cfg(all(target_os = "linux", feature = "capture"))]
 pub use linux::capture;
 #[cfg(all(target_os = "linux", feature = "encode"))]
-pub use linux::{DmaBufFrame, DmaBufObject, DmaBufPlane, PatternProducer, VaapiEncoder, av1_encode_available, pattern_source};
+pub use linux::{DmaBufFrame, DmaBufObject, DmaBufPlane, PatternProducer, VaapiEncoder, av1_encode_available, h264_high_encode_available, pattern_source};
 
 /// Whether this build on this machine encodes AV1: only Linux with `encode`.
 #[cfg(not(all(target_os = "linux", feature = "encode")))]
 pub fn av1_encode_available() -> bool {
     false
+}
+
+/// Whether this build on this machine encodes H264 High: on Windows with `encode` always (Quick
+/// Sync and NVENC both do), on Linux with `encode` when the driver does.
+#[cfg(not(all(target_os = "linux", feature = "encode")))]
+pub fn h264_high_encode_available() -> bool {
+    cfg!(all(target_os = "windows", feature = "encode"))
 }
 #[cfg(all(target_os = "windows", feature = "encode"))]
 pub use self::windows::{D3d11Encoder, D3d11Frame, PatternProducer, pattern_source};
@@ -89,7 +96,6 @@ pub enum Produced<F> {
 
 /// Where raw frames come from: the test pattern or a screen capture.
 pub trait FrameProducer: Send {
-    /// The frames it hands over.
     type Frame: RawFrame;
     /// Waits for the next frame, at most until `until` (a producer on a fixed clock may wait
     /// for its next frame instead).
@@ -131,7 +137,6 @@ pub struct EncoderConfig {
 
 /// What turns raw frames into H264.
 pub trait FrameEncoder: Send {
-    /// The frames it takes.
     type Frame;
     /// Encodes `frame` at `bitrate`, as a key frame when `key`, knowing that one frame in
     /// `divisor` of the producer's rate is encoded. One packet per frame.
@@ -160,14 +165,23 @@ pub trait FrameEncoder: Send {
     fn size_under(&self, _cap: Option<(u32, u32)>) -> Option<(u32, u32)> {
         None
     }
-    /// The codec's bits per pixel a size needs, `None` for an encoder without the
-    /// size ladder.
+    /// The codec's bits per pixel a size needs, `None` for an encoder without the size ladder.
     fn size_floor(&self) -> Option<f64> {
         None
     }
     /// The size the open encoder runs at, `None` when it is not open or does not say.
     fn running_size(&self) -> Option<(u32, u32)> {
         None
+    }
+    /// Whether the share asked for motion over detail (the share whose size gives way first),
+    /// told before the first frame. An encoder with a faster way to encode that buys less
+    /// picture for a bit takes it for such a share; the others ignore this.
+    fn prefer_speed(&mut self, _speed: bool) {}
+    /// Changes the codec: the running encoder goes, and the next frame opens one in `codec` at
+    /// the size frames are encoded at now and the bitrate asked for then, with a key frame. An
+    /// error when this encoder cannot encode `codec` here, the encoder then being as it was.
+    fn set_codec(&mut self, codec: crate::VideoCodec) -> Result<(), Error> {
+        Err(Error::Media(format!("this encoder cannot change to {}", codec.name())))
     }
 }
 
@@ -186,6 +200,12 @@ fn backlogged(queued_bytes: u64, target: u64) -> bool {
         return queued_bytes > 0;
     }
     (queued_bytes as u128) * 8 * 1000 > (target as u128) * BACKLOG_LIMIT.as_millis()
+}
+
+/// The encoders' rate control buffer in bits, 250 ms of `bitrate`. It bounds a key frame.
+#[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
+pub(crate) fn buffer_bits(bitrate: u64) -> i32 {
+    (bitrate / 4).min(i32::MAX as u64) as i32
 }
 
 /// When to make a key frame: the first frame, and the next frame after a request, but not
@@ -317,21 +337,20 @@ impl Cadence {
 
     /// Whether the next frame from the producer is one to encode.
     fn keep(&mut self) -> bool {
-        let keep = self.seen % self.divisor() as u64 == 0;
+        let keep = self.seen.is_multiple_of(u64::from(self.divisor()));
         self.seen += 1;
         keep
     }
 
     /// Steps N after an encoded frame, from the output over the last second and the scale the
-    /// encoder runs at (configured bitrate over target). The rule: `update_with` free to
-    /// slow, which the pipeline calls.
+    /// encoder runs at (configured bitrate over target): `update_with` free to slow.
     #[cfg(test)]
     fn update(&mut self, now: Instant, output: Option<u64>, target: u64, scale: f64) {
         self.update_with(now, output, target, scale, true);
     }
 
-    /// As `update`, with N stepping up only when `may_slow` (with the size ladder,
-    /// only on its lowest rung). Without it the time over the target is not counted.
+    /// As `update`, with N stepping up only when `may_slow` (with the size ladder, only on its
+    /// lowest rung). Without it the time over the target is not counted.
     fn update_with(&mut self, now: Instant, output: Option<u64>, target: u64, scale: f64, may_slow: bool) {
         let Some(output) = output else {
             return;
@@ -404,9 +423,9 @@ fn area(size: (u32, u32)) -> u64 {
     u64::from(size.0) * u64::from(size.1)
 }
 
-/// Gives way on the picture's size before the frame rate, for a share that asked for it.
-/// Pure: the pipeline hands it the sizes the content is encoded at under
-/// each rung and the loops' figures.
+/// Gives way on the picture's size before the frame rate, for a share that asked for it. Pure:
+/// the pipeline hands it the sizes the content is encoded at under each rung and the loops'
+/// figures.
 #[derive(Debug, Default)]
 struct SizeLadder {
     /// The share asked for the size to give way first.
@@ -456,8 +475,8 @@ impl SizeLadder {
         }
     }
 
-    /// The rate the transport is to sustain with padding toward the step up:
-    /// what the room check asks of the size of the rung above, 0 with no rung above or none that may be stepped up to.
+    /// The rate the transport is to sustain with padding toward the step up: what the room check
+    /// asks of the size of the rung above, 0 with no rung above or none that may be stepped up to.
     fn sustain(&self, sizes: &[(u32, u32); 3], fps: f64, floor: f64) -> u64 {
         self.above(sizes).and_then(|up| self.room(sizes[up], fps, floor)).map_or(0, |room| room.round() as u64)
     }
@@ -587,28 +606,35 @@ pub struct VideoPipeline<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> {
     last: Option<P::Frame>,
     /// `last` was skipped and is not encoded yet.
     last_skipped: bool,
-    /// When a frame was last encoded.
     last_encoded: Option<Instant>,
     /// The sharer's preview, when the host attached one.
     preview: Option<Arc<Preview>>,
     preview_rate: PreviewRate,
     /// A new picture came from the producer since the preview was last offered a frame.
     preview_new: bool,
-    /// The time between frames sent.
     intervals: FrameIntervals,
     /// The picture's size giving way first, when the share asked for it.
     ladder: SizeLadder,
     /// The size the encoder ran at after the frame encoded last.
     running: Option<(u32, u32)>,
-    /// The capture time of the frame sent last.
     sent_last: Option<Instant>,
     /// The rung and the sustain rate last handed to the transport.
     sustained: (usize, u64),
+    /// The stream the frames are encoded for (`SourceControl::take_codec_wanted`).
+    stream: u64,
+    /// A frame was encoded in the codec the encoder runs in now.
+    encoded_in_codec: bool,
+    /// The encoder did not open for its codec: frames are taken and kept, none is encoded,
+    /// until another codec is asked for.
+    encoder_failed: bool,
 }
 
 impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
     pub fn new(producer: P, encoder: E) -> Self {
         VideoPipeline {
+            stream: 0,
+            encoded_in_codec: false,
+            encoder_failed: false,
             producer,
             encoder,
             keys: KeyFrames::default(),
@@ -707,6 +733,32 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         until.max(now + MIN_WAIT)
     }
 
+    /// The encoder changes to `codec` for `stream`. The kept frame is encoded again in it once
+    /// it may be, as the new stream's key frame; the loops measure the new codec afresh.
+    fn change_codec(&mut self, control: &SourceControl, codec: crate::VideoCodec, stream: u64) {
+        self.stream = stream;
+        self.encoded_in_codec = false;
+        if let Err(error) = self.encoder.set_codec(codec) {
+            self.encoder_did_not_open(control, error);
+            return;
+        }
+        tracing::info!(codec = codec.name(), stream, "the encoder changes codec");
+        self.encoder_failed = false;
+        self.keys = KeyFrames::default();
+        self.meter = OutputMeter::default();
+        self.cadence.restart();
+        self.ladder.restart();
+        self.last_skipped = self.last.is_some();
+    }
+
+    /// The encoder did not open for the stream's codec: reported, not fatal. Nothing is encoded
+    /// until another codec is asked for.
+    fn encoder_did_not_open(&mut self, control: &SourceControl, error: Error) {
+        tracing::warn!(%error, stream = self.stream, "the encoder did not open, nothing is sent until another codec is asked for");
+        self.encoder_failed = true;
+        control.encoder_failed(self.stream, error.to_string());
+    }
+
     /// One turn of the loops: a new frame, or a key frame from the kept one. `Ok(false)` once
     /// the source should end.
     fn step(&mut self, sink: &FrameSink, control: &SourceControl) -> Result<bool, Error> {
@@ -716,9 +768,13 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         if control.take_key_frame_wanted() {
             self.keys.request();
         }
+        if let Some((codec, stream)) = control.take_codec_wanted() {
+            self.change_codec(control, codec, stream);
+        }
         self.preview_turn();
         let frame = match produced {
             Produced::End => return Ok(false),
+            Produced::Idle if self.encoder_failed => return Ok(true),
             Produced::Idle => return self.idle(sink, control, interval),
             Produced::Frame(frame) => frame,
         };
@@ -726,18 +782,21 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         if self.preview_rate.active() && !self.producer.repeats_last() {
             self.preview_new = true;
         }
+        if self.encoder_failed {
+            // Kept for the codec asked for next, whose first frame it becomes.
+            self.skip(frame);
+            return Ok(true);
+        }
         if !self.cadence.keep() {
             control.update_report(|r| r.frames_skipped_rate += 1);
-            self.last = Some(frame);
-            self.last_skipped = true;
+            self.skip(frame);
             return Ok(true);
         }
         let target = control.target_bitrate();
         if backlogged(control.queued_bytes(), target) {
             // A skipped frame is not an error. A pending key frame waits for the next one.
             control.update_report(|r| r.frames_skipped_backlog += 1);
-            self.last = Some(frame);
-            self.last_skipped = true;
+            self.skip(frame);
             return Ok(true);
         }
 
@@ -748,6 +807,12 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         }
         let capture_time = frame.capture_time();
         self.encode_frame(sink, control, frame, target, capture_time)
+    }
+
+    /// Keeps `frame` unencoded as the newest, to be encoded if nothing newer comes.
+    fn skip(&mut self, frame: P::Frame) {
+        self.last = Some(frame);
+        self.last_skipped = true;
     }
 
     /// Nothing new came: the newest frame if it was skipped or a new size is due, else a key
@@ -831,9 +896,20 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         let divisor = self.cadence.divisor();
         // What counts as a long gap for this frame: the divisor it was encoded under.
         let (interval, in_force) = (self.producer.interval(), divisor);
-        let Some((packet, key)) = encode(&mut self.encoder, bitrate, divisor)? else {
+        let encoded = match encode(&mut self.encoder, bitrate, divisor) {
+            Ok(encoded) => encoded,
+            // Before its first frame the encoder did not open in its codec: another codec may.
+            // Once it has encoded, a failure ends the source as before.
+            Err(error) if !self.encoded_in_codec => {
+                self.encoder_did_not_open(control, error);
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        };
+        let Some((packet, key)) = encoded else {
             return Ok(true);
         };
+        self.encoded_in_codec = true;
         let encode_ms = began.elapsed().as_secs_f64() * 1000.0;
         let done = Instant::now();
         self.last_encoded = Some(done);
@@ -902,19 +978,18 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
             data: packet.data,
             key: packet.key,
             capture_time,
+            stream: self.stream,
         };
         let pushed = sink.push(frame);
         if pushed.is_ok() {
             self.sent_last = Some(capture_time);
-        }
-        if pushed.is_ok()
-            && let Some((ms, long)) = self.intervals.sent(capture_time, interval, in_force)
-        {
             // Only frames that went: one dropped on a full queue is a gap for the viewer.
-            control.update_report(|r| {
-                r.frame_interval_ms.push(ms);
-                r.frame_gaps_long += u64::from(long);
-            });
+            if let Some((ms, long)) = self.intervals.sent(capture_time, interval, in_force) {
+                control.update_report(|r| {
+                    r.frame_interval_ms.push(ms);
+                    r.frame_gaps_long += u64::from(long);
+                });
+            }
         }
         if !kept {
             // Once the frame is on its way, so the preview never holds it up.
@@ -940,6 +1015,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> Source for VideoPipeli
 
     fn set_degrade(&mut self, degrade: crate::Degrade) {
         self.ladder.on = degrade == crate::Degrade::Size;
+        self.encoder.prefer_speed(self.ladder.on);
     }
 
     fn run(&mut self, sink: FrameSink, control: &SourceControl) {
@@ -1665,20 +1741,24 @@ mod tests {
         assert_eq!(again.frame_gaps_long, 1);
     }
 
+    type Cap = Option<(u32, u32)>;
+
     /// An encoder with the size ladder, for 1920x1080 content at a maximum of 1920x1080, whose
     /// packets are `bytes` long. A new cap is taken up on the next frame (the real encoders wait
     /// for the sizing rule), with a key frame. It records the caps it was given.
     struct Laddered {
-        cap: Option<(u32, u32)>,
+        cap: Cap,
         running: Option<(u32, u32)>,
         bytes: usize,
-        caps: Arc<Mutex<Vec<Option<(u32, u32)>>>>,
+        caps: Arc<Mutex<Vec<Cap>>>,
         /// The next frame is a key frame nobody asked for, at the running size.
         key_next: bool,
+        /// What it was told about speed.
+        speed: Arc<Mutex<Vec<bool>>>,
     }
     impl Laddered {
         fn new(bytes: usize) -> Self {
-            Laddered { cap: None, running: None, bytes, caps: Arc::default(), key_next: false }
+            Laddered { cap: None, running: None, bytes, caps: Arc::default(), key_next: false, speed: Arc::default() }
         }
     }
     impl FrameEncoder for Laddered {
@@ -1709,6 +1789,21 @@ mod tests {
 
         fn running_size(&self) -> Option<(u32, u32)> {
             self.running
+        }
+
+        fn prefer_speed(&mut self, speed: bool) {
+            self.speed.lock().unwrap().push(speed);
+        }
+    }
+
+    #[test]
+    fn a_share_that_asked_for_motion_tells_its_encoder_to_prefer_speed() {
+        for (degrade, wanted) in [(crate::Degrade::Size, true), (crate::Degrade::Rate, false)] {
+            let encoder = Laddered::new(100);
+            let speed = encoder.speed.clone();
+            let mut pipeline = VideoPipeline::new(Frames(1), encoder);
+            pipeline.set_degrade(degrade);
+            assert_eq!(*speed.lock().unwrap(), vec![wanted], "{degrade:?}");
         }
     }
 
@@ -1892,6 +1987,113 @@ mod tests {
         let (sink, _frames, _) = frame_channel(4);
         pipeline.run(sink, &control);
         assert!(control.failure().is_none());
+    }
+
+    /// Packets that carry their codec's name. It does not open in the codecs of `refuses`,
+    /// cannot change to AV1, and fails at frame `fails_at` (from 1) when one is given.
+    struct Codecs {
+        codec: crate::VideoCodec,
+        refuses: Vec<crate::VideoCodec>,
+        frames: u32,
+        fails_at: Option<u32>,
+    }
+
+    impl Codecs {
+        fn new(codec: crate::VideoCodec) -> Self {
+            Codecs { codec, refuses: Vec::new(), frames: 0, fails_at: None }
+        }
+    }
+
+    impl FrameEncoder for Codecs {
+        type Frame = TestFrame;
+        fn encode(&mut self, _frame: &TestFrame, _bitrate: u64, _divisor: u32, key: bool) -> Result<Packet, Error> {
+            if self.refuses.contains(&self.codec) {
+                return Err(Error::Media(format!("{} did not open", self.codec.name())));
+            }
+            self.frames += 1;
+            if self.fails_at == Some(self.frames) {
+                return Err(Error::Media("the encoder failed".into()));
+            }
+            Ok(Packet { data: self.codec.name().as_bytes().to_vec(), key })
+        }
+
+        fn set_codec(&mut self, codec: crate::VideoCodec) -> Result<(), Error> {
+            if codec == crate::VideoCodec::Av1 {
+                return Err(Error::Media("no AV1 encoder here".into()));
+            }
+            self.codec = codec;
+            Ok(())
+        }
+    }
+
+    /// (stream, key, codec) of each frame sent.
+    fn streams(frames: &std::sync::mpsc::Receiver<EncodedFrame>) -> Vec<(u64, bool, String)> {
+        frames.try_iter().map(|f| (f.stream, f.key, String::from_utf8(f.data).unwrap())).collect()
+    }
+
+    #[test]
+    fn a_codec_change_starts_its_stream_with_a_key_frame_of_the_kept_frame() {
+        use crate::VideoCodec::{H264, H264High};
+        let mut pipeline = VideoPipeline::new(Script(VecDeque::from(vec![true, true, false, false, true])), Codecs::new(H264High));
+        let control = SourceControl::default();
+        control.set_target_bitrate(1_000_000);
+        let (sink, frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(streams(&frames), vec![(0, true, "H264High".into()), (0, false, "H264High".into())]);
+        // The screen is still: the change encodes the kept frame at once, a key frame of the new
+        // stream, and the next idle turn makes nothing.
+        control.want_codec(H264, 1);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(streams(&frames), vec![(1, true, "H264".into())]);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(streams(&frames), vec![(1, false, "H264".into())]);
+        assert_eq!(control.take_encoder_failure(), None);
+    }
+
+    #[test]
+    fn an_encoder_that_does_not_open_is_reported_and_another_codec_takes_over() {
+        use crate::VideoCodec::{Av1, H264, H264High};
+        let mut encoder = Codecs::new(H264High);
+        encoder.refuses = vec![H264High];
+        let mut pipeline = VideoPipeline::new(Script(VecDeque::from(vec![true, true, false, false, true])), encoder);
+        let control = SourceControl::default();
+        control.set_target_bitrate(1_000_000);
+        let (sink, frames, _) = frame_channel(16);
+        // The first frame does not open the encoder: reported for stream 0, not a failure.
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(control.take_encoder_failure(), Some((0, "H264High did not open".into())));
+        assert_eq!(control.failure(), None);
+        // A new frame is kept, nothing is encoded or reported again.
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(control.take_encoder_failure(), None);
+        // A codec this encoder cannot change to: reported for its stream.
+        control.want_codec(Av1, 1);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(control.take_encoder_failure(), Some((1, "no AV1 encoder here".into())));
+        assert!(streams(&frames).is_empty());
+        // One it opens in: the newest frame, kept meanwhile, is its key frame.
+        control.want_codec(H264, 2);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(streams(&frames), vec![(2, true, "H264".into()), (2, false, "H264".into())]);
+        assert_eq!(control.take_encoder_failure(), None);
+        assert_eq!(control.failure(), None);
+    }
+
+    #[test]
+    fn an_encoder_that_fails_after_it_encoded_ends_the_source_as_before() {
+        let mut encoder = Codecs::new(crate::VideoCodec::H264);
+        encoder.fails_at = Some(2);
+        let mut pipeline = VideoPipeline::new(Frames(5), encoder);
+        let control = SourceControl::default();
+        control.set_target_bitrate(1_000_000);
+        let (sink, frames, _) = frame_channel(16);
+        pipeline.run(sink, &control);
+        assert_eq!(control.failure(), Some("the encoder failed".into()));
+        assert_eq!(control.take_encoder_failure(), None);
+        assert_eq!(streams(&frames).len(), 1);
     }
 
     /// Frames at scripted times (ms after `start`, with their widths), each stamped `stamp_ms`

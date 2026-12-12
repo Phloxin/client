@@ -261,7 +261,7 @@ struct BitWriter {
 impl BitWriter {
     fn write(&mut self, n: usize, value: u64) {
         for i in (0..n).rev() {
-            if self.bits % 8 == 0 {
+            if self.bits.is_multiple_of(8) {
                 self.bytes.push(0);
             }
             if value >> i & 1 == 1 {
@@ -582,7 +582,7 @@ mod tests {
         let frame = [obu(1, None, 11), obu(3, None, 10), obu(4, None, 5000)].concat();
         let packets = packetize(&frame, true, 1100).unwrap();
         let n: Vec<bool> = packets.iter().map(|p| read_payload(p).n).collect();
-        assert_eq!(n[0], true);
+        assert!(n[0]);
         assert!(n[1..].iter().all(|n| !n));
     }
 

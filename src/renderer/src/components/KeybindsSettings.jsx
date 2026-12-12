@@ -83,7 +83,7 @@ function KeybindsSettings() {
         {isCapturing(scope, id) ? 'Press keys… (Esc to cancel)' : combo || 'Unassigned'}
       </button>
       {combo && (
-        <button type="button" className="keybind-clear" title="Clear shortcut" onClick={onClear}>
+        <button type="button" className="keybind-clear" aria-label="Clear shortcut" onClick={onClear}>
           <IconX size={16} />
         </button>
       )}

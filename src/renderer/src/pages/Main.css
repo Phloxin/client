@@ -39,7 +39,6 @@ html[data-transparency='true'] .layout {
     var(--color-background) var(--transparency-opacity, 85%),
     transparent
   );
-  backdrop-filter: blur(var(--transparency-blur, 20px));
 }
 
 /* ============================================================================

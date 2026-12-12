@@ -54,7 +54,8 @@ function EmojiPicker({ onSelect }) {
               key={group.slug}
               type="button"
               className={`chat-emoji-tab${group.slug === activeGroup ? ' active' : ''}`}
-              title={group.name}
+              data-tooltip={group.name}
+              aria-label={group.name}
               onClick={() => setActiveGroup(group.slug)}
             >
               {group.icon}
@@ -72,7 +73,8 @@ function EmojiPicker({ onSelect }) {
                 key={e.slug}
                 type="button"
                 className="chat-emoji-btn"
-                title={e.name}
+                data-tooltip={e.name}
+                aria-label={e.name}
                 onClick={() => onSelect(e.emoji)}
               >
                 {e.emoji}

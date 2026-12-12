@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
 import { motion } from 'motion/react'
 import { useAnimationCategory } from '../context/SettingsContext'
 import { overlayPop } from '../lib/motionPresets'
+import { useNow } from '../lib/useNow'
 import { IconPhone, IconPhoneOff } from '@tabler/icons-react'
 import './IncomingCallOverlay.css'
 
@@ -9,11 +9,7 @@ import './IncomingCallOverlay.css'
 // (Escape, the scrim) declines nothing; Main shows it again when a ring changes.
 function IncomingCallOverlay({ calls, onAnswer, onDecline, onClose }) {
   const overlayAnim = useAnimationCategory('overlays')
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [])
+  const now = useNow(1000)
 
   return (
     <div className="ic-overlay" onClick={onClose}>
@@ -42,7 +38,7 @@ function IncomingCallOverlay({ calls, onAnswer, onDecline, onClose }) {
               <button
                 type="button"
                 className="ic-btn decline"
-                title="Decline"
+                aria-label="Decline"
                 onClick={() => onDecline(call.channelId)}
               >
                 <IconPhoneOff size={18} />
@@ -50,7 +46,7 @@ function IncomingCallOverlay({ calls, onAnswer, onDecline, onClose }) {
               <button
                 type="button"
                 className="ic-btn answer"
-                title="Answer"
+                aria-label="Answer"
                 onClick={() => onAnswer(call.channelId)}
               >
                 <IconPhone size={18} />

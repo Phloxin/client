@@ -71,8 +71,7 @@ function driver(win) {
     let event
     if (named) {
       const text = named.text && !(modifiers & ~MODIFIERS.Shift) ? named.text : undefined
-      const key = name === 'Process' ? 'Process' : name
-      event = { key, code: named.code, windowsVirtualKeyCode: named.keyCode, text }
+      event = { key: name, code: named.code, windowsVirtualKeyCode: named.keyCode, text }
     } else {
       const upper = name.toUpperCase()
       const letter = /^[a-z]$/i.test(name)

@@ -1,5 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
+import { showMinMaxButtons } from '../main/desktopSession'
+
+// Subscribes `handler` to main's messages on `channel`; returns the unsubscribe.
+function listen(channel, handler) {
+  ipcRenderer.on(channel, handler)
+  return () => ipcRenderer.removeListener(channel, handler)
+}
 
 // MessagePorts can't cross the contextBridge, so the PCM port from main is
 // relayed into the page world via window.postMessage (the page listens for
@@ -8,11 +15,11 @@ ipcRenderer.on('audiocapture:port', (e) => {
   window.postMessage({ type: 'audiocapture:port' }, '*', e.ports)
 })
 
-// Screen-share codec override from the environment (PREFER_SCREENSHARE_CODEC=
+// Screen-share codec preference from the environment (PREFER_SCREENSHARE_CODEC=
 // H264|AV1|VP9|VP8). Normalized here so the renderer reads a clean value or null;
-// invalid values are ignored (main logs a warning to the terminal). This pins
-// the codec the share is produced with and disables the adaptive downgrade —
-// see pickVideoCodec/maybeDowngradeScreenCodec in renderer/src/lib/soup.js.
+// invalid values are ignored (main logs a warning to the terminal). The share
+// tries this codec first and steps down from it as from any other; the picker's
+// Preferred Codec wins over it — see renderer/src/lib/soup/nativeCodec.js.
 function preferredScreenshareCodec() {
   const raw = process.env.PREFER_SCREENSHARE_CODEC?.trim().toUpperCase()
   return raw === 'H264' || raw === 'AV1' || raw === 'VP9' || raw === 'VP8' ? raw : null
@@ -36,6 +43,13 @@ const voiceEndpointOverride = import.meta.env.DEV
 
 const isTestHarness = process.env.PYLON_TEST === '1'
 
+// Whether main created this window with a transparent surface. Only Linux decides
+// that at window creation (Windows applies its Acrylic material to a live window),
+// so only Linux asks. Synchronous so the pre-paint appearance init in the renderer's
+// main.jsx already knows. Consumed by applyAppearanceSettings in lib/uiSettings.js.
+const windowTransparent =
+  process.platform === 'linux' && ipcRenderer.sendSync('window-is-transparent') === true
+
 // Desktop notifications, shown by main (main/osNotifications.js); whether an event
 // pops up is the renderer's call (renderer/src/lib/osNotifications.js).
 const notifications = {
@@ -46,11 +60,7 @@ const notifications = {
   close: (key) => ipcRenderer.send('notifications:close', key),
   // cb(target) when a popup is clicked; target is null when it only brings Pylon
   // forward. Returns the unsubscribe.
-  onActivate: (cb) => {
-    const handler = (_e, target) => cb(target)
-    ipcRenderer.on('notifications:activate', handler)
-    return () => ipcRenderer.removeListener('notifications:activate', handler)
-  }
+  onActivate: (cb) => listen('notifications:activate', (_e, target) => cb(target))
 }
 // With PYLON_TEST=1 main records popups instead of showing them (window.pylonTest.osNotify).
 if (isTestHarness) {
@@ -59,10 +69,13 @@ if (isTestHarness) {
     ipcRenderer.invoke('notifications:test-assume-unfocused', value === true)
 }
 
-// Custom APIs for renderer
 const api = {
   platform: process.platform,
+  // Read here rather than over IPC so the title bar knows on its first render
+  // whether to show minimize + maximize, without a flash of the wrong buttons.
+  showMinMaxButtons: showMinMaxButtons(process.env, process.platform),
   preferScreenshareCodec: preferredScreenshareCodec(),
+  windowTransparent,
   insecureConnections,
   voiceEndpointOverride,
   // Installs window.pylonTest (renderer lib/testHooks.js) for the e2e harness.
@@ -71,8 +84,8 @@ const api = {
   // The native media engine's sidecar (main/mediaEngine.js). Whether a screen share goes
   // through it (PYLON_NATIVE_SHARE, else the "Native screen share" setting) is main's call,
   // told in available()'s reply. onEvent hears
-  // ice_state, connected, stats, error, capture_changed, preview, preview_frame, closed and
-  // exit, as { type, ...fields }.
+  // ice_state, connected, stats, error, capture_changed, preview, preview_frame,
+  // encoder_failed, closed and exit, as { type, ...fields }.
   mediaEngine: {
     // { available, codecs, source, pattern, settingShown, preview, maxBitrateMbps }: codecs
     // from the last sidecar's hello, null before the first; source the configured kind
@@ -88,8 +101,11 @@ const api = {
     // cancelCapture(options.id) closes it while it is still pending.
     capture: (options) => ipcRenderer.invoke('mediaengine:capture', options),
     cancelCapture: (id) => ipcRenderer.invoke('mediaengine:cancel-capture', id),
+    // Resolves with `opened`'s fields, its pid and the codec it opened with.
     open: (params) => ipcRenderer.invoke('mediaengine:open', params),
     // These name the sidecar (open's or capture's pid). Main ignores them for any other.
+    // setCodec resolves with codec_set's { codec, rtp_parameters }, rejects when refused.
+    setCodec: (pid, codec) => ipcRenderer.invoke('mediaengine:set-codec', pid, codec),
     start: (pid) => ipcRenderer.invoke('mediaengine:start', pid),
     setKey: (pid, key) => ipcRenderer.invoke('mediaengine:set-key', pid, key),
     close: (pid) => ipcRenderer.invoke('mediaengine:close', pid),
@@ -98,22 +114,14 @@ const api = {
     // events: { width, height, jpeg (base64) }; with mode 'stream' the encoded share comes as
     // `preview_frame` events: { codec, key, t_ms, data (base64) }.
     preview: (pid, request) => ipcRenderer.invoke('mediaengine:preview', pid, request),
-    onEvent: (cb) => {
-      const handler = (_e, event) => cb(event)
-      ipcRenderer.on('mediaengine:event', handler)
-      return () => ipcRenderer.removeListener('mediaengine:event', handler)
-    }
+    onEvent: (cb) => listen('mediaengine:event', (_e, event) => cb(event))
   },
   screenAudio: {
     getCapabilities: () => ipcRenderer.invoke('audiocapture:get-capabilities'),
     listApps: () => ipcRenderer.invoke('audiocapture:list-apps'),
     start: (options) => ipcRenderer.invoke('audiocapture:start', options),
     stop: () => ipcRenderer.invoke('audiocapture:stop'),
-    onError: (cb) => {
-      const handler = (_e, payload) => cb(payload)
-      ipcRenderer.on('audiocapture:error', handler)
-      return () => ipcRenderer.removeListener('audiocapture:error', handler)
-    }
+    onError: (cb) => listen('audiocapture:error', (_e, payload) => cb(payload))
   },
   // The session lives in main (src/main/session.js); see renderer/src/lib/auth.js.
   session: {
@@ -121,29 +129,19 @@ const api = {
     clear: () => ipcRenderer.invoke('session:clear'),
     getToken: (opts) => ipcRenderer.invoke('session:get-token', opts),
     refresh: () => ipcRenderer.invoke('session:refresh'),
-    onExpired: (cb) => {
-      const handler = () => cb()
-      ipcRenderer.on('session:expired', handler)
-      return () => ipcRenderer.removeListener('session:expired', handler)
-    },
-    onUpdateRequired: (cb) => {
-      const handler = () => cb()
-      ipcRenderer.on('session:update-required', handler)
-      return () => ipcRenderer.removeListener('session:update-required', handler)
-    }
+    onExpired: (cb) => listen('session:expired', () => cb()),
+    onUpdateRequired: (cb) => listen('session:update-required', () => cb())
   },
   // pylon://join links the OS opened Pylon with. Both take the one pending link, so a link is
   // handled once: getPending() on mount, onJoin(cb) for links that arrive later.
   deepLink: {
     getPending: () => ipcRenderer.invoke('deep-link:take'),
-    onJoin: (cb) => {
-      const handler = () =>
+    onJoin: (cb) =>
+      listen('deep-link:join', () =>
         ipcRenderer.invoke('deep-link:take').then((url) => {
           if (url) cb(url)
         })
-      ipcRenderer.on('deep-link:join', handler)
-      return () => ipcRenderer.removeListener('deep-link:join', handler)
-    }
+      )
   },
   diagnostics: {
     isAvailable: () => ipcRenderer.invoke('diagnostics:is-available'),
@@ -152,9 +150,6 @@ const api = {
   }
 }
 
-// Use `contextBridge` APIs to expose Electron APIs to
-// renderer only if context isolation is enabled, otherwise
-// just add to the DOM global.
 if (process.contextIsolated) {
   try {
     contextBridge.exposeInMainWorld('electron', electronAPI)

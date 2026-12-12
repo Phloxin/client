@@ -11,6 +11,7 @@ import {
   IconDeviceTv,
   IconPokerChip,
   IconSpade,
+  IconSpy,
   IconTicTac
 } from '@tabler/icons-react'
 
@@ -23,7 +24,8 @@ export const ACTIVITY_TYPES = {
   blackjack: { icon: IconSpade, endedVerb: 'played' },
   poker: { icon: IconPokerChip, endedVerb: 'played' },
   whiteboard: { icon: IconChalkboard, endedVerb: 'joined' },
-  lucky_seven: { icon: IconClover, endedVerb: 'played' }
+  lucky_seven: { icon: IconClover, endedVerb: 'played' },
+  codewords: { icon: IconSpy, endedVerb: 'played' }
 }
 
 export const FALLBACK_ACTIVITY_TYPE = { icon: IconDeviceGamepad2, endedVerb: 'took part' }

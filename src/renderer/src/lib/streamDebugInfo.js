@@ -16,7 +16,7 @@ export function decoderIsHardware(implementation) {
   return !SOFTWARE_DECODER_RE.test(implementation)
 }
 
-const finite = (value) => typeof value === 'number' && Number.isFinite(value)
+const finite = Number.isFinite
 
 export function formatBitrate(kbps) {
   if (!finite(kbps)) return null

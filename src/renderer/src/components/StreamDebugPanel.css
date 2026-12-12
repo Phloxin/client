@@ -245,6 +245,31 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* ── Voice server card ────────────────────────────────────────────────────── */
+.sdp-server {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-sm);
+}
+
+.sdp-server-url {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-family-mono);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Matches the voice connection strip's ping. */
+.sdp-server-ping {
+  flex-shrink: 0;
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-tertiary);
+}
+
 /* ── Encryption card ──────────────────────────────────────────────────────── */
 .sdp-call-code-label {
   font-size: var(--font-size-xs);

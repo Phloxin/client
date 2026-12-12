@@ -1,0 +1,50 @@
+/* The emoji picker as a popover off a button (EmojiPopover), above dialogs. The
+   picker's own look is ChatPanel.css's .chat-emoji-picker. */
+
+.emoji-popover {
+  position: fixed;
+  z-index: 1200;
+  will-change: transform;
+}
+
+.emoji-popover-panel {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+}
+
+/* With "No emoji" on top the two parts cast one shadow. */
+.emoji-popover-panel:has(.emoji-popover-clear) {
+  box-shadow: var(--shadow-3);
+}
+
+/* "No emoji" sits on the picker's top edge, its corners joining the picker's. */
+.emoji-popover-clear {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 320px;
+  padding: 7px 10px;
+  border: 1px solid var(--hairline-strong);
+  border-bottom: none;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  background: var(--color-background-soft);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  text-align: left;
+}
+
+.emoji-popover-clear:hover {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.emoji-popover-clear:focus-visible {
+  outline-offset: -2px;
+}
+
+.emoji-popover-clear + .chat-emoji-picker {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  box-shadow: none;
+}

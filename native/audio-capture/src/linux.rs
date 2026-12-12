@@ -298,7 +298,7 @@ pub fn list_apps() -> Result<Vec<AudioApp>, String> {
     apps.entry(pid).or_insert_with(|| app.clone());
   }
   let mut result: Vec<AudioApp> = apps.into_values().collect();
-  result.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+  result.sort_by_key(|app| app.name.to_lowercase());
   Ok(result)
 }
 
@@ -608,8 +608,7 @@ fn run_capture(
   let data = StreamData {
     pending: Vec::with_capacity(FRAME_SAMPLES_PER_CH * CHANNELS * 4),
   };
-  let mainloop_err = mainloop.clone();
-  let emit_error_stream = {
+  let (stream_error, set_stream_error) = {
     let mainloop = mainloop.clone();
     let msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     (msg.clone(), move |m: String| {
@@ -617,14 +616,12 @@ fn run_capture(
       mainloop.quit();
     })
   };
-  let (stream_error, set_stream_error) = emit_error_stream;
 
   let _stream_listener = stream
     .add_local_listener_with_user_data(data)
     .state_changed(move |_stream, _data, _old, new| {
       if let pw::stream::StreamState::Error(e) = new {
         set_stream_error(format!("stream error: {e}"));
-        let _ = &mainloop_err;
       }
     })
     .process(move |stream, data| {
@@ -641,10 +638,8 @@ fn run_capture(
       let valid = &bytes[offset.min(end)..end];
 
       // Interleaved f32le (negotiated below); accumulate and emit 10ms frames
-      for sample in valid.chunks_exact(4) {
-        data
-          .pending
-          .push(f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]));
+      for sample in valid.as_chunks::<4>().0 {
+        data.pending.push(f32::from_le_bytes(*sample));
       }
       let frame_len = FRAME_SAMPLES_PER_CH * CHANNELS;
       while data.pending.len() >= frame_len {

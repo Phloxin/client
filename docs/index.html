@@ -6,15 +6,16 @@
     <title>Pylon — voice, video &amp; text chat for the desktop</title>
     <meta
       name="description"
-      content="Pylon is a desktop client for voice, video/screen-share, and text chat. Windows, macOS and Linux."
+      content="Pylon is a self-hosted desktop client for voice, video/screen-share, and text chat, with end-to-end encrypted calls. Windows, macOS and Linux."
     />
     <link rel="icon" href="icon.png" />
     <meta property="og:title" content="Pylon" />
     <meta
       property="og:description"
-      content="A desktop client for voice, video/screen-share, and text chat."
+      content="A self-hosted desktop client for voice, video/screen-share, and text chat. Calls are end-to-end encrypted."
     />
     <meta property="og:image" content="icon.png" />
+    <link rel="preload" href="inter.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="style.css" />
     <script src="script.js" defer></script>
   </head>
@@ -24,8 +25,8 @@
         <img src="icon.png" alt="Pylon icon" />
         <h1>Pylon</h1>
         <p class="tagline">
-          Voice, screen share, and chat for you and your friends. Self-hosted, no subscription,
-          nothing trying to sell you anything.
+          Voice, screen share, and chat for you and your friends. Self-hosted, end-to-end encrypted,
+          no subscription, nothing trying to sell you anything.
         </p>
         <div class="cta">
           <a class="btn primary" href="https://github.com/Phloxin/client/releases/latest"
@@ -50,56 +51,75 @@
         </div>
 
         <div class="panel" id="p-chat" role="tabpanel">
-          <img src="screenshots/voice_channel_and_chat.png" alt="A voice channel with its chat open beside it" />
+          <img
+            src="screenshots/voice_channel_and_chat.png"
+            alt="A voice channel with its chat open beside it"
+          />
           <div>
             <h3>Talk and type in the same place</h3>
             <p>
               Every voice channel has its own chat, so the link you're talking about lands where
-              everyone already is.
+              everyone already is. Views open in tabs, and the window splits in two when you want
+              chat and something else at once.
             </p>
             <ul>
-              <li>Markdown and syntax-highlighted code blocks</li>
+              <li>Markdown, syntax-highlighted code, and Mermaid diagrams</li>
               <li>YouTube and link embeds inline</li>
-              <li>Replies, reactions, and editing</li>
-              <li>See who's talking without leaving the conversation</li>
+              <li>Replies, reactions, editing, and a per-channel file browser</li>
+              <li>Peek any channel's chat without joining its voice</li>
             </ul>
           </div>
         </div>
 
         <div class="panel" id="p-stream" role="tabpanel" hidden>
-          <img src="screenshots/stream_view.png" alt="Watching a screen share in the stream view" loading="lazy" />
+          <img
+            src="screenshots/stream_view.png"
+            alt="Watching a screen share in the stream view"
+            loading="lazy"
+          />
           <div>
             <h3>Share a screen worth watching</h3>
             <p>
-              Up to 1440p at 60 FPS, with the audio from the thing you're sharing — not a blurry
-              rectangle with the sound muted.
+              Up to 1440p at 60 FPS, encoded on your GPU, with the audio from the thing you're
+              sharing — not a blurry rectangle with the sound muted.
             </p>
             <ul>
-              <li>1440p60, no quality tier to buy</li>
+              <li>1440p60 on hardware AV1 or H.264, no quality tier to buy</li>
               <li>Share one app's audio or the whole system</li>
-              <li>Theatre mode and a resizable video grid</li>
+              <li>Theatre mode, a resizable grid, and scroll-to-zoom with a minimap</li>
+              <li>Nothing streams until someone actually watches it</li>
               <li>Live connection stats when something feels off</li>
             </ul>
           </div>
         </div>
 
         <div class="panel" id="p-dm" role="tabpanel" hidden>
-          <img src="screenshots/dm_and_user_view.png" alt="A direct message conversation and a user profile" loading="lazy" />
+          <img
+            src="screenshots/dm_and_user_view.png"
+            alt="A direct message conversation and a user profile"
+            loading="lazy"
+          />
           <div>
             <h3>Or just talk to one person</h3>
             <p>
               Direct messages sit alongside the servers you're in, for the conversations that don't
-              need an audience.
+              need an audience. Right-click someone to ring them.
             </p>
             <ul>
+              <li>1:1 calls straight from the roster</li>
               <li>The same chat features as anywhere else</li>
+              <li>Online, Away, Do Not Disturb, Invisible, and a status of your own</li>
               <li>Profiles without a feed attached</li>
             </ul>
           </div>
         </div>
 
         <div class="panel" id="p-look" role="tabpanel" hidden>
-          <img src="screenshots/themes.png" alt="The appearance settings showing theme options" loading="lazy" />
+          <img
+            src="screenshots/themes.png"
+            alt="The appearance settings showing theme options"
+            loading="lazy"
+          />
           <div>
             <h3>Make it look like yours</h3>
             <p>
@@ -107,9 +127,9 @@
               your way.
             </p>
             <ul>
-              <li>A full set of themes, plus window transparency</li>
-              <li>Chat formatting and density to taste</li>
-              <li>Turn animations off entirely if they bother you</li>
+              <li>Ten themes, plus window transparency and surface gradients</li>
+              <li>Interface font, and cozy or compact messages</li>
+              <li>Turn shadows or animations off entirely if they bother you</li>
               <li>Soundpacks you can swap or silence — custom sounds coming</li>
             </ul>
           </div>
@@ -127,13 +147,18 @@
               <li>Pick your input and output device explicitly</li>
               <li>Voice gate with a live meter to set it by</li>
               <li>Push-to-talk on a global hotkey</li>
+              <li>Duck the stream you're watching while someone's talking</li>
               <li>Local noise suppression, on by choice</li>
             </ul>
           </div>
         </div>
 
         <div class="panel" id="p-servers" role="tabpanel" hidden>
-          <img src="screenshots/home_page.png" alt="The server list on the home screen" loading="lazy" />
+          <img
+            src="screenshots/home_page.png"
+            alt="The server list on the home screen"
+            loading="lazy"
+          />
           <div>
             <h3>As many servers as you want</h3>
             <p>
@@ -143,13 +168,21 @@
             <ul>
               <li>No limit on saved servers</li>
               <li>Self-hosted — the data stays on your hardware</li>
-              <li>Nothing in between you and the people you're talking to</li>
+              <li>Roles, bans, and per-channel permissions when you need them</li>
+              <li>Rides out a dropped connection without losing your place</li>
             </ul>
           </div>
         </div>
       </section>
 
       <section class="grid">
+        <div class="card">
+          <h3>The server can't listen</h3>
+          <p>
+            Every audio and video frame is encrypted before it leaves your machine, with a group key
+            the server never holds. It routes the packets; it can't read them.
+          </p>
+        </div>
         <div class="card">
           <h3>Quality isn't a subscription</h3>
           <p>
@@ -158,10 +191,17 @@
           </p>
         </div>
         <div class="card">
+          <h3>Something to do together</h3>
+          <p>
+            Chess, Uno, poker, blackjack, Connect 4, tic-tac-toe, Codewords, Lucky Seven, a shared
+            whiteboard, and watching YouTube together — opened right in the channel.
+          </p>
+        </div>
+        <div class="card">
           <h3>Nothing but the conversation</h3>
           <p>
-            No ads, no popups, no storefront, no feed. You open it to talk to your friends, and
-            that is all it tries to do.
+            No ads, no popups, no storefront, no feed. You open it to talk to your friends, and that
+            is all it tries to do.
           </p>
         </div>
         <div class="card">
@@ -172,24 +212,10 @@
           </p>
         </div>
         <div class="card">
-          <h3>Built for a group of friends</h3>
-          <p>
-            Not a forum with forty channels and a rules page nobody reads. A place to hang out,
-            talk, share a screen, and go.
-          </p>
-        </div>
-        <div class="card">
           <h3>The server is yours</h3>
           <p>
             Host it yourself. Your conversations live on hardware you control, not on a company's
             terms of service.
-          </p>
-        </div>
-        <div class="card">
-          <h3>Familiar on the first launch</h3>
-          <p>
-            A clean, quiet interface that works the way you'd expect, and looks however you want it
-            to.
           </p>
         </div>
       </section>

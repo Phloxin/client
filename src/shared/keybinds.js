@@ -46,15 +46,6 @@ const MODIFIER_CODES = new Set([
 ])
 
 const LEGACY_KEY_NAMES = {
-  ArrowDown: 'Down',
-  ArrowLeft: 'Left',
-  ArrowRight: 'Right',
-  ArrowUp: 'Up',
-  NumpadAdd: 'numadd',
-  NumpadDecimal: 'numdec',
-  NumpadDivide: 'numdiv',
-  NumpadMultiply: 'nummult',
-  NumpadSubtract: 'numsub',
   NumpadEnd: 'num1',
   NumpadArrowDown: 'num2',
   NumpadPageDown: 'num3',
@@ -71,6 +62,24 @@ const LEGACY_KEY_NAMES = {
   ...CODE_TO_KEY
 }
 
+const NAMED_KEYS = new Set([
+  'Backspace',
+  'CapsLock',
+  'Delete',
+  'End',
+  'Enter',
+  'Escape',
+  'Home',
+  'Insert',
+  'NumLock',
+  'PageDown',
+  'PageUp',
+  'PrintScreen',
+  'ScrollLock',
+  'Space',
+  'Tab'
+])
+
 function keyFromCode(code, key) {
   if (EVENT_KEY_TO_KEY[key]) return EVENT_KEY_TO_KEY[key]
   if (/^Key[A-Z]$/.test(code)) return code.slice(3)
@@ -78,25 +87,7 @@ function keyFromCode(code, key) {
   if (/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(code)) return code
   if (/^Numpad[0-9]$/.test(code)) return `num${code.slice(-1)}`
   if (CODE_TO_KEY[code]) return CODE_TO_KEY[code]
-
-  const namedKeys = new Set([
-    'Backspace',
-    'CapsLock',
-    'Delete',
-    'End',
-    'Enter',
-    'Escape',
-    'Home',
-    'Insert',
-    'NumLock',
-    'PageDown',
-    'PageUp',
-    'PrintScreen',
-    'ScrollLock',
-    'Space',
-    'Tab'
-  ])
-  return namedKeys.has(code) ? code : null
+  return NAMED_KEYS.has(code) ? code : null
 }
 
 // Convert a focused DOM KeyboardEvent into an Electron Accelerator string.

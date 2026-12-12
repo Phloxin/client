@@ -1,6 +1,6 @@
-// Screen capture on Linux: the desktop portal's
-// ScreenCast for the choice, PipeWire for the frames, which reach the encoder as the DMA-BUFs
-// the compositor made (or, when that cannot be agreed, from memory through an upload).
+// Screen capture on Linux: the desktop portal's ScreenCast for the choice, PipeWire for the
+// frames, which reach the encoder as the DMA-BUFs the compositor made (or, when that cannot be
+// agreed, from memory through an upload).
 //
 // One thread of its own runs the portal calls (on a small executor that stays in this module)
 // and then PipeWire's loop. Frames wait there, newest first, until the pipeline takes one. A
@@ -25,8 +25,13 @@ use super::DmaBufFrame;
 use crate::{
     Error,
     source::{CaptureReport, SourceControl, check_fps},
-    video::{FrameProducer, Produced, bucket::TokenBucket},
+    video::{
+        FrameProducer, Produced,
+        bucket::{Pace, TokenBucket},
+    },
 };
+
+pub use super::fourcc_text;
 
 /// What the capture reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,14 +264,10 @@ fn finish(shared: &Shared) {
     shared.changed.notify_all();
 }
 
-/// The longest a wait goes without looking at the stop flag.
-const WAIT_STEP: Duration = Duration::from_millis(20);
-
 /// The capture's frames for one pipeline: the newest wins, no more than `fps` a second.
 pub struct CaptureProducer {
     shared: Arc<Shared>,
     interval: Duration,
-    /// A token bucket that fills at `fps`.
     bucket: TokenBucket,
     /// The DMA-BUF the pipeline has last been given. It is held until a newer frame is handed
     /// over, because the pipeline may encode that frame again while nothing new comes.
@@ -350,29 +351,20 @@ impl FrameProducer for CaptureProducer {
                 self.release();
                 return Ok(Produced::End);
             }
-            let now = Instant::now();
-            self.bucket.refill(now);
-            if state.pending.is_some() && self.bucket.tokens >= 1.0 {
-                let held = state.pending.take().expect("checked above");
-                // Only a frame that has its token is copied, never one a newer frame replaces.
-                // SAFETY: just taken out of the state, whose lock is still held.
-                let copied = unsafe { copy_memory(&held.raw) };
-                state.taken += 1;
-                Self::report(&state, control);
-                drop(state);
-                self.bucket.tokens -= 1.0;
-                return self.frame(held, copied).map(Produced::Frame);
-            }
-            let wake = if state.pending.is_some() {
-                // A frame waits for its token. Newer ones may replace it meanwhile.
-                now + Duration::from_secs_f64((1.0 - self.bucket.tokens) / self.bucket.fps)
-            } else {
-                if now >= until {
-                    return Ok(Produced::Idle);
+            let wait = match self.bucket.pace(Instant::now(), state.pending.is_some(), until) {
+                Pace::Take => {
+                    let held = state.pending.take().expect("checked above");
+                    // Only a frame that has its token is copied, never one a newer frame replaces.
+                    // SAFETY: just taken out of the state, whose lock is still held.
+                    let copied = unsafe { copy_memory(&held.raw) };
+                    state.taken += 1;
+                    Self::report(&state, control);
+                    drop(state);
+                    return self.frame(held, copied).map(Produced::Frame);
                 }
-                until
+                Pace::Idle => return Ok(Produced::Idle),
+                Pace::Wait(wait) => wait,
             };
-            let wait = wake.saturating_duration_since(now).min(WAIT_STEP).max(Duration::from_micros(100));
             state = shared
                 .changed
                 .wait_timeout(state, wait)
@@ -418,11 +410,6 @@ pub fn capture_source(
         codec,
     )?;
     Ok(Box::new(super::VideoPipeline::new(producer, encoder)))
-}
-
-/// `XR24` and the like for a fourcc.
-pub fn fourcc_text(fourcc: u32) -> String {
-    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
 }
 
 #[cfg(test)]

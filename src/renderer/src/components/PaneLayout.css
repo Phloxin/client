@@ -43,6 +43,16 @@
   border-bottom: 1px solid var(--hairline);
 }
 
+/* Background Transparency: the bar's own alpha, scaled by the opacity setting, so
+   it fades with the canvas instead of staying a solid band across it. */
+html[data-transparency='true'] .pane-bar {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) calc(0.7 * var(--transparency-opacity, 85%)),
+    transparent
+  );
+}
+
 /* The view's DM call bar and error, the view, and the body drop zone over
    them. */
 .pane-body {

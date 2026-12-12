@@ -1,7 +1,7 @@
-// The preview's Linux half: the
-// frame the encoder converted (an NV12 VA surface at the size being encoded) scaled down by the
-// VA-API video processor on the preview's own thread, read back, and compressed with
-// libavcodec's JPEG encoder (`video/jpeg.rs`). Nothing here runs on the encode path.
+// The preview's Linux half: the frame the encoder converted (an NV12 VA surface at the size being
+// encoded) scaled down by the VA-API video processor on the preview's own thread, read back, and
+// compressed with libavcodec's JPEG encoder (`video/jpeg.rs`). Nothing here runs on the encode
+// path.
 
 use std::{ffi::CString, ptr};
 
@@ -11,7 +11,7 @@ use crate::{
     Error,
     video::{
         ffi::{Frame, Graph, check},
-        jpeg::{Jpeg, open_jpeg},
+        jpeg::{Jpeg, jpeg_for},
         preview::{PreviewMaker, PreviewPicture, Stage, StageTimes, fit},
     },
 };
@@ -64,16 +64,6 @@ impl VaapiPreview {
         let scaler = build_scaler(frame, input, output)?;
         Ok(self.scaler.insert(scaler))
     }
-
-    /// The JPEG encoder at `size`, opened again when it changes.
-    fn jpeg_for(&mut self, size: (u32, u32)) -> Result<&mut Jpeg, Error> {
-        if self.jpeg.as_ref().is_some_and(|jpeg| jpeg.size == size) {
-            return Ok(self.jpeg.as_mut().expect("checked above"));
-        }
-        self.jpeg = None;
-        let jpeg = open_jpeg(size)?;
-        Ok(self.jpeg.insert(jpeg))
-    }
 }
 
 impl PreviewMaker for VaapiPreview {
@@ -111,7 +101,7 @@ impl PreviewMaker for VaapiPreview {
         }
         drop(small);
         times.done(Stage::Readable, readable);
-        let jpeg = self.jpeg_for(output)?;
+        let jpeg = jpeg_for(&mut self.jpeg, output)?;
         // The GPU converted the colour: what is timed as the colour stage is the split into planes.
         let split = times.start();
         // SAFETY: both frames are valid, `memory` is NV12 and `picture` YUV 4:2:0 planar of the

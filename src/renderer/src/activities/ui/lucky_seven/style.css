@@ -2,7 +2,7 @@
    bottom, the others in a grid above, and the deck, the discard pile and the action card waiting
    for a target between them. A board has seven slots for number cards, a row for the bonus and
    action cards, the round's points and the total on its way to 200. The table and what lies on it
-   keep their own colours on every theme; the dock uses the theme variables. */
+   keep their own colours on every theme, the dock at the table's foot with them. */
 
 @property --card-w {
   syntax: '<length>';
@@ -630,11 +630,6 @@
   background: var(--l7-good);
 }
 
-.flash.gold {
-  background: linear-gradient(#ffe391, #e8b22c);
-  color: #3a2903;
-}
-
 /* ── Picking a target ────────────────────────────────────────────────────── */
 
 .table.picking .board:not(.can-pick) .board-in {
@@ -689,6 +684,12 @@
 
 .pick:disabled {
   cursor: default;
+  opacity: 0.5;
+}
+
+.pick:disabled::before {
+  animation: none;
+  opacity: 0;
 }
 
 @keyframes l7-beckon {
@@ -762,26 +763,6 @@
 .discard .back {
   rotate: -5deg;
   filter: saturate(0.55) brightness(0.8);
-}
-
-.pile-n {
-  position: absolute;
-  bottom: -0.55em;
-  left: 50%;
-  padding: 0 0.5em;
-  border-radius: 999px;
-  background: rgb(8 9 30 / 88%);
-  box-shadow: 0 0 0 1px rgb(255 255 255 / 16%);
-  color: var(--cs-ink);
-  font-weight: 700;
-  font-size: var(--fs-tiny);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.5;
-  translate: -50% 0;
-}
-
-.pile-n:empty {
-  display: none;
 }
 
 .center {
@@ -890,44 +871,6 @@
 
 /* ── What plays over the table ───────────────────────────────────────────── */
 
-.banner {
-  position: absolute;
-  left: 50%;
-  padding: 0.15em 1em;
-  border-radius: 999px;
-  background: rgb(8 9 30 / 90%);
-  box-shadow:
-    0 0 0 2px var(--cs-gold),
-    0 6px 24px rgb(0 0 0 / 55%);
-  color: var(--cs-gold);
-  font-style: italic;
-  font-weight: 900;
-  font-size: clamp(15px, calc(var(--u) * 2.8), 32px);
-  letter-spacing: 0.08em;
-  white-space: nowrap;
-  text-transform: uppercase;
-  transform: translate(-50%, -50%);
-}
-
-.banner.gold {
-  background: linear-gradient(#ffe391, #e8b22c);
-  box-shadow: 0 6px 24px rgb(0 0 0 / 55%);
-  color: #3a2903;
-}
-
-.bit {
-  position: absolute;
-  width: 7px;
-  height: 11px;
-  border-radius: 2px;
-}
-
-.bit.round {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-}
-
 /* ── Sheets: the result and the rules ────────────────────────────────────── */
 
 .sheet {
@@ -941,47 +884,11 @@
   background: rgb(6 7 24 / 66%);
 }
 
-.sheet[hidden] {
-  display: none;
-}
-
-.sheet-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  width: min(100%, 360px);
-  max-height: 100%;
-  padding: 16px 18px;
-  border-radius: 14px;
-  background: #14163d;
-  box-shadow:
-    0 0 0 1px rgb(255 255 255 / 15%),
-    0 14px 44px rgb(0 0 0 / 60%);
-  color: var(--cs-ink);
-  font-size: 13px;
-}
-
-.sheet-title {
-  margin: 0;
-  font-weight: 800;
-  font-size: 19px;
-  text-align: center;
-}
-
 .trophy {
   display: grid;
   width: 46px;
   height: 46px;
   color: var(--cs-gold);
-}
-
-.trophy svg {
-  fill: currentColor;
-}
-
-.trophy[hidden] {
-  display: none;
 }
 
 .standings {
@@ -1006,30 +913,10 @@
   background: rgb(255 255 255 / 6%);
 }
 
-.standings li.first {
-  background: linear-gradient(90deg, rgb(243 197 82 / 30%), rgb(243 197 82 / 8%));
-  box-shadow: inset 0 0 0 1px rgb(243 197 82 / 55%);
-}
-
 .standings .rank {
   color: var(--cs-ink-soft);
   font-weight: 700;
   text-align: center;
-}
-
-.standings .avatar {
-  width: 24px;
-  height: 24px;
-  background: #2c3165;
-  color: #dadcf6;
-  font-size: 11px;
-}
-
-.standings .who {
-  overflow: hidden;
-  font-weight: 600;
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
 
 .standings .score {
@@ -1038,45 +925,15 @@
   font-variant-numeric: tabular-nums;
 }
 
-.sheet-note {
-  margin: 0;
-  color: var(--cs-ink-soft);
-  font-size: 12px;
-  text-align: center;
-}
-
-.sheet-note:empty {
-  display: none;
-}
-
 .sheet-actions {
   display: flex;
   gap: 8px;
-}
-
-.sheet .btn:not(.primary) {
-  border-color: rgb(255 255 255 / 22%);
-  background: rgb(255 255 255 / 8%);
-  color: var(--cs-ink);
-}
-
-.rules .sheet-card {
-  align-items: stretch;
-  width: min(100%, 470px);
 }
 
 .rules-body {
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: thin;
-}
-
-.rules-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  margin: 0 0 12px;
-  padding-left: 1.2em;
 }
 
 .legend {
@@ -1152,7 +1009,7 @@
 }
 
 .idle {
-  color: var(--color-text-secondary);
+  color: var(--cs-ink-soft);
   font-size: 13px;
   text-align: center;
 }
@@ -1166,14 +1023,14 @@
   height: 3px;
   overflow: hidden;
   border-radius: 2px;
-  background: var(--color-border);
+  background: rgb(255 255 255 / 16%);
   translate: -50% 0;
 }
 
 .clock i {
   display: block;
   height: 100%;
-  background: var(--color-primary);
+  background: var(--cs-gold);
   transform-origin: 0 50%;
 }
 

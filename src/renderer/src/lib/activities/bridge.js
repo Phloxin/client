@@ -2,6 +2,7 @@
 // a bundle posts. Pure.
 
 import { MAX_CONTROL_BODY, encodeAction } from './frames.js'
+import { isVideoId } from './youtube.js'
 
 // The bundle document's own policy: no network, inline code only, images from anywhere.
 export const BUNDLE_CSP =
@@ -56,12 +57,10 @@ export function buildSrcdoc(html, files) {
 const drop = (why) => ({ type: 'drop', why })
 
 // The ops of the `player` capability, and the limits they are checked against.
-const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
 const MAX_POSITION_MS = 86_400_000
 const RATES = new Set([25, 50, 75, 100, 125, 150, 175, 200])
 const isPosition = (v) => Number.isInteger(v) && v >= 0 && v <= MAX_POSITION_MS
 const isLength = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
-const isVideoId = (v) => typeof v === 'string' && VIDEO_ID.test(v)
 const isId = (v) => Number.isInteger(v) && v >= 0 && v <= MAX_ID
 
 function readPlayerOp(data) {
@@ -146,9 +145,7 @@ export function readUiMessage(data, capabilities = []) {
     case 'ready':
       return { type: 'ready' }
     case 'action':
-      if (!Number.isInteger(data.id) || data.id < 0 || data.id > MAX_ID) {
-        return drop('action id is not an integer from 0 to 2^32 - 1')
-      }
+      if (!isId(data.id)) return drop('action id is not an integer from 0 to 2^32 - 1')
       if (!encodeAction(0, data.data)) return drop('action data is not a JSON value')
       return { type: 'action', id: data.id, data: data.data }
     case 'input':

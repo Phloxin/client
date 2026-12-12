@@ -30,6 +30,17 @@
   user-select: none;
 }
 
+/* Background Transparency: the card's own alpha, scaled by the opacity setting, like
+   the composer's. The notched badges keep --dcb-notch solid so they still cut the
+   avatar ring. */
+html[data-transparency='true'] .dcb {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) calc(0.85 * var(--transparency-opacity, 85%)),
+    transparent
+  );
+}
+
 /* One row slim: the people, then the call's meta. On the stage a caption takes
    the people's place in the row and they get a second one, so the meta never
    moves. */

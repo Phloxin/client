@@ -4,10 +4,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   PREVIEW_FPS,
+  PREVIEW_GATE_MS,
   PREVIEW_MAX_HEIGHT,
   PREVIEW_MAX_WIDTH,
+  STREAM_PREVIEW_HOLD_MS,
+  createPreviewGate,
   createPreviewPainter,
-  jpegBytes,
+  previewFps,
   previewRequest
 } from './nativePreview.js'
 
@@ -29,14 +32,6 @@ test('the request asks for 10 a second within 1280x720, and 0 stops', () => {
     max_width: PREVIEW_MAX_WIDTH,
     max_height: PREVIEW_MAX_HEIGHT
   })
-})
-
-test('jpegBytes decodes base64, and refuses what is not', () => {
-  assert.deepEqual([...jpegBytes('/9j/2Q==')], [0xff, 0xd8, 0xff, 0xd9])
-  assert.equal(jpegBytes(''), null)
-  assert.equal(jpegBytes(null), null)
-  assert.equal(jpegBytes(42), null)
-  assert.equal(jpegBytes('not base64 !'), null)
 })
 
 test('a picture is decoded and drawn, then released', async () => {
@@ -157,29 +152,23 @@ test('a draw that throws still releases the image and frees the painter', async 
   assert.equal(painter.counts.failed, 1)
 })
 
-import {
-  PREVIEW_GATE_MS,
-  createPreviewGate,
-  previewFps,
-  previewRequest as requestFor
-} from './nativePreview.js'
-
 test('previewRequest and previewFps take the override when there is one', () => {
   const override = { fps: 5, max_width: 960, max_height: 540 }
-  assert.deepEqual(requestFor(5, override), { fps: 5, max_width: 960, max_height: 540 })
-  assert.deepEqual(requestFor(0, override), { fps: 0, max_width: 960, max_height: 540 })
+  assert.deepEqual(previewRequest(5, override), { fps: 5, max_width: 960, max_height: 540 })
+  assert.deepEqual(previewRequest(0, override), { fps: 0, max_width: 960, max_height: 540 })
   assert.equal(previewFps(override), 5)
   assert.equal(previewFps(null), 10)
-  assert.deepEqual(requestFor(10, null), { fps: 10, max_width: 1280, max_height: 720 })
+  assert.deepEqual(previewRequest(10, null), { fps: 10, max_width: 1280, max_height: 720 })
 })
 
-// A gate on a clock the test moves by hand.
-function gateOnClock() {
+// A gate on a clock the test moves by hand. `hold.value` is its holdMs, read at each change.
+function gateOnClock(hold = { value: 0 }) {
   let t = 1_000
   const timers = []
   const sent = []
   const gate = createPreviewGate({
     send: (seen) => sent.push({ seen, t }),
+    holdMs: () => hold.value,
     now: () => t,
     setTimer: (fn, ms) => {
       const timer = { fn, at: t + ms, done: false }
@@ -201,7 +190,7 @@ function gateOnClock() {
     }
     t = end
   }
-  return { gate, sent, advance, timers }
+  return { gate, sent, advance, pending: () => timers.filter((x) => !x.done).length }
 }
 
 test('the gate sends nothing until the tile is seen, then sends at once', () => {
@@ -249,45 +238,11 @@ test('a closed gate sends nothing, not even a change that was waiting', () => {
   assert.deepEqual(sent, [{ seen: true, t: 1_000 }])
 })
 
-// The stream preview
-// is held for STREAM_PREVIEW_HOLD_MS after the tile stops being seen.
-import { STREAM_PREVIEW_HOLD_MS } from './nativePreview.js'
+// The stream preview is held for STREAM_PREVIEW_HOLD_MS after the tile stops being seen.
 
-// gateOnClock with a hold.
-function heldGate(holdMs) {
-  let t = 1_000
-  const timers = []
-  const sent = []
-  const gate = createPreviewGate({
-    send: (seen) => sent.push({ seen, t }),
-    holdMs: () => holdMs.value,
-    now: () => t,
-    setTimer: (fn, ms) => {
-      const timer = { fn, at: t + ms, done: false }
-      timers.push(timer)
-      return timer
-    },
-    clearTimer: (timer) => {
-      timer.done = true
-    }
-  })
-  const advance = (ms) => {
-    const end = t + ms
-    for (;;) {
-      const next = timers.filter((x) => !x.done && x.at <= end).sort((a, b) => a.at - b.at)[0]
-      if (!next) break
-      t = next.at
-      next.done = true
-      next.fn()
-    }
-    t = end
-  }
-  return { gate, sent, advance, pending: () => timers.filter((x) => !x.done).length }
-}
-
-test('a stream preview unseen for less than 5 s just goes on: nothing is sent (C2)', () => {
+test('a stream preview unseen for less than 5 s just goes on: nothing is sent', () => {
   assert.equal(STREAM_PREVIEW_HOLD_MS, 5000)
-  const { gate, sent, advance, pending } = heldGate({ value: STREAM_PREVIEW_HOLD_MS })
+  const { gate, sent, advance, pending } = gateOnClock({ value: STREAM_PREVIEW_HOLD_MS })
   gate.set(true)
   advance(10_000)
   gate.set(false)
@@ -308,8 +263,8 @@ test('a stream preview unseen for less than 5 s just goes on: nothing is sent (C
   assert.equal(sent.length, 1)
 })
 
-test('a stream preview unseen for 5 s is stopped, and asked for again when seen (C2)', () => {
-  const { gate, sent, advance } = heldGate({ value: STREAM_PREVIEW_HOLD_MS })
+test('a stream preview unseen for 5 s is stopped, and asked for again when seen', () => {
+  const { gate, sent, advance } = gateOnClock({ value: STREAM_PREVIEW_HOLD_MS })
   gate.set(true)
   advance(1_000)
   gate.set(false)
@@ -334,9 +289,9 @@ test('a stream preview unseen for 5 s is stopped, and asked for again when seen 
   assert.deepEqual(sent.at(-1), { seen: false, t: 17_100 })
 })
 
-test('with no hold (the JPEG preview) the stop goes at once; endHold sends a held stop now (C2)', () => {
+test('with no hold (the JPEG preview) the stop goes at once; endHold sends a held stop now', () => {
   const hold = { value: 0 }
-  const { gate, sent, advance } = heldGate(hold)
+  const { gate, sent, advance } = gateOnClock(hold)
   gate.set(true)
   advance(1_000)
   gate.set(false)
@@ -359,8 +314,8 @@ test('with no hold (the JPEG preview) the stop goes at once; endHold sends a hel
   assert.equal(sent.length, 4)
 })
 
-test('a closed gate drops a held stop (C2)', () => {
-  const { gate, sent, advance, pending } = heldGate({ value: STREAM_PREVIEW_HOLD_MS })
+test('a closed gate drops a held stop', () => {
+  const { gate, sent, advance, pending } = gateOnClock({ value: STREAM_PREVIEW_HOLD_MS })
   gate.set(true)
   gate.set(false)
   gate.close()
@@ -370,8 +325,8 @@ test('a closed gate drops a held stop (C2)', () => {
 })
 
 // A stop the person asked for is not held.
-test('set(false, { now: true }) stops a stream preview at once, and ends a hold (C8)', () => {
-  const { gate, sent, advance, pending } = heldGate({ value: STREAM_PREVIEW_HOLD_MS })
+test('set(false, { now: true }) stops a stream preview at once, and ends a hold', () => {
+  const { gate, sent, advance, pending } = gateOnClock({ value: STREAM_PREVIEW_HOLD_MS })
   gate.set(true)
   advance(1_000)
   gate.set(false, { now: true })

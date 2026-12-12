@@ -47,6 +47,35 @@
               </div>
             </div>
             <div class="mine" id="mine"></div>
+            <footer class="dock">
+              <div class="bar">
+                <div class="bar-left">
+                  <button class="btn quiet" id="leave" type="button" hidden>Leave seat</button>
+                  <button class="btn quiet" id="help" type="button">Rules</button>
+                </div>
+                <div class="status-row">
+                  <span class="status" id="status"></span>
+                  <span class="watching" id="watching" hidden>Watching</span>
+                </div>
+                <div class="bar-right">
+                  <button class="btn primary" id="start" type="button" hidden>Start game</button>
+                </div>
+              </div>
+              <p class="notice" id="notice" role="status"></p>
+              <div class="actions" id="actions" hidden>
+                <div class="playing" id="playing" hidden>
+                  <button class="btn act primary" id="hit" type="button">
+                    Hit <kbd aria-hidden="true">H</kbd>
+                  </button>
+                  <button class="btn act" id="stay" type="button">
+                    <span id="stay-text">Stay</span> <kbd aria-hidden="true">S</kbd>
+                  </button>
+                </div>
+                <div class="choosing" id="choosing" hidden></div>
+                <div class="idle" id="idle" hidden></div>
+                <div class="clock" id="clock" hidden><i id="clock-fill"></i></div>
+              </div>
+            </footer>
           </div>
           <div class="fx" id="fx"></div>
           <div class="sheet results" id="results" hidden>
@@ -97,35 +126,6 @@
           </div>
         </div>
       </section>
-      <footer class="dock">
-        <div class="bar">
-          <div class="bar-left">
-            <button class="btn quiet" id="leave" type="button" hidden>Leave seat</button>
-            <button class="btn quiet" id="help" type="button">Rules</button>
-          </div>
-          <div class="status-row">
-            <span class="status" id="status"></span>
-            <span class="watching" id="watching" hidden>Watching</span>
-          </div>
-          <div class="bar-right">
-            <button class="btn primary" id="start" type="button" hidden>Start game</button>
-          </div>
-        </div>
-        <p class="notice" id="notice" role="status"></p>
-        <div class="actions" id="actions" hidden>
-          <div class="playing" id="playing" hidden>
-            <button class="btn act primary" id="hit" type="button">
-              Hit <kbd aria-hidden="true">H</kbd>
-            </button>
-            <button class="btn act" id="stay" type="button">
-              <span id="stay-text">Stay</span> <kbd aria-hidden="true">S</kbd>
-            </button>
-          </div>
-          <div class="choosing" id="choosing" hidden></div>
-          <div class="idle" id="idle" hidden></div>
-          <div class="clock" id="clock" hidden><i id="clock-fill"></i></div>
-        </div>
-      </footer>
     </main>
     <script src="../shared/bridge.js"></script>
     <script src="../shared/room.js"></script>

@@ -119,7 +119,6 @@
   transform: scale(0.8);
 }
 
-/* Custom channel icon; sized independently of the 17px volume icon it replaces. */
 .channel-icon-img {
   width: 25px;
   height: 25px;
@@ -198,7 +197,7 @@
   color: var(--color-text);
 }
 
-/* Rotating chevron (0° expanded, -90° collapsed) — Motion drives the angle. */
+/* Rotating chevron (0° expanded, 90° collapsed) — Motion drives the angle. */
 .channel-collapse-chevron {
   display: flex;
   align-items: center;
@@ -232,6 +231,10 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  /* A menu mounts inside the row it was opened from, and cursor is inherited:
+     without this the row's pointer hand shows over the header, dividers and
+     gaps, where a click does nothing. Items set their own pointer. */
+  cursor: default;
 }
 
 .channel-context-menu {
@@ -244,6 +247,7 @@
 }
 
 .channel-context-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--spacing-sm);
@@ -257,9 +261,18 @@
   font-family: var(--font-family-primary);
   text-align: left;
   cursor: pointer;
-  transition:
-    background 0.12s ease,
-    color 0.12s ease;
+  /* The highlight follows the pointer at once, like a native menu, rather than
+     fading out and back in as the pointer moves from one item to the next. */
+  transition: none;
+}
+
+/* Stretches each item's hit area 1px up and down, halfway across the menu's
+   2px gap, so there's no dead strip between items and the highlight hands over
+   directly instead of dropping out in the gap. */
+.channel-context-item::before {
+  content: '';
+  position: absolute;
+  inset: -1px 0;
 }
 
 .channel-context-item:hover {
@@ -296,6 +309,7 @@
 
 /* A full-width action entry (e.g. Poke). */
 .client-context-menu-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--spacing-sm);
@@ -309,6 +323,22 @@
   font-size: var(--font-size-sm);
   text-align: left;
   cursor: pointer;
+  /* The highlight follows the pointer at once, like a native menu. The global
+     button fade made it dim and swell back each time the pointer crossed from
+     one item to the next. */
+  transition: none;
+}
+
+/* Stretches each item's hit area over the space between items: up across its
+   own 4px top margin and down across the menu's 2px gap. The pointer is then
+   always over one item or the next, with no dead strip between them, and the
+   highlight hands over directly instead of dropping out in the gap. The two
+   reaches meet without overlapping, so the Assign Role / Groups wrappers
+   (positioned, painted above earlier items) can't cut a sliver out of them. */
+.client-context-menu-item::before {
+  content: '';
+  position: absolute;
+  inset: -4px 0 -2px;
 }
 
 .client-context-menu-item:hover {
@@ -611,8 +641,22 @@
   background: var(--color-warning, #faa81a);
 }
 
+/* Do Not Disturb: red disc with a horizontal cutout dash in the middle.
+   Callers on other surfaces override `--presence-cutout` to match their
+   background so the bar reads as punched straight through. */
 .presence-do_not_disturb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: var(--color-danger, #ed4245);
+}
+
+.presence-do_not_disturb::after {
+  content: '';
+  width: 58%;
+  height: max(2px, 20%);
+  border-radius: 999px;
+  background: var(--presence-cutout, var(--color-background));
 }
 
 /* Offline and invisible are deliberately identical — a hollow ring. */
@@ -630,6 +674,11 @@
   margin: 0 3px;
   box-shadow: none;
   flex-shrink: 0;
+  --presence-cutout: var(--color-background-soft);
+}
+
+.client-context-menu-item:hover .presence-dot {
+  --presence-cutout: var(--color-surface);
 }
 
 /* Pushes the "current status" checkmark to the right edge of its row. */

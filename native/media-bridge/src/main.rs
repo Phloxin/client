@@ -118,10 +118,7 @@ fn connect(port: u16) -> i32 {
     let stream = loop {
         match TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
             Ok(stream) => break stream,
-            Err(e) if Instant::now() < deadline => {
-                let _ = e;
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => {
                 eprintln!("media-bridge: connect 127.0.0.1:{port}: {e}");
                 return 1;

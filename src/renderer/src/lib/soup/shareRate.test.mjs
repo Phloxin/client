@@ -195,7 +195,7 @@ test('nativeRateSample: from the sidecar stats and the size sent', () => {
   assert.equal(nativeRateSample(null, null), null)
 })
 
-test('nativeRateSample: the size the engine encodes at wins over the size asked for (smooth S10)', () => {
+test('nativeRateSample: the size the engine encodes at wins over the size asked for', () => {
   const stats = { ms_since_open: 5000, frames_sent: 300, encoded_width: 1280, encoded_height: 720 }
   const sample = nativeRateSample(stats, { width: 1920, height: 1080 })
   assert.equal(sample.width, 1280)

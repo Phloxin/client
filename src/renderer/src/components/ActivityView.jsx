@@ -1,7 +1,6 @@
 /* eslint-disable react/prop-types -- The renderer does not use runtime PropTypes. */
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { IconDeviceGamepad2 } from '@tabler/icons-react'
-import { activityCapabilities, activitySrcdoc } from '../activities/ui'
+import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
+import { activityCapabilities, activityHasPlayer, activitySrcdoc } from '../activities/ui'
 import { BUNDLE_SOUNDS, bridgeClients, readUiMessage, themeValues } from '../lib/activities/bridge'
 import { exportImage } from '../lib/activities/exportImage'
 import { playUiSound } from '../lib/sounds'
@@ -18,7 +17,6 @@ const CLOSE_REASONS = new Map([
   // Sent only to this client's own session, such as when it was kicked or banned.
   ['removed', 'You were removed from this activity']
 ])
-const MAX_AVATARS = 5
 // What a tab shows for a room this client has no controller for.
 const NO_SESSION = { status: 'closed', closeReason: null, clients: [], you: null, room: null }
 
@@ -238,7 +236,7 @@ export function ActivityBody({ controller, activityId, roster, onAudible }) {
   const state = useSessionState(controller)
   const srcdoc = activitySrcdoc(activityId)
   const capabilities = activityCapabilities(activityId)
-  const hasPlayer = srcdoc != null && capabilities.includes('player')
+  const hasPlayer = activityHasPlayer(activityId)
   useBridge(frameRef, controller, roster, srcdoc, {
     ...(hasPlayer ? { player: playerRef, bodyRef } : {}),
     capabilities
@@ -280,82 +278,19 @@ export function ActivityBody({ controller, activityId, roster, onAudible }) {
   )
 }
 
-// The activity tab: who is in the room and the controls to leave or end it, and the activity's
-// body, or for a body the host layer keeps, the place it is laid over. `canEnd`: the viewer
-// created the room or moderates its channel; End activity shows until the room is over.
-function ActivityView({
-  controller,
-  activityId,
-  activityName,
-  channelName,
-  roster,
-  onLeave,
-  canEnd = false,
-  onEnd
-}) {
-  const [confirmingEnd, setConfirmingEnd] = useState(false)
-  const state = useSessionState(controller)
+// The activity tab: just the activity's body, or for a body the host layer keeps, the place it
+// is laid over. Leaving and ending the room are on the tab itself, in Main.
+function ActivityView({ controller, activityId, roster }) {
   // A player bundle's body lives in the host layer, laid over the placeholder, so
   // it keeps playing while this tab is not shown.
-  const hosted =
-    controller != null &&
-    activitySrcdoc(activityId) != null &&
-    activityCapabilities(activityId).includes('player')
-  const cancelEnd = useCallback(() => setConfirmingEnd(false), [])
-
-  const over = state.status === 'closed' || state.status === 'failed'
-  const showEnd = canEnd && !over
-  const clients = state.clients.map((id) => {
-    const c = roster.find((r) => String(r.id) === String(id))
-    return { id, name: c?.name || 'Unknown', avatar: c?.avatar || null }
-  })
-  const extra = clients.length - MAX_AVATARS
+  const hosted = controller != null && activityHasPlayer(activityId)
 
   return (
     <div className="activity-view">
-      <header className="activity-header">
-        <IconDeviceGamepad2 size={18} stroke={2} className="activity-header-icon" />
-        <div className="activity-heading">
-          <span className="activity-name">{activityName}</span>
-          <span className="activity-channel">{channelName}</span>
-        </div>
-        <div className="activity-clients">
-          {clients.slice(0, MAX_AVATARS).map((c) => (
-            <span key={c.id} className="activity-avatar" title={c.name}>
-              {c.avatar ? <img src={c.avatar} alt="" /> : c.name.charAt(0).toUpperCase()}
-            </span>
-          ))}
-          {extra > 0 && <span className="activity-avatar activity-avatar-more">+{extra}</span>}
-        </div>
-        {showEnd && (
-          <button
-            type="button"
-            className="activity-btn danger"
-            onClick={() => setConfirmingEnd(true)}
-          >
-            End activity
-          </button>
-        )}
-        <button type="button" className="activity-btn" onClick={onLeave}>
-          Leave
-        </button>
-      </header>
       {hosted ? (
         <ActivityPlaceholder roomId={controller.roomId} />
       ) : (
         <ActivityBody controller={controller} activityId={activityId} roster={roster} />
-      )}
-      {confirmingEnd && showEnd && (
-        <ActivityDialog
-          heading="End activity"
-          body={`This ends ${activityName} for everyone in it.`}
-          confirmLabel="End activity"
-          onCancel={cancelEnd}
-          onConfirm={() => {
-            setConfirmingEnd(false)
-            onEnd?.()
-          }}
-        />
       )}
     </div>
   )
@@ -395,6 +330,19 @@ function ActivityDialog({ heading, body, confirmLabel, onCancel, onConfirm }) {
         </div>
       </div>
     </div>
+  )
+}
+
+// Asks before ending a room for everyone in it.
+export function ActivityEndDialog({ name, onCancel, onEnd }) {
+  return (
+    <ActivityDialog
+      heading="End activity"
+      body={`This ends ${name} for everyone in it.`}
+      confirmLabel="End activity"
+      onCancel={onCancel}
+      onConfirm={onEnd}
+    />
   )
 }
 

@@ -15,8 +15,9 @@
   position: relative;
 }
 
-/* Swing the bell from its top, like it's hanging, when clicked. The icon is
-   remounted with a changing key so this replays on every click. */
+/* Swing the bell from its top, like it's hanging, when clicked or when a
+   notification arrives. The icon is remounted with a changing key so this
+   replays every time. */
 .notif-bell-icon {
   transform-origin: top center;
 }
@@ -180,8 +181,8 @@
   border-bottom: none;
 }
 
-/* Clickable inbox rows: reset the button chrome but keep the .notif-item layout
-   (and its bottom divider), and highlight on hover. */
+/* Clickable rows (DMs, mentions): reset the button chrome but keep the
+   .notif-item layout (and its bottom divider), and highlight on hover. */
 .notif-item.clickable {
   width: 100%;
   border-top: none;

@@ -23,7 +23,7 @@ impl<'a> Nv12<'a> {
     /// `pitch` bytes apart: the UV plane follows the Y plane's `rows` rows, at the same pitch. The
     /// rows below the picture (a texture taller than the picture) are not read.
     pub(crate) fn in_texture(data: &'a [u8], pitch: usize, rows: usize, width: usize, height: usize) -> Result<Nv12<'a>, Error> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || width > pitch || height > rows {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) || width > pitch || height > rows {
             return Err(Error::Media(format!("NV12 picture {width}x{height} in a texture of {rows} rows of {pitch} bytes")));
         }
         let uv_start = pitch * rows;
@@ -73,11 +73,11 @@ fn divisor(count: usize) -> (u64, u64) {
 }
 
 /// One plane of `CHANNELS` interleaved samples (1 for Y, 2 for NV12's UV) scaled down by an area
-/// average into one output plane per channel (`(plane, stride)`), in integers.
-/// For each output row: the source rows of its box are added into one row of sums,
-/// sample by sample; the sums are made running totals per channel along the row, so that a
-/// column box's sum is the difference of two of them; that is divided by multiplying with the
-/// box's reciprocal. Same results as the per-box average it replaced.
+/// average into one output plane per channel (`(plane, stride)`), in integers. For each output
+/// row: the source rows of its box are added into one row of sums, sample by sample; the sums are
+/// made running totals per channel along the row, so that a column box's sum is the difference of
+/// two of them; that is divided by multiplying with the box's reciprocal. Same results as a plain
+/// per-box average (`tests::reference`).
 fn average_plane<const CHANNELS: usize>(from: &[u8], pitch: usize, from_size: (usize, usize), mut to: [(&mut [u8], usize); CHANNELS], to_size: (usize, usize)) {
     let columns = boxes(from_size.0, to_size.0);
     let rows = boxes(from_size.1, to_size.1);
@@ -99,7 +99,7 @@ fn average_plane<const CHANNELS: usize>(from: &[u8], pitch: usize, from_size: (u
             }
         }
         let mut running = [0u32; CHANNELS];
-        for (total, samples) in totals[1..].iter_mut().zip(sums.chunks_exact(CHANNELS)) {
+        for (total, samples) in totals[1..].iter_mut().zip(sums.as_chunks::<CHANNELS>().0) {
             for channel in 0..CHANNELS {
                 running[channel] += samples[channel];
             }
@@ -158,9 +158,9 @@ fn fixed_to_byte(value: i32) -> u8 {
 
 /// Converts `planes` in place from BT.709 limited range to BT.601 full range. Each Y sample is
 /// converted with the chroma of its 2x2 block. Chroma depends on chroma alone: a grey stays grey
-/// in both matrices. In integers: the matrix in 1/65536 of a level,
-/// each chroma sample's part of Y worked out once for its block, the loops plain enough for the
-/// compiler to run several samples at once.
+/// in both matrices. In integers: the matrix in 1/65536 of a level, each chroma sample's part of Y
+/// worked out once for its block, the loops plain enough for the compiler to run several samples
+/// at once.
 pub(crate) fn bt709_limited_to_jpeg(planes: &mut Planes) {
     let m = bt709_to_bt601();
     let fixed = |value: f64| (value * f64::from(1u32 << FIXED_SHIFT)).round() as i32;
@@ -186,7 +186,7 @@ pub(crate) fn bt709_limited_to_jpeg(planes: &mut Planes) {
             *u = fixed_to_byte(u_u * du + u_v * dv + chroma_offset);
             *v = fixed_to_byte(v_u * du + v_v * dv + chroma_offset);
         }
-        for (pair, &part) in y_parts.chunks_exact_mut(2).zip(&y_part) {
+        for (pair, &part) in y_parts.as_chunks_mut::<2>().0.iter_mut().zip(&y_part) {
             pair.fill(part);
         }
         for y in 2 * chroma_y..(2 * chroma_y + 2).min(height) {
@@ -412,8 +412,8 @@ mod tests {
         assert_eq!((picture.y(0, 0), picture.y(1, 0), picture.uv(0, 0)), (255, 0, (128, 128)));
     }
 
-    /// The code `shrink` and `bt709_limited_to_jpeg` replaced, kept as the
-    /// reference the new code is checked against.
+    /// Plain per-box and floating point versions of `shrink` and `bt709_limited_to_jpeg`, the
+    /// reference the fast ones are checked against.
     mod reference {
         use super::super::{Nv12, Planes, boxes, bt709_to_bt601};
 
@@ -510,10 +510,13 @@ mod tests {
         largest
     }
 
-    /// For each source (picture size, texture pitch and rows) and each output size, the
-    /// new shrink, then the new conversion, against the reference's, on noise and on smooth
-    /// content. Returns the largest difference seen in each stage.
-    fn compare(cases: &[((usize, usize, usize, usize), &[(usize, usize)])]) -> (u8, u8) {
+    /// A source (picture width and height, texture pitch and rows) and the output sizes for it.
+    type Case<'a> = ((usize, usize, usize, usize), &'a [(usize, usize)]);
+
+    /// For each source and each output size, the new shrink, then the new conversion, against the
+    /// reference's, on noise and on smooth content. Returns the largest difference seen in each
+    /// stage.
+    fn compare(cases: &[Case<'_>]) -> (u8, u8) {
         let (mut shrink_most, mut colour_most) = (0, 0);
         for &((width, height, pitch, rows), outputs) in cases {
             for content in 0..2 {
@@ -560,7 +563,7 @@ mod tests {
                 (w as usize, h as usize)
             })
             .collect();
-        let cases: &[((usize, usize, usize, usize), &[(usize, usize)])] = &[
+        let cases: &[Case<'_>] = &[
             ((1920, 1080, 1920, 1080), arms),
             ((1920, 1080, 2048, 1088), arms),
             ((1282, 759 - 1, 1344, 768), &window),

@@ -1,7 +1,6 @@
 // The player layer, for a bundle the shell gives the `player` capability: the shell hosts the
 // video under the bundle's frame, and this asks it to place, load and drive it, and passes on
 // what it reports.
-// Loaded after room.js.
 ;(() => {
   const noop = () => {}
   const handlers = { ready: noop, status: noop, error: noop, fullscreen: noop }

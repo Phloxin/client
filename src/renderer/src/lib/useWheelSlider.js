@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef } from 'react'
 // whatever list it happens to sit in (the sidebar, the context menu, the video
 // grid). React's onWheel is attached passively at the root, so preventDefault
 // there is ignored — the listener has to be native and non-passive, hence the
-// ref + useEffect rather than a plain JSX prop.
+// ref rather than a plain JSX prop.
 //
 // Returns a callback ref to attach to an <input type="range">; the input's own
 // min/max/value attributes drive the math, so the hook only needs the change

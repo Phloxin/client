@@ -34,10 +34,12 @@ html[data-client-panel-position='right'] .sidebar {
   align-items: stretch;
 }
 
+/* Stacked rows: the view tabs, and in the roster view a search row under them.
+   A column so the tabs span the full width — nothing shares their row. */
 .channel-section-label {
   padding: 0 4px 10px;
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: var(--spacing-sm);
   /* Anchors the roster filter popover to the header's bottom-right. */
   position: relative;
@@ -72,13 +74,21 @@ html[data-client-panel-position='right'] .sidebar {
   margin-top: 6px;
 }
 
-/* Live roster search, sits between the view tabs and the user list. */
-.sidebar-search {
+/* The search field and the roster filter button, side by side under the tabs. */
+.sidebar-search-row {
   flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: var(--spacing-sm);
-  margin: 0 4px 8px 2px;
+}
+
+/* Live roster search, sits between the view tabs and the user list. */
+.sidebar-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
   padding: 0 8px;
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
@@ -129,8 +139,15 @@ html[data-client-panel-position='right'] .sidebar {
   color: var(--color-primary);
 }
 
-.sidebar-view-tabs {
-  flex: 1;
+/* Background Transparency: the track's own alpha (.seg-tabs), scaled by the opacity
+   setting. Only this rail's track: the same control inside dialogs sits on their
+   solid fill and keeps it. */
+html[data-transparency='true'] .sidebar-view-tabs {
+  background: color-mix(
+    in srgb,
+    var(--color-background-mute) calc(0.8 * var(--transparency-opacity, 85%)),
+    transparent
+  );
 }
 
 .sidebar-view-tabs .seg-tab {
@@ -404,7 +421,6 @@ html[data-transparency='true'] .control-dock {
   transform: translateY(-1px);
 }
 
-/* Tactile press feedback. */
 .control-btn:active:not(:disabled) {
   transform: scale(0.92);
 }
@@ -523,8 +539,10 @@ html[data-client-panel-position='right'] .sidebar-resize-handle {
   font-size: var(--font-size-base);
   line-height: 1;
   color: var(--color-text-secondary);
-  padding: 5px 8px 5px 26px;
-  margin: 1px 0;
+  /* Indent via margin, not padding: the hover highlight should start at the
+     mic indicator, not out in the channel's indent gutter. */
+  padding: 5px 8px 5px 4px;
+  margin: 1px 0 1px 22px;
   overflow: hidden;
   white-space: nowrap;
   min-width: 0;
@@ -657,5 +675,6 @@ html[data-client-panel-position='right'] .sidebar-resize-handle {
 /* Roster rows sit flush (no channel indent). */
 .sidebar-user-list .client-indicator {
   padding-left: 8px;
+  margin-left: 0;
   flex-shrink: 0;
 }

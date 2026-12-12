@@ -1,0 +1,313 @@
+/* ============================================================================
+   COMPOSER ATTACHMENTS: the strip of pending files inside the message box,
+   above the text row.
+   ============================================================================ */
+
+/* The edge fades are mask lengths, registered so they can ease in and out. */
+@property --composer-attachments-fade-start {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --composer-attachments-fade-end {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* Clips the strip while its height opens and closes. */
+.composer-attachments {
+  overflow: hidden;
+}
+
+.composer-attachments-inner {
+  padding: 0 0 8px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.composer-attachments-usage {
+  padding: 1px 4px 0;
+  text-align: right;
+  font-size: var(--font-size-xs);
+  line-height: 16px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+  transition: color 0.15s ease;
+}
+
+.composer-attachments-usage.full {
+  color: var(--color-warning);
+}
+
+.composer-attachments-viewport {
+  position: relative;
+}
+
+/* Its padding gives the tiles' focus rings room inside the clipped scroll
+   area. scroll-padding keeps a tile that takes the focus clear of the fades. */
+.composer-attachments-scroller {
+  --composer-attachments-fade-start: 0px;
+  --composer-attachments-fade-end: 0px;
+  position: relative;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px;
+  scrollbar-width: none;
+  scroll-padding-inline: 32px;
+  overscroll-behavior-x: contain;
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 var(--composer-attachments-fade-start),
+    #000 calc(100% - var(--composer-attachments-fade-end)),
+    transparent
+  );
+}
+
+.composer-attachments-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.composer-attachments-scroller.fade-start {
+  --composer-attachments-fade-start: 44px;
+}
+
+.composer-attachments-scroller.fade-end {
+  --composer-attachments-fade-end: 44px;
+}
+
+.composer-attachments.animated .composer-attachments-scroller {
+  transition:
+    --composer-attachments-fade-start 0.18s ease,
+    --composer-attachments-fade-end 0.18s ease;
+}
+
+.composer-attachments-list {
+  position: relative;
+  display: flex;
+  gap: var(--spacing-sm);
+  width: max-content;
+}
+
+/* Centred on the thumbnails, not the names under them. */
+.composer-attachments-chevron {
+  position: absolute;
+  top: 27px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 50%;
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  box-shadow: var(--shadow-2);
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.composer-attachments-chevron.start {
+  left: 2px;
+}
+
+.composer-attachments-chevron.end {
+  right: 2px;
+}
+
+.composer-attachments-chevron:hover {
+  background: var(--color-border-light);
+  color: var(--color-text);
+}
+
+/* ── One attachment ────────────────────────────────────────────────────── */
+
+.composer-attachment {
+  flex: none;
+  width: 129px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.composer-attachment.dragging {
+  cursor: grabbing;
+}
+
+/* The ring goes round the square, not the name under it. */
+.composer-attachment:focus-visible {
+  outline: none;
+}
+
+.composer-attachment:focus-visible .composer-attachment-thumb {
+  outline: 2px solid var(--ring-color);
+  outline-offset: 2px;
+}
+
+.composer-attachment-thumb {
+  position: relative;
+  width: 129px;
+  height: 129px;
+  border-radius: var(--radius-md);
+  transition: box-shadow 0.15s ease;
+}
+
+.composer-attachment.dragging .composer-attachment-thumb {
+  box-shadow: var(--shadow-2);
+}
+
+/* The clipped layer, so the buttons' focus rings above it are not cut off.
+   The hairline is drawn over the picture, so it reads on any image. */
+.composer-attachment-media {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  background: var(--color-background-mute);
+}
+
+.composer-attachment-media::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--hairline);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.composer-attachment-media img,
+.composer-attachment-media video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+
+.composer-attachment-file {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 100%;
+  color: var(--color-text-tertiary);
+}
+
+.composer-attachment-ext {
+  font-size: 16px;
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.04em;
+  line-height: 1;
+}
+
+/* The scrims under the badge, the play glyph and the buttons: the canvas
+   colour, so they read on light and dark pictures in every theme. */
+.composer-attachment-badge,
+.composer-attachment-play,
+.composer-attachment-actions {
+  background: color-mix(in srgb, var(--color-background-soft) 82%, transparent);
+  backdrop-filter: blur(6px);
+}
+
+.composer-attachment-play {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  border-radius: 50%;
+  color: var(--color-text);
+}
+
+.composer-attachment-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  box-shadow: var(--shadow-1);
+  color: var(--color-text-secondary);
+}
+
+.composer-attachment.public .composer-attachment-badge {
+  background: var(--color-primary);
+  color: var(--color-accent-contrast);
+}
+
+.composer-attachment-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 3px;
+  padding: 1px;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-1);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.composer-attachment:hover .composer-attachment-actions,
+.composer-attachment:focus-visible .composer-attachment-actions,
+.composer-attachment:has(:focus-visible) .composer-attachment-actions {
+  opacity: 1;
+}
+
+.composer-attachment.dragging .composer-attachment-actions {
+  opacity: 0;
+}
+
+.composer-attachment-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.composer-attachment-action:hover {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.composer-attachment-remove:hover {
+  background: color-mix(in srgb, var(--color-danger) 18%, transparent);
+  color: var(--color-danger);
+}
+
+/* One line. The component cuts it in the middle to fit, keeping the
+   extension. The ellipsis here only catches an extension too long for that. */
+.composer-attachment-name {
+  height: 19px;
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  font-size: calc(var(--font-size-xs) + 2px);
+  line-height: 19px;
+  color: var(--color-text-secondary);
+}

@@ -36,8 +36,11 @@ import {
   sinkLayerCapabilities,
   sourceMediaKind,
   sourceTypeForAppData,
+  isH264HighProfileLevelId,
   videoCodecForMime,
   videoCodecMime,
+  videoCodecOf,
+  videoCodecOfRtpParameters,
   viewRoleFor,
   voiceTicketError
 } from './protocol.js'
@@ -770,17 +773,26 @@ test('a replaced source swaps nodes and reports both halves', () => {
   })
 })
 
-test('allowed codecs gate video by mime type', () => {
+test('allowed codecs gate video by codec name', () => {
   const state = new VoiceChannelState()
   // Nothing to check against before the first snapshot.
-  assert.equal(state.allowsVideo('video/AV1'), true)
+  assert.equal(state.allowsVideoCodec('Av1'), true)
+  assert.equal(state.allowsVideoCodec('H264High'), true)
 
   state.setCodecs({ allowed: ['Vp9', 'H264'], preferred: 'Vp9' })
-  assert.equal(state.allowsVideo('video/AV1'), false)
-  assert.equal(state.allowsVideo('video/VP9'), true)
-  assert.equal(state.allowsVideo('video/h264'), true)
+  assert.equal(state.allowsVideoCodec('Av1'), false)
+  assert.equal(state.allowsVideoCodec('Vp9'), true)
+  assert.equal(state.allowsVideoCodec('H264'), true)
+  // High needs its own name in the list: H264 alone is Baseline only.
+  assert.equal(state.allowsVideoCodec('H264High'), false)
   // Off the server's ladder, so the server doesn't check it either.
-  assert.equal(state.allowsVideo('video/H265'), true)
+  assert.equal(state.allowsVideoCodec('H265'), true)
+  assert.equal(state.allowsVideoCodec(null), true)
+
+  state.setCodecs({ allowed: ['Av1', 'H264High', 'H264'], preferred: 'Av1' })
+  assert.equal(state.allowsVideoCodec('H264High'), true)
+  assert.equal(state.allowsVideoCodec('H264'), true)
+  assert.equal(state.allowsVideoCodec('Vp9'), false)
 
   state.reset()
   assert.equal(state.codecs, null)
@@ -789,12 +801,83 @@ test('allowed codecs gate video by mime type', () => {
 test('video codecs map to and from mime types', () => {
   assert.equal(videoCodecForMime('video/AV1'), 'Av1')
   assert.equal(videoCodecForMime('video/VP9'), 'Vp9')
+  // A mime type alone is the plain codec, never High.
   assert.equal(videoCodecForMime('video/H264'), 'H264')
   assert.equal(videoCodecForMime('video/VP8'), 'Vp8')
   assert.equal(videoCodecForMime('video/rtx'), null)
   assert.equal(videoCodecForMime(undefined), null)
   assert.equal(videoCodecMime('Av1'), 'video/av1')
+  assert.equal(videoCodecMime('H264High'), 'video/h264')
+  assert.equal(videoCodecMime('H264'), 'video/h264')
   assert.equal(videoCodecMime('Nope'), null)
+  assert.equal(videoCodecMime('constructor'), null)
+})
+
+test('an H264 entry is High by its profile-level-id', () => {
+  const h264 = (profileLevelId) => ({
+    kind: 'video',
+    mimeType: 'video/H264',
+    parameters:
+      profileLevelId === undefined
+        ? { 'packetization-mode': 1 }
+        : { 'packetization-mode': 1, 'profile-level-id': profileLevelId }
+  })
+  const rows = [
+    ['640034', 'H264High'],
+    ['64001f', 'H264High'],
+    ['64001F', 'H264High'],
+    // Constrained High: not paired with High
+    ['640c1f', 'H264'],
+    // Constrained Baseline, Baseline, Main
+    ['42e01f', 'H264'],
+    ['42001f', 'H264'],
+    ['4d001f', 'H264'],
+    // none, or one that is not six hex digits
+    [undefined, 'H264'],
+    ['64', 'H264'],
+    ['6400zz', 'H264']
+  ]
+  for (const [profileLevelId, want] of rows) {
+    assert.equal(videoCodecOf(h264(profileLevelId)), want, String(profileLevelId))
+    assert.equal(
+      isH264HighProfileLevelId(profileLevelId),
+      want === 'H264High',
+      String(profileLevelId)
+    )
+  }
+  assert.equal(isH264HighProfileLevelId(0x640034), false)
+  // Other codecs keep their name whatever their parameters.
+  assert.equal(
+    videoCodecOf({ mimeType: 'video/AV1', parameters: { 'profile-level-id': '640034' } }),
+    'Av1'
+  )
+  assert.equal(videoCodecOf({ mimeType: 'video/VP9' }), 'Vp9')
+  assert.equal(videoCodecOf({ mimeType: 'video/rtx' }), null)
+  assert.equal(videoCodecOf(undefined), null)
+})
+
+test("a High stream's source keeps its codec name, which is H264's mime type", () => {
+  const state = new VoiceChannelState()
+  state.applySnapshot({ channel_id: '1', codecs: CODECS, clients: ['7'], sources: [] })
+  const { added } = state.replaceSource('9:1', {
+    node: '9:1',
+    owner: '7',
+    kind: { type: 'Stream', attr: { codec: 'H264High', stream_key: 'k' } }
+  })
+  assert.equal(added.codec, 'H264High')
+  assert.equal(state.source('9:1').codec, 'H264High')
+  assert.equal(videoCodecMime(state.source('9:1').codec), 'video/h264')
+})
+
+test('RTP parameters name the codec of their first codec that is not RTX', () => {
+  const rtx = { mimeType: 'video/rtx', parameters: { apt: 103 } }
+  const high = { mimeType: 'video/H264', parameters: { 'profile-level-id': '640034' } }
+  const baseline = { mimeType: 'video/H264', parameters: { 'profile-level-id': '420034' } }
+  assert.equal(videoCodecOfRtpParameters({ codecs: [rtx, high] }), 'H264High')
+  assert.equal(videoCodecOfRtpParameters({ codecs: [baseline, rtx] }), 'H264')
+  assert.equal(videoCodecOfRtpParameters({ codecs: [{ mimeType: 'video/AV1' }] }), 'Av1')
+  assert.equal(videoCodecOfRtpParameters({ codecs: [rtx] }), null)
+  assert.equal(videoCodecOfRtpParameters(null), null)
 })
 
 test('snowflakes are normalized to strings', () => {
@@ -1818,7 +1901,7 @@ test('a Transport answer vouches for what was notified before its CreateTranspor
   assert.deepEqual(sent, [{ Sync: { callback: 2 } }, { Close: { node: 6 } }])
 })
 
-test('an EndStream refused as stream_not_found is a stream already gone, nothing else is (smooth P10)', () => {
+test('an EndStream refused as stream_not_found is a stream already gone, nothing else is', () => {
   assert.equal(
     isEndOfGoneStream({ op: 11, code: 'stream_not_found', message: 'Stream not found' }),
     true

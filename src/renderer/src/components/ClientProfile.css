@@ -1,0 +1,1176 @@
+/* The profile page for one person (ClientSummary.jsx): a hero card, then what
+   they are doing right now beside their details, in one centred column that
+   scrolls inside its pane. */
+.client-profile {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 32px 24px;
+  overflow-y: auto;
+  color: var(--color-text);
+  font-size: var(--font-size-base);
+}
+
+/* Never shrinks: a longer page scrolls instead of squeezing its sections. */
+.client-profile-column {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  gap: 24px;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+}
+
+.client-profile-column > * {
+  flex-shrink: 0;
+}
+
+/* ── Hero: banner, then avatar, name and actions overlapping its lower edge ── */
+
+.client-profile-hero {
+  padding-bottom: 20px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+/* Neutral until the avatar's colours are sampled; then a gradient of them is
+   set inline (lib/imageColors). Someone without an avatar keeps the neutral one. */
+.client-profile-banner {
+  position: relative;
+  height: 144px;
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+/* The idle screen's ASCII tower mid-broadcast (lib/pylonArt), in the accent
+   colour like there. The grid is sized so the whole tower fits the banner's
+   height with a little sky over the beacon; it is drawn from the bottom up and
+   lifted just enough that the base line's underscores clear the banner's edge.
+   A soft glow of the same colour sits behind the beacon. */
+.client-profile-banner-art {
+  position: absolute;
+  right: 0;
+  bottom: 2px;
+  left: 0;
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-family-mono);
+  font-size: 7.5px;
+  line-height: 1;
+  white-space: pre;
+  color: var(--color-primary);
+  background: radial-gradient(
+    circle at var(--pylon-x, 74%) var(--pylon-y, 20%),
+    color-mix(in srgb, currentColor var(--pylon-glow, 18%), transparent),
+    color-mix(in srgb, currentColor calc(var(--pylon-glow, 18%) * 0.4), transparent) 80px,
+    transparent 220px
+  );
+  user-select: none;
+  pointer-events: none;
+}
+
+.client-profile-banner-art .pylon-beacon {
+  text-shadow: 0 0 6px currentColor;
+}
+
+/* Over a gradient sampled from the avatar the accent could clash with any hue,
+   so the drawing takes the text colour, toned down. */
+.client-profile-banner.tinted .client-profile-banner-art {
+  color: color-mix(in srgb, var(--color-text) 72%, transparent);
+  --pylon-glow: 10%;
+}
+
+.client-profile-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 16px;
+  padding: 0 24px;
+  margin-top: -48px;
+}
+
+.client-profile-avatar-wrap {
+  position: relative;
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+/* The ring is the page background, so the avatar reads as cut out of the
+   banner it overlaps. */
+.client-profile-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 112px;
+  height: 112px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  color: var(--color-accent-contrast);
+  font-size: 48px;
+  font-weight: var(--font-weight-bold);
+  line-height: 1;
+  box-shadow: 0 0 0 4px var(--color-background-soft);
+  overflow: hidden;
+}
+
+.client-profile-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* The avatar as a button: an existing one opens full size, and on our own
+   profile a missing one picks a file. A dark scrim with the matching glyph
+   fades in on hover. */
+.client-profile-avatar-btn {
+  position: relative;
+  padding: 0;
+  border: none;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.client-profile-avatar-btn:focus-visible {
+  border-radius: 50%;
+}
+
+.client-profile-avatar-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  color: rgba(255, 255, 255, 0.92);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.client-profile-avatar-btn:hover .client-profile-avatar-overlay,
+.client-profile-avatar-btn:focus-visible .client-profile-avatar-overlay {
+  opacity: 1;
+}
+
+/* Our own profile: the button that opens Replace / Remove, on the avatar's
+   lower left, opposite the presence dot. */
+.client-profile-avatar-edit {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 50%;
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: 0 0 0 3px var(--color-background-soft);
+}
+
+.client-profile-avatar-edit:hover {
+  border-color: var(--color-text-tertiary);
+}
+
+.client-profile-avatar-edit:focus-visible {
+  border-radius: 50%;
+}
+
+/* Presence dot notched into the avatar's lower right. Its colour comes from the
+   .presence-* class (VoiceChannel.css): no background is set here, or the later
+   source order would override the status colour. */
+.client-profile-dot {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 4px var(--color-background-soft);
+  --presence-cutout: var(--color-background-soft);
+}
+
+/* Offline is a hollow ring. At this size it sits on the avatar, so it is filled
+   with the page background instead of showing the picture through. */
+.client-profile-dot.presence-offline {
+  background: var(--color-background-soft);
+  border-width: 3px;
+}
+
+.client-profile-heading {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+/* Our own presence line holds the status control, which wants some air. */
+.client-profile.is-self .client-profile-heading {
+  gap: 4px;
+}
+
+.client-profile-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.client-profile-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: 28px;
+  font-weight: var(--font-weight-bold);
+  line-height: 32px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.client-profile-name-edit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-secondary);
+}
+
+.client-profile-name-edit:hover {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+/* The name's editor keeps the heading's type and line height, so nothing
+   around it moves when it swaps in. */
+.client-profile-name-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--color-primary);
+  border-radius: var(--radius-sm);
+  background: var(--color-background-mute);
+  color: var(--color-text);
+  font-family: var(--font-family-primary);
+  font-size: 28px;
+  font-weight: var(--font-weight-bold);
+  line-height: 30px;
+  outline: none;
+}
+
+/* An in-place editor (name, status message) with its hint underneath. */
+.client-profile-edit {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 3px;
+  min-width: 0;
+}
+
+.client-profile-edit > input {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+}
+
+/* The hint's line: the hint, then whatever the editor puts at its far end. */
+.client-profile-edit-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.client-profile-edit-hint {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+}
+
+.client-profile-edit-hint button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--color-primary);
+  font-family: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+
+.client-profile-edit-hint button:hover {
+  text-decoration: underline;
+}
+
+/* A save that would be refused reads as plain hint text. */
+.client-profile-edit-hint button:disabled {
+  color: inherit;
+  text-decoration: none;
+  cursor: default;
+}
+
+/* When the status message clears itself, and its character counter, beside the
+   editor's hint. A small take on the app's select (globals.css). */
+.client-profile-status-aside {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.client-profile-clear-after {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+}
+
+.client-profile-clear-after select {
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  font-size: var(--font-size-sm);
+}
+
+.client-profile-char-count {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.client-profile-char-count.over {
+  color: var(--color-danger);
+}
+
+.client-profile-presence {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-base);
+  line-height: 18px;
+}
+
+/* Our own status, as the control that changes it. */
+.client-profile-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1;
+}
+
+.client-profile-status-pill:hover {
+  border-color: var(--color-text-tertiary);
+}
+
+.client-profile-status-pill:focus-visible {
+  border-radius: 999px;
+}
+
+.client-profile-status-pill-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  --presence-cutout: var(--color-surface);
+}
+
+/* The status list under the pill borrows the client menu's look
+   (VoiceChannel.css), which leaves room above its first item for a header. */
+.client-context-menu.client-profile-status-menu {
+  min-width: 180px;
+}
+
+.client-profile-status-menu .client-context-menu-item:first-child {
+  margin-top: 0;
+}
+
+/* ── Actions ─────────────────────────────────────────────────────────────── */
+
+.client-profile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.client-profile-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.client-profile-btn > svg {
+  flex-shrink: 0;
+}
+
+.client-profile-btn:hover {
+  border-color: var(--color-text-tertiary);
+}
+
+.client-profile-btn.primary {
+  border: none;
+  background: var(--gradient-primary);
+  color: var(--color-accent-contrast);
+}
+
+.client-profile-btn.primary:hover {
+  background: var(--gradient-primary-hover);
+}
+
+.client-profile-btn.icon {
+  justify-content: center;
+  width: 36px;
+  padding: 0;
+}
+
+.client-profile-btn.small {
+  height: 32px;
+  padding: 0 12px;
+}
+
+/* A long channel name gives way before the button outgrows the card. */
+.client-profile-btn-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The poke note, where the Poke button was and as tall. */
+.client-profile-poke {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.client-profile-poke-input {
+  width: 200px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--color-background-mute);
+  color: var(--color-text);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-base);
+  outline: none;
+}
+
+.client-profile-poke-input:focus {
+  border-color: var(--color-primary);
+}
+
+.client-profile-poke-send {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  background: var(--color-primary);
+  color: var(--color-accent-contrast);
+}
+
+.client-profile-poke-send:hover {
+  background: var(--color-primary-hover);
+}
+
+/* ── Status message ──────────────────────────────────────────────────────── */
+
+.client-profile-status {
+  padding: 16px 24px 0;
+}
+
+/* Filled with the chrome colour so it reads as a well in the card. */
+.client-profile-status-box {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--color-background);
+}
+
+.client-profile-status-text {
+  flex: 1 1 260px;
+  min-width: 0;
+  font-size: var(--font-size-md);
+  overflow-wrap: anywhere;
+}
+
+/* "Clears in 48 min", at the end of the box or wrapped under the message. */
+.client-profile-status-clears {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+.client-profile-status-clears > svg {
+  flex-shrink: 0;
+}
+
+.client-profile-status-box.editable:hover {
+  border-color: var(--hairline-strong);
+}
+
+/* Our own message is edited by pressing its box. The button covers the box
+   rather than wrapping the text, which can hold links: those and the visible
+   edit/clear controls stay above it and keep working. */
+.client-profile-status-edit {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: transparent;
+}
+
+.client-profile-status-actions {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.client-profile-status-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-tertiary);
+}
+
+.client-profile-status-action:hover,
+.client-profile-status-action:focus-visible {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.client-profile-status-action.danger:hover,
+.client-profile-status-action.danger:focus-visible {
+  background: color-mix(in srgb, var(--color-danger) 14%, transparent);
+  color: var(--color-danger);
+}
+
+.client-profile-status-box.editable .client-profile-status-text a {
+  position: relative;
+  z-index: 1;
+}
+
+.client-profile-status-input {
+  width: 100%;
+  padding: 10px 14px;
+  border: 1px solid var(--color-primary);
+  border-radius: var(--radius-md);
+  background: var(--color-background-mute);
+  color: var(--color-text);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-md);
+  line-height: 1.55;
+  outline: none;
+}
+
+.client-profile-status-input[aria-invalid='true'] {
+  border-color: var(--color-danger);
+}
+
+/* Our own profile: the way in to setting what is not set yet. */
+.client-profile-status-set,
+.client-profile-about-set {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px;
+  border: 1px dashed var(--color-text-tertiary);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+}
+
+.client-profile-status-set:hover,
+.client-profile-about-set:hover {
+  border-color: var(--color-text-secondary);
+  color: var(--color-text);
+}
+
+/* ── Body: Right now beside the details, stacked when the pane is narrow ─── */
+
+.client-profile-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 28px 32px;
+}
+
+/* Takes all the width the side column leaves, and the whole row once the two
+   no longer fit side by side. */
+.client-profile-main {
+  display: flex;
+  flex-direction: column;
+  flex: 999 1 420px;
+  gap: 24px;
+  min-width: 0;
+}
+
+/* One section per line beside Right now; alone, or under it in a narrow pane,
+   the sections spread into as many columns as fit. */
+.client-profile-side {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  align-items: start;
+  flex: 1 1 280px;
+  gap: 24px;
+  min-width: 0;
+}
+
+.client-profile-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.client-profile-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.client-profile-section-title {
+  color: var(--color-text-secondary);
+  font-size: calc(var(--font-size-xs) + 3px);
+  font-weight: var(--font-weight-bold);
+}
+
+.client-profile-section-edit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-tertiary);
+}
+
+.client-profile-section-edit:hover,
+.client-profile-section-edit:focus-visible {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+/* ── Right now ───────────────────────────────────────────────────────────── */
+
+.client-profile-rows {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--color-background);
+}
+
+.client-profile-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.client-profile-row + .client-profile-row {
+  border-top: 1px solid var(--hairline);
+}
+
+.client-profile-row-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+}
+
+.client-profile-row-icon.voice {
+  background: color-mix(in srgb, var(--color-success) 16%, transparent);
+  color: var(--color-success);
+}
+
+.client-profile-row-icon.stream {
+  background: color-mix(in srgb, var(--color-mention, var(--color-primary)) 16%, transparent);
+  color: var(--color-mention, var(--color-primary));
+}
+
+.client-profile-row-icon.activity {
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent);
+  color: var(--color-primary);
+}
+
+.client-profile-row-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.client-profile-row-title {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+}
+
+.client-profile-row-detail {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+/* Clickable channel and participant names inside Right Now rows. */
+.client-profile-inline-link {
+  display: inline;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 32%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.client-profile-inline-link:hover,
+.client-profile-inline-link:focus-visible {
+  color: var(--color-primary);
+  text-decoration-color: currentColor;
+}
+
+.client-profile-with-rest {
+  text-decoration: underline dotted color-mix(in srgb, currentColor 40%, transparent);
+  text-underline-offset: 2px;
+  cursor: default;
+}
+
+/* The voice row's mute state. */
+.client-profile-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  padding: 4px 12px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: var(--color-surface);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+}
+
+.client-profile-chip > svg {
+  flex-shrink: 0;
+  color: var(--color-danger);
+}
+
+.client-profile-row-action {
+  margin-left: auto;
+}
+
+/* The volume row's glyph is its mute toggle. */
+.client-profile-volume-toggle {
+  padding: 0;
+}
+
+.client-profile-volume-toggle:hover {
+  color: var(--color-text);
+}
+
+.client-profile-volume-toggle:focus-visible {
+  border-radius: 50%;
+}
+
+.client-profile-volume-label {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+}
+
+.client-profile-volume-slider-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 160px;
+  min-width: 0;
+  height: 16px;
+}
+
+/* Marks the 100% normal baseline at the centre of the 0–200% track. */
+.client-profile-volume-center-tick {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2px;
+  height: 10px;
+  border-radius: 1px;
+  background: var(--color-text-tertiary);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.client-profile-volume-slider {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--color-border-light);
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.client-profile-volume-slider::-webkit-slider-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.client-profile-volume-value {
+  min-width: 36px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.client-profile-volume-reset {
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  cursor: pointer;
+}
+
+.client-profile-volume-reset:hover,
+.client-profile-volume-reset:focus-visible {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+/* ── About me ────────────────────────────────────────────────────────────── */
+
+.client-profile-about {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.client-profile-about-body {
+  position: relative;
+  align-self: stretch;
+  min-width: 0;
+}
+
+/* Chat's markdown (.chat-message-text, ChatPanel.css) at the profile's size.
+   The line breaks are theirs and are kept. Cut off at six lines' height until
+   it is opened up, fading out when there is more; ClientSummary.jsx measures
+   this box to know whether anything was cut. A height rather than a line clamp,
+   since headings, code blocks and tables are not lines a clamp can count. */
+.client-profile-about-body .client-profile-about-text {
+  max-height: calc(6 * 1.5em);
+  overflow: hidden;
+  color: inherit;
+  font-size: var(--font-size-lg);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.client-profile-about-body .client-profile-about-text.cut {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.5em), transparent);
+}
+
+.client-profile-about-body .client-profile-about-text.expanded {
+  max-height: none;
+}
+
+/* Headings a step below chat's, so none outshouts the name above. */
+.client-profile-about-text .chat-md-h1 {
+  font-size: 1.15em;
+}
+
+.client-profile-about-text .chat-md-h2 {
+  font-size: 1.08em;
+}
+
+.client-profile-about-text .chat-md-h3 {
+  font-size: 1em;
+}
+
+.client-profile-about-text > :first-child {
+  margin-top: 0;
+}
+
+/* Wide code and tables scroll inside the box instead of widening the page. */
+.client-profile-about-body .client-profile-about-text pre {
+  max-width: 100%;
+}
+
+.client-profile-about-text .chat-md-table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* Our own is edited by pressing it. As on the status box, the button covers
+   the text rather than wrapping it, and the links and scrolling blocks in it
+   stay above. */
+.client-profile-about-edit {
+  position: absolute;
+  /* A little wider than the text, so the hover wash has a margin round it. */
+  inset: -6px -8px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: text;
+}
+
+/* The only sign that pressing the text edits it. */
+.client-profile-about-edit:hover,
+.client-profile-about-edit:focus-visible {
+  background: color-mix(in srgb, var(--color-text) 6%, transparent);
+}
+
+.client-profile-about-body.editable .client-profile-about-text a,
+.client-profile-about-body.editable .client-profile-about-text pre,
+.client-profile-about-body.editable .client-profile-about-text .chat-md-table {
+  position: relative;
+  z-index: 1;
+}
+
+.client-profile-about-toggle {
+  padding: 0;
+  background: none;
+  color: var(--color-primary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+}
+
+.client-profile-about-toggle:hover {
+  text-decoration: underline;
+}
+
+/* Sized by its label, where the section would stretch it across the column. */
+.client-profile-about-set {
+  align-self: flex-start;
+}
+
+.client-profile-about-input {
+  width: 100%;
+  max-height: 360px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-primary);
+  border-radius: var(--radius-sm);
+  background: var(--color-background-mute);
+  color: var(--color-text);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-md);
+  line-height: 1.5;
+  outline: none;
+  resize: vertical;
+}
+
+.client-profile-about-input[aria-invalid='true'] {
+  border-color: var(--color-danger);
+}
+
+/* ── Joined, version, roles and groups ───────────────────────────────────── */
+
+.client-profile-joined {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+}
+
+.client-profile-joined-age {
+  margin-left: 8px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-regular);
+}
+
+.client-profile-version {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+}
+
+/* Assigned roles and groups, as a wrap of pill chips. */
+.client-profile-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.client-profile-tags > li {
+  display: flex;
+}
+
+.client-profile-tag {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--font-size-base);
+}
+
+/* An icon sits closer to the pill's rounded end than text does. */
+.client-profile-tag:has(.client-profile-tag-glyph > *) {
+  padding-left: 6px;
+}
+
+/* Wraps the icon only to hide it from assistive tech. Most roles have none,
+   and without a box of its own an empty wrapper leaves no gap. */
+.client-profile-tag-glyph {
+  display: contents;
+}
+
+.client-profile-tag-glyph > svg {
+  flex-shrink: 0;
+}
+
+/* A group's own icon inside its chip. */
+.client-profile-tag-img {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-sm);
+  object-fit: cover;
+}
+
+/* The x that takes a role or group away: a badge on the pill's corner rather
+   than a button beside the name, so a pill is the same width with and without
+   it (the list does not rewrap under the pointer) and the name stays whole. */
+.client-profile-tag-remove {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 50%;
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  opacity: 0;
+}
+
+.client-profile-tag:hover .client-profile-tag-remove,
+.client-profile-tag-remove:focus-visible {
+  opacity: 1;
+}
+
+.client-profile-tag-remove:hover,
+.client-profile-tag-remove:focus-visible {
+  border-color: var(--color-danger);
+  background: var(--color-danger);
+  color: #fff;
+}
+
+/* The way in to adding one: a pill the size of the others, drawn like the
+   other "nothing here yet" prompts on the page. */
+.client-profile-tag-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px dashed var(--color-text-tertiary);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+}
+
+.client-profile-tag-add:hover,
+.client-profile-tag-add[aria-expanded='true'] {
+  border-color: var(--color-text-secondary);
+  color: var(--color-text);
+}
+
+/* The list an Add pill opens: the client menu's look, scrolling once it is
+   taller than a dozen rows or so. */
+.client-context-menu.client-profile-pick-menu {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.client-profile-pick-menu .client-context-menu-item:first-child {
+  margin-top: 0;
+}

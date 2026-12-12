@@ -5,7 +5,7 @@
 .image-viewer-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.8);
+  background: rgba(0, 0, 0, 0.88);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -34,6 +34,13 @@
   -webkit-user-drag: none;
   transform-origin: center center;
   will-change: transform;
+}
+
+/* A promoted layer keeps the fitted raster and scales that bitmap, so a zoomed
+   SVG (a diagram's labels) turns blurry. Unpromoted, it is redrawn at the
+   zoomed size. Raster images gain nothing from that and keep the layer. */
+.image-viewer-img.vector {
+  will-change: auto;
 }
 
 /* ── Controls (top-right, styled like the stream controls) ─────────────────── */
@@ -69,4 +76,139 @@
 .image-viewer-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+.image-viewer-overlay:focus {
+  outline: none;
+}
+
+/* Shrink-wrapped around the image, so a click beside it is a backdrop click. */
+.image-viewer-frame {
+  display: flex;
+}
+
+.image-viewer-img[data-state='error'] {
+  visibility: hidden;
+}
+
+/* ── Stepping through a set ───────────────────────────────────────────────
+   Positioned on the overlay, not the image, so nothing moves between images
+   of different sizes. */
+
+/* A fitted image stays clear of the arrows (16 px in, 44 px wide, 16 px gap). */
+.image-viewer-overlay[data-gallery] .image-viewer-img {
+  max-width: min(calc(100vw - 152px), 1400px);
+}
+
+/* A feed image has a two-line caption above it and may have the counter below:
+   bands are kept for both, so neither sits on the picture. */
+.image-viewer-overlay[data-banded] {
+  padding-top: 84px;
+  padding-bottom: 64px;
+}
+
+.image-viewer-overlay[data-banded] .image-viewer-img {
+  max-height: calc(100vh - 148px);
+}
+
+.image-viewer-arrow {
+  position: absolute;
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  margin-top: -22px;
+  border-radius: 50%;
+  z-index: 2010;
+}
+
+.image-viewer-prev {
+  left: 16px;
+}
+
+.image-viewer-next {
+  right: 16px;
+}
+
+.image-viewer-btn:focus-visible {
+  background: rgba(0, 0, 0, 0.75);
+}
+
+/* Still focusable at an end, so focus never drops out of the dialog. */
+.image-viewer-arrow[aria-disabled='true'] {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.image-viewer-arrow[aria-disabled='true']:hover {
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.image-viewer-counter {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  z-index: 2010;
+}
+
+.image-viewer-caption {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  display: flex;
+  flex-direction: column;
+  max-width: 50vw;
+  padding: 6px 12px;
+  border-radius: 10px;
+  /* The counter's backing, so it reads over light and dark alike. */
+  background: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  z-index: 2010;
+}
+
+.image-viewer-caption-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.image-viewer-caption-meta {
+  font-size: var(--font-size-sm);
+  opacity: 0.7;
+}
+
+/* ── Loading and failed images ────────────────────────────────────────────── */
+
+.image-viewer-status {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.image-viewer-status.chat-typing-dots {
+  gap: 6px;
+}
+
+.image-viewer-status.chat-typing-dots span {
+  width: 8px;
+  height: 8px;
+  background: #fff;
+}
+
+.image-viewer-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: rgba(255, 255, 255, 0.7);
+  font-size: var(--font-size-sm);
 }

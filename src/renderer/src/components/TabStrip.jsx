@@ -1,10 +1,11 @@
 /* eslint-disable react/prop-types -- The renderer does not use runtime PropTypes. */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'motion/react'
 import { IconPhone, IconPhoneFilled, IconPin, IconPinFilled, IconX } from '@tabler/icons-react'
 import { useAnimationCategory } from '../context/SettingsContext'
 import { menuPop, spring, tabCallPop } from '../lib/motionPresets'
 import { useMenuPosition } from '../lib/menuPosition'
+import { useMenuDismiss } from './useMenuDismiss'
 import './TabStrip.css'
 
 // Siblings sliding out of a dragged tab's way.
@@ -17,25 +18,7 @@ function TabMenu({ pos, items, onClose }) {
   const style = useMenuPosition(ref, pos)
   const anim = useAnimationCategory('overlays')
 
-  // Escape is marked handled so the app-level Escape doesn't also close the
-  // preview tab underneath.
-  useEffect(() => {
-    const onDown = (e) => {
-      if (ref.current && !ref.current.contains(e.target)) onClose()
-    }
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [onClose])
+  useMenuDismiss(ref, onClose)
 
   return (
     <motion.div className="tab-context-menu" role="menu" ref={ref} style={style} {...menuPop(anim)}>
@@ -65,8 +48,11 @@ function TabMenu({ pos, items, onClose }) {
 // One pane's browser-style tab strip. Main describes each tab and supplies the
 // menu items; PaneLayout runs the drag and tells this how to show it.
 // tabs: [{ id, title, icon, active, preview, pinned, unread, call, group,
-// narrow, closable, pinnable }]; `call` is a DM's call: 'joined' (we're in it),
-// 'live' (it runs without us) or null.
+// narrow, closable, pinnable, closeIcon, closeTitle }]; `call` is a DM's call:
+// 'joined' (we're in it), 'live' (it runs without us) or null. `closeIcon` and
+// `closeTitle` replace the X on a tab whose close means something of its own,
+// such as an activity's, which closing leaves; that glyph is always on show,
+// in the theme's danger colour.
 // drag: while a tab is dragged anywhere, { tab, order }: the dragged tab's
 // description, and the tab ids to show in place of `tabs` (null keeps them),
 // which may include the dragged tab from the other pane.
@@ -123,7 +109,6 @@ function TabStrip({
       role="tab"
       tabIndex={0}
       aria-selected={tab.active}
-      title={tab.title}
       className={`tab${tab.active ? ' active' : ''}${tab.preview ? ' preview' : ''}${
         tab.pinned ? ' pinned' : ''
       }${tab.narrow ? ' narrow' : ''}${drag?.tab.id === tab.id ? ' dragging' : ''}`}
@@ -174,7 +159,6 @@ function TabStrip({
         <button
           type="button"
           className={`tab-btn tab-pin${tab.pinned ? ' on' : ''}`}
-          title={tab.pinned ? 'Unpin tab' : 'Pin tab'}
           aria-label={tab.pinned ? 'Unpin tab' : 'Pin tab'}
           onClick={(e) => {
             e.stopPropagation()
@@ -189,16 +173,15 @@ function TabStrip({
       {tab.closable && (
         <button
           type="button"
-          className="tab-btn tab-close"
-          title="Close tab"
-          aria-label="Close tab"
+          className={`tab-btn tab-close${tab.closeIcon ? ' leave' : ''}`}
+          aria-label={tab.closeTitle ?? 'Close tab'}
           onClick={(e) => {
             e.stopPropagation()
             onClose(tab.id)
           }}
           onDoubleClick={(e) => e.stopPropagation()}
         >
-          <IconX size={14} />
+          {tab.closeIcon ?? <IconX size={14} />}
         </button>
       )}
     </motion.div>

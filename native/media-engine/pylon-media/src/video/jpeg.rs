@@ -18,9 +18,9 @@ const JPEG_QUALITY: i32 = 5;
 /// `qmin` and `qmax`, 2 and 31 by default.
 const Q_RANGE: std::ops::RangeInclusive<i32> = 2..=31;
 
-/// A test knob for measuring the preview's cost,
-/// not a setting: `PYLON_PREVIEW_Q=<2 to 31>` in the sidecar's environment replaces
-/// `JPEG_QUALITY`. Not for the client to set. Anything else is ignored, with a warning.
+/// A test knob for measuring the preview's cost, not a setting: `PYLON_PREVIEW_Q=<2 to 31>` in
+/// the sidecar's environment replaces `JPEG_QUALITY`. Not for the client to set. Anything else is
+/// ignored, with a warning.
 fn quality_from(value: Option<&str>) -> Result<i32, String> {
     let Some(text) = value else {
         return Ok(JPEG_QUALITY);
@@ -91,8 +91,18 @@ impl Jpeg {
     }
 }
 
+/// The JPEG encoder in `slot` at `size`, opened again when the size changes.
+pub(crate) fn jpeg_for(slot: &mut Option<Jpeg>, size: (u32, u32)) -> Result<&mut Jpeg, Error> {
+    if slot.as_ref().is_some_and(|jpeg| jpeg.size == size) {
+        return Ok(slot.as_mut().expect("checked above"));
+    }
+    *slot = None;
+    let jpeg = open_jpeg(size)?;
+    Ok(slot.insert(jpeg))
+}
+
 /// libavcodec's JPEG encoder for `size`, full range YUV 4:2:0, and a picture for it.
-pub(crate) fn open_jpeg(size: (u32, u32)) -> Result<Jpeg, Error> {
+fn open_jpeg(size: (u32, u32)) -> Result<Jpeg, Error> {
     // SAFETY: the context, picture and packet are owned by guards.
     unsafe {
         let codec = ff::avcodec_find_encoder(ff::AVCodecID::AV_CODEC_ID_MJPEG);

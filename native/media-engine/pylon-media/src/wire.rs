@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::{Error, VideoCodec, av1::DEPENDENCY_DESCRIPTOR_URI};
 
+/// The mid of the first stream. The stream after each codec change takes the next number.
 pub(crate) const MID: &str = "0";
 
 const URI_MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
@@ -62,8 +63,20 @@ fn is_mime(codec: &Value, mime: &str) -> bool {
     codec["mimeType"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(mime))
 }
 
+/// An H264 entry's `profile-level-id`, a hex string.
+fn profile_level_id(codec: &Value) -> Option<u32> {
+    codec["parameters"]["profile-level-id"].as_str().and_then(|s| u32::from_str_radix(s, 16).ok())
+}
+
+/// Whether an H264 entry's `profile-level-id` is High: profile_idc 0x64, without the constraint
+/// flags 0x0c of Constrained High, which the node does not pair with High.
+fn is_h264_high(codec: &Value) -> bool {
+    profile_level_id(codec).is_some_and(|id| id >> 16 == 0x64 && (id >> 8) & 0x0c != 0x0c)
+}
+
 impl Wire {
-    /// The entry of `codec` and its RTX in the router's capabilities.
+    /// The entry of `codec` and its RTX in the router's capabilities. The router lists H264 once
+    /// for each profile: `H264High` takes the High entry, `H264` the first that is not High.
     pub fn from_router_capabilities(caps: &Value, codec: VideoCodec) -> Result<Self, Error> {
         let name = codec.name();
         let codecs = caps["codecs"]
@@ -71,8 +84,18 @@ impl Wire {
             .ok_or_else(|| Error::invalid("router capabilities have no codecs"))?;
         let entry = codecs
             .iter()
-            .find(|c| is_mime(c, codec.mime()))
-            .ok_or_else(|| Error::invalid(format!("router has no {name}")))?;
+            .find(|c| {
+                is_mime(c, codec.mime())
+                    && match codec {
+                        VideoCodec::H264 => !is_h264_high(c),
+                        VideoCodec::H264High => is_h264_high(c),
+                        VideoCodec::Av1 => true,
+                    }
+            })
+            .ok_or_else(|| match codec {
+                VideoCodec::H264High => Error::invalid("router has no H264High (no H264 entry with a High profile-level-id)"),
+                VideoCodec::H264 | VideoCodec::Av1 => Error::invalid(format!("router has no {name}")),
+            })?;
         let pt = payload_type(entry, name)?;
         let rtx = codecs
             .iter()
@@ -96,11 +119,8 @@ impl Wire {
 
         let parameters = &entry["parameters"];
         let format = match codec {
-            VideoCodec::H264 => Format::H264 {
-                profile_level_id: parameters["profile-level-id"]
-                    .as_str()
-                    .and_then(|s| u32::from_str_radix(s, 16).ok())
-                    .ok_or_else(|| Error::invalid("H264 has no usable profile-level-id"))?,
+            VideoCodec::H264 | VideoCodec::H264High => Format::H264 {
+                profile_level_id: profile_level_id(entry).ok_or_else(|| Error::invalid("H264 has no usable profile-level-id"))?,
             },
             VideoCodec::Av1 => Format::Av1 {
                 profile: av1_parameter(parameters, "profile", 0)?,
@@ -124,8 +144,8 @@ impl Wire {
         })
     }
 
-    /// The RTP parameters a client sends in `CreateSource`.
-    pub fn rtp_parameters(&self, ssrc: u32, rtx_ssrc: u32, cname: &str) -> Value {
+    /// The RTP parameters a client sends in `CreateSource`, for the stream on `mid`.
+    pub fn rtp_parameters(&self, mid: &str, ssrc: u32, rtx_ssrc: u32, cname: &str) -> Value {
         let mut extensions = vec![
             json!({ "uri": URI_MID, "id": self.mid_id, "encrypt": false, "parameters": {} }),
             json!({ "uri": URI_ABS_SEND_TIME, "id": self.abs_send_time_id, "encrypt": false, "parameters": {} }),
@@ -135,7 +155,7 @@ impl Wire {
             extensions.push(json!({ "uri": DEPENDENCY_DESCRIPTOR_URI, "id": dependency_descriptor_id, "encrypt": false, "parameters": {} }));
         }
         json!({
-            "mid": MID,
+            "mid": mid,
             "codecs": [
                 {
                     "mimeType": self.codec.mime(),
@@ -261,7 +281,7 @@ mod tests {
         assert_eq!((wire.mid_id, wire.abs_send_time_id, wire.twcc_id), (1, 4, 5));
         assert_eq!(wire.format, Format::H264 { profile_level_id: 0x420034 });
 
-        let rtp = wire.rtp_parameters(7, 8, "cname");
+        let rtp = wire.rtp_parameters(MID, 7, 8, "cname");
         assert_eq!(rtp["mid"], "0");
         assert_eq!(rtp["codecs"][0]["mimeType"], "video/H264");
         assert_eq!(rtp["codecs"][0]["payloadType"], 100);
@@ -293,7 +313,7 @@ mod tests {
         assert_eq!(av1.format, Format::Av1 { profile: 0, level_idx: 13, tier: 0, dependency_descriptor_id: 7 });
         assert!(matches!(h264.format, Format::H264 { profile_level_id: 0x420034 }));
 
-        let rtp = av1.rtp_parameters(7, 8, "cname");
+        let rtp = av1.rtp_parameters(MID, 7, 8, "cname");
         assert_eq!(rtp["codecs"][0]["mimeType"], "video/AV1");
         assert_eq!(rtp["codecs"][0]["payloadType"], av1.pt);
         assert_eq!(rtp["codecs"][0]["clockRate"], 90000);
@@ -303,7 +323,7 @@ mod tests {
         let ext = rtp["headerExtensions"].as_array().unwrap();
         assert_eq!(ext.len(), 4);
         assert_eq!(ext[3], json!({ "uri": DEPENDENCY_DESCRIPTOR_URI, "id": 7, "encrypt": false, "parameters": {} }));
-        let h264_ext = h264.rtp_parameters(7, 8, "cname")["headerExtensions"].as_array().unwrap().len();
+        let h264_ext = h264.rtp_parameters(MID, 7, 8, "cname")["headerExtensions"].as_array().unwrap().len();
         assert_eq!(h264_ext, 3);
 
         // AV1 needs the Dependency Descriptor from the router.
@@ -324,6 +344,82 @@ mod tests {
         let mut no_rtx = caps.clone();
         no_rtx["codecs"].as_array_mut().unwrap().retain(|c| !(c["mimeType"] == "video/rtx" && c["parameters"]["apt"] == av1.pt));
         assert!(Wire::from_router_capabilities(&no_rtx, VideoCodec::Av1).is_err());
+    }
+
+    /// `caps()` with its H264 entry and RTX replaced by one pair for each `(profile-level-id, payload
+    /// type)` in the order given, the RTX at the payload type after it.
+    fn caps_h264(entries: &[(&str, u8)]) -> Value {
+        let mut caps = caps();
+        let (h264, rtx) = (caps["codecs"][0].clone(), caps["codecs"][1].clone());
+        let mut codecs = Vec::new();
+        for &(profile_level_id, pt) in entries {
+            let mut entry = h264.clone();
+            entry["parameters"]["profile-level-id"] = json!(profile_level_id);
+            entry["preferredPayloadType"] = json!(pt);
+            let mut retransmission = rtx.clone();
+            retransmission["parameters"]["apt"] = json!(pt);
+            retransmission["preferredPayloadType"] = json!(pt + 1);
+            codecs.extend([entry, retransmission]);
+        }
+        caps["codecs"] = json!(codecs);
+        caps
+    }
+
+    /// The node's two H264 entries at the payload types mediasoup gives them after Opus, AV1 and VP9.
+    const BASELINE: (&str, u8) = ("420034", 105);
+    const HIGH: (&str, u8) = ("640034", 107);
+    const CONSTRAINED_HIGH: (&str, u8) = ("640c34", 107);
+
+    #[test]
+    fn h264_and_h264_high_take_their_own_router_entries() {
+        let pick = |caps: &Value, codec| Wire::from_router_capabilities(caps, codec).map(|w| (w.codec, w.pt, w.rtx_pt, w.format));
+        let baseline = Ok((VideoCodec::H264, 105, 106, Format::H264 { profile_level_id: 0x420034 }));
+        let high = Ok((VideoCodec::H264High, 107, 108, Format::H264 { profile_level_id: 0x640034 }));
+        // The node's order, and reversed: the order does not decide.
+        for caps in [caps_h264(&[BASELINE, HIGH]), caps_h264(&[HIGH, BASELINE])] {
+            assert_eq!(pick(&caps, VideoCodec::H264), baseline);
+            assert_eq!(pick(&caps, VideoCodec::H264High), high);
+        }
+
+        // The RTP parameters carry the chosen entry's own parameters.
+        let wire = Wire::from_router_capabilities(&caps_h264(&[BASELINE, HIGH]), VideoCodec::H264High).unwrap();
+        let rtp = wire.rtp_parameters(MID, 7, 8, "cname");
+        assert_eq!(rtp["codecs"][0]["mimeType"], "video/H264");
+        assert_eq!(rtp["codecs"][0]["payloadType"], 107);
+        assert_eq!(rtp["codecs"][0]["parameters"]["profile-level-id"], "640034");
+        assert_eq!(rtp["codecs"][0]["parameters"]["packetization-mode"], 1);
+        assert_eq!(rtp["codecs"][1]["payloadType"], 108);
+        assert_eq!(rtp["codecs"][1]["parameters"]["apt"], 107);
+        assert_eq!(rtp["headerExtensions"].as_array().unwrap().len(), 3);
+        let wire = Wire::from_router_capabilities(&caps_h264(&[HIGH, BASELINE]), VideoCodec::H264).unwrap();
+        assert_eq!(wire.rtp_parameters(MID, 7, 8, "cname")["codecs"][0]["parameters"]["profile-level-id"], "420034");
+
+        // Only Baseline: no High to send.
+        let only_baseline = caps_h264(&[BASELINE]);
+        assert_eq!(pick(&only_baseline, VideoCodec::H264), baseline);
+        let error = Wire::from_router_capabilities(&only_baseline, VideoCodec::H264High).unwrap_err();
+        assert!(error.to_string().contains("router has no H264High"), "{error}");
+        // The router before High, as the test data has it.
+        assert!(Wire::from_router_capabilities(&caps(), VideoCodec::H264High).is_err());
+        assert!(Wire::from_router_capabilities(&caps_av1(), VideoCodec::H264High).is_err());
+
+        // Only High: H264 never lands on it.
+        let only_high = caps_h264(&[HIGH]);
+        assert_eq!(pick(&only_high, VideoCodec::H264High), high);
+        let error = Wire::from_router_capabilities(&only_high, VideoCodec::H264).unwrap_err();
+        assert!(error.to_string().contains("router has no H264"), "{error}");
+
+        // Constrained High is not High.
+        for caps in [caps_h264(&[BASELINE, CONSTRAINED_HIGH]), caps_h264(&[CONSTRAINED_HIGH])] {
+            assert!(Wire::from_router_capabilities(&caps, VideoCodec::H264High).is_err());
+        }
+        assert_eq!(pick(&caps_h264(&[BASELINE, CONSTRAINED_HIGH]), VideoCodec::H264), baseline);
+
+        // High's RTX is its own, not Baseline's.
+        let mut no_high_rtx = caps_h264(&[BASELINE, HIGH]);
+        no_high_rtx["codecs"].as_array_mut().unwrap().retain(|c| c["parameters"]["apt"] != 107);
+        assert!(Wire::from_router_capabilities(&no_high_rtx, VideoCodec::H264High).is_err());
+        assert_eq!(pick(&no_high_rtx, VideoCodec::H264), baseline);
     }
 
     fn entry_set(caps: &mut Value, parameters: Value) {

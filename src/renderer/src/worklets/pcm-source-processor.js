@@ -5,7 +5,7 @@
 // bouncing through the page's main thread.
 //
 // Buffering policy:
-//   - jitter buffer: playback holds silence until PREBUFFER_FRAMES arrived
+//   - jitter buffer: playback holds silence until PREBUFFER_MS of audio arrived
 //   - underrun: emit silence, re-arm the prebuffer, count it
 //   - overrun: drop oldest samples, count it
 // Counters are reported to the node every STATS_INTERVAL_MS for diagnostics.
@@ -19,7 +19,6 @@ class PcmSourceProcessor extends AudioWorkletProcessor {
   constructor() {
     super()
     this.ringFrames = Math.floor(sampleRate * RING_SECONDS)
-    // Planar rings, one Float32Array per channel
     this.ring = [new Float32Array(this.ringFrames), new Float32Array(this.ringFrames)]
     this.readPos = 0
     this.writePos = 0
@@ -37,7 +36,6 @@ class PcmSourceProcessor extends AudioWorkletProcessor {
       if (msg instanceof ArrayBuffer) {
         this.push(new Float32Array(msg))
       } else if (msg?.type === 'pcm-port') {
-        // The capture MessagePort, transferred in from the page
         this.pcmPort = msg.port
         this.pcmPort.onmessage = (ev) => {
           if (ev.data instanceof ArrayBuffer) this.push(new Float32Array(ev.data))

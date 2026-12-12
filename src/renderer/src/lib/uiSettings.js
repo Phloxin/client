@@ -40,15 +40,32 @@ export const UI_FONTS = [
 
 const UI_FONTS_BY_ID = new Map(UI_FONTS.map((font) => [font.id, font]))
 
-export function applyAppearanceSettings({
-  transparencyEnabled,
-  transparencyBlur = 20,
-  transparencyOpacity = 85,
-  gradientsEnabled = true,
-  shadowsEnabled = true,
-  fontFamily = 'inter',
-  clientPanelPosition = 'left'
-}) {
+// Whether Background Transparency can fade the app surfaces in this window. On Linux
+// only when main created the window with a transparent surface (that happens at window
+// creation, so a change waits for a restart); over an opaque window the fade would only
+// reveal the window's solid backing color. Any blur behind the window is the system's
+// (Acrylic on Windows, the compositor on Linux): CSS backdrop-filter blurs only the
+// page's own pixels and never reaches the desktop, so the app applies none.
+export function transparencyActive({ enabled, platform, windowTransparent }) {
+  if (!enabled) return false
+  return platform !== 'linux' || windowTransparent === true
+}
+
+// The window facts default to what the preload reports (window.api).
+export function applyAppearanceSettings(
+  {
+    transparencyEnabled,
+    transparencyOpacity = 85,
+    gradientsEnabled = true,
+    shadowsEnabled = true,
+    fontFamily = 'inter',
+    clientPanelPosition = 'left'
+  },
+  {
+    platform = window.api?.platform,
+    windowTransparent = window.api?.windowTransparent === true
+  } = {}
+) {
   const html = document.documentElement
   html.setAttribute(
     'data-client-panel-position',
@@ -59,9 +76,8 @@ export function applyAppearanceSettings({
   // surface already consumes that token, so the whole UI switches at once.
   const font = UI_FONTS_BY_ID.get(fontFamily) ?? UI_FONTS[0]
   html.style.setProperty('--font-family-primary', font.stack)
-  if (transparencyEnabled) {
+  if (transparencyActive({ enabled: transparencyEnabled, platform, windowTransparent })) {
     html.setAttribute('data-transparency', 'true')
-    html.style.setProperty('--transparency-blur', `${transparencyBlur}px`)
     html.style.setProperty('--transparency-opacity', `${transparencyOpacity}%`)
   } else {
     html.removeAttribute('data-transparency')

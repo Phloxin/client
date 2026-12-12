@@ -37,7 +37,7 @@ function OverwriteEditor({ targetName, targetKind, allow, deny, onSave, onCancel
       <ul className="chan-perm-list">
         {PERMISSIONS.map(([flag, label, purpose]) => (
           <li key={flag} className="chan-perm-row">
-            <span className="chan-perm-label" title={purpose}>
+            <span className="chan-perm-label" data-tooltip={purpose}>
               {label}
             </span>
             <div className="chan-perm-toggle" role="group" aria-label={label}>
@@ -49,7 +49,8 @@ function OverwriteEditor({ targetName, targetKind, allow, deny, onSave, onCancel
                 <button
                   key={val}
                   type="button"
-                  title={title}
+                  data-tooltip={title}
+                  aria-label={title}
                   className={`chan-perm-seg ${val}${states[flag] === val ? ' on' : ''}`}
                   onClick={() => setStates((s) => ({ ...s, [flag]: val }))}
                 >
@@ -136,14 +137,14 @@ function ChannelPermissions({ channel, roles = [], clients = [], canManage, onSe
                     <span className="chan-perm-overwrite-actions">
                       <button
                         type="button"
-                        title="Edit"
+                        aria-label="Edit"
                         onClick={() => setEditing({ id: o.id, type: o.type })}
                       >
                         <IconPencil size={15} />
                       </button>
                       <button
                         type="button"
-                        title="Remove"
+                        aria-label="Remove"
                         className="danger"
                         onClick={() => onDelete?.(channel.id, o.id, o.type)}
                       >

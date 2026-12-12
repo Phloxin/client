@@ -3,7 +3,7 @@ import SimpleMarkdown from 'simple-markdown'
 // Discord-flavoured restricted markdown, built on simple-markdown (the same
 // engine Discord's chat markdown uses). We keep only chat-appropriate rules —
 // headings, bold/italic/underline/strike, inline code, fenced code blocks,
-// blockquotes, and links — deliberately excluding images, tables, and raw HTML.
+// blockquotes, links and tables — deliberately excluding images and raw HTML.
 //
 // This module is the dialect's one definition and has no JSX, CSS or
 // highlighting, so node can load it. lib/markdown.jsx renders sent messages
@@ -150,9 +150,20 @@ export function normalizeBlocks(source) {
 // simple-markdown's block grammar expects.
 const blockInput = (source) => `${normalizeBlocks(source)}\n\n`
 
-// The parse tree of a message, as it renders.
-export function parseMarkdown(source, { resolveMention, onImageClick } = {}) {
-  return parser(blockInput(source), { inline: false, resolveMention, onImageClick })
+// The parse tree of a message, as it renders. With `diagrams: false` a
+// ```mermaid fence is an ordinary code block, for places where drawing a
+// diagram costs more than it is worth.
+export function parseMarkdown(source, { resolveMention, onImageClick, diagrams = true } = {}) {
+  const tree = parser(blockInput(source), { inline: false, resolveMention, onImageClick })
+  return diagrams ? tree : withoutDiagrams(tree)
+}
+
+function withoutDiagrams(nodes) {
+  for (const node of nodes) {
+    if (node.type === 'codeBlock' && node.lang?.toLowerCase() === 'mermaid') node.lang = undefined
+    else if (Array.isArray(node.content)) withoutDiagrams(node.content)
+  }
+  return nodes
 }
 
 // Same rules, inline only (no headings, code blocks, quotes or tables).

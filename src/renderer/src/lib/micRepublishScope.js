@@ -7,10 +7,8 @@
 // touch capture at all, and a gate/RNNoise toggle only needs a new graph on the
 // capture we already hold.
 //
-// Browser-independent so the classification is unit-testable; soup.js owns what
-// each tier does.
-// Extension-qualified so node:test can load this module directly (the bundler
-// resolves either form).
+// Browser-independent so the classification is unit-testable; soup owns what
+// each tier does. Extension-qualified imports so node:test can load this module.
 import { micConstraints, micGraphPlan } from './micAudioProfile.js'
 
 export const REPUBLISH_SCOPE = {

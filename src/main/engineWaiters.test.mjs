@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { engineGone, failWaiters, settleWaiter, waitFor } from './engineWaiters.js'
+import { engineGone, failWaiters, refusedAnswer, settleWaiter, waitFor } from './engineWaiters.js'
 
 const newEngine = () => ({ waiting: new Map(), gone: false, exitError: null })
 
@@ -63,4 +63,25 @@ test('a capture asked for after a sidecar died right after its hello fails, neve
 test('a gone engine without its exit error still fails a request', async () => {
   const engine = { ...newEngine(), gone: true }
   assert.deepEqual(await outcome(waitFor(engine, 'opened')), { error: 'media engine exited' })
+})
+
+test('a refused set_codec answers its codec_set waiter, any other error none', () => {
+  assert.equal(refusedAnswer('set_codec before opened'), 'codec_set')
+  assert.equal(refusedAnswer('set_codec: invalid parameters: router has no H264High'), 'codec_set')
+  assert.equal(refusedAnswer('set_codec: the fields do not fit the message'), 'codec_set')
+  assert.equal(refusedAnswer('preview: the file source has no picture to preview'), null)
+  assert.equal(refusedAnswer('start before opened'), null)
+  assert.equal(refusedAnswer(undefined), null)
+})
+
+test('a codec change waits for codec_set or its refusal', async () => {
+  const engine = newEngine()
+  const set = waitFor(engine, 'codec_set')
+  settleWaiter(engine, 'codec_set', null, { codec: 'H264', rtp_parameters: { mid: '1' } })
+  assert.deepEqual(await outcome(set), { value: { codec: 'H264', rtp_parameters: { mid: '1' } } })
+  const refused = waitFor(engine, 'codec_set')
+  const message = 'set_codec: this sidecar cannot encode AV1 here'
+  settleWaiter(engine, refusedAnswer(message), new Error(message))
+  assert.deepEqual(await outcome(refused), { error: message })
+  assert.equal(engine.waiting.size, 0)
 })

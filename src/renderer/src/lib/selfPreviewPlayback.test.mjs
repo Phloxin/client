@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { shouldPauseSelfPreview, syncSelfPreviewPlayback } from './selfPreviewPlayback.js'
+import {
+  selfScreenTileSeen,
+  selfScreenTileWatched,
+  shouldPauseSelfPreview,
+  syncSelfPreviewPlayback
+} from './selfPreviewPlayback.js'
 
 test('a self preview pauses whenever its window loses focus or visibility', () => {
   assert.equal(shouldPauseSelfPreview({ windowFocused: true, documentVisible: true }), false)
@@ -45,8 +50,6 @@ test('a synchronous play failure is safe during a focus transition', () => {
     )
   )
 })
-
-import { selfScreenTileSeen } from './selfPreviewPlayback.js'
 
 const SEEN = { windowFocused: true, documentVisible: true }
 const BLURRED = { windowFocused: false, documentVisible: true }
@@ -104,9 +107,7 @@ test('popped out, the pop-out window decides, whatever the main window shows', (
 })
 
 // Whether the self screen tile is watched (Stop previewing not chosen).
-import { selfScreenTileWatched } from './selfPreviewPlayback.js'
-
-test('selfScreenTileWatched: the self screen tile there and watched (C8)', () => {
+test('selfScreenTileWatched: the self screen tile there and watched', () => {
   const streams = [
     { tileId: 'a', isSelf: false, source: 'screen' },
     { tileId: 's', isSelf: true, source: 'screen' },

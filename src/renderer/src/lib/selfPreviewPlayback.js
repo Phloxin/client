@@ -14,7 +14,7 @@ export function syncSelfPreviewPlayback(video, paused) {
     const playing = video.play?.()
     if (playing && typeof playing.catch === 'function') playing.catch(() => {})
   } catch {
-    return
+    // A detached element throws instead of rejecting; there is nothing to resume.
   }
 }
 
@@ -37,8 +37,8 @@ export function selfScreenTileSeen({
   popoutWindow
 }) {
   if (!selfScreenTileWatched({ streams, watchedTileIds })) return false
-  const window = poppedOut ? popoutWindow : streamsShown ? mainWindow : null
-  return window != null && !shouldPauseSelfPreview(window)
+  const shownIn = poppedOut ? popoutWindow : streamsShown ? mainWindow : null
+  return shownIn != null && !shouldPauseSelfPreview(shownIn)
 }
 
 // Whether the sharer's own screen tile is there and watched: false once the person chose "Stop

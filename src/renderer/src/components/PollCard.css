@@ -1,0 +1,775 @@
+/* ============================================================================
+   POLL CARD: a poll message in chat. Header, question, the options as
+   recessed wells with a fill for each one's share of voters, and a footer.
+
+   Colour key: our own vote is the theme's own-reaction colour (--color-reaction)
+   on the fill, border, fill edge and marker, closed or not. The winner of a
+   closed poll gets an amber border and a still glow. The glow spreads under
+   the rows around it, which sit above it with opaque wells, so it never tints
+   another option; the option list is its own stacking context so the rows'
+   order stays inside the card.
+   ============================================================================ */
+
+.poll-card {
+  /* Halfway between the chat canvas and a raised surface, as an activity card. */
+  --poll-card-bg: color-mix(in srgb, var(--color-surface) 50%, var(--color-background-soft));
+  --poll-well: color-mix(in srgb, var(--color-background-mute) 55%, var(--poll-card-bg));
+  --poll-fill: color-mix(in srgb, var(--color-text) 11%, var(--poll-well));
+  --poll-needle: color-mix(in srgb, var(--color-text) 34%, var(--poll-well));
+  --poll-mine: var(--color-reaction, var(--color-primary));
+  --poll-mine-fill: color-mix(in srgb, var(--poll-mine) 24%, var(--poll-well));
+  --poll-mine-border: color-mix(in srgb, var(--poll-mine) 55%, transparent);
+  --poll-glow:
+    0 0 0 3px color-mix(in srgb, var(--color-primary) 16%, transparent),
+    0 0 16px 1px color-mix(in srgb, var(--color-primary) 30%, transparent);
+  container-type: inline-size;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 480px;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 14px 14px 12px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-lg);
+  background: var(--poll-card-bg);
+  color: var(--color-text);
+}
+
+/* Background Transparency: the card fades with the opacity setting. The wells
+   stay solid, which is what keeps the winner's glow off its neighbours. */
+html[data-transparency='true'] .poll-card {
+  background: color-mix(in srgb, var(--poll-card-bg) var(--transparency-opacity, 85%), transparent);
+}
+
+/* ── Header ────────────────────────────────────────────────────────────── */
+
+/* Wraps when the pills do not fit beside "Poll" (a narrow chat, an anonymous
+   poll), instead of pushing past the card's edge. */
+.poll-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+/* At the right end, also on a line of its own. */
+.poll-card-header > .poll-status {
+  margin-left: auto;
+}
+
+.poll-card-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.poll-card-kind svg {
+  color: var(--color-primary);
+}
+
+.poll-card-spacer {
+  flex: 1;
+}
+
+.poll-pill {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
+}
+
+.poll-status {
+  font-variant-numeric: tabular-nums;
+}
+
+.poll-status.ends-soon {
+  background: color-mix(in srgb, var(--color-warning) 14%, transparent);
+  color: color-mix(in srgb, var(--color-warning) 85%, var(--color-text));
+}
+
+/* ── Question ──────────────────────────────────────────────────────────── */
+
+.poll-card-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.poll-card-question {
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.poll-card-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.poll-hint-marker {
+  flex: none;
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid var(--color-text-tertiary);
+  border-radius: 50%;
+}
+
+.poll-hint-marker.check {
+  border-radius: 3.5px;
+}
+
+.poll-winner-check {
+  flex: none;
+  color: var(--color-primary);
+}
+
+/* ── Options ───────────────────────────────────────────────────────────── */
+
+.poll-card-options {
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.poll-option {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: stretch;
+  min-height: 40px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--poll-well);
+  overflow: hidden;
+  transition: border-color 0.12s ease;
+}
+
+.poll-option.mine {
+  border-color: var(--poll-mine-border);
+}
+
+/* Under its neighbours, so its glow passes beneath them. */
+.poll-option.winner {
+  z-index: 0;
+  border-color: var(--color-primary);
+  box-shadow: var(--poll-glow);
+}
+
+.poll-option.can-vote:has(.poll-option-vote:hover) {
+  border-color: color-mix(in srgb, var(--color-text) 26%, transparent);
+}
+
+.poll-option.can-vote:has(.poll-option-vote:hover) .poll-marker.radio:not(.on),
+.poll-option.can-vote:has(.poll-option-vote:hover) .poll-marker.check:not(.on) {
+  border-color: var(--color-text-secondary);
+}
+
+.poll-option.mine.can-vote:has(.poll-option-vote:hover) {
+  border-color: var(--poll-mine);
+}
+
+/* Each option's share, with a bright edge at its end. */
+.poll-option-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: var(--poll-fill);
+  box-shadow: inset -2px 0 0 var(--poll-needle);
+  pointer-events: none;
+}
+
+.poll-option.mine .poll-option-fill {
+  background: var(--poll-mine-fill);
+  box-shadow: inset -2px 0 0 var(--poll-mine);
+}
+
+/* A full bar has no end to mark, and its edge would sit on the row's border
+   and read as a thicker one. */
+.poll-option .poll-option-fill.full {
+  box-shadow: none;
+}
+
+.poll-card.animated .poll-option-fill {
+  transition:
+    width 0.25s ease,
+    background-color 0.15s ease;
+}
+
+.poll-option-vote {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 9px 8px 9px 12px;
+  border: none;
+  border-radius: calc(var(--radius-md) - 1px);
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--font-size-base);
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.poll-option-vote:disabled {
+  cursor: default;
+}
+
+.poll-option-vote[aria-disabled='true'] {
+  cursor: progress;
+}
+
+.poll-option-vote:focus-visible,
+.poll-option-results:focus-visible,
+.poll-option-remove:focus-visible {
+  outline-offset: -3px;
+}
+
+.poll-marker {
+  flex: none;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+}
+
+.poll-marker.radio,
+.poll-marker.check {
+  border: 1.5px solid var(--color-text-tertiary);
+}
+
+.poll-marker.radio {
+  border-radius: 50%;
+}
+
+.poll-marker.check {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+}
+
+.poll-marker.radio.on {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-color: var(--poll-mine);
+}
+
+.poll-marker.radio.on::after {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--poll-mine);
+}
+
+.poll-marker.check.on {
+  border: none;
+  background: var(--poll-mine);
+  /* The well's colour reads on the reaction colour in light and dark themes. */
+  color: var(--poll-well);
+}
+
+.poll-option-label {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.poll-option-emoji {
+  flex: none;
+  font-size: var(--font-size-lg);
+  line-height: 1;
+}
+
+.poll-option-text {
+  min-width: 0;
+  font-weight: var(--font-weight-medium);
+  overflow-wrap: anywhere;
+}
+
+.poll-option.mine .poll-option-text,
+.poll-option.winner .poll-option-text {
+  font-weight: var(--font-weight-semibold);
+}
+
+/* Kept on one line with the name, which is cut short rather than wrapped. */
+.poll-option-added {
+  display: inline-block;
+  max-width: calc(100% - 6px);
+  margin-left: 6px;
+  overflow: hidden;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-regular);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+
+/* Remove, on an option someone added, for the poll's author and moderators.
+   It shows on the row's hover or focus and keeps its place meanwhile, so the
+   results beside it never jump. */
+.poll-option-remove {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-self: center;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--color-danger) 18%, transparent);
+  color: var(--color-danger);
+  opacity: 0;
+  transition:
+    opacity 0.12s ease,
+    background-color 0.12s ease;
+}
+
+.poll-option:hover .poll-option-remove,
+.poll-option:focus-within .poll-option-remove {
+  opacity: 1;
+}
+
+.poll-option-remove:hover {
+  background: color-mix(in srgb, var(--color-danger) 28%, transparent);
+}
+
+/* The count and share; a button that lists the voters when there are any to name. */
+.poll-option-results {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-self: center;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  margin-right: 5px;
+  padding: 0 7px 0 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+button.poll-option-results {
+  cursor: pointer;
+}
+
+button.poll-option-results:hover,
+button.poll-option-results.open {
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
+  color: var(--color-text);
+}
+
+.poll-option-count {
+  min-width: 14px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.poll-option-percent {
+  width: 36px;
+  color: var(--color-text);
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.poll-option.winner .poll-option-percent {
+  color: var(--color-primary);
+}
+
+.poll-option.zero .poll-option-percent {
+  color: var(--color-text-secondary);
+}
+
+/* ── Voter avatars ─────────────────────────────────────────────────────── */
+
+.poll-avatars {
+  display: flex;
+  align-items: center;
+  padding-left: 6px;
+}
+
+/* Each overlaps the one before by 6px. The one before has a 2px wider circle
+   cut out where it is overlapped, so a gap shows through to what is behind. */
+.poll-avatar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: -6px;
+  overflow: hidden;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-primary) 16%, var(--poll-well));
+  color: var(--color-primary);
+  font-size: 10px;
+  font-weight: var(--font-weight-bold);
+}
+
+.poll-avatar:not(:last-child) {
+  mask: radial-gradient(circle 12px at 24px 50%, transparent 11.5px, #000 12px);
+}
+
+.poll-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* A narrow chat shows three. */
+@container (max-width: 400px) {
+  .poll-avatar:nth-child(n + 4) {
+    display: none;
+  }
+
+  .poll-avatar:nth-child(3) {
+    mask: none;
+  }
+
+  .poll-option-vote {
+    padding-right: 6px;
+  }
+
+  .poll-option-results {
+    gap: 7px;
+    padding: 0 6px 0 7px;
+  }
+
+  .poll-option-percent {
+    width: 34px;
+  }
+}
+
+/* ── Adding an option ──────────────────────────────────────────────────── */
+
+.poll-add-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 9px 12px;
+  border: 1px dashed var(--hairline-strong);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-base);
+  line-height: 1.4;
+  text-align: left;
+  transition:
+    border-color 0.12s ease,
+    color 0.12s ease,
+    background-color 0.12s ease;
+}
+
+.poll-add-open svg {
+  flex: none;
+}
+
+.poll-add-open:hover {
+  border-color: color-mix(in srgb, var(--color-primary) 55%, transparent);
+  background: color-mix(in srgb, var(--color-text) 4%, transparent);
+  color: var(--color-text);
+}
+
+.poll-add {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.poll-add-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 4px 6px 4px 12px;
+  border: 1px solid var(--color-primary);
+  border-radius: var(--radius-md);
+  background: var(--poll-well);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 12%, transparent);
+}
+
+.poll-add-row.invalid {
+  border-color: var(--color-danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-danger) 12%, transparent);
+}
+
+.poll-add-row[aria-busy='true'] {
+  opacity: 0.7;
+}
+
+.poll-add-emoji {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-left: -4px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--color-text) 6%, transparent);
+  color: var(--color-text-tertiary);
+}
+
+.poll-add-emoji:hover,
+.poll-add-emoji[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--color-text) 12%, transparent);
+  color: var(--color-text-secondary);
+}
+
+.poll-add-emoji:focus-visible {
+  outline-offset: 0;
+}
+
+.poll-add-emoji-glyph {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.poll-add-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-family-primary);
+  font-size: var(--font-size-base);
+  outline: none;
+}
+
+.poll-add-input::placeholder {
+  color: var(--color-text-muted);
+}
+
+.poll-add-counter {
+  flex: none;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.poll-add-counter.over {
+  color: var(--color-danger);
+}
+
+.poll-add-key {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-xs);
+  background: var(--color-background-mute);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.45;
+}
+
+@container (max-width: 400px) {
+  .poll-add-key {
+    display: none;
+  }
+}
+
+.poll-add-help {
+  padding-left: 2px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+}
+
+.poll-add-help.error {
+  color: var(--color-danger);
+}
+
+/* ── Footer ────────────────────────────────────────────────────────────── */
+
+.poll-card-footer {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* A poll message that came without its poll. */
+.poll-card-missing {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-sm);
+  font-style: italic;
+}
+
+/* ── Who voted ─────────────────────────────────────────────────────────── */
+
+.poll-voters {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  width: 240px;
+  padding: 4px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-background-soft);
+  box-shadow: var(--shadow-3);
+  outline: none;
+}
+
+.poll-voters-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.poll-voters-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.poll-voters-count {
+  flex: none;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.poll-voters-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 176px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-mention) transparent;
+}
+
+.poll-voter {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-base);
+}
+
+.poll-voter-avatar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  overflow: hidden;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent);
+  color: var(--color-primary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-bold);
+}
+
+.poll-voter-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.poll-voter-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.poll-voters-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-sm);
+}
+
+.poll-voters-retry {
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+}
+
+.poll-voters-retry:hover {
+  color: var(--color-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .poll-option,
+  .poll-option-remove,
+  .poll-add-open,
+  .poll-card.animated .poll-option-fill {
+    transition: none;
+  }
+}

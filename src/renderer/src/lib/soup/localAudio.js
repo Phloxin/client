@@ -13,6 +13,7 @@ import {
   DEFAULT_VOLUME_GATE_THRESHOLD
 } from '../levelActivity'
 import { createRnnoiseNodePool } from './rnnoiseNodePool'
+import { stopStreamTracks } from './streamTracks'
 
 // Where the mic is measured (see micGraph.js): the gate and the settings bar
 // read a graph's `level` point, and the ring, "talking" (muted warning,
@@ -20,7 +21,6 @@ import { createRnnoiseNodePool } from './rnnoiseNodePool'
 // whose chain failed to build: createSpeakingDetector then reads the raw
 // capture, which is what is sent.
 
-// The RNNoise WASM binary is fetched once and reused across AudioContexts.
 let rnnoiseBinaryPromise = null
 
 // ─── Shared 25 Hz audio ticker ────────────────────────────────────
@@ -56,9 +56,8 @@ function runAudioTicker() {
   if (audioTickerCallbacks.size === 0) stopAudioTicker()
 }
 
-// Registering runs once immediately, preserving the old detector/gate startup
-// behavior. The returned function is idempotent and stops the shared timer when
-// the last callback leaves.
+// Registering also runs the callback once immediately. The returned function is
+// idempotent and stops the shared timer when the last callback leaves.
 function registerAudioTickerCallback(callback) {
   audioTickerCallbacks.add(callback)
   if (audioTickerTimer === null) {
@@ -72,8 +71,8 @@ function registerAudioTickerCallback(callback) {
   }
 }
 
-// Fetch (once) the RNNoise WASM binary. The SIMD build is used automatically
-// where the platform supports it. The binary is reused across AudioContexts.
+// The RNNoise WASM binary, fetched once and shared by every AudioContext. The
+// library picks the SIMD build where the platform supports it.
 function getRnnoiseBinary() {
   if (!rnnoiseBinaryPromise) {
     rnnoiseBinaryPromise = loadRnnoise({
@@ -90,9 +89,8 @@ function getRnnoiseBinary() {
 
 // Shared AudioContext for the local mic chain. Reused across publishes so the
 // RNNoise worklet module is fetched/compiled once, not on every publish or
-// settings Apply (which used to rebuild the context and re-addModule each
-// time). Suspended on media reset rather than closed, so the compiled module
-// and the pooled RNNoise nodes (micRnnoisePool) survive for the next publish.
+// settings Apply. Suspended on media reset rather than closed, so the compiled
+// module and the pooled RNNoise nodes (micRnnoisePool) survive for the next publish.
 // RNNoise is trained on 48 kHz audio, so the rate is pinned.
 let micContext = null
 // Set when the context reports that its output device failed (it renders to
@@ -123,10 +121,9 @@ async function createRnnoiseProcessor(audioContext) {
   return new RnnoiseWorkletNode(audioContext, { maxChannels: 1, wasmBinary: binary })
 }
 
-// The mic chain's RNNoise nodes, reused across rebuilds in the same context. A
-// node's destroy() never reaches its processor, so a retired node would keep its
-// WASM instance until the context closes, and the renderer runs out of WASM
-// memory after about 124 of them. A stopped chain hands its node back instead.
+// The mic chain's RNNoise nodes, reused across rebuilds in the same context: a
+// retired node keeps its WASM instance until the context closes
+// (rnnoiseNodePool.js), so a stopped chain hands its node back instead.
 const micRnnoisePool = createRnnoiseNodePool(createRnnoiseProcessor)
 
 const micGraphCollaborators = {
@@ -289,12 +286,6 @@ export async function buildAudioProcessor(stream, micSettings, hooks = {}) {
   }
 }
 
-// Release a raw getUserMedia capture, closing the OS mic handle. Safe on null.
-// Only call once the capture no longer feeds a live processing graph.
-export function stopRawStream(stream) {
-  stream?.getTracks().forEach((track) => track.stop())
-}
-
 // Chromium binds its audio processing (AGC / noise suppression / echo
 // cancellation) to the shared capture source for a device, not to the individual
 // track. A getUserMedia on a device that is still open silently inherits the
@@ -320,7 +311,7 @@ const enqueueMicAcquire = createSerialQueue()
 // yourself, so the release and the re-open stay ordered.
 export function acquireMicCapture(micSettings, previousStream) {
   return enqueueMicAcquire(async () => {
-    stopRawStream(previousStream)
+    stopStreamTracks(previousStream)
     await new Promise((resolve) => setTimeout(resolve, MIC_SOURCE_RELEASE_MS))
     return navigator.mediaDevices.getUserMedia({ audio: micConstraints(micSettings) })
   })
@@ -474,8 +465,6 @@ export function createSpeakingDetector(
       onTalkingChange?.(nextTalking)
     }
   }
-  // 25Hz via the shared hidden-window-safe ticker. Registration invokes the
-  // callback once immediately, matching the previous startup behavior.
   const unregisterTicker = registerAudioTickerCallback(tick)
 
   return () => {
@@ -499,9 +488,8 @@ export function createSpeakingDetector(
     }
     // Only a context we created is ours to close; a shared playback context is
     // owned by getPlaybackContext() and must keep running for other streams.
-    // close() rejects (async) if the context is already closed — e.g. this
-    // cleanup runs twice during teardown. Skip when closed and swallow the
-    // rejection so it never surfaces as an uncaught promise error.
+    // close() rejects on a closed context (this cleanup can run twice during
+    // teardown), hence the state check and the swallowed rejection.
     if (ownContext && audioContext.state !== 'closed') audioContext.close().catch(() => {})
   }
 }

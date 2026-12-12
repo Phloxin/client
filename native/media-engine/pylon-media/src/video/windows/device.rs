@@ -1,7 +1,6 @@
 // The one D3D11 device the pattern producer or the capture, the video processor and the encoder
-// share, on an adapter whose vendor has
-// an encoder here: Intel's Quick Sync or NVIDIA's NVENC. For a capture it is the adapter that
-// drives the captured monitor.
+// share, on an adapter whose vendor has an encoder here: Intel's Quick Sync or NVIDIA's NVENC. For
+// a capture it is the adapter that drives the captured monitor.
 
 use std::sync::Arc;
 

@@ -1,13 +1,13 @@
-// The E2EE worker (server/backend/.voice_rewrite/PLAN-e2ee.md section 9). It owns both the MLS
-// group state and every RTCRtpScriptTransform of this client, so secrets never leave it: the
-// main thread only carries group events in and group requests out.
+// The E2EE worker. It owns both the MLS group state and every RTCRtpScriptTransform of this
+// client, so secrets never leave it: the main thread only carries group events in and group
+// requests out.
 //
 // All of this client's senders share one session (one kid, one counter), so nonces never repeat
-// across sources. Keys follow the plan's barrier: an epoch is decryptable as soon as this member
-// enters it, but frames are only sent under it after the node's Execute.
+// across sources. Keys follow a barrier: an epoch is decryptable as soon as this member enters
+// it, but frames are only sent under it after the node's Execute.
 //
-// Test modes (devtools, see index.js): 'static' derives every key from a shared text root like
-// phase 0 did, and 'passthrough' touches nothing. Both exist only to look at frames.
+// Test modes (devtools, see index.js): 'static' derives every key from a shared text root, and
+// 'passthrough' touches nothing. Both exist only to look at frames.
 import init, {
   E2eeSession,
   FrameSource,
@@ -21,15 +21,15 @@ import wasmUrl from './pkg/pylon_e2ee_bg.wasm?url'
 import { createEngineKids, sendingKeyHash } from './engineKids.js'
 
 const KID = 0
-// A client that isn't keyed this long after asking to join sends a fresh key package (5.3).
+// A client that isn't keyed this long after asking to join sends a fresh key package.
 const JOIN_TIMEOUT_MS = 15_000
-// Failed joins in a row before giving up on the call (5.3).
+// Failed joins in a row before giving up on the call.
 const MAX_FAILED_JOINS = 3
 // A key package refused as RateLimited is resent after the node's refill interval.
 const RATE_LIMIT_RETRY_MS = 5_000
-// How long an epoch stays decryptable after the Execute that replaced it (plan 4).
+// How long an epoch stays decryptable after the Execute that replaced it.
 const RETIRE_AFTER_MS = 10_000
-// How far behind a sender's newest counter a frame may arrive before it counts as a replay (3.4).
+// How far behind a sender's newest counter a frame may arrive before it counts as a replay.
 const REPLAY_WINDOW = 1024
 
 const STATIC_EPOCH = 0
@@ -72,7 +72,7 @@ let failedJoins = 0
 let awaitingKeys = false
 // The socket dropped while awaitingKeys, so the key package may have died with it.
 let resendOnResume = false
-// The epoch whose Welcome added us. Its Execute is when video may resume (5.5).
+// The epoch whose Welcome added us. Its Execute is when video may resume.
 let joinedEpoch = null
 let mediaReady = false
 let fatal = null
@@ -80,8 +80,8 @@ const retireTimers = new Set()
 
 // ─── Native encoders ─────────────────────────────────────────────
 // A native encoder seals this client's frames itself, with the client's own sender key and a kid
-// of its own. Registered engines are told whenever
-// that key changes, found by comparing after everything that can change it.
+// of its own. Registered engines are told whenever that key changes, found by comparing after
+// everything that can change it.
 const engineKids = createEngineKids()
 let nextEngine = 1
 // The hash (sendingKeyHash) of the sending key engines were last told of, or null when not
@@ -93,10 +93,15 @@ let staticSender = null
 const staticReceivers = new Map() // owner client id -> Receiver
 
 const ready = init({ module_or_path: wasmUrl }).then(() => {
-  // Start somewhere random in the lower half: with the static test root a reload reuses keys.
-  staticSender = new Sender(KID, crypto.getRandomValues(new Uint32Array(1))[0] >>> 1)
+  // A random start: with the static test root a reload reuses keys.
+  staticSender = new Sender(KID, randomCounterStart())
   rekeyStatic()
 })
+
+// A random frame counter start in the lower half of the u32 range.
+function randomCounterStart() {
+  return crypto.getRandomValues(new Uint32Array(1))[0] >>> 1
+}
 
 function post(message, transfer) {
   self.postMessage(message, transfer ?? [])
@@ -132,12 +137,7 @@ function errorName(err) {
 function ensureSession() {
   if (session || selfId == null) return session
   // A random counter start costs nothing and keeps nonces apart even if a key ever came back.
-  session = new E2eeSession(
-    selfId,
-    KID,
-    crypto.getRandomValues(new Uint32Array(1))[0] >>> 1,
-    REPLAY_WINDOW
-  )
+  session = new E2eeSession(selfId, KID, randomCounterStart(), REPLAY_WINDOW)
   return session
 }
 
@@ -194,13 +194,17 @@ function failJoin(reason) {
   failedJoins++
   console.warn(`[E2EE] join failed (${reason}), attempt ${failedJoins} of ${MAX_FAILED_JOINS}`)
   if (failedJoins >= MAX_FAILED_JOINS) {
-    fatal = 'e2ee-failed'
     clearJoinTimer()
-    publishStatus()
-    post({ type: 'fatal', reason: fatal })
+    failCall('e2ee-failed')
     return
   }
   sendKeyPackage()
+}
+
+function failCall(reason) {
+  fatal = reason
+  publishStatus()
+  post({ type: 'fatal', reason })
 }
 
 function markKeyed() {
@@ -223,10 +227,8 @@ function joinVoice(params, move) {
   try {
     session.setParams(params.ciphersuite, fromBase64(params.external_sender), params.format)
   } catch (err) {
-    fatal = 'update-required'
     console.error('[E2EE] node group params refused:', errorName(err))
-    publishStatus()
-    post({ type: 'fatal', reason: fatal })
+    failCall('update-required')
     return
   }
   // The old channel's group is useless in a new one. A reconnect into the same channel keeps it:
@@ -292,7 +294,6 @@ function commitAs(epoch) {
   out.free()
 }
 
-// One GroupEvent from the node (PLAN-e2ee.md 6.6).
 function handleGroupEvent(event) {
   if (!inVoice || fatal || !session) return
   const type = typeof event === 'string' ? event : Object.keys(event ?? {})[0]
@@ -372,7 +373,7 @@ function handleGroupEvent(event) {
       markKeyed()
       joinedEpoch = data.epoch
       // A rejoin into the group we were already sending in keeps video flowing. A first join
-      // waits for this epoch's Execute, so the first keyframe is one it can decrypt (5.5).
+      // waits for this epoch's Execute, so the first keyframe is one it can decrypt.
       mediaReady = rejoin
       break
     }
@@ -507,7 +508,7 @@ function registerEngine(request) {
     epoch: current.epoch,
     key: toBase64(current.key),
     kid,
-    counter: crypto.getRandomValues(new Uint32Array(1))[0] >>> 1
+    counter: randomCounterStart()
   })
 }
 
@@ -634,7 +635,7 @@ self.onrtctransform = async ({ transformer }) => {
     passed: 0,
     drops: {},
     // Video only: frames were dropped since the last good one, so the decoder needs a keyframe
-    // once frames decrypt again (5.5).
+    // once frames decrypt again.
     failing: false,
     lastDropLog: 0,
     abort: new AbortController()
@@ -746,7 +747,7 @@ function decryptFrame(stream, frame, controller) {
   frame.data = opened.buffer
   if (stream.failing) {
     stream.failing = false
-    // The decoder missed frames; ask the sender for a keyframe (5.5).
+    // The decoder missed frames; ask the sender for a keyframe.
     post({ type: 'keyframe', id: stream.id })
   }
   pass(stream, info, frame, opened, controller)

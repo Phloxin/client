@@ -9,9 +9,9 @@ import {
   toggleMarker
 } from './commands.js'
 
-// Keys both boxes share. Enter, ArrowUp, Escape and Tab differ
-// per box and stay with the view. Mod is Cmd on macOS, Ctrl elsewhere. Shift
-// with Backspace or Delete deletes as without it, as in a textarea.
+// Keys both boxes share. Enter, ArrowUp, Escape and Tab differ per box and
+// stay with the view. Mod is Cmd on macOS, Ctrl elsewhere. Shift with
+// Backspace or Delete deletes as without it, as in a textarea.
 export const COMPOSER_KEYS = Object.freeze({
   Backspace: deleteMentionBackward,
   'Shift-Backspace': deleteMentionBackward,

@@ -87,7 +87,7 @@ function BanListMenu({ bans = [], onUnban }) {
                 className="bl-unban"
                 onClick={() => unban(b.user.id)}
                 disabled={pending.has(b.user.id)}
-                title={`Unban ${b.user.name}`}
+                aria-label={`Unban ${b.user.name}`}
               >
                 <IconUserCheck size={15} />
                 Unban

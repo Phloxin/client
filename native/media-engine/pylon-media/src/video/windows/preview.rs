@@ -1,9 +1,8 @@
-// The preview's Windows half: the
-// picture area of the frame the encoder converted (an NV12 D3D11 texture of the converter's pool,
-// BT.709 limited range, possibly taller than the picture) copied to a staging texture of the
-// preview's own, read back without ever waiting on the GPU inside a device call, scaled down and
-// converted on the CPU (`video/preview_cpu.rs`), and compressed with libavcodec's JPEG encoder
-// (`video/jpeg.rs`). Nothing here runs on the encode path.
+// The preview's Windows half: the picture area of the frame the encoder converted (an NV12 D3D11
+// texture of the converter's pool, BT.709 limited range, possibly taller than the picture) copied
+// to a staging texture of the preview's own, read back without ever waiting on the GPU inside a
+// device call, scaled down and converted on the CPU (`video/preview_cpu.rs`), and compressed with
+// libavcodec's JPEG encoder (`video/jpeg.rs`). Nothing here runs on the encode path.
 
 use std::{
     sync::Arc,
@@ -29,7 +28,7 @@ use crate::{
     Error,
     video::{
         ffi::Frame,
-        jpeg::{Jpeg, open_jpeg},
+        jpeg::{Jpeg, jpeg_for},
         preview::{PreviewMaker, PreviewPicture, Stage, StageTimes, fit},
         preview_cpu::{Nv12, bt709_limited_to_jpeg, shrink},
     },
@@ -93,16 +92,6 @@ impl D3d11Preview {
         tracing::info!(width = size.0, height = size.1, "preview staging texture");
         self.staging = Some((texture.clone(), size));
         Ok(texture)
-    }
-
-    /// The JPEG encoder at `size`, opened again when it changes.
-    fn jpeg_for(&mut self, size: (u32, u32)) -> Result<&mut Jpeg, Error> {
-        if self.jpeg.as_ref().is_some_and(|jpeg| jpeg.size == size) {
-            return Ok(self.jpeg.as_mut().expect("checked above"));
-        }
-        self.jpeg = None;
-        let jpeg = open_jpeg(size)?;
-        Ok(self.jpeg.insert(jpeg))
     }
 }
 
@@ -178,7 +167,7 @@ impl PreviewMaker for D3d11Preview {
         // bytes, then the UV plane's `height / 2` rows; the guard keeps it mapped while read.
         let data = unsafe { std::slice::from_raw_parts(mapped.mapped.pData as *const u8, length) };
         let nv12 = Nv12::in_texture(data, pitch, height, width, height)?;
-        let jpeg = self.jpeg_for(output)?;
+        let jpeg = jpeg_for(&mut self.jpeg, output)?;
         {
             let mut planes = jpeg.planes()?;
             let started = times.start();

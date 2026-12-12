@@ -3,17 +3,17 @@
 //   viewBox   '0 0 1600 1000'
 //   screen    { x, y, width, height }  the 16:9 hole the video shows through (nothing is painted
 //             inside it except the closed curtains)
-//   crop      { x, y, width, height }  the narrow-frame viewBox (stage and orchestra, boxes out)
+//   crop      { x, y, width, height }  the narrow-frame viewBox (stage and the orchestra)
 //   portraitRadius  radius of a seat portrait at scale 1, in scene units
 //   svg       the scene markup. Stable ids:
 //             #wt-scene (root <svg>; classes wt-lights-dim, wt-curtains-closed switch the states)
 //             #wt-curtains-open (gathered side curtains), #wt-curtains-closed (drawn across)
-//             #wt-seats (40 <use class="wt-seat" data-seat=N data-section=..>)
+//             #wt-seats (40 <use class="wt-seat" data-seat=N data-section="orchestra">)
 //             #wt-dim (the house-lights overlay, a full-scene path with the screen cut out)
 //             #wt-lamps (lamp glows, above the overlay, turned low when dimmed)
 //             #wt-portraits (empty: the page puts portraits here, above the overlay)
-//             #wt-overlay (empty: the page puts the countdown here)
-//   seats     40 anchors { seat, section, row, x, y, scale, turn } in scene units. (x, y) is the
+//   seats     40 anchors { seat, section, row, x, y, scale, turn } in scene units: four rows of
+//             ten across the floor. (x, y) is the
 //             portrait centre; the portrait radius is portraitRadius * scale. `turn` is the seat's
 //             in-plane rotation in degrees (orchestra fan), informational.
 ;(function () {
@@ -159,7 +159,9 @@ ${seatArt()}
     [-1, 2],
     [1, 2],
     [-1, 3],
-    [1, 3]
+    [1, 3],
+    [-1, 4],
+    [1, 4]
   ]
   const seats = []
   const orchPlace = (r, side, i) => {
@@ -173,41 +175,20 @@ ${seatArt()}
       turn: f(-side * 1.0 * i)
     }
   }
-  // Box seats, left box, nearest the stage first. The right box mirrors them.
-  const BOX = [
-    { x: 246, y: 372, s: 0.64 },
-    { x: 195, y: 378, s: 0.67 },
-    { x: 143, y: 383, s: 0.7 },
-    { x: 90, y: 387, s: 0.73 }
-  ]
   let n = 0
   for (const rowNo of [2, 1, 3, 4]) {
     const r = ROWS.find((x) => x.row === rowNo)
     for (const [side, i] of CENTRE_OUT) seats.push({ seat: n++, ...orchPlace(r, side, i) })
   }
-  for (let i = 0; i < 4; i++) {
-    const b = BOX[i]
-    seats.push({ seat: n++, section: 'box-left', row: 1, x: b.x, y: b.y, scale: b.s, turn: 0 })
-    seats.push({ seat: n++, section: 'box-right', row: 1, x: W - b.x, y: b.y, scale: b.s, turn: 0 })
-  }
-
   function seatUse(a) {
-    let tr
-    if (a.section === 'orchestra')
-      tr = `translate(${a.x} ${a.y}) rotate(${a.turn}) scale(${a.scale})`
-    else {
-      const sk = a.section === 'box-left' ? -10 : 10
-      tr = `translate(${a.x} ${a.y}) skewY(${sk}) scale(${f(a.scale * 0.82 * 100) / 100} ${a.scale})`
-    }
+    const tr = `translate(${a.x} ${a.y}) rotate(${a.turn}) scale(${a.scale})`
     return `<use href="#wt-seat-art" class="wt-seat" data-seat="${a.seat}" data-section="${a.section}" transform="${tr}"/>`
   }
   const seatsSvg = () => {
-    // Far rows first so nearer rows overlap them; boxes far seat first.
-    const order = [...seats].sort((a, b) => {
-      if (a.section !== b.section) return a.section === 'orchestra' ? 1 : -1
-      if (a.section === 'orchestra') return a.row - b.row || Math.abs(b.x - VX) - Math.abs(a.x - VX)
-      return a.scale - b.scale
-    })
+    // Far rows first, so a nearer row overlaps the one behind it, and each row from its ends in.
+    const order = [...seats].sort(
+      (a, b) => a.row - b.row || Math.abs(b.x - VX) - Math.abs(a.x - VX)
+    )
     return order.map(seatUse).join('')
   }
 
@@ -346,52 +327,6 @@ ${seatArt()}
     )
     for (const l of LAMPS) out.push(lamp(l.x, l.y, l.s))
     return out.join('\n')
-  }
-
-  // The left box, behind its seats: interior, hood, drape, columns.
-  function leftBoxBack() {
-    return `
-<path d="M58 258L272 276L272 404L58 416Z" fill="url(#wt-g-fold)" opacity=".75"/>
-<path d="M58 258L272 276L272 404L58 416Z" fill="url(#wt-g-boxint)" opacity=".7"/>
-<path d="M58 258L272 276L272 404L58 416Z" fill="url(#wt-g-drape-shade)"/>
-<ellipse cx="160" cy="318" rx="96" ry="46" fill="url(#wt-g-pool)" opacity=".55"/>
-<path d="M36 236Q160 152 288 248L288 262Q160 178 36 252Z" fill="url(#wt-g-wood)"/>
-<path d="M36 236Q160 152 288 248" stroke="url(#wt-g-brass)" stroke-width="3.5" fill="none"/>
-<path d="M40 250Q160 174 286 258" stroke="#2a1208" stroke-width="1.5" fill="none" opacity=".7"/>
-<g transform="translate(166 186)">
-  <path d="M-16 6Q0 -14 16 6Q0 2 -16 6Z" fill="url(#wt-g-brass)"/>
-  <circle cx="0" cy="-8" r="5" fill="url(#wt-g-brass)" stroke="#6a4a16" stroke-width=".8"/>
-  <path d="M0 -20V-13" stroke="url(#wt-g-brass)" stroke-width="2.5"/>
-</g>
-<path d="M44 252L288 266L288 282Q262 300 236 284Q206 304 172 284Q138 306 104 282Q74 300 44 278Z" fill="url(#wt-g-valance)"/>
-<path d="M44 278Q74 300 104 282Q138 306 172 284Q206 304 236 284Q262 300 288 282" fill="none" stroke="#e2b85a" stroke-width="3" stroke-dasharray="1.6 1.8"/>
-<path d="M44 256L288 270" stroke="url(#wt-g-brass)" stroke-width="2.5"/>
-<g fill="url(#wt-g-brass)"><circle cx="104" cy="286" r="3.2"/><circle cx="172" cy="288" r="3.2"/><circle cx="236" cy="288" r="3.2"/></g>
-<rect x="46" y="262" width="16" height="160" fill="url(#wt-g-wood-h)"/>
-<rect x="43" y="258" width="22" height="9" rx="2" fill="url(#wt-g-brass)"/>
-<rect x="268" y="276" width="12" height="122" fill="url(#wt-g-wood-h)"/>
-<rect x="265" y="272" width="18" height="8" rx="2" fill="url(#wt-g-brass)"/>`
-  }
-
-  // The left box's rail and front, drawn over its seats.
-  function leftBoxFront() {
-    return `
-<path d="M38 418Q170 413 300 388L304 446Q172 488 42 480Z" fill="url(#wt-g-wood)"/>
-<path d="M44 432Q172 428 300 404" stroke="#2a1208" stroke-width="2" fill="none" opacity=".6"/>
-<path d="M66 444Q110 444 132 442L136 470Q100 472 70 470Z" fill="#3a1a0c" stroke="url(#wt-g-brass)" stroke-width="1.6"/>
-<path d="M208 434Q240 428 266 420L270 452Q242 462 212 466Z" fill="#3a1a0c" stroke="url(#wt-g-brass)" stroke-width="1.6"/>
-<ellipse cx="172" cy="452" rx="22" ry="17" fill="#2e1309" stroke="url(#wt-g-brass)" stroke-width="2.5"/>
-<g transform="translate(172 452)" fill="url(#wt-g-brass)">
-  <circle r="5"/><ellipse cx="0" cy="-10" rx="3" ry="5"/><ellipse cx="0" cy="10" rx="3" ry="5"/>
-  <ellipse cx="-11" cy="0" rx="5" ry="3"/><ellipse cx="11" cy="0" rx="5" ry="3"/>
-</g>
-<path d="M36 412Q170 407 302 382L302 392Q170 418 38 424Z" fill="url(#wt-g-cushion)"/>
-<path d="M34 411Q170 405 304 380" stroke="url(#wt-g-brass)" stroke-width="6" fill="none" stroke-linecap="round"/>
-<path d="M34 409Q170 403 304 378" stroke="#fff0b8" stroke-width="1.4" fill="none" opacity=".7"/>
-<path d="M42 478Q172 486 304 444L304 452Q172 498 42 488Z" fill="url(#wt-g-brass)"/>
-<path d="M66 486Q170 498 282 460Q262 498 210 514Q172 524 132 518Q90 510 66 486Z" fill="url(#wt-g-wood-dark)"/>
-<path d="M88 494Q170 504 262 474Q240 500 200 508Q170 514 136 510Q104 504 88 494Z" fill="none" stroke="#b5873e" stroke-width="1.4" opacity=".7"/>
-<g fill="url(#wt-g-brass)"><circle cx="172" cy="522" r="4"/><path d="M168 525L172 540L176 525Z"/></g>`
   }
 
   // ---------------------------------------------------------------- the proscenium
@@ -747,14 +682,11 @@ ${closedCurtains()}
 <g id="wt-proscenium">${proscenium()}</g>
 <g id="wt-floor">${carpet()}</g>
 <path d="M0 0H${W}V${H}H0Z${screenHole}" fill="url(#wt-g-housewarm)" fill-rule="evenodd"/>
-<g id="wt-boxes-back">${leftBoxBack()}<g transform="translate(${W} 0) scale(-1 1)">${leftBoxBack()}</g></g>
 <g id="wt-seats">${seatsSvg()}</g>
-<g id="wt-boxes-front">${leftBoxFront()}<g transform="translate(${W} 0) scale(-1 1)">${leftBoxFront()}</g></g>
 <path id="wt-dim" d="M0 0H${W}V${H}H0Z${screenHole}" fill="#07030a" fill-rule="evenodd"/>
 <path id="wt-spill" d="M80 ${SB + 7}A720 330 0 0 0 1520 ${SB + 7}Z" fill="url(#wt-g-spill)" style="mix-blend-mode:screen"/>
 <g id="wt-lamps">${lampGlows()}</g>
 <g id="wt-portraits"></g>
-<g id="wt-overlay"></g>
 </svg>`
 
   globalThis.theatreScene = {
@@ -762,7 +694,7 @@ ${closedCurtains()}
     width: W,
     height: H,
     screen: { ...SCREEN },
-    crop: { x: 300, y: 0, width: 1000, height: 1000 },
+    crop: { x: 212, y: 0, width: 1176, height: 1000 },
     portraitRadius: PR,
     svg,
     seats

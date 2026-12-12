@@ -1,8 +1,7 @@
 // Audio device observation, shared by the mic publish ladder and the playback
 // context. Device loss is the failure this exists for. A USB/Bluetooth
 // headset is one device with two halves, so when it drops the client loses
-// capture and playback in the same instant. Nothing in the app noticed this
-// before, because there was no devicechange listener anywhere in the renderer.
+// capture and playback in the same instant.
 
 // Which device ids the user has actually selected. Read through getters rather
 // than pushed in, so the log line always describes the live selection instead

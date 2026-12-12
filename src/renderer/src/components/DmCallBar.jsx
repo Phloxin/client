@@ -10,7 +10,8 @@ import {
   IconVideoFilled
 } from '@tabler/icons-react'
 import { useAnimationCategory } from '../context/SettingsContext'
-import { formatCallDuration } from '../lib/callMessages'
+import { useElapsed } from '../lib/activities/useElapsed'
+import { useSpeakingMap } from '../lib/speakingStore'
 import { collapseSection, spring } from '../lib/motionPresets'
 import './DmCallBar.css'
 
@@ -44,14 +45,14 @@ const fadeIn = (enabled, delay = 0.06) =>
       }
     : { initial: false }
 
+// Its own component so each tick redraws only this text.
 function CallTimer({ startedAt }) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [])
-  return <span className="dcb-timer">{formatCallDuration(now - startedAt)}</span>
+  const elapsed = useElapsed(startedAt, true)
+  return <span className="dcb-timer">{elapsed}</span>
 }
+
+// What a participant out of the call shows in place of a Ring button.
+const absentStatus = (e) => (e.status === 'ringing' ? 'Ringing…' : 'Offline')
 
 // The tooltip of a participant: their name and what stands out about them.
 function describe(e) {
@@ -185,14 +186,13 @@ export function DmCallBar({
       <button
         type="button"
         className={className}
-        title={`Watch ${e.name}'s stream`}
         aria-label={`Watch ${e.name}'s stream`}
         onClick={() => onWatchStream(e.id)}
       >
         <IconVideoFilled />
       </button>
     ) : (
-      <span className={className} role="img" aria-label="Streaming" title="Streaming">
+      <span className={className} role="img" aria-label="Streaming">
         <IconVideoFilled />
       </span>
     )
@@ -204,14 +204,14 @@ export function DmCallBar({
       <button
         type="button"
         className="dcb-ring"
-        title={`Ring ${e.name}`}
+        aria-label={`Ring ${e.name}`}
         disabled={pending.has(e.id)}
         onClick={() => ring(e.id)}
       >
         Ring
       </button>
     ) : (
-      <span className="dcb-status">{e.status === 'ringing' ? 'Ringing…' : 'Offline'}</span>
+      <span className="dcb-status">{absentStatus(e)}</span>
     )
   }
 
@@ -221,7 +221,7 @@ export function DmCallBar({
       className={`dcb-chip${e.inCall ? '' : ' absent'}${e.speaking ? ' speaking' : ''}${
         e.status === 'ringing' ? ' ringing' : ''
       }`}
-      title={describe(e)}
+      data-tooltip={describe(e)}
       layout={anim}
       {...placed}
       {...chipPop(anim)}
@@ -245,7 +245,6 @@ export function DmCallBar({
           <button
             type="button"
             className="dcb-avatar-ring"
-            title={`Ring ${e.name}`}
             aria-label={`Ring ${e.name}`}
             disabled={pending.has(e.id)}
             onClick={() => ring(e.id)}
@@ -298,7 +297,7 @@ export function DmCallBar({
                 <motion.span
                   key="more"
                   {...moreProps}
-                  title={entries
+                  data-tooltip={entries
                     .slice(shown.length)
                     .map((e) => e.name)
                     .join(', ')}
@@ -310,7 +309,7 @@ export function DmCallBar({
                   key="more"
                   {...moreProps}
                   type="button"
-                  title={`Show all ${entries.length}`}
+                  data-tooltip={`Show all ${entries.length}`}
                   onClick={onToggleExpanded}
                 >
                   +{more}
@@ -319,7 +318,7 @@ export function DmCallBar({
           </AnimatePresence>
         </motion.div>
         <div className="dcb-meta">
-          <span className="dcb-clock" title={joined ? 'In call' : 'Call in progress'}>
+          <span className="dcb-clock" data-tooltip={joined ? 'In call' : 'Call in progress'}>
             <IconPhoneFilled size={14} />
             {startedAt != null && <CallTimer startedAt={startedAt} />}
           </span>
@@ -327,7 +326,8 @@ export function DmCallBar({
             <button
               type="button"
               className="dcb-join"
-              title={join.title}
+              data-tooltip={join.title}
+              aria-label={join.title}
               disabled={join.disabled}
               onClick={join.onClick}
             >
@@ -338,7 +338,6 @@ export function DmCallBar({
             <button
               type="button"
               className="dcb-toggle"
-              title={expanded ? 'Collapse' : 'Expand'}
               aria-label={expanded ? 'Collapse call' : 'Expand call'}
               aria-expanded={expanded}
               onClick={onToggleExpanded}
@@ -368,9 +367,7 @@ export function DmCallBar({
                   (e.status === 'ring' ? (
                     <span className="dcb-ring">Ring</span>
                   ) : (
-                    <span className="dcb-status">
-                      {e.status === 'ringing' ? 'Ringing…' : 'Offline'}
-                    </span>
+                    <span className="dcb-status">{absentStatus(e)}</span>
                   ))}
               </span>
             </span>
@@ -383,15 +380,19 @@ export function DmCallBar({
 
 // A pane's place for the call bar, above its view. Always rendered, so the bar
 // folds in and out as a call starts and ends; keyed by the view, so a switch of
-// views brings its bar (or none) with it at once.
+// views brings its bar (or none) with it at once. `call.entriesFor(speaking)`
+// builds the participants with who is speaking, read here from `call.speaking`
+// (lib/speakingStore) so a ring flip redraws only the bar; a bar on its way out
+// keeps the entries it last had.
 export function DmCallBarSlot({ viewKey, call }) {
   const anim = useAnimationCategory('callBar')
+  const speaking = useSpeakingMap(call?.speaking)
   return (
     <AnimatePresence key={viewKey} initial={false}>
       {call && (
         <motion.div key="bar" className="dm-call-slot" {...collapseSection(anim)}>
           <div className="dm-call-pad">
-            <DmCallBar key={call.channelId} {...call} />
+            <DmCallBar key={call.channelId} {...call} entries={call.entriesFor(speaking)} />
           </div>
         </motion.div>
       )}

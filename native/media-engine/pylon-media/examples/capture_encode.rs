@@ -114,11 +114,10 @@ fn main() {
     let mut sizes = Vec::new();
     while began.elapsed() < Duration::from_secs(seconds) {
         for (at, event) in events.try_iter() {
-            eprintln!("event at {:.0} ms: {event:?}", at.saturating_duration_since(began).as_secs_f64() * 1000.0);
+            let ms = at.saturating_duration_since(began).as_secs_f64() * 1000.0;
+            eprintln!("event at {ms:.0} ms: {event:?}");
             match event {
-                CaptureEvent::Changed { width, height } => changes.push(json!({
-                    "ms": at.saturating_duration_since(began).as_secs_f64() * 1000.0, "width": width, "height": height
-                })),
+                CaptureEvent::Changed { width, height } => changes.push(json!({ "ms": ms, "width": width, "height": height })),
                 CaptureEvent::Ended => ended = true,
                 _ => {}
             }

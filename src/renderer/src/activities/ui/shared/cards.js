@@ -1,7 +1,10 @@
-// Shared by the casino bundles (blackjack, poker): playing cards and chip stacks as elements, the
-// turn-timer ring, a keyed child sync, `stage`, which plays one render's moves over the table and
-// ends them all at once when the next snapshot arrives, and `tile`, a panel floating over the game.
-// One global, `casino`. Styles are in casino.css.
+// Shared by the card games (blackjack, poker, Uno, Lucky Seven): playing cards and chip stacks as
+// elements, the turn-timer ring, a keyed child sync, `stage`, which plays one render's moves over
+// the table and ends them all at once when the next snapshot arrives, `effects`, the sounds, words
+// and pieces that play over a table besides those moves, `tile`, a panel floating over the game,
+// and the seat plate and ledger of the two chip games. One global, `casino`. Styles are in
+// casino.css. Loaded after bridge.js and room.js.
+/* global bridge, room */
 ;(() => {
   const RANK_TEXT = { 11: 'J', 12: 'Q', 13: 'K', 14: 'A' }
   const RANK_NAME = { 11: 'Jack', 12: 'Queen', 13: 'King', 14: 'Ace' }
@@ -19,6 +22,9 @@
     '<symbol id="cs-clubs" viewBox="0 0 100 100"><circle cx="50" cy="27" r="20"/><circle cx="27" cy="58" r="20"/><circle cx="73" cy="58" r="20"/><path d="M50 44c0 26-4 42-14 51h28c-10-9-14-25-14-51z"/><circle cx="50" cy="50" r="12"/></symbol>' +
     '<symbol id="cs-crown" viewBox="0 0 100 100"><path d="M10 70 6 28l24 20 20-30 20 30 24-20-4 42zM12 77h76v10H12z"/></symbol>' +
     '</defs></svg>'
+  // Beside the rounds or games a player has won.
+  const TROPHY =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10v2h3v3a4 4 0 0 1-3.4 3.95A5 5 0 0 1 13 14.9V18h3v3H8v-3h3v-3.1a5 5 0 0 1-3.6-2.95A4 4 0 0 1 4 8V5h3zm0 4H6v1a2 2 0 0 0 1 1.73zm10 0v2.73A2 2 0 0 0 18 8V7z"/></svg>'
 
   const L = 33
   const C = 50
@@ -110,6 +116,16 @@
 
   const rankText = (rank) => RANK_TEXT[rank] ?? String(rank)
   const money = (n) => Number(n || 0).toLocaleString('en-US')
+  // A net as the plates and the ledger print it: +340, −2,000 (a real minus sign), 0.
+  const signed = (n) => (n > 0 ? `+${money(n)}` : n < 0 ? `−${money(-n)}` : money(0))
+  // Ids compare as strings, so a number and its string are one client; null matches nothing.
+  const same = (a, b) => a != null && b != null && String(a) === String(b)
+  const span = (className, text) => {
+    const el = document.createElement('span')
+    el.className = className
+    if (text != null) el.textContent = text
+    return el
+  }
 
   function ensureSprite() {
     if (document.querySelector('.casino-sprite')) return
@@ -203,11 +219,9 @@
     const list = chipsFor(amount, stacks * STACK)
     const towers = []
     for (let i = 0; i < list.length; i += STACK) {
-      const tower = document.createElement('span')
-      tower.className = 'stack'
+      const tower = span('stack')
       for (const d of list.slice(i, i + STACK)) {
-        const chip = document.createElement('span')
-        chip.className = 'chip'
+        const chip = span('chip')
         chip.dataset.d = String(d)
         tower.appendChild(chip)
       }
@@ -217,8 +231,7 @@
   }
 
   function chips(amount, stacks = 1) {
-    const el = document.createElement('span')
-    el.className = 'chips'
+    const el = span('chips')
     setChips(el, amount, stacks)
     return el
   }
@@ -236,11 +249,28 @@
 
   function crown() {
     ensureSprite()
-    const el = document.createElement('span')
-    el.className = 'crown'
+    const el = span('crown')
     el.title = 'Leader'
     el.innerHTML = '<svg viewBox="0 0 100 100" aria-hidden="true"><use href="#cs-crown"/></svg>'
     return el
+  }
+
+  // Puts the leader's crown in `parent` (before `before`, or last) or takes it out.
+  function setCrown(parent, on, before = null) {
+    const had = parent.querySelector('.crown')
+    if (on && !had) parent.insertBefore(crown(), before)
+    if (!on) had?.remove()
+  }
+
+  // One entry of a rules legend `dl`: the cards, then the name in bold and what it does.
+  function legendEntry(dl, cards, name, text) {
+    const dt = document.createElement('dt')
+    dt.append(...cards)
+    const dd = document.createElement('dd')
+    const b = document.createElement('b')
+    b.textContent = name
+    dd.append(b, text)
+    dl.append(dt, dd)
   }
 
   // ── Turn timer ────────────────────────────────────────────────────────────
@@ -249,8 +279,7 @@
 
   // The ring that goes around an avatar; `timer` runs it.
   function ring() {
-    const el = document.createElement('span')
-    el.className = 'ring'
+    const el = span('ring')
     el.hidden = true
     const half = '<i><b></b></i><i><b></b></i>'
     el.innerHTML = `<span class="ring-ok">${half}</span><span class="ring-hot">${half}</span>`
@@ -303,6 +332,80 @@
     )
     for (const anim of anims) anim.currentTime = total - left
     timers.set(el, anims)
+  }
+
+  // ── Seat plate and ledger (blackjack, poker) ──────────────────────────────
+
+  // A seated client's plate: the avatar in its timer ring, the name, the stack, the net line and
+  // the tag on the upper edge, for the bundle to fill.
+  function plate(id) {
+    const el = document.createElement('div')
+    el.className = 'plate'
+    const wrap = span('avatar-wrap')
+    wrap.append(room.avatarEl(id), ring())
+    const text = span('plate-text')
+    const name = span('plate-name')
+    name.append(span('', room.nameOf(id)))
+    const net = span('plate-net')
+    net.hidden = true
+    text.append(name, span('plate-stack'), net)
+    const tag = span('tag')
+    tag.hidden = true
+    el.append(wrap, text, tag)
+    el.dataset.avatar = room.avatarOf(id) ?? ''
+    return el
+  }
+
+  // The name and avatar follow the client list, which may arrive after the seat.
+  function refreshPlate(el, id) {
+    if (!el || id == null) return
+    const name = el.querySelector('.plate-name > span')
+    if (name.textContent !== room.nameOf(id)) name.textContent = room.nameOf(id)
+    const avatar = room.avatarOf(id) ?? ''
+    if (el.dataset.avatar !== avatar) {
+      el.dataset.avatar = avatar
+      el.querySelector('.avatar').replaceWith(room.avatarEl(id))
+    }
+  }
+
+  // The net line under the stack: green above 0, red below, hidden at 0.
+  function setNet(el, net) {
+    const line = el?.querySelector('.plate-net')
+    if (!line) return
+    line.hidden = !net
+    line.textContent = net ? signed(net) : ''
+    line.classList.toggle('up', net > 0)
+    line.classList.toggle('down', net < 0)
+  }
+
+  // The ledger's rows, highest net first: everyone who sat down, what they bought from the bank,
+  // the chips they hold, the cells `more(id)` adds, and the net the server worked out.
+  function ledgerRows(view, more = () => []) {
+    const netOf = (id) => Number(view.net[String(id)] ?? 0)
+    const cell = (text, className = '') => {
+      const td = document.createElement('td')
+      if (className) td.className = className
+      if (text != null) td.textContent = text
+      return td
+    }
+    const ids = Object.keys(view.net ?? {}).sort((a, b) => netOf(b) - netOf(a))
+    return ids.map((id) => {
+      const tr = document.createElement('tr')
+      tr.classList.toggle('me', same(id, room.you))
+      const who = cell(null, 'who')
+      const inner = span('who-inner')
+      inner.append(room.avatarEl(id), span('who-name', room.nameOf(id)))
+      who.append(inner)
+      const n = netOf(id)
+      tr.append(
+        who,
+        cell(money(view.bought[id] ?? 0)),
+        cell(money(view.chips[String(id)] ?? 0)),
+        ...more(id),
+        cell(signed(n), `net${n > 0 ? ' up' : n < 0 ? ' down' : ''}`)
+      )
+      return tr
+    })
   }
 
   // ── Keyed children ────────────────────────────────────────────────────────
@@ -604,6 +707,99 @@
     }
   }
 
+  // ── Table effects (Uno, Lucky Seven) ──────────────────────────────────────
+
+  const POP = [
+    { opacity: 0, transform: 'translate(-50%, -50%) scale(0.5)' },
+    { opacity: 1, transform: 'translate(-50%, -50%) scale(1.12)', offset: 0.16 },
+    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.26 },
+    { opacity: 1, transform: 'translate(-50%, -50%) scale(1)', offset: 0.8 },
+    { opacity: 0, transform: 'translate(-50%, -75%) scale(1)' }
+  ]
+  const BLINK = [
+    { opacity: 0 },
+    { opacity: 1, offset: 0.15 },
+    { opacity: 1, offset: 0.8 },
+    { opacity: 0 }
+  ]
+
+  // What plays over a table besides the moves of its stage `fx`, whose `.fx` element is `layer`:
+  // the sounds, the words that pop up and go, and pieces in `colors` thrown over the table.
+  function effects(fx, layer, colors) {
+    // Sounds go by the clock alone, so moves that are cut short play none of what was left.
+    const cues = new Set()
+    function cue(name, delay = 0) {
+      const id = setTimeout(() => {
+        cues.delete(id)
+        bridge.sound(name)
+      }, delay)
+      cues.add(id)
+    }
+
+    // Ends every move, the ones a move's end started included, and every sound still to come.
+    function settle() {
+      for (const id of cues) clearTimeout(id)
+      cues.clear()
+      for (let i = 0; i < 8 && fx.busy; i++) fx.snap()
+    }
+
+    // Shows `el` in `parent` for `ms` from `delay`, then takes it out.
+    function pop(parent, el, delay, ms) {
+      fx.at(delay, () => {
+        parent.appendChild(el)
+        el.animate(motion.reduced ? BLINK : POP, { duration: ms, fill: 'both' })
+        fx.at(ms, () => el.remove())
+      })
+    }
+
+    // Small pieces thrown over the table; make(i, base) gives each its start and its frames.
+    function bits(n, make) {
+      if (motion.reduced) return
+      const base = layer.getBoundingClientRect()
+      const els = []
+      let longest = 0
+      for (let i = 0; i < n; i++) {
+        const { x, y, frames, duration, delay = 0 } = make(i, base)
+        const el = document.createElement('i')
+        el.className = i % 3 === 0 ? 'bit round' : 'bit'
+        el.style.left = `${x - base.left}px`
+        el.style.top = `${y - base.top}px`
+        el.style.background = colors[i % colors.length]
+        layer.appendChild(el)
+        el.animate(frames, {
+          duration,
+          delay,
+          fill: 'both',
+          easing: 'cubic-bezier(0.15, 0.7, 0.3, 1)'
+        })
+        els.push(el)
+        longest = Math.max(longest, duration + delay)
+      }
+      fx.at(longest, () => els.forEach((el) => el.remove()))
+    }
+
+    function confetti() {
+      bits(80, (_i, base) => {
+        const fall = base.height * (0.65 + Math.random() * 0.4)
+        const drift = Math.round((Math.random() - 0.5) * 140)
+        const spin = Math.round((Math.random() - 0.5) * 1080)
+        return {
+          x: base.left + Math.random() * base.width,
+          y: base.top - 12,
+          delay: Math.random() * 600,
+          duration: 1700 + Math.random() * 1300,
+          frames: [
+            { transform: 'translate(0, 0) rotate(0deg)', opacity: 1 },
+            { opacity: 1, offset: 0.8 },
+            { transform: `translate(${drift}px, ${fall}px) rotate(${spin}deg)`, opacity: 0 }
+          ]
+        }
+      })
+    }
+
+    return { cue, settle, pop, bits, confetti }
+  }
+
   // ── Floating tiles ────────────────────────────────────────────────────────
 
   // A tile (`.tile`, casino.css) that floats over the game and leaves it playable: dragged by its
@@ -659,19 +855,27 @@
   }
 
   window.casino = {
+    TROPHY,
     card,
     setCard,
     chips,
     setChips,
     rackChip,
-    crown,
+    setCrown,
+    legendEntry,
     ring,
     timer,
+    plate,
+    refreshPlate,
+    setNet,
+    ledgerRows,
     sync,
     stage,
+    effects,
     tile,
     motion,
     money,
-    rankText
+    same,
+    span
   }
 })()

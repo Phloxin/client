@@ -170,11 +170,23 @@ impl Options {
     pub(crate) fn new(pairs: &[(&str, String)]) -> Options {
         let mut options = Options(ptr::null_mut());
         for (key, value) in pairs {
-            let (key, value) = (CString::new(*key).unwrap_or_default(), CString::new(value.as_str()).unwrap_or_default());
-            // SAFETY: both strings are copied by av_dict_set.
-            unsafe { ff::av_dict_set(&mut options.0, key.as_ptr(), value.as_ptr(), 0) };
+            options.set(key, value);
         }
         options
+    }
+
+    /// Sets `key` to `value`, in place of what it was.
+    pub(crate) fn set(&mut self, key: &str, value: &str) {
+        let (key, value) = (CString::new(key).unwrap_or_default(), CString::new(value).unwrap_or_default());
+        // SAFETY: both strings are copied by av_dict_set.
+        unsafe { ff::av_dict_set(&mut self.0, key.as_ptr(), value.as_ptr(), 0) };
+    }
+
+    /// Sets what PYLON_MEDIA_ENCODER_OPTIONS names, after the encoder's own options.
+    pub(crate) fn set_extra(&mut self) {
+        for (key, value) in extra_options() {
+            self.set(key, value);
+        }
     }
 
     /// The keys nobody took.
@@ -198,5 +210,43 @@ impl Drop for Options {
     fn drop(&mut self) {
         // SAFETY: the dictionary is owned.
         unsafe { ff::av_dict_free(&mut self.0) };
+    }
+}
+
+/// `key=value` pairs separated by commas, as PYLON_MEDIA_ENCODER_OPTIONS gives them. A part
+/// without `=` or with an empty key is left out.
+fn extra_options_from(text: &str) -> Vec<(String, String)> {
+    text.split(',')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+        .filter(|(key, _)| !key.is_empty())
+        .collect()
+}
+
+/// Options for the encoder from PYLON_MEDIA_ENCODER_OPTIONS (`key=value` pairs separated by
+/// commas), a switch for measurement and support: they are set after the encoder's own and so
+/// replace them, and one the encoder does not know fails its opening. Read once; unset, none.
+fn extra_options() -> &'static [(String, String)] {
+    static EXTRA: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    EXTRA.get_or_init(|| {
+        let extra = std::env::var("PYLON_MEDIA_ENCODER_OPTIONS").map(|text| extra_options_from(&text)).unwrap_or_default();
+        if !extra.is_empty() {
+            tracing::info!(options = ?extra, "encoder options from PYLON_MEDIA_ENCODER_OPTIONS");
+        }
+        extra
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_options_are_pairs_separated_by_commas() {
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        assert_eq!(extra_options_from("low_power=1"), vec![pair("low_power", "1")]);
+        assert_eq!(extra_options_from(" preset = p1 , async_depth=2,"), vec![pair("preset", "p1"), pair("async_depth", "2")]);
+        assert_eq!(extra_options_from(""), vec![]);
+        assert_eq!(extra_options_from("no-value,=1"), vec![]);
     }
 }

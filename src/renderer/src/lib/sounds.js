@@ -1,6 +1,6 @@
 // ─── Local UI feedback & notification sounds ─────────────────────
 // Short blips played locally, independent of the voice pipeline's master volume
-// in soup.js. They DO follow the user's chosen output device (see
+// in soup/playback.js. They DO follow the user's chosen output device (see
 // setSoundOutputDevice below) so they come out the same speakers/headset as
 // everything else. Two classes with different deafen behaviour:
 //   • Direct UI feedback for the local user's own actions (toggling mic/sound
@@ -273,9 +273,8 @@ export function sectionSounds(packId, section) {
     .filter((s) => s.noSound || s.filename)
 }
 
-// Whether the local user is currently deafened. Mirrored in from the sidebar
-// (setSoundsDeafened) the same way enable prefs and the output device are, so
-// the non-React sounds module can gate notification playback without prop drilling.
+// Mirrored in from the sidebar (setSoundsDeafened) the same way enable prefs and
+// the output device are, so this non-React module can gate notification playback.
 let deafened = false
 
 export function setSoundsDeafened(value) {
@@ -293,7 +292,7 @@ export function isSoundsDeafened() {
 //   • 'on'  — plays, but silenced while deafened ("sound muted").
 //   • 'pin' — plays and bypasses deafen, so it's heard no matter what.
 // The settings layer pushes the user's saved preferences in via setSoundStateMap
-// (see SettingsContext), the same way it pushes output device/volume into soup.js.
+// (see SettingsContext), the same way it pushes output device/volume into soup.
 let soundState = {}
 
 export function setSoundStateMap(map) {
@@ -325,11 +324,10 @@ export function setSoundVolume(value) {
 // stale element pointing at the old pack's file.
 const cache = new Map()
 
-// Current output-device sink id for these sounds. Mirrored in from SettingsContext
-// the same way soup.js's playback context gets it, so UI/notification sounds follow
-// the user's chosen output device instead of always hitting the system default.
+// Mirrored in from SettingsContext the same way soup's playback context gets it.
 // HTMLMediaElement.setSinkId takes the literal 'default' for the default device
-// (unlike AudioContext, which wants '' — see applyOutputDeviceToContext in soup.js).
+// (unlike AudioContext, which wants '' — see applyOutputDeviceToContext in
+// soup/playback.js).
 let outputSinkId = 'default'
 
 // Route a single Audio element to the current output device. No-op when the
@@ -344,9 +342,8 @@ function applySink(el) {
   })
 }
 
-// Push the user's chosen output device into this module. Re-routes any already
-// created (cached) elements so a device change takes effect immediately, not
-// just for sounds played for the first time afterward.
+// Re-routes the cached elements too, so a device change takes effect at once,
+// not only for sounds played for the first time afterward.
 export function setSoundOutputDevice(deviceId) {
   outputSinkId = deviceId || 'default'
   for (const el of cache.values()) applySink(el)

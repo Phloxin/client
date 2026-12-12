@@ -23,7 +23,7 @@ function SegmentedTabs({ tabs, active, onChange, ariaLabel, className = '' }) {
           aria-selected={active === tab.id}
           className={`seg-tab${active === tab.id ? ' active' : ''}`}
           disabled={tab.disabled}
-          title={tab.title}
+          data-tooltip={tab.title}
           onClick={() => onChange(tab.id)}
         >
           {active === tab.id && (

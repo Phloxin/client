@@ -25,14 +25,6 @@
 ;(() => {
   const NS = 'http://www.w3.org/2000/svg'
   const PATHS = {
-    'player-play': { filled: false, d: ['M7 4v16l13 -8l-13 -8'] },
-    'player-pause': {
-      filled: false,
-      d: [
-        'M6 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12',
-        'M14 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12'
-      ]
-    },
     volume: {
       filled: false,
       d: [
@@ -152,7 +144,6 @@
         'M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3'
       ]
     },
-    'player-skip-forward': { filled: false, d: ['M4 5v14l12 -7l-12 -7', 'M20 5l0 14'] },
     'alert-triangle': {
       filled: false,
       d: [
@@ -163,11 +154,6 @@
     },
     'chevron-down': { filled: false, d: ['M6 9l6 6l6 -6'] },
     'chevron-right': { filled: false, d: ['M9 6l6 6l-6 6'] },
-    x: { filled: false, d: ['M18 6l-12 12', 'M6 6l12 12'] },
-    refresh: {
-      filled: false,
-      d: ['M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4', 'M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4']
-    },
     dots: {
       filled: false,
       d: [

@@ -103,12 +103,21 @@
     const run = (budget = REBUILD_FIRST_MS) => {
       if (timer === null) pump(budget)
     }
+    const stop = () => {
+      if (timer !== null) clearTimeout(timer)
+      timer = null
+    }
+
+    // Lets go of the checkpoints past log[index] and returns the newest one left, if any.
+    function checkpointFor(index) {
+      while (checkpoints.length && checkpoints.at(-1).at > index) release(checkpoints.pop())
+      return checkpoints.at(-1)
+    }
 
     // Takes the ink back to before log[index] changed.
     function rewind(index) {
       if (index >= drawn) return
-      while (checkpoints.length && checkpoints.at(-1).at > index) release(checkpoints.pop())
-      const from = checkpoints.at(-1)
+      const from = checkpointFor(index)
       if (from) {
         ctx.save()
         ctx.globalCompositeOperation = 'copy'
@@ -142,8 +151,7 @@
     // drawn again, inside it; this is what keeps an undo quick however many marks came after.
     function takeOut(index, removed, wasSettled) {
       const box = boxOfAll(removed)
-      while (checkpoints.length && checkpoints.at(-1).at > index) release(checkpoints.pop())
-      const from = checkpoints.at(-1)
+      const from = checkpointFor(index)
       const start = from ? from.at : 0
       let touching = null
       if (wasSettled && box && box.w * box.h <= W * H * PATCH_MAX_AREA) {
@@ -224,8 +232,7 @@
       state.max = snapshot.max ?? state.max
       state.ready = true
       showPartial = true
-      if (timer !== null) clearTimeout(timer)
-      timer = null
+      stop()
       run(LOAD_FIRST_MS)
     }
 
@@ -262,8 +269,7 @@
         case 'clear': {
           const removed = log
           blank()
-          if (timer !== null) clearTimeout(timer)
-          timer = null
+          stop()
           if (busy) emitProgress(null)
           busy = false
           emitInk()

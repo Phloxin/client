@@ -2,13 +2,8 @@
 // with the server's `code` and the HTTP `status` on the error.
 
 import { authFetch } from '../auth.js'
+import { jsonInit } from '../http.js'
 import { apiBase, throwIfError } from '../serverConfig.js'
-
-const json = (body) => ({
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify(body)
-})
 
 // What a room can be opened for: [{ id, name, required_clients: { min, max } }].
 export async function listActivities() {
@@ -22,7 +17,7 @@ export async function listActivities() {
 export async function openRoom(channelId, activityId) {
   const res = await authFetch(
     `${apiBase()}/channels/${encodeURIComponent(channelId)}/activities`,
-    json({ activity_id: activityId })
+    jsonInit('POST', { activity_id: activityId })
   )
   await throwIfError(res)
   return res.json()

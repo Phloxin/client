@@ -1,4 +1,6 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+
+import { PREVIEW_MAX_HEIGHT, diagramSize, previewLayout } from './mermaidSize.js'
 
 // ```mermaid fenced blocks in messages, rendered to SVG. Mermaid itself is
 // imported on the first diagram so the chat bundle doesn't carry it.
@@ -178,6 +180,13 @@ export function MermaidBlock({ code, onOpen }) {
   const [result, setResult] = useState(null)
   const cached = cache.get(key)
   const svg = typeof cached === 'string' ? cached : result?.key === key ? result.svg : null
+  // Large diagrams get a bounded preview, but only where the lightbox can show
+  // the whole thing; without one (the file viewer) they render at full size.
+  const canOpen = Boolean(onOpen)
+  const preview = useMemo(
+    () => (canOpen && svg ? previewLayout(diagramSize(svg)) : null),
+    [svg, canOpen]
+  )
 
   useEffect(() => {
     if (typeof cache.get(key) === 'string') return
@@ -198,6 +207,28 @@ export function MermaidBlock({ code, onOpen }) {
         url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(standalone)}`,
         name: 'diagram.svg'
       })
+    }
+    if (preview) {
+      // The button has no handler: its click, mouse or keyboard, bubbles to the
+      // box so the lightbox opens once.
+      return (
+        <div
+          className="chat-mermaid zoomable collapsed"
+          style={{
+            '--chat-mermaid-preview-width': `${preview.width}px`,
+            '--chat-mermaid-preview-height': `${PREVIEW_MAX_HEIGHT}px`
+          }}
+          onClick={open}
+        >
+          <div
+            className={`chat-mermaid-preview${preview.cropped ? ' cropped' : ''}`}
+            dangerouslySetInnerHTML={{ __html: svg }}
+          />
+          <button type="button" className="chat-mermaid-more">
+            See full diagram…
+          </button>
+        </div>
+      )
     }
     return (
       <div

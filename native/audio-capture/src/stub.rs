@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{CHANNELS, FRAME_MS, FRAME_SAMPLES_PER_CH, SAMPLE_RATE};
+use crate::{CHANNELS, FRAME_BYTES, FRAME_MS, FRAME_SAMPLES_PER_CH, SAMPLE_RATE};
 
 pub fn spawn(
   stop_flag: Arc<AtomicBool>,
@@ -24,7 +24,7 @@ pub fn spawn(
     let mut frames_sent: u64 = 0;
 
     while !stop_flag.load(Ordering::SeqCst) {
-      let mut bytes = Vec::with_capacity(FRAME_SAMPLES_PER_CH * CHANNELS * 4);
+      let mut bytes = Vec::with_capacity(FRAME_BYTES);
       for _ in 0..FRAME_SAMPLES_PER_CH {
         let sample = phase.sin() * GAIN;
         phase = (phase + phase_step) % std::f32::consts::TAU;

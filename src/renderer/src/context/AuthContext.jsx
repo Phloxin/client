@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useState } from 'react'
 import { setAuthTokens, clearAuthTokens } from '../lib/auth'
+import { clearServerTime, setServerTime } from '../lib/serverClock'
 
 const AuthContext = createContext(null)
 
@@ -18,6 +19,8 @@ export function AuthProvider({ children }) {
   // pair, so nothing keyed on `token` can send a request without it.
   const applyAuthResponse = useCallback(async (data) => {
     await setAuthTokens(data)
+    // The server's clock, for deadlines it sets (a poll closing).
+    setServerTime(data.server_time)
     setToken({})
     setSession(data.session)
     setClient(data.client)
@@ -26,6 +29,7 @@ export function AuthProvider({ children }) {
 
   const clearAuth = useCallback(() => {
     clearAuthTokens()
+    clearServerTime()
     setToken(null)
     setSession(null)
     setClient(null)

@@ -6,6 +6,7 @@ import { useAnimationCategory } from '../context/SettingsContext'
 import { overlayPop, scrimFade } from '../lib/motionPresets'
 import { renderMarkdown, highlightCode } from '../lib/markdown'
 import { fileExtension, formatBytes } from '../lib/attachments'
+import { readTextPrefix } from '../lib/textPreview'
 import './FileViewer.css'
 
 // Only this much of a file is fetched for the preview — attachments run up to
@@ -19,27 +20,6 @@ const MARKDOWN_TABS = [
   { id: 'rendered', label: 'Preview' },
   { id: 'source', label: 'Source' }
 ]
-
-// Read at most `limit` bytes of the response as UTF-8 and cancel the rest of
-// the download. A multi-byte character cut at the limit stays buffered in the
-// streaming decoder rather than turning into a replacement glyph.
-async function readTextPrefix(res, limit) {
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let text = ''
-  let received = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) return { text: text + decoder.decode(), truncated: false }
-    if (received + value.length > limit) {
-      text += decoder.decode(value.subarray(0, limit - received), { stream: true })
-      reader.cancel().catch(() => {})
-      return { text, truncated: true }
-    }
-    received += value.length
-    text += decoder.decode(value, { stream: true })
-  }
-}
 
 // In-app viewer for text attachments (.txt, .md, source files). `kind` comes
 // from previewKind(): markdown gets a rendered/source toggle, everything else
@@ -118,7 +98,7 @@ function FileViewer({ src, name, size, kind, onClose, onDownload }) {
       >
         <div className="file-viewer-header">
           <IconFileText size={18} className="file-viewer-icon" />
-          <span className="file-viewer-name" title={name}>
+          <span className="file-viewer-name" data-tooltip={name}>
             {name}
           </span>
           {size != null && <span className="file-viewer-size">{formatBytes(size)}</span>}
@@ -131,10 +111,10 @@ function FileViewer({ src, name, size, kind, onClose, onDownload }) {
               ariaLabel="Markdown view"
             />
           )}
-          <button type="button" className="file-viewer-btn" title="Download" onClick={onDownload}>
+          <button type="button" className="file-viewer-btn" aria-label="Download" onClick={onDownload}>
             <IconDownload size={18} />
           </button>
-          <button type="button" className="file-viewer-btn" title="Close" onClick={onClose}>
+          <button type="button" className="file-viewer-btn" aria-label="Close" onClick={onClose}>
             <IconX size={18} />
           </button>
         </div>

@@ -1,5 +1,5 @@
-// Chat attachment helpers: the server's upload limits, size formatting, and
-// which files the in-app viewer can show as text.
+// Chat attachment helpers: the server's upload limits, size formatting, the
+// composer's pending files, and which files the in-app viewer can show as text.
 
 // The `limits` the connected server advertises in GET /server, read at connect
 // (null while disconnected). The server enforces these too, but it rejects an
@@ -32,14 +32,13 @@ export function formatBytes(bytes) {
 // attachments ({ file } entries) and the ones that would break a server limit.
 // Returns { accepted: File[], rejected: [{ file, reason }] }.
 export function fitAttachments(pending, files) {
-  if (!serverLimits) throw new Error('No server limits: not connected')
   const {
     attachment_bytes: maxAttachmentBytes,
     message_upload_bytes: maxMessageUploadBytes,
     attachments_per_message: maxAttachmentsPerMessage
-  } = serverLimits
+  } = requireServerLimits()
   let count = pending.length
-  let total = pending.reduce((sum, a) => sum + a.file.size, 0)
+  let total = pendingBytes(pending)
   const accepted = []
   const rejected = []
   for (const file of files) {
@@ -65,6 +64,68 @@ export function fitAttachments(pending, files) {
     }
   }
   return { accepted, rejected }
+}
+
+function requireServerLimits() {
+  const limits = getServerLimits()
+  if (!limits) throw new Error('No server limits: not connected')
+  return limits
+}
+
+const pendingBytes = (pending) => pending.reduce((sum, a) => sum + a.file.size, 0)
+
+// The server counts Unicode characters, not UTF-16 units, so an emoji is one.
+function charCount(text) {
+  return [...text].length
+}
+
+// { base, ext } where ext keeps its dot ('.png') or is ''. A name that starts
+// with its only dot ('.env') is a hidden file with no extension, and a
+// trailing dot has nothing after it to call an extension.
+export function splitFileName(name) {
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0 || dot === name.length - 1) return { base: name, ext: '' }
+  return { base: name.slice(0, dot), ext: name.slice(dot) }
+}
+
+// Why the server would refuse `name` as an attachment's filename, else null.
+// The server checks only the length. A blank name is refused here too, since
+// it would leave the file with nothing to show in the timeline.
+export function attachmentNameError(name) {
+  const max = requireServerLimits().attachment_filename_chars
+  const trimmed = name.trim()
+  if (!trimmed) return 'The file needs a name.'
+  if (charCount(trimmed) > max) return `The name can be at most ${max} characters.`
+  return null
+}
+
+export function attachmentDescriptionError(description) {
+  const max = requireServerLimits().attachment_description_chars
+  if (charCount(description) > max) return `The description can be at most ${max} characters.`
+  return null
+}
+
+// How much of the per-message file count and upload size `pending` uses.
+export function attachmentUsage(pending) {
+  const limits = requireServerLimits()
+  return {
+    count: pending.length,
+    maxCount: limits.attachments_per_message,
+    bytes: pendingBytes(pending),
+    maxBytes: limits.message_upload_bytes
+  }
+}
+
+// `pending` with the entry `id` moved to `toIndex`, or `pending` itself when
+// nothing moves, so a no-op does not re-render the composer.
+export function moveAttachment(pending, id, toIndex) {
+  const from = pending.findIndex((a) => a.id === id)
+  if (from < 0) return pending
+  const to = Math.min(Math.max(toIndex, 0), pending.length - 1)
+  if (from === to) return pending
+  const next = pending.slice()
+  next.splice(to, 0, ...next.splice(from, 1))
+  return next
 }
 
 const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown', 'mdown', 'mkd'])

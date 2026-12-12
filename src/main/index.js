@@ -19,8 +19,6 @@ import { readFileSync, writeFileSync } from 'fs'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import iconPng from '../../resources/icon.png?asset'
 import iconIco from '../../build/icon.ico?asset'
-// Windows taskbar/window uses the .ico; other platforms keep the png.
-const icon = process.platform === 'win32' ? iconIco : iconPng
 import { setupGlobalKeybinds, stopGlobalKeybinds } from './keybinds'
 import { matchScreenSource } from './screenSourceMatch'
 import { appRoot, pickFollowTarget } from './windowFollow'
@@ -44,6 +42,10 @@ import {
   installProductionDiagnostics,
   registerDiagnosticsIpc
 } from './diagnostics'
+import { isWayland } from './platform'
+
+// Windows taskbar/window uses the .ico; other platforms keep the png.
+const icon = process.platform === 'win32' ? iconIco : iconPng
 
 // `electron-vite dev` runs beside the installed app: its own userData keeps the
 // settings, session, and single-instance lock apart. PYLON_PROFILE=<name> gives a
@@ -75,10 +77,18 @@ if (!singleInstance) app.quit()
 let pendingDeepLink = null
 const deepLinkIn = (argv) => argv.find((arg) => arg.startsWith('pylon://')) ?? null
 
+function sendToMainWindow(channel, ...args) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, ...args)
+}
+
+function sendToAllWindows(channel, ...args) {
+  for (const win of BrowserWindow.getAllWindows()) win.webContents.send(channel, ...args)
+}
+
 function receiveDeepLink(url) {
   if (!url) return
   pendingDeepLink = url
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('deep-link:join')
+  sendToMainWindow('deep-link:join')
 }
 
 function focusMainWindow() {
@@ -142,6 +152,9 @@ const DEFAULT_APP_SETTINGS = {
   // nativeShareMaxBitrateMbps (absent means the default): the most a native share may send,
   // in Mbps, one of the slider's stops. Passed on as stored; the stops and the default live
   // in the renderer's lib/nativeShareBitrate.js. Read at each share.
+  // transparentWindow (absent means off, Linux only): the renderer's Background
+  // Transparency setting, kept here because the main window's surface can only be made
+  // transparent when the window is created. See the window-transparency section below.
 }
 
 function readAppSettings() {
@@ -209,7 +222,6 @@ const enableFeatures = []
 // xdg-desktop-portal + PipeWire; without this flag getDisplayMedia can only
 // see X11/XWayland surfaces. The portal presents its own picker dialog when
 // capture starts (see the display-media handler below).
-const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland'
 if (isWayland) {
   enableFeatures.push('WebRTCPipeWireCapturer', 'GlobalShortcutsPortal')
 }
@@ -238,7 +250,7 @@ if (
 //     encode path the AV1 delegate lives on, and its temporal-layer support.
 // Verified end-to-end on an RTX 4070 SUPER: AV1 at 1080p via
 // D3D12VideoEncodeAccelerator at ~8ms/frame. GPUs without AV1 encode still
-// come up libaom and are caught by the runtime probe in soup.js
+// come up libaom and are caught by the runtime probe in soup/screenShare.js
 // (startEncoderStatsLog → maybeDowngradeScreenCodec), which switches the share
 // to H.264 — hardware via MediaFoundation, which needs no flags at all — and
 // persists that choice. Kill switches for bad driver stacks: VOIP_NO_HW_ENCODE=1
@@ -266,16 +278,16 @@ if (enableFeatures.length > 0) {
   app.commandLine.appendSwitch('enable-features', enableFeatures.join(','))
 }
 
-// PREFER_SCREENSHARE_CODEC=H264|AV1|VP9 pins the codec screen shares are
-// produced with (consumed in the renderer via preload's preferScreenshareCodec
-// — see pickVideoCodec in renderer/src/lib/soup.js). Only warn here; the value
-// is normalized and applied in the renderer.
+// PREFER_SCREENSHARE_CODEC=H264|AV1|VP9|VP8 is the codec screen shares try first
+// (consumed in the renderer via preload's preferScreenshareCodec — see
+// renderer/src/lib/soup/nativeCodec.js). Only warn here; the value is
+// normalized and applied in the renderer.
 {
   const preferCodec = process.env.PREFER_SCREENSHARE_CODEC?.trim().toUpperCase()
-  if (preferCodec && !['H264', 'AV1', 'VP9'].includes(preferCodec)) {
+  if (preferCodec && !['H264', 'AV1', 'VP9', 'VP8'].includes(preferCodec)) {
     console.warn(
       `[main] Ignoring invalid PREFER_SCREENSHARE_CODEC="${process.env.PREFER_SCREENSHARE_CODEC}" ` +
-        '(expected H264, AV1, or VP9)'
+        '(expected H264, AV1, VP9, or VP8)'
     )
   }
 }
@@ -437,6 +449,31 @@ function isYouTubeRequest(url) {
   }
 }
 
+// ─── Window transparency (Linux) ────────────────────────────────────
+// Background Transparency fades the page's surfaces toward transparent. On Linux
+// the desktop shows through them only if the window's own surface is transparent,
+// and Electron can set that only when the window is created. So main keeps a copy
+// of the renderer's setting (written from set-window-vibrancy below) and reads it
+// here, and a change applies on the next launch. While the setting is off the
+// window stays opaque, which lets the compositor skip drawing whatever is behind
+// it. Windows needs none of this: its Acrylic material goes on a live window.
+let transparentWindowSetting =
+  process.platform === 'linux' && appSettings.transparentWindow === true
+// Windows created with a transparent surface. The renderer asks (window-is-transparent)
+// and fades its surfaces only when the desktop can actually show through.
+const transparentWindows = new WeakSet()
+
+// For the main window and the video popout alike.
+function appWebPreferences() {
+  return {
+    preload: join(__dirname, '../preload/index.js'),
+    sandbox: false,
+    // Live calls run 25Hz timer loops (volume gate, speaking detection) that
+    // Chromium would throttle to ~1Hz while a window is hidden or minimized.
+    backgroundThrottling: false
+  }
+}
+
 function createWindow() {
   // A hidden BrowserWindow normally gets revealed after Chromium's first paint.
   // With GPU acceleration disabled on Linux (notably native Wayland), that first
@@ -449,8 +486,8 @@ function createWindow() {
   // or the saved position no longer lands on a connected display.
   const restored = restorableWindowBounds()
 
-  // Create the browser window. Assigned to the module-level ref so the tray can
-  // reach it after close-to-tray hides it.
+  const transparent = transparentWindowSetting
+
   mainWindow = new BrowserWindow({
     width: restored?.width ?? 1000,
     height: restored?.height ?? 700,
@@ -461,20 +498,18 @@ function createWindow() {
     minWidth: MIN_CONTENT_WIDTH,
     minHeight: MIN_CONTENT_HEIGHT,
     show: showImmediately,
-    backgroundColor: '#1e1e1e',
+    // A transparent window starts fully clear; any solid color here would be what
+    // shows through the page's see-through surfaces instead of the desktop.
+    transparent,
+    backgroundColor: transparent ? '#00000000' : '#1e1e1e',
     // Frameless: the renderer draws its own Discord-style title bar (see
     // TitleBar.jsx). Window controls are driven via the window-* IPC below.
     frame: false,
     // Windows + Linux read the taskbar/window icon from here in dev; macOS uses the dock.
     ...(process.platform !== 'darwin' ? { icon } : {}),
-    webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
-      // Live calls run 25Hz timer loops (volume gate, speaking detection) that
-      // Chromium would throttle to ~1Hz while the window is hidden/minimized.
-      backgroundThrottling: false
-    }
+    webPreferences: appWebPreferences()
   })
+  if (transparent) transparentWindows.add(mainWindow)
 
   attachWindowDiagnostics(mainWindow)
   mainWindow.webContents.on('did-create-window', (childWindow) => {
@@ -515,13 +550,7 @@ function createWindow() {
           // custom title bar (see TitleBar's controlsOnly prop).
           frame: false,
           backgroundColor: '#1e1e1e',
-          webPreferences: {
-            preload: join(__dirname, '../preload/index.js'),
-            sandbox: false,
-            // Same as the main window: keep call timers at full rate while
-            // the popout is hidden behind other windows.
-            backgroundThrottling: false
-          }
+          webPreferences: appWebPreferences()
         }
       }
     }
@@ -531,8 +560,6 @@ function createWindow() {
     return { action: 'deny' }
   })
 
-  // HMR for renderer base on electron-vite cli.
-  // Load the remote URL for development or the local html file for production.
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
@@ -540,9 +567,6 @@ function createWindow() {
   }
 }
 
-// This method will be called when Electron has finished
-// initialization and is ready to create browser windows.
-// Some APIs can only be used after this event occurs.
 // Electron's default application menu owns Ctrl+W (close window), which the
 // renderer uses to close a tab. Rebuild the menu without the close role. The
 // windows are frameless so the bar never shows; the Edit roles keep the
@@ -573,7 +597,6 @@ function setupAppMenu() {
 app.whenReady().then(() => {
   // The second instance is already quitting. Make sure it never opens a window.
   if (!singleInstance) return
-  // Set app user model id for windows
   electronApp.setAppUserModelId(APP_ID)
   setupAppMenu()
   // Development runs have no installed handler to register.
@@ -585,9 +608,7 @@ app.whenReady().then(() => {
   // Auto-update wiring (GitHub Releases). IPC + events for the General tab.
   setupUpdater()
 
-  // Default open or close DevTools by F12 in development
-  // and ignore CommandOrControl + R in production.
-  // see https://github.com/alex8088/electron-toolkit/tree/master/packages/utils
+  // F12 toggles DevTools in development; CommandOrControl+R is ignored in production.
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
   })
@@ -763,9 +784,7 @@ app.whenReady().then(() => {
       const target = await resolveFollowTarget()
       // The renderer re-acquires through the same path it uses when a capture
       // dies, which swaps the new track into the running producer.
-      if (target && mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('screen-follow', { sourceId: target.id, name: target.name })
-      }
+      if (target) sendToMainWindow('screen-follow', { sourceId: target.id, name: target.name })
     } catch (err) {
       console.warn('[Main] Window follow poll failed:', err?.message ?? err)
     }
@@ -896,8 +915,13 @@ app.whenReady().then(() => {
   })
 
   // ─── Window transparency / vibrancy ───────────────────────────────
-  // On Windows 11+ applies native Acrylic blur-behind material.
-  // On Linux the CSS backdrop-filter handles the blur; nothing extra needed.
+  // Sent by the renderer at startup and on every appearance change.
+  // Windows 11+: the native Acrylic material, applied to the live window, draws
+  // the blurred desktop behind the page. Linux has no equivalent: CSS
+  // backdrop-filter blurs only the page's own pixels, never the desktop, and the
+  // window surface can be made transparent only at creation. So on Linux the
+  // setting is stored for the next launch (see transparentWindowSetting), and
+  // any blur behind the window is the compositor's own.
   ipcMain.on('set-window-vibrancy', (e, enabled) => {
     const win = BrowserWindow.fromWebContents(e.sender)
     if (!win) return
@@ -907,7 +931,15 @@ app.whenReady().then(() => {
       } catch {
         // setBackgroundMaterial not available on older Windows builds
       }
+    } else if (process.platform === 'linux' && (enabled === true) !== transparentWindowSetting) {
+      transparentWindowSetting = enabled === true
+      writeAppSettings({ transparentWindow: transparentWindowSetting })
     }
+  })
+  // Asked synchronously by the preload, so the first paint already knows whether
+  // this window can show the desktop through its surfaces.
+  ipcMain.on('window-is-transparent', (e) => {
+    e.returnValue = transparentWindows.has(BrowserWindow.fromWebContents(e.sender))
   })
 
   // ─── Custom title bar window controls ─────────────────────────────
@@ -921,16 +953,15 @@ app.whenReady().then(() => {
     else win.maximize()
   })
   ipcMain.on('window-close', (e) => BrowserWindow.fromWebContents(e.sender)?.close())
-
-  // Live mic indicator for the system tray: renderer pushes 'idle' | 'talking' |
-  // 'muted' | 'deafened' whenever it changes (see SideBar).
-  ipcMain.on('tray:voice-state', (_, state) => setTrayVoiceState(state))
   ipcMain.handle(
     'window-is-maximized',
     (e) => BrowserWindow.fromWebContents(e.sender)?.isMaximized() ?? false
   )
 
-  // Load the saved server list from disk
+  // Live mic indicator for the system tray: renderer pushes 'idle' | 'talking' |
+  // 'muted' | 'deafened' whenever it changes (see SideBar).
+  ipcMain.on('tray:voice-state', (_, state) => setTrayVoiceState(state))
+
   servers = readServersFile()
 
   // ─── Advanced app settings (startup-applied, so main-process owned) ──
@@ -979,10 +1010,9 @@ app.whenReady().then(() => {
     app.exit(0)
   })
 
-  // Return the saved server list to any window that asks
   ipcMain.handle('get-servers', () => servers)
 
-  // Replace the saved server list (add/remove happen in the renderer)
+  // The renderer adds and removes servers and sends back the whole list.
   ipcMain.on('store-servers', (_, list) => {
     servers = Array.isArray(list) ? list : []
     persistServers()
@@ -999,10 +1029,9 @@ app.whenReady().then(() => {
       console.warn('[download] Rejected invalid download URL:', err)
       return { ok: false, error: 'Invalid download URL' }
     }
+    const defaultName = filename || basename(target.pathname) || 'download'
     try {
-      const { canceled, filePath } = await dialog.showSaveDialog(win, {
-        defaultPath: filename || basename(target.pathname) || 'download'
-      })
+      const { canceled, filePath } = await dialog.showSaveDialog(win, { defaultPath: defaultName })
       if (canceled || !filePath) return { ok: false, canceled: true }
       // Node's fetch bypasses the webRequest hook, so attach the session here.
       const authorization = authorizationFor(url)
@@ -1017,7 +1046,7 @@ app.whenReady().then(() => {
     } catch (err) {
       console.error('[download] File download failed:', {
         host: target.host,
-        filename: filename || basename(target.pathname) || 'download',
+        filename: defaultName,
         error: err
       })
       return { ok: false, error: err.message }
@@ -1093,21 +1122,10 @@ app.whenReady().then(() => {
   ipcMain.handle('session:refresh', async () => {
     await refresh()
   })
-  onExpired(() => {
-    for (const win of BrowserWindow.getAllWindows()) win.webContents.send('session:expired')
-  })
-  onUpdateRequired(() => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      win.webContents.send('session:update-required')
-    }
-  })
+  onExpired(() => sendToAllWindows('session:expired'))
+  onUpdateRequired(() => sendToAllWindows('session:update-required'))
 
-  ipcMain.on('theme-changed-ipc', (_, themeId) => {
-    const windows = BrowserWindow.getAllWindows()
-    windows.forEach((win) => {
-      win.webContents.send('theme-changed-ipc', themeId)
-    })
-  })
+  ipcMain.on('theme-changed-ipc', (_, themeId) => sendToAllWindows('theme-changed-ipc', themeId))
 
   // ─── Desktop notifications (see osNotifications.js) ──────────────────
   // The renderer decides whether an event pops up; main holds it back while any
@@ -1121,9 +1139,7 @@ app.whenReady().then(() => {
       BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isFocused()),
     onActivate: (target) => {
       focusMainWindow()
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('notifications:activate', target)
-      }
+      sendToMainWindow('notifications:activate', target)
     },
     platform: process.platform,
     icon: iconPng,
@@ -1158,12 +1174,10 @@ app.whenReady().then(() => {
   // Native per-app screenshare audio capture (audiocapture:* IPC).
   setupAudioCapture()
 
-  // The native media engine's sidecar (mediaengine:* IPC), behind the "Native screen share"
-  // setting (nativeScreenShare in app-settings.json, absent means off), with
-  // PYLON_NATIVE_SHARE as the override (main/nativeShareSource.js). The setting is read at
-  // each share, so a change needs no relaunch. The bitrate limit (nativeShareMaxBitrateMbps)
-  // goes to the renderer as stored, in the same status, also read at each share.
-  // On Windows it captures the source the picker chose, as this process holds it.
+  // The native media engine's sidecar (mediaengine:* IPC), with PYLON_NATIVE_SHARE as the
+  // override of the setting (nativeShareSource.js). Both settings are read at each share, so
+  // a change needs no relaunch. On Windows it captures the source the picker chose, as this
+  // process holds it.
   setupMediaEngine({
     nativeShareEnabled: () => readAppSettings().nativeScreenShare === true,
     nativeShareMaxBitrate: () => readAppSettings().nativeShareMaxBitrateMbps,
@@ -1203,6 +1217,3 @@ app.on('will-quit', stopGlobalKeybinds)
 
 // Stop native capture threads and their utility process with the app.
 app.on('will-quit', stopAudioCaptureHost)
-
-// In this file you can include the rest of your app's specific main process
-// code. You can also put them in separate files and require them here.

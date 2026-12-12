@@ -384,7 +384,7 @@ const STYLES = new URL('../../styles/', import.meta.url)
 const read = (base, path) => readFileSync(new URL(path, base), 'utf8')
 // The shared layers each bundle loads, in order. Watch Together has no seats layer and has the
 // player; blackjack, poker, Lucky Seven and Uno have the casino cards and no seats layer; the
-// whiteboard has the bridge and room only.
+// whiteboard and Codewords have the bridge and room only.
 const DUEL_LAYERS = ['bridge', 'room', 'seats', 'duel']
 const LAYERS = {
   tic_tac_toe: DUEL_LAYERS,
@@ -395,7 +395,8 @@ const LAYERS = {
   blackjack: ['bridge', 'room', 'cards'],
   poker: ['bridge', 'room', 'cards'],
   whiteboard: ['bridge', 'room'],
-  lucky_seven: ['bridge', 'room', 'cards']
+  lucky_seven: ['bridge', 'room', 'cards'],
+  codewords: ['bridge', 'room']
 }
 const BUNDLES = Object.keys(LAYERS)
 // The shared stylesheets a bundle loads after base.css.
@@ -408,13 +409,14 @@ const SHARED_CSS = {
 const sharedCss = (id) => SHARED_CSS[id] ?? []
 // A bundle's own scripts loaded between the shared layers and main.js: chess's pieces, Watch
 // Together's sync, icons and scene, the whiteboard's net layer, icons, stamps, engine, board and
-// widgets, Lucky Seven's and Uno's card faces and steps.
+// widgets, Lucky Seven's and Uno's card faces and steps, Codewords' screen and steps.
 const OWN_SCRIPTS = {
   chess: ['pieces.js'],
   uno: ['faces.js', 'steps.js'],
   watch_together: ['sync.js', 'icons.js', 'scene.js'],
   whiteboard: ['net.js', 'icons.js', 'stamps.js', 'engine.js', 'board.js', 'widgets.js'],
-  lucky_seven: ['faces.js', 'steps.js']
+  lucky_seven: ['faces.js', 'steps.js'],
+  codewords: ['ui.js', 'steps.js']
 }
 const ownScripts = (id) => OWN_SCRIPTS[id] ?? []
 const bundleFiles = (id) => ({
@@ -461,6 +463,7 @@ const BUNDLE_OWN_VARS = new Set([
   '--fill-wood',
   '--fill-carpet',
   '--bar-h',
+  '--wt-pad',
   '--d',
   '--cs-felt',
   '--cs-felt-deep',
@@ -483,6 +486,7 @@ const BUNDLE_OWN_VARS = new Set([
   '--cs-win',
   '--cs-lose',
   '--cs-push',
+  '--dock-quiet',
   '--u',
   '--tw',
   '--th',
@@ -524,8 +528,13 @@ const BUNDLE_OWN_VARS = new Set([
 ])
 // A bundle may instead give all its own variables its prefix, each one it reads set by its
 // stylesheet or its scripts: the whiteboard's start with `--wb-`, Lucky Seven's with `--l7-`,
-// Uno's with `--uno-`.
-const OWN_PREFIXES = { whiteboard: '--wb-', lucky_seven: '--l7-', uno: '--uno-' }
+// Uno's with `--uno-`, Codewords' with `--cw-`.
+const OWN_PREFIXES = {
+  whiteboard: '--wb-',
+  lucky_seven: '--l7-',
+  uno: '--uno-',
+  codewords: '--cw-'
+}
 const hasOwnPrefix = (name) => Object.values(OWN_PREFIXES).some((p) => name.startsWith(p))
 
 for (const id of BUNDLES) {

@@ -1,12 +1,12 @@
-// The sharer's preview: on request,
-// a few times a second, a small JPEG of the frame the encoder has just converted, made on a
-// worker thread of its own so that nothing on the encode path waits for it.
+// The sharer's preview: on request, a few times a second, a small JPEG of the frame the encoder
+// has just converted, made on a worker thread of its own so that nothing on the encode path waits
+// for it.
 //
 // The portable parts are here, on any system and with no features: the request and its limits,
-// the fit of sizes, the slot that holds one frame and never blocks, the rate and the
-// first picture from the kept frame, and the worker's loop. What scales the frame down and
-// reads it back is per system (on Linux `linux/preview.rs`, VA-API; on Windows `windows/preview.rs`,
-// a read back and `preview_cpu.rs`), the JPEG is libavcodec's (`jpeg.rs`).
+// the fit of sizes, the slot that holds one frame and never blocks, the rate and the first
+// picture from the kept frame, and the worker's loop. What scales the frame down and reads it
+// back is per system (on Linux `linux/preview.rs`, VA-API; on Windows `windows/preview.rs`, a
+// read back and `preview_cpu.rs`), the JPEG is libavcodec's (`jpeg.rs`).
 //
 // Preview pictures are the sharer's screen: they go only to the `Preview`'s own callback,
 // are never logged and never reach the transport.
@@ -304,15 +304,14 @@ pub(crate) trait PreviewMaker {
     type Frame;
     /// A picture of `frame` fitted into `max` (width, height). `None` when this frame is skipped,
     /// which is not a failure: the next frame offered is tried (on Windows, a GPU too busy to
-    /// hand the frame back in time). The maker times its stages into
-    /// `times`, which does nothing unless the timing is on.
+    /// hand the frame back in time). The maker times its stages into `times`, which does nothing
+    /// unless the timing is on.
     fn make(&mut self, frame: &Self::Frame, max: (u32, u32), times: &mut StageTimes) -> Result<Option<PreviewPicture>, Error>;
 }
 
-// The preview's timing: a measurement aid, off
-// unless PYLON_PREVIEW_TIMING=1 is in the sidecar's environment. When on, the worker logs one line
-// a second with each stage's mean and maximum time per picture, the count and the JPEG's size.
-// Nothing is sent to the host.
+// The preview's timing: a measurement aid, off unless PYLON_PREVIEW_TIMING=1 is in the sidecar's
+// environment. When on, the worker logs one line a second with each stage's mean and maximum time
+// per picture, the count and the JPEG's size. Nothing is sent to the host.
 
 /// The stages of making a picture that are timed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,7 +475,7 @@ impl<F: Send + 'static> PreviewWorker<F> {
         Ok(PreviewWorker { slot, thread: Some(thread) })
     }
 
-    /// Offers `frame`, never waiting.
+    /// Offers `frame`, never waiting. False when it was not taken.
     pub(crate) fn offer(&self, frame: F) -> bool {
         self.slot.offer(frame)
     }

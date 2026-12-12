@@ -22,7 +22,6 @@ export function mentionToken(id) {
   return id === EVERYONE_ID ? '@everyone' : `<@${id}>`
 }
 
-// The wire length of one inline node.
 export function inlineWireLength(node) {
   return node.isText ? node.text.length : inlineToWire(node).length
 }
@@ -34,7 +33,25 @@ function inlineToWire(node) {
   throw new Error(`toWire: no wire form for node type "${node.type.name}"`)
 }
 
-// One paragraph's wire text.
+// The offset into a paragraph's content of `offset` into its wire text. An offset inside a
+// mention token moves out of it: before the mention when `side` < 0, after it otherwise.
+export function contentOffsetAt(paragraph, offset, side) {
+  let wire = 0
+  let at = 0
+  for (let i = 0; i < paragraph.childCount; i++) {
+    const child = paragraph.child(i)
+    const length = inlineWireLength(child)
+    if (offset <= wire + length) {
+      if (child.isText || offset === wire) return at + (offset - wire)
+      if (offset === wire + length) return at + child.nodeSize
+      return side < 0 ? at : at + child.nodeSize
+    }
+    wire += length
+    at += child.nodeSize
+  }
+  return at
+}
+
 export function lineToWire(paragraph) {
   let line = ''
   paragraph.forEach((node) => (line += inlineToWire(node)))

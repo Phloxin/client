@@ -2,6 +2,8 @@
 // this file through node:vm. Times are in ms. `now` is server time (Date.now() plus the room's
 // clock offset); `local` is Date.now(), used for what the local player did and when.
 ;(() => {
+  // A copy of VIDEO_ID in lib/activities/youtube.js, which a bundle cannot import. Keep the two
+  // the same: the shell drops a `load` whose id fails its own.
   const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
   const YOUTUBE_HOSTS = new Set([
     'youtube.com',
@@ -62,11 +64,8 @@
     return current.position_ms + (Math.max(0, now - current.at_ms) * rateOf(current)) / 100
   }
 
+  // The hold before a video's scheduled start, so every room starts it together.
   const inLeadIn = (current, now) => !!current && current.playing && now < current.at_ms
-
-  // The countdown's number: 3, 2, 1, or 0 outside the lead-in.
-  const leadInSeconds = (current, now) =>
-    inLeadIn(current, now) ? Math.ceil((current.at_ms - now) / 1000) : 0
 
   // The local player's position now, extrapolated from its last status while it plays.
   function playerMs(status, statusAt, local) {
@@ -115,7 +114,7 @@
   function reconcile(mem, input) {
     const { current, now, local, ready, status, statusAt } = input
     if (!ready) return { mem, commands: [] }
-    // 1. Nothing current.
+    // Nothing current.
     if (!current) {
       if (mem.loadedEntry == null) return { mem, commands: [] }
       return {
@@ -124,11 +123,11 @@
       }
     }
     const entryId = current.entry.id
-    // 2. A new entry, or a retry.
+    // A new entry, or a retry.
     if (mem.loadedEntry !== entryId) {
       return { mem: forEntry(mem, entryId, local), commands: [loadCommand(current, now)] }
     }
-    // 8. An error waits for the room to move on; a stall for Retry.
+    // An error waits for the room to move on; a stall for Retry.
     if (mem.error != null || mem.stalled) return { mem, commands: [] }
 
     const commands = []
@@ -144,7 +143,7 @@
     else if (next.playingSince != null && local - next.playingSince >= LIVE_AFTER_MS)
       next.live = true
 
-    // 7. The end, reported once.
+    // The end, reported once.
     if (state === 'ended') {
       if (roomPlaying && next.endedSent !== entryId) {
         next.endedSent = entryId
@@ -153,7 +152,7 @@
       return { mem: next, commands }
     }
 
-    // 6. A load or seek that has not settled.
+    // A load or seek that has not settled.
     if (next.pending) {
       const settled =
         (state === 'playing' || state === 'paused' || state === 'cued') &&
@@ -173,12 +172,12 @@
       }
     }
 
-    // 3 and 4. Held at 0 through the lead-in, then the room's play or pause.
+    // Held at 0 through the lead-in, then the room's play or pause.
     if (lead && (state === 'playing' || state === 'buffering')) commands.push({ op: 'pause' })
     else if (roomPlaying && (state === 'paused' || state === 'cued')) commands.push({ op: 'play' })
     else if (!current.playing && state === 'playing') commands.push({ op: 'pause' })
 
-    // 5. Drift.
+    // Drift.
     const buffering = state === 'buffering' && local - next.bufferingSince < BUFFER_GRACE_MS
     if (
       commands.length === 0 &&
@@ -195,7 +194,7 @@
       if (drifted) {
         commands.push({ op: 'seek', positionMs: clampMs(target) })
         next.lastSeekAt = local
-        // Rule 6 counts from the first load or seek that has not settled.
+        // The settle deadline counts from the first load or seek that has not settled.
         next.pending = next.pending ?? { since: local }
       }
     }
@@ -216,7 +215,8 @@
   }
 
   // A player error for the loaded entry. Error 5 is loaded again while the stall reloads last;
-  // it and every other error are then shown with no retry and reported once. input: { current, now, local }, as for reconcile.
+  // it and every other error are then shown with no retry and reported once. input: { current,
+  // now, local }, as for reconcile.
   function onPlayerError(mem, code, input) {
     if (mem.loadedEntry == null) return { mem, commands: [] }
     const { current, now, local } = input ?? {}
@@ -246,7 +246,6 @@
     parseVideoLink,
     targetMs,
     inLeadIn,
-    leadInSeconds,
     playerMs,
     initialMemory,
     reconcile,

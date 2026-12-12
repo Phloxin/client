@@ -93,15 +93,11 @@ test('the target position, playing, paused, in the lead-in and at a rate', () =>
   assert.equal(sync.targetMs(null, 0), 0)
 })
 
-test('the lead-in and its countdown', () => {
+test('the lead-in holds until the scheduled start', () => {
   const cur = playing({ at_ms: 10_000 })
   assert.equal(sync.inLeadIn(cur, 7000), true)
-  assert.deepEqual(
-    [7000, 7001, 8000, 8001, 9000, 9001, 9999].map((t) => sync.leadInSeconds(cur, t)),
-    [3, 3, 2, 2, 1, 1, 1]
-  )
+  assert.equal(sync.inLeadIn(cur, 9999), true)
   assert.equal(sync.inLeadIn(cur, 10_000), false)
-  assert.equal(sync.leadInSeconds(cur, 10_000), 0)
   assert.equal(sync.inLeadIn({ ...cur, playing: false }, 7000), false)
 })
 

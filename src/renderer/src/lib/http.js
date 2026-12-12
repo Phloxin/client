@@ -1,6 +1,7 @@
-// Development aid for diagnosing server connectivity and API failures.
-// Keep this logger safe to leave enabled: credentials and auth material are
-// redacted before anything reaches the console.
+// The renderer's fetch: stamps the API version, reports a 426 from the active
+// server, and logs requests for diagnosing connectivity and API failures. Keep
+// the logger safe to leave enabled: credentials and auth material are redacted
+// before anything reaches the console.
 
 import { API_VERSION, apiBase } from './serverConfig.js'
 
@@ -32,14 +33,19 @@ function redact(value) {
   return value
 }
 
+// JSON redacted, anything else cut to MAX_BODY_LOG_LENGTH.
+function loggableText(text) {
+  try {
+    return redact(JSON.parse(text))
+  } catch {
+    return text.length > MAX_BODY_LOG_LENGTH ? `${text.slice(0, MAX_BODY_LOG_LENGTH)}…` : text
+  }
+}
+
 function safeBody(body) {
   if (!body) return undefined
   if (typeof body !== 'string') return '[non-text body]'
-  try {
-    return redact(JSON.parse(body))
-  } catch {
-    return body.length > MAX_BODY_LOG_LENGTH ? `${body.slice(0, MAX_BODY_LOG_LENGTH)}…` : body
-  }
+  return loggableText(body)
 }
 
 function safeHeaders(headers) {
@@ -58,13 +64,7 @@ async function logResponse(response, method, url, startedAt) {
       .clone()
       .text()
       .catch(() => '')
-    if (text) {
-      try {
-        body = redact(JSON.parse(text))
-      } catch {
-        body = text.length > MAX_BODY_LOG_LENGTH ? `${text.slice(0, MAX_BODY_LOG_LENGTH)}…` : text
-      }
-    }
+    if (text) body = loggableText(text)
   }
   console.debug('[HTTP] response', {
     method,
@@ -87,15 +87,22 @@ export async function httpFetch(input, options = {}) {
   return response
 }
 
+// The options of a request whose body is `body` as JSON.
+export function jsonInit(method, body) {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+}
+
+// `input` when fetch was handed a Request, else null.
+const requestOf = (input) =>
+  typeof Request !== 'undefined' && input instanceof Request ? input : null
+
+const urlOf = (input) => requestOf(input)?.url ?? input?.url ?? String(input)
+
 // A 426 from a server we are not connected to, such as the register form's, is
 // reported by its caller instead.
 function isActiveServer(input) {
   try {
-    const raw =
-      typeof Request !== 'undefined' && input instanceof Request
-        ? input.url
-        : (input?.url ?? String(input))
-    return new URL(raw).origin === new URL(apiBase()).origin
+    return new URL(urlOf(input)).origin === new URL(apiBase()).origin
   } catch {
     return false
   }
@@ -103,8 +110,7 @@ function isActiveServer(input) {
 
 // A caller-supplied version wins.
 function withApiVersion(input, options) {
-  const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
-  const headers = new Headers(options.headers ?? request?.headers)
+  const headers = new Headers(options.headers ?? requestOf(input)?.headers)
   if (headers.has(API_VERSION_HEADER)) return options
   headers.set(API_VERSION_HEADER, String(API_VERSION))
   return { ...options, headers }
@@ -112,11 +118,7 @@ function withApiVersion(input, options) {
 
 function productionSafeUrl(input) {
   try {
-    const raw =
-      typeof Request !== 'undefined' && input instanceof Request
-        ? input.url
-        : (input?.url ?? String(input))
-    const url = new URL(raw)
+    const url = new URL(urlOf(input))
     return `${url.origin}${url.pathname}`
   } catch {
     return '[invalid URL]'
@@ -124,7 +126,7 @@ function productionSafeUrl(input) {
 }
 
 async function productionHttpFetch(input, options) {
-  const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
+  const request = requestOf(input)
   const method = String(options?.method || request?.method || 'GET').toUpperCase()
   const url = productionSafeUrl(input)
   try {
@@ -140,8 +142,8 @@ async function productionHttpFetch(input, options) {
 }
 
 async function loggedHttpFetch(input, options) {
-  const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
-  const url = request?.url ?? input?.url ?? String(input)
+  const request = requestOf(input)
+  const url = urlOf(input)
   const method = options.method || request?.method || 'GET'
   const upperMethod = method.toUpperCase()
   const startedAt = Date.now()

@@ -14,6 +14,7 @@ import { mentionPopup } from '../lib/composer/mentionPopup'
 import { mentionName } from '../lib/composer/mentionQuery'
 import { composerSchema } from '../lib/composer/schema'
 import { fromWire, isBlank, isEmptyDoc, toWire } from '../lib/composer/wire'
+import { messageCharLimit, pasteTooLong } from '../lib/messageLength'
 import './ComposerEditor.css'
 
 // The one editor behind the chat composer and the message editor, so the two
@@ -23,9 +24,9 @@ import './ComposerEditor.css'
 //
 // Props: initialWire, placeholder, disabled, roster (the clients list),
 // onChange(wire), onEnter(), onArrowUpEmpty(), onEscape() (each returns true
-// when it took the key), onPasteFiles(files), onMentionState(state | null),
-// onBlur. `ref` gets focus, insertText, setWire, getWire, isEmpty, isBlank,
-// clear.
+// when it took the key), onPasteFiles(files), onPasteLongText(text),
+// onMentionState(state | null), onBlur. `ref` gets focus, insertText,
+// setWire, getWire, isEmpty, isBlank, clear.
 
 // A pill's text comes from the roster as it is now (a rename, a user who
 // appears), never from the node, so a pill is a node view that can be
@@ -169,10 +170,23 @@ function createSetup(initial) {
           props().onPasteFiles?.(files)
           return true
         }
+        // Text that would take the message past the server's limit goes to
+        // the parent, which can send it as a file instead.
+        const text = data.getData('text/plain')
+        const { onPasteLongText } = props()
+        if (
+          text &&
+          onPasteLongText &&
+          pasteTooLong(toWire(view.state.doc), text, messageCharLimit())
+        ) {
+          event.preventDefault()
+          onPasteLongText(text)
+          return true
+        }
         const html = data.getData('text/html')
         if (!html || isOwnSlice(html)) return false
         event.preventDefault()
-        view.pasteText(data.getData('text/plain'), event)
+        view.pasteText(text, event)
         return true
       },
       // A drop follows the paste rule. Our own HTML (a drag inside the box

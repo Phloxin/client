@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { formatBytes, previewKind } from '../lib/attachments'
 import { assetUrl } from '../lib/serverConfig'
+import { formatShortDateTime } from '../lib/timeFormat'
 import './BanListMenu.css'
 import './FileBrowser.css'
 import {
@@ -45,9 +46,6 @@ function FileTypeIcon({ file }) {
   if (previewKind(file.filename, type)) return <IconFileText size={20} />
   return <IconFile size={20} />
 }
-
-const formatDate = (ms) =>
-  new Date(ms).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
 
 // 'Files' tab body, opened from a channel's right-click menu: the channel's
 // attachments (FileApiObject[]), newest first, with search, type filter, and
@@ -239,13 +237,13 @@ function FileBrowser({
                   )}
                 </span>
                 <div className="bl-info">
-                  <span className="bl-name fb-name" title={file.filename}>
+                  <span className="bl-name fb-name" data-tooltip={file.filename}>
                     {file.filename}
                     {file.public_url && <span className="fb-badge">public</span>}
                   </span>
                   <span className="bl-meta">
                     {formatBytes(file.size)} · {uploaderName(file.uploader)} ·{' '}
-                    {formatDate(file.created_at)}
+                    {formatShortDateTime(file.created_at)}
                   </span>
                 </div>
                 {confirming ? (
@@ -276,7 +274,7 @@ function FileBrowser({
                       <button
                         type="button"
                         className="fb-action"
-                        title="Open"
+                        aria-label="Open"
                         onClick={() => open(file)}
                       >
                         <IconEye size={16} />
@@ -288,7 +286,7 @@ function FileBrowser({
                     <button
                       type="button"
                       className="fb-action"
-                      title="Download"
+                      aria-label="Download"
                       onClick={() => onDownload?.({ url: assetUrl(file.url), name: file.filename })}
                     >
                       <IconDownload size={16} />
@@ -297,7 +295,8 @@ function FileBrowser({
                       <button
                         type="button"
                         className="fb-action"
-                        title="Copy Link"
+                        data-tooltip="Copy Link"
+                        aria-label="Copy Link"
                         onClick={() => onCopyLink?.(file.public_url)}
                       >
                         <IconLink size={16} />
@@ -308,7 +307,7 @@ function FileBrowser({
                         <button
                           type="button"
                           className="fb-action"
-                          title={file.public_url ? 'Make Private' : 'Make Public'}
+                          data-tooltip={file.public_url ? 'Make Private' : 'Make Public'}
                           disabled={busy}
                           onClick={() =>
                             run(file.id, () => onSetPublic?.(file.id, !file.public_url))
@@ -319,7 +318,7 @@ function FileBrowser({
                         <button
                           type="button"
                           className="fb-action danger"
-                          title="Delete"
+                          aria-label="Delete"
                           disabled={busy}
                           onClick={() => setConfirmId(file.id)}
                         >

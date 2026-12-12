@@ -1,5 +1,5 @@
 // Capture presets shared by the source picker and the stream view's quick
-// settings menu — both offer the same resolutions and audio modes.
+// settings menu — both offer the same frame rates, resolutions and audio modes.
 
 export const RESOLUTIONS = [
   { label: '720p', width: 1280, height: 720 },
@@ -9,6 +9,10 @@ export const RESOLUTIONS = [
   // tuned for it.
   // { label: '4K',    width: 3840, height: 2160 },
 ]
+
+// PickerSegment options.
+export const FPS_OPTIONS = [30, 60].map((fps) => ({ value: fps, label: fps }))
+export const RESOLUTION_OPTIONS = RESOLUTIONS.map(({ label }) => ({ value: label, label }))
 
 const OFF = { value: 'none', label: 'Off' }
 

@@ -14,8 +14,10 @@ import {
 } from './commands.js'
 import { normalFormKey, normalFormTransaction } from './normalForm.js'
 import {
+  backspaceChar,
   isNormal,
   mentionIds,
+  mulberry32,
   posAtWireOffset,
   redoOnce,
   run,
@@ -41,9 +43,6 @@ const normalized = (state) => {
 }
 
 const nodeBeforeCaret = (state) => state.selection.$from.nodeBefore?.type.name ?? null
-
-const backspaceChar = (state) =>
-  state.apply(state.tr.delete(state.selection.from - 1, state.selection.from).setTime(tick()))
 
 // ── Forming and breaking mention nodes ──────────────────────────────────────
 
@@ -389,15 +388,6 @@ function apply(state, command) {
   let next = state
   command(state, (tr) => (next = state.apply(tr.setTime(tick()))))
   return next
-}
-
-function mulberry32(seed) {
-  return () => {
-    seed = (seed + 0x6d2b79f5) | 0
-    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed)
-    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x
-    return ((x ^ (x >>> 14)) >>> 0) / 4294967296
-  }
 }
 
 // Documents built node by node, normal form or not: text runs that may hold

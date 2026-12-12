@@ -1,6 +1,6 @@
-// The desktop portal's ScreenCast: one monitor or window chosen by the person in
-// the portal's dialog, the cursor in the picture when the portal can, the choice remembered
-// with a restore token.
+// The desktop portal's ScreenCast: one monitor or window chosen by the person in the portal's
+// dialog, the cursor in the picture when the portal can, the choice remembered with a restore
+// token.
 
 use std::os::fd::OwnedFd;
 
