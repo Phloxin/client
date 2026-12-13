@@ -129,6 +129,26 @@ export function selfChannelChime({
   return null
 }
 
+// Whether our own channel_id going null is only the first half of a move into a
+// DM call. DM calls are private, so the server tells everyone who can see the
+// channel we leave, us included, that we left voice, and sends the DM's channel
+// right after. Taken as a leave, it would tear down the connected tabs and cue a
+// kick. Only for a DM: any other switch arrives as one update, so a null during
+// it is a real removal.
+export function isDmMoveFirstHalf({
+  oldChannelId,
+  newChannelId,
+  selfDeclaredChannel,
+  declaredIsDm
+}) {
+  return (
+    newChannelId == null &&
+    oldChannelId != null &&
+    selfDeclaredChannel !== oldChannelId &&
+    declaredIsDm
+  )
+}
+
 export function isVoiceRecoveryReady({
   awaitingChannelId,
   channelId,

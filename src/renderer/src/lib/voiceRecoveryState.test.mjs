@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   MIC_PUBLISH_RETRY_DELAYS_MS,
   allKnownAudioConsumersReady,
+  isDmMoveFirstHalf,
   isPermanentMicError,
   isVoiceRecoveryReady,
   nextAudioConsumeRetryDelay,
@@ -164,6 +165,23 @@ test('self channel chimes with no rebuild pending', () => {
     selfChannelChime({ ...idle, oldChannelId: 'a', newChannelId: 'a', selfDeclaredChannel: 'a' }),
     null
   )
+})
+
+test('leaving voice on the way into a DM call is not a leave', () => {
+  const moving = {
+    oldChannelId: 'a',
+    newChannelId: null,
+    selfDeclaredChannel: 'dm',
+    declaredIsDm: true
+  }
+  assert.equal(isDmMoveFirstHalf(moving), true)
+  // The DM's own update, and a removal from the DM call itself.
+  assert.equal(isDmMoveFirstHalf({ ...moving, newChannelId: 'dm' }), false)
+  assert.equal(isDmMoveFirstHalf({ ...moving, oldChannelId: 'dm' }), false)
+  // A hang-up, a kick while we sit in a channel, a kick while we switch to another.
+  for (const selfDeclaredChannel of [null, 'a', 'b']) {
+    assert.equal(isDmMoveFirstHalf({ ...moving, selfDeclaredChannel, declaredIsDm: false }), false)
+  }
 })
 
 test('an intentional rebuild chimes only for the move itself', () => {

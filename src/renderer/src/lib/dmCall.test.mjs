@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { callBarEntries, callStartedAt, dmCallState } from './dmCall.js'
+import {
+  callBarEntries,
+  callStartedAt,
+  dmCallState,
+  leavingText,
+  voiceSwitchText
+} from './dmCall.js'
 
 const DM = 'dm1'
 
@@ -235,4 +241,24 @@ test("someone missing from the roster takes the DM's name for them, else Unknown
 test("the roster's name beats the DM's", () => {
   const e = byId(entries({ participants: [{ id: ME }, { id: 'a', name: 'Al' }] }))
   assert.equal(e.a.name, 'Alice')
+})
+
+test('the warning names the channel or call being left and what replaces it', () => {
+  const general = leavingText('General', false)
+  const bo = leavingText('Bo', true)
+  assert.deepEqual(voiceSwitchText({ leaving: general, to: 'Ana', into: 'call' }), {
+    title: 'Leave General?',
+    body: 'Calling Ana will disconnect you from General.',
+    confirmLabel: 'Leave and call'
+  })
+  assert.deepEqual(voiceSwitchText({ leaving: bo, to: 'Ana', into: 'running-call' }), {
+    title: 'Leave your call with Bo?',
+    body: 'Joining the call with Ana will disconnect you from your call with Bo.',
+    confirmLabel: 'Leave and join'
+  })
+  assert.deepEqual(voiceSwitchText({ leaving: bo, to: 'Games', into: 'channel' }), {
+    title: 'Leave your call with Bo?',
+    body: 'Joining Games will disconnect you from your call with Bo.',
+    confirmLabel: 'Leave and join'
+  })
 })
