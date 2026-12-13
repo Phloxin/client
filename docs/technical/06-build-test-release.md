@@ -172,7 +172,7 @@ testing was made pure so it *could* be tested without a browser.
 | Media policy | `screenVideoProfile`, `nativeShareBitrate`, `nativeCodec`, `shareRate`, `micGraph`, `micRepublishScope`, `voiceAudio`, `streamStats`, `streamView`, `streamTiles`, `watchIntent`, `cropFrame` |
 | Recovery | `mediaRecovery`, `voiceRecoveryState`, `screenShareRecovery`, `engineWaiters` |
 | Protocol-adjacent | `activities/frames`, `activities/bridge`, `activities/sessionStore`, `activities/rooms`, `whiteboardNet`, `watchTogether`, `luckySevenSteps`, `codewordsSteps` |
-| Main process | `session`, `desktopSession`, `captureTarget`, `screenSourceMatch`, `windowFollow`, `openRequest`, `previewRequest`, `nativeShareSource`, `mediaEngineHost`, `osNotifications` |
+| Main process | `session`, `desktopSession`, `captureTarget`, `screenSourceMatch`, `windowFollow`, `openRequest`, `previewRequest`, `nativeShareSource`, `mediaEngineHost`, `osNotifications`, `attention` |
 | Pure utilities | `markdownParse`, `messageLength`, `permissions.check.mjs`, `invite`, `dm`, `dmCall`, `callMessages`, `menuPosition`, `mermaidSize`, `textPreview`, `attachments`, `rings`, `autoIdle`, `serialQueue`, `uiSettings`, `useWheelSlider`, `http`, `auth`, `serverConfig`, `e2ee/engineKids` |
 
 ### What the self-checks cannot cover

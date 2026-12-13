@@ -74,6 +74,7 @@ import { JOIN_WATCH_TIMEOUT_MS, pendingWatchStep } from '../lib/clientProfile'
 import { selfScreenTileSeen, selfScreenTileWatched } from '../lib/selfPreviewPlayback'
 import { usePreviewWindow } from '../lib/useSelfPreviewWindow'
 import { playUiSound, isToastEnabled, setSoundsDeafened } from '../lib/sounds'
+import { setWaitingCount, waitingCount } from '../lib/attention'
 import {
   closeOsNotification,
   notifyOs,
@@ -905,6 +906,9 @@ function Main() {
   const [notifications, setNotifications] = useState([])
   const [dmNotifications, setDmNotifications] = useState([])
   const [readStates, setReadStates] = useState({})
+  // The newest message that mentioned us in each channel (channel id -> message id),
+  // as seen this session: the server keeps none. For the unread badge.
+  const [lastMentions, setLastMentions] = useState({})
   // Where each chat's "new messages" divider sits (lib/unreadMarker).
   const [unreadMarkers, setUnreadMarkers] = useState({})
   // The chat tabs whose list is at the bottom of a window that reaches the
@@ -1546,6 +1550,7 @@ function Main() {
     setNotifications([])
     setDmNotifications([])
     setReadStates({})
+    setLastMentions({})
     setUnreadMarkers({})
     readingChatIdsRef.current = new Set()
     caughtUpChatIdsRef.current = new Set()
@@ -1730,6 +1735,15 @@ function Main() {
     }
     return set
   }, [channels, readStates])
+
+  // The unread badge on the taskbar icon. It counts on under Do Not Disturb, which
+  // only silences interruptions.
+  const waiting = useMemo(
+    () => waitingCount(channels, readStates, lastMentions),
+    [channels, readStates, lastMentions]
+  )
+  useEffect(() => setWaitingCount(waiting), [waiting])
+  useEffect(() => () => setWaitingCount(0), [])
 
   // Ack our read cursor in a channel up to `messageId` (the channel's latest).
   const markChannelRead = useCallback(
@@ -3476,6 +3490,7 @@ function Main() {
       setComposerScope(null)
       setRosterReady(false)
       setReadStates({})
+      setLastMentions({})
       setUnreadMarkers({})
       readingChatIdsRef.current = new Set()
       caughtUpChatIdsRef.current = new Set()
@@ -4104,6 +4119,12 @@ function Main() {
           (data.mentions || []).some((id) => String(id) === String(selfIdRef.current))
         if (mentioned && fromOther) {
           const now = Date.now()
+          if (data.id != null) {
+            setLastMentions((prev) => ({
+              ...prev,
+              [data.channel_id]: newerMessageId(prev[data.channel_id], data.id)
+            }))
+          }
           pushNotification({
             id: `mention-${data.id ?? now}`,
             channelId: data.channel_id,
@@ -4264,6 +4285,9 @@ function Main() {
           data !== null && typeof data === 'object' ? (data.id ?? data.message_id) : data
         setChatFeed(
           patchFeed((prev) => prev.filter((e) => !(e.type === 'message' && e.id === removedId)))
+        )
+        setLastMentions((prev) =>
+          prev[data?.channel_id] === removedId ? { ...prev, [data.channel_id]: null } : prev
         )
         // The event carries the channel's new newest-message id (null if now
         // empty); keep last_message_id in sync so unread derivation stays correct.

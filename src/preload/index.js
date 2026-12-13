@@ -69,6 +69,16 @@ if (isTestHarness) {
     ipcRenderer.invoke('notifications:test-assume-unfocused', value === true)
 }
 
+// The unread count on the taskbar or dock icon and the flashing taskbar button, both
+// main's (main/attention.js).
+const attention = {
+  // `image`: the count as a PNG data URL, which Windows needs; null elsewhere.
+  setBadge: (count, image) => ipcRenderer.send('attention:badge', count, image),
+  // Flashes until a Pylon window gains the focus or notifications.close(key).
+  flash: (key) => ipcRenderer.send('attention:flash', key)
+}
+if (isTestHarness) attention.testState = () => ipcRenderer.invoke('attention:test-state')
+
 const api = {
   platform: process.platform,
   // Read here rather than over IPC so the title bar knows on its first render
@@ -81,6 +91,7 @@ const api = {
   // Installs window.pylonTest (renderer lib/testHooks.js) for the e2e harness.
   isTestHarness,
   notifications,
+  attention,
   // The native media engine's sidecar (main/mediaEngine.js). Whether a screen share goes
   // through it (PYLON_NATIVE_SHARE, else the "Native screen share" setting) is main's call,
   // told in available()'s reply. onEvent hears

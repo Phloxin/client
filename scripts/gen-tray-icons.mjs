@@ -1,5 +1,5 @@
 // Generates the Windows system-tray state icons (mic idle/talking/muted +
-// headphones/deafened) as 32x32 RGBA PNGs, with no image dependencies — pure
+// headphones/deafened, each also with an unread dot) as 32x32 RGBA PNGs, with no image dependencies — pure
 // SDF rasterization + a minimal zlib-backed PNG encoder. Re-run after tweaking
 // shapes/colours:  node scripts/gen-tray-icons.mjs
 import { deflateSync } from 'node:zlib'
@@ -52,6 +52,9 @@ function headphoneDist(x, y) {
   return Math.min(band, leftCup, rightCup)
 }
 
+// ── the unread dot, top right ────────────────────────────────────────
+const DOT = { x: 26, y: 6, r: 5.5, gap: 1.75, color: [88, 166, 255] }
+
 // ── compositing ──────────────────────────────────────────────────────
 function over(dst, i, r, g, b, a) {
   // straight-alpha "source over" onto dst[i..i+3]
@@ -64,7 +67,7 @@ function over(dst, i, r, g, b, a) {
   dst[i + 3] = oa * 255
 }
 
-function render({ glyph, color, slash }) {
+function render({ glyph, color, slash }, unread) {
   const buf = new Uint8ClampedArray(SIZE * SIZE * 4) // transparent
   const [cr, cg, cb] = color
   for (let y = 0; y < SIZE; y++) {
@@ -80,6 +83,12 @@ function render({ glyph, color, slash }) {
         const seg = sdSegment(px, py, 6, 6, 26, 26)
         over(buf, i, 24, 24, 30, cover(seg - 2.6))
         over(buf, i, cr, cg, cb, cover(seg - 1.3))
+      }
+      if (unread) {
+        // A clear ring around the dot keeps it apart from a glyph of any colour.
+        const dot = len(px - DOT.x, py - DOT.y) - DOT.r
+        buf[i + 3] *= 1 - cover(dot - DOT.gap)
+        over(buf, i, ...DOT.color, cover(dot))
       }
     }
   }
@@ -128,7 +137,7 @@ function encodePng(rgba) {
   ])
 }
 
-// ── the four state icons ─────────────────────────────────────────────
+// ── the four state icons, without and with the dot ───────────────────
 const IDLE = [200, 204, 212]
 const GREEN = [59, 165, 93]
 const RED = [237, 66, 69]
@@ -141,6 +150,9 @@ const icons = {
 
 mkdirSync(OUT_DIR, { recursive: true })
 for (const [name, spec] of Object.entries(icons)) {
-  writeFileSync(join(OUT_DIR, `${name}.png`), encodePng(render(spec)))
-  console.log('wrote', join(OUT_DIR, `${name}.png`))
+  for (const unread of [false, true]) {
+    const path = join(OUT_DIR, `${name}${unread ? '-unread' : ''}.png`)
+    writeFileSync(path, encodePng(render(spec, unread)))
+    console.log('wrote', path)
+  }
 }

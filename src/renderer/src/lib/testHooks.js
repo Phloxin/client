@@ -159,11 +159,11 @@ function nativePreview() {
   }
 }
 
-// Desktop-notification settings for a test: the master switch, a row's desktop toggle and a
-// row's three-way state ('off' | 'on' | 'pin'), handed to the modules the popup gate reads, as
+// Desktop-notification settings for a test: the master switch, the taskbar flash, a row's
+// desktop toggle and a row's three-way state ('off' | 'on' | 'pin'), handed to the modules the popup gate reads, as
 // SettingsContext mirrors them in. Laid over what the profile has saved and never saved
 // themselves, so a reload goes back to the saved ones.
-const osPrefs = { enabled: null, rows: {}, states: {} }
+const osPrefs = { enabled: null, flash: null, rows: {}, states: {} }
 
 function savedMap(key) {
   try {
@@ -176,7 +176,8 @@ function savedMap(key) {
 function applyOsPrefs() {
   setOsNotifyPrefs({
     enabled: osPrefs.enabled ?? localStorage.getItem('osNotifyEnabled') !== 'false',
-    rows: { ...savedMap('osNotifyState'), ...osPrefs.rows }
+    rows: { ...savedMap('osNotifyState'), ...osPrefs.rows },
+    flash: osPrefs.flash ?? localStorage.getItem('taskbarFlash') !== 'false'
   })
   setSoundStateMap({ ...savedMap('soundState'), ...osPrefs.states })
 }
@@ -205,6 +206,13 @@ if (typeof window !== 'undefined' && window.api?.isTestHarness) {
       assumeUnfocused: (value) => window.api.notifications.testAssumeUnfocused(value === true),
       setEnabled: (value) => {
         osPrefs.enabled = value === true
+        applyOsPrefs()
+      },
+      // { count, flashing: [keys] }: the unread badge and what the taskbar flashes for
+      // (main/attention.js), which main only notes down under PYLON_TEST=1.
+      attention: () => window.api.attention.testState(),
+      setFlash: (value) => {
+        osPrefs.flash = value === true
         applyOsPrefs()
       },
       setRow: (id, value) => {
