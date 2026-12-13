@@ -1,7 +1,8 @@
 #!/bin/bash
 # Builds the Linux sidecar against our FFmpeg (ffmpeg-build.sh beside this script) and stages what
 # the AppImage and deb ship with it into native/media-engine/dist: pylon-media-host, FFmpeg's
-# libraries beside it (each under its soname, as a plain file), and the licence texts.
+# libraries beside it (each under its soname, as a plain file), and the licence texts (FFmpeg's,
+# and that of libopus, which is linked into the sidecar statically).
 # electron-builder.yml copies that folder to <resources>/media-engine, where a packaged app looks
 # for the sidecar (src/main/mediaEngineHost.js). The Linux twin of windows/stage-sidecar.ps1. Run
 # by `npm run build:media-engine:linux`; arguments after `--` reach this script:
@@ -15,12 +16,14 @@
 # The sidecar and the libraries get the run path $ORIGIN (patchelf), so they find each other in
 # that folder and nothing else of ours. libva, libdrm, PipeWire, libEGL, glibc and the VA-API
 # driver are the user's system's. The folder is emptied first, except its tracked .gitkeep. After
-# staging, `ldd` must find every FFmpeg library in that folder and nothing missing, and the
-# sidecar must answer `hello` with LD_LIBRARY_PATH unset, or the script fails.
+# staging, `ldd` must find every FFmpeg library in that folder, nothing missing and no shared
+# libopus, and the sidecar must answer `hello` with LD_LIBRARY_PATH unset and an audio backend
+# listed, or the script fails.
 #
-# Needs, besides ffmpeg-build.sh's: cargo, clang's libclang (the bindings), PipeWire's and
-# libEGL's development files, patchelf (on Ubuntu: libclang-dev libpipewire-0.3-dev libegl-dev
-# patchelf).
+# Needs, besides ffmpeg-build.sh's: cargo, clang's libclang (the bindings), cmake (the libopus
+# that the opusic-sys crate carries is built with it), PipeWire's and libEGL's development files,
+# patchelf, node (reads `cargo metadata`) (on Ubuntu: libclang-dev cmake libpipewire-0.3-dev
+# libegl-dev patchelf).
 set -e -o pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 engine=$(dirname "$here")
@@ -52,6 +55,18 @@ if [ "$build" = 1 ]; then
 fi
 exe=$target/release/pylon-media-host
 [ -x "$exe" ] || { echo "no sidecar at $exe" >&2; exit 1; }
+# libopus's licence text, from the opusic-sys crate the sidecar was built with: cargo says where
+# that crate's source is. The ${...} below is JavaScript's.
+# shellcheck disable=SC2016
+opus_licence=$(cd "$engine" && cargo metadata --format-version 1 --locked \
+  --features pylon-media-host/capture --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" |
+  node -e '
+    const crates = JSON.parse(require("fs").readFileSync(0, "utf8")).packages
+      .filter((p) => p.name === "opusic-sys");
+    if (crates.length !== 1) throw new Error(`${crates.length} opusic-sys crates in the build`);
+    console.log(require("path").join(require("path").dirname(crates[0].manifest_path), "opus", "COPYING"));
+  ')
+[ -f "$opus_licence" ] || { echo "no libopus licence text at $opus_licence" >&2; exit 1; }
 
 install -d -m755 "$dist"
 find "$dist" -mindepth 1 -maxdepth 1 ! -name .gitkeep -exec rm -rf {} +
@@ -72,6 +87,7 @@ for f in "$dist"/pylon-media-host "$dist"/lib*.so.*; do
 done
 install -d -m755 "$dist/licenses"
 install -m644 "$ffmpeg"/share/licenses/* "$dist/licenses/"
+install -m644 "$opus_licence" "$dist/licenses/libopus-COPYING"
 install -m644 "$here/FFMPEG-NOTICE.txt" "$dist/"
 
 # The checks, with nothing of ours on the library path.
@@ -84,8 +100,13 @@ for lib in libavcodec libavfilter libavutil; do
   grep -q -E "^\s*$lib\.so\.[0-9]+ => $dist/" <<<"$links" || {
     echo "$lib is not taken from $dist" >&2; exit 1; }
 done
+# libopus is in the sidecar itself, and our FFmpeg has no Opus: neither may ask for the system's.
+if grep -q 'libopus' <<<"$links"; then echo 'the staged sidecar loads a shared libopus' >&2; exit 1; fi
 hello=$(printf '{"hello":{"protocol":1}}\n' | env -u LD_LIBRARY_PATH "$staged" 2>/dev/null | grep -m1 '^{"hello"' || true)
 [ -n "$hello" ] || { echo 'the staged sidecar did not answer hello' >&2; exit 1; }
+# A sidecar built with `capture` names the OS audio capture it has.
+grep -q -E '"audio_backends": *\[ *"' <<<"$hello" || {
+  echo "the staged sidecar lists no audio backend: $hello" >&2; exit 1; }
 
 echo "staged in $dist:"
 (cd "$dist" && find . -type f ! -name .gitkeep -printf '  %P  %s\n' | sort)

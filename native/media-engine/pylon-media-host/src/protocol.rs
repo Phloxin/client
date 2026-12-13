@@ -2,14 +2,14 @@
 // with snake_case names.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use pylon_media::{Degrade, E2eeParams, IceState, KEY_LEN, KeyFrameKind, SourceBinding, Stats, VideoCodec, VideoParams};
+use pylon_media::{AudioParams, Degrade, E2eeParams, IceState, KEY_LEN, KeyFrameKind, SourceBinding, Stats, VideoCodec, VideoParams};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const PROTOCOL: u32 = 1;
 
 /// Every message name the host may send.
-const REQUESTS: [&str; 10] = ["hello", "capture", "open", "start", "key", "set_max_bitrate", "set_codec", "preview", "test_drop_media", "close"];
+const REQUESTS: [&str; 11] = ["hello", "capture", "open", "start", "key", "set_max_bitrate", "set_codec", "preview", "test_drop_media", "test_end_audio", "close"];
 
 /// A message from the host.
 #[derive(Debug, Deserialize, PartialEq)]
@@ -25,6 +25,8 @@ pub enum Request {
     SetCodec { codec: Codec },
     Preview(Preview),
     TestDropMedia { count: u64 },
+    /// Ends the running audio as a failure would, under `--test-hooks`.
+    TestEndAudio {},
     Close {},
 }
 
@@ -121,6 +123,104 @@ pub struct Open {
     pub e2ee: Option<E2ee>,
     pub source: SourceSpec,
     pub video: Video,
+    /// The stream's audio, absent or `null` for video only. Kept as it came: audio that does not
+    /// parse is an `audio_error` in `opened`, never a failed open (`Audio::parse`).
+    #[serde(default)]
+    pub audio: Option<Value>,
+}
+
+/// What the stream's audio is taken from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioMode {
+    /// One application's: on Windows the first target (a window id or a pid), on Linux every pid
+    /// given.
+    App,
+    System,
+    /// Everything but a process tree's: `exclude_pid`'s, else the sidecar's parent's.
+    SystemExcludeSelf,
+    /// The test tone, under `--test-hooks`.
+    Tone,
+}
+
+impl AudioMode {
+    /// As `open.audio.mode` and audio-capture-core name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            AudioMode::App => "app",
+            AudioMode::System => "system",
+            AudioMode::SystemExcludeSelf => "system-exclude-self",
+            AudioMode::Tone => "tone",
+        }
+    }
+}
+
+/// `open.audio` as it comes.
+#[derive(Deserialize)]
+struct AudioFields {
+    mode: String,
+    #[serde(default)]
+    targets: Option<Vec<String>>,
+    #[serde(default)]
+    exclude_pid: Option<u32>,
+    #[serde(default)]
+    bitrate: Option<u32>,
+    #[serde(default)]
+    ptime_ms: Option<u8>,
+    #[serde(default)]
+    delay_ms: Option<u16>,
+}
+
+/// The longest the tone may hold each packet back: well inside the 120 ms after which a packet is
+/// too late to send.
+pub const TONE_DELAY_MAX_MS: u16 = 100;
+
+/// The stream's audio as `open` asks for it. The bitrate and the packet length are checked by the
+/// engine.
+#[derive(Debug, PartialEq)]
+pub struct Audio {
+    pub mode: AudioMode,
+    pub targets: Vec<String>,
+    pub exclude_pid: Option<u32>,
+    pub params: AudioParams,
+    /// The tone only: how long after its capture time each packet is pushed, as a real capture's
+    /// would be. 0 for every other mode.
+    pub delay_ms: u16,
+}
+
+impl Audio {
+    /// `open.audio`, or why it cannot be used, for `opened.audio_error`. Like every message, never
+    /// a repetition of what the host sent.
+    pub fn parse(value: Value) -> Result<Audio, String> {
+        let fields: AudioFields = serde_json::from_value(value).map_err(|e| format!("audio: {}", field_error(&e.to_string())))?;
+        let mode = match fields.mode.as_str() {
+            "app" => AudioMode::App,
+            "system" => AudioMode::System,
+            "system-exclude-self" => AudioMode::SystemExcludeSelf,
+            "tone" => AudioMode::Tone,
+            _ => return Err("audio: the mode is not app, system, system-exclude-self or tone".into()),
+        };
+        let targets = fields.targets.unwrap_or_default();
+        if mode == AudioMode::App && targets.is_empty() {
+            return Err("audio: app needs at least one target".into());
+        }
+        let delay_ms = match fields.delay_ms {
+            None => 0,
+            Some(_) if mode != AudioMode::Tone => return Err("audio: delay_ms is only for the tone".into()),
+            Some(ms) if ms > TONE_DELAY_MAX_MS => return Err(format!("audio: delay_ms {ms} is not in 0 to {TONE_DELAY_MAX_MS}")),
+            Some(ms) => ms,
+        };
+        let defaults = AudioParams::default();
+        Ok(Audio {
+            mode,
+            targets,
+            exclude_pid: fields.exclude_pid,
+            params: AudioParams {
+                bitrate: fields.bitrate.unwrap_or(defaults.bitrate),
+                ptime_ms: fields.ptime_ms.unwrap_or(defaults.ptime_ms),
+            },
+            delay_ms,
+        })
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -354,6 +454,8 @@ pub enum Reply {
         engine: &'static str,
         codecs: Vec<&'static str>,
         sources: Vec<&'static str>,
+        /// The OS audio capture `open.audio` can use, empty without one.
+        audio_backends: Vec<&'static str>,
     },
     #[cfg_attr(not(feature = "capture"), allow(dead_code))]
     CaptureReady {
@@ -372,9 +474,23 @@ pub enum Reply {
         width: u32,
         height: u32,
     },
+    /// With audio asked for, exactly one of `audio_rtp_parameters` and `audio_error`; without,
+    /// neither.
     Opened {
         dtls_parameters: Value,
         rtp_parameters: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audio_rtp_parameters: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audio_error: Option<String>,
+        /// Under `--test-hooks` with the tone: the epoch the tone and the pattern's flash keep to,
+        /// as milliseconds since the Unix epoch on the system clock.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tone_epoch_unix_ms: Option<f64>,
+    },
+    /// The audio could not start or stopped. Not fatal: the video goes on.
+    AudioError {
+        message: String,
     },
     /// The stream `set_codec` made: its codec and its RTP parameters, of the shape `opened`'s.
     CodecSet {
@@ -471,6 +587,7 @@ mod tests {
         assert_eq!(parse(CLOSE), Ok(Request::Close {}));
         assert_eq!(parse(SET_MAX_BITRATE), Ok(Request::SetMaxBitrate { bps: 4_000_000 }));
         assert_eq!(parse(TEST_DROP_MEDIA), Ok(Request::TestDropMedia { count: 40 }));
+        assert_eq!(parse(r#"{"test_end_audio": {}}"#), Ok(Request::TestEndAudio {}));
         assert_eq!(
             parse(KEY),
             Ok(Request::Key(Key {
@@ -742,9 +859,14 @@ mod tests {
                 protocol: 1,
                 engine: "0.1.0",
                 codecs: vec!["H264"],
-                sources: vec!["file"]
+                sources: vec!["file"],
+                audio_backends: vec![],
             }),
-            json!({"hello": {"protocol": 1, "engine": "0.1.0", "codecs": ["H264"], "sources": ["file"], "t_ms": 12.346}})
+            json!({"hello": {"protocol": 1, "engine": "0.1.0", "codecs": ["H264"], "sources": ["file"], "audio_backends": [], "t_ms": 12.346}})
+        );
+        assert_eq!(
+            line(Reply::Hello { protocol: 1, engine: "0.1.0", codecs: vec!["H264"], sources: vec!["file"], audio_backends: vec!["pipewire"] })["hello"]["audio_backends"],
+            json!(["pipewire"])
         );
         assert_eq!(line(Reply::Connected {}), json!({"connected": {"t_ms": 12.346}}));
         assert_eq!(
@@ -760,9 +882,37 @@ mod tests {
             json!({"error": {"message": "unknown message dance", "fatal": false, "t_ms": 12.346}})
         );
         assert_eq!(line(Reply::Closed { reason: "end_of_input" }), json!({"closed": {"reason": "end_of_input", "t_ms": 12.346}}));
+        // Without audio, exactly as before.
+        let opened = Reply::Opened { dtls_parameters: json!({"role": "client"}), rtp_parameters: json!({"mid": "0"}), audio_rtp_parameters: None, audio_error: None, tone_epoch_unix_ms: None };
+        assert_eq!(opened.to_line(12.3456789), r#"{"opened":{"dtls_parameters":{"role":"client"},"rtp_parameters":{"mid":"0"},"t_ms":12.346}}"#);
         assert_eq!(
-            line(Reply::Opened { dtls_parameters: json!({"role": "client"}), rtp_parameters: json!({"mid": "0"}) }),
-            json!({"opened": {"dtls_parameters": {"role": "client"}, "rtp_parameters": {"mid": "0"}, "t_ms": 12.346}})
+            line(Reply::Opened { dtls_parameters: json!({"role": "client"}), rtp_parameters: json!({"mid": "0"}), audio_rtp_parameters: Some(json!({"mid": "a0"})), audio_error: None, tone_epoch_unix_ms: None }),
+            json!({"opened": {"dtls_parameters": {"role": "client"}, "rtp_parameters": {"mid": "0"}, "audio_rtp_parameters": {"mid": "a0"}, "t_ms": 12.346}})
+        );
+        assert_eq!(
+            line(Reply::Opened {
+                dtls_parameters: json!({"role": "client"}),
+                rtp_parameters: json!({"mid": "0"}),
+                audio_rtp_parameters: None,
+                audio_error: Some("router has no 48 kHz stereo Opus".into()),
+                tone_epoch_unix_ms: None
+            }),
+            json!({"opened": {"dtls_parameters": {"role": "client"}, "rtp_parameters": {"mid": "0"}, "audio_error": "router has no 48 kHz stereo Opus", "t_ms": 12.346}})
+        );
+        // The tone's epoch, under the test hooks only.
+        assert_eq!(
+            line(Reply::Opened {
+                dtls_parameters: json!({"role": "client"}),
+                rtp_parameters: json!({"mid": "0"}),
+                audio_rtp_parameters: Some(json!({"mid": "a0"})),
+                audio_error: None,
+                tone_epoch_unix_ms: Some(1_765_580_000_123.456)
+            }),
+            json!({"opened": {"dtls_parameters": {"role": "client"}, "rtp_parameters": {"mid": "0"}, "audio_rtp_parameters": {"mid": "a0"}, "tone_epoch_unix_ms": 1_765_580_000_123.456, "t_ms": 12.346}})
+        );
+        assert_eq!(
+            line(Reply::AudioError { message: "audio capture: pipewire connect: Creation failed".into() }),
+            json!({"audio_error": {"message": "audio capture: pipewire connect: Creation failed", "t_ms": 12.346}})
         );
 
         let stats = line(Reply::Stats(Stats { frames_sent: 30, ..Stats::default() }));
@@ -784,5 +934,103 @@ mod tests {
         ] {
             assert!(fields.contains_key(name), "{name}");
         }
+        // No audio, no `audio`.
+        assert!(!fields.contains_key("audio"));
+    }
+
+    #[test]
+    fn stats_carry_the_audio_while_it_is_on() {
+        let audio = pylon_media::AudioStats {
+            frames_sent: 500,
+            silence_frames_sent: 12,
+            frames_dropped_capture: 1,
+            frames_dropped_stale: 2,
+            frames_dropped_encryption: 0,
+            packets_sent: 500,
+            bytes_sent: 158_400,
+            bitrate_bps: 126_720,
+            capture_delay_ms_median: Some(24.5),
+            encode_ms_median: Some(0.35),
+        };
+        let line = Reply::Stats(Stats { frames_sent: 30, audio: Some(audio), ..Stats::default() }).to_line(1.0);
+        let stats: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            stats["stats"]["audio"],
+            json!({"frames_sent": 500, "silence_frames_sent": 12, "frames_dropped_capture": 1, "frames_dropped_stale": 2,
+                   "frames_dropped_encryption": 0, "packets_sent": 500, "bytes_sent": 158400, "bitrate_bps": 126720,
+                   "capture_delay_ms_median": 24.5, "encode_ms_median": 0.35})
+        );
+        // Before the first frame the medians are `null`.
+        let line = Reply::Stats(Stats { audio: Some(pylon_media::AudioStats::default()), ..Stats::default() }).to_line(1.0);
+        let stats: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((stats["stats"]["audio"]["capture_delay_ms_median"].clone(), stats["stats"]["audio"]["encode_ms_median"].clone()), (Value::Null, Value::Null));
+    }
+
+    /// `open.audio` as `Audio::parse` takes it.
+    fn audio(value: Value) -> Result<Audio, String> {
+        Audio::parse(value)
+    }
+
+    #[test]
+    fn open_audio_parses_with_its_defaults_and_absent_or_null_is_video_only() {
+        let mut open: Value = serde_json::from_str(OPEN).unwrap();
+        assert_eq!(parse_open(&open).unwrap().audio, None);
+        open["open"]["audio"] = Value::Null;
+        assert_eq!(parse_open(&open).unwrap().audio, None);
+        open["open"]["audio"] = json!({ "mode": "system-exclude-self", "exclude_pid": 4210 });
+        let asked = parse_open(&open).unwrap().audio.expect("audio");
+        assert_eq!(
+            audio(asked),
+            Ok(Audio { mode: AudioMode::SystemExcludeSelf, targets: vec![], exclude_pid: Some(4210), params: AudioParams { bitrate: 128_000, ptime_ms: 20 }, delay_ms: 0 })
+        );
+        assert_eq!(
+            audio(json!({ "mode": "app", "targets": ["window:1311922:0"], "bitrate": 96000, "ptime_ms": 10 })),
+            Ok(Audio { mode: AudioMode::App, targets: vec!["window:1311922:0".into()], exclude_pid: None, params: AudioParams { bitrate: 96_000, ptime_ms: 10 }, delay_ms: 0 })
+        );
+        // `null` for the optional fields is their default.
+        assert_eq!(
+            audio(json!({ "mode": "system", "targets": null, "exclude_pid": null, "bitrate": null, "ptime_ms": null })),
+            Ok(Audio { mode: AudioMode::System, targets: vec![], exclude_pid: None, params: AudioParams::default(), delay_ms: 0 })
+        );
+        assert_eq!(audio(json!({ "mode": "tone" })).map(|a| a.mode), Ok(AudioMode::Tone));
+        for mode in [AudioMode::App, AudioMode::System, AudioMode::SystemExcludeSelf, AudioMode::Tone] {
+            assert_eq!(audio(json!({ "mode": mode.name(), "targets": ["1"] })).map(|a| a.mode), Ok(mode));
+        }
+        // The tone may hold its packets back as a capture would; 0 when not said.
+        assert_eq!(audio(json!({ "mode": "tone" })).map(|a| a.delay_ms), Ok(0));
+        assert_eq!(audio(json!({ "mode": "tone", "delay_ms": null })).map(|a| a.delay_ms), Ok(0));
+        for ms in [0, 19, 29, 100] {
+            assert_eq!(audio(json!({ "mode": "tone", "delay_ms": ms, "ptime_ms": 10 })).map(|a| a.delay_ms), Ok(ms));
+        }
+        assert_eq!(audio(json!({ "mode": "system", "delay_ms": null })).map(|a| a.delay_ms), Ok(0));
+    }
+
+    #[test]
+    fn open_audio_that_does_not_fit_is_a_reason_and_never_a_failed_open() {
+        let mut open: Value = serde_json::from_str(OPEN).unwrap();
+        for (value, why) in [
+            (json!(5), "audio: the fields do not fit the message"),
+            (json!({}), "audio: missing field `mode`"),
+            (json!({ "mode": "mic" }), "audio: the mode is not app, system, system-exclude-self or tone"),
+            (json!({ "mode": "App" }), "audio: the mode is not app, system, system-exclude-self or tone"),
+            (json!({ "mode": "system", "bitrate": "high" }), "audio: the fields do not fit the message"),
+            (json!({ "mode": "system", "ptime_ms": 300 }), "audio: the fields do not fit the message"),
+            (json!({ "mode": "system-exclude-self", "exclude_pid": -1 }), "audio: the fields do not fit the message"),
+            (json!({ "mode": "app" }), "audio: app needs at least one target"),
+            (json!({ "mode": "app", "targets": [] }), "audio: app needs at least one target"),
+            (json!({ "mode": "app", "targets": "1234" }), "audio: the fields do not fit the message"),
+            (json!({ "mode": "tone", "delay_ms": 101 }), "audio: delay_ms 101 is not in 0 to 100"),
+            (json!({ "mode": "tone", "delay_ms": -1 }), "audio: the fields do not fit the message"),
+            (json!({ "mode": "tone", "delay_ms": "29" }), "audio: the fields do not fit the message"),
+            (json!({ "mode": "system", "delay_ms": 29 }), "audio: delay_ms is only for the tone"),
+            (json!({ "mode": "app", "targets": ["1"], "delay_ms": 0 }), "audio: delay_ms is only for the tone"),
+        ] {
+            open["open"]["audio"] = value.clone();
+            // The open itself parses.
+            let asked = parse_open(&open).unwrap_or_else(|e| panic!("{value}: {e}")).audio.expect("audio");
+            assert_eq!(audio(asked), Err(why.to_string()), "{value}");
+        }
+        // Never a repetition of what was sent.
+        assert!(!audio(json!({ "mode": "AAECAwQFBgcICQoLDA0ODw==" })).unwrap_err().contains("AAECAw"));
     }
 }

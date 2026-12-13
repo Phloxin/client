@@ -31,11 +31,19 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 name = "audio-capture"
 version = "0.1.0"
 dependencies = [
- "libspa",
- "libspa-sys",
+ "audio-capture-core",
  "napi",
  "napi-build",
  "napi-derive",
+]
+
+[[package]]
+name = "audio-capture-core"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libspa",
+ "libspa-sys",
  "pipewire",
  "windows",
  "windows-core",

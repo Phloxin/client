@@ -1,0 +1,21 @@
+[package]
+name = "audio-capture-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# OS audio capture (WASAPI process loopback / PipeWire) without N-API, shared by the
+# native/audio-capture addon and the native media engine.
+[lib]
+crate-type = ["rlib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+libspa = "0.10.0"
+libspa-sys = "0.10.0"
+pipewire = { version = "0.10.0", features = ["v0_3_44"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_System_Performance", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_Security"] }
+windows-core = "0.62.2"

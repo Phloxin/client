@@ -738,9 +738,9 @@ dependencies = [
 
 [[package]]
 name = "mediasoup"
-version = "0.33.1"
+version = "0.33.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea3b6462e415e928c64a4027dcc178f72c41f759444c86e098265a86ba970b0b"
+checksum = "107e16585bea8e130e170076cd0ac557cf4ae51a8f8d4e2f73a8a6b088a6318d"
 dependencies = [
  "async-channel",
  "async-executor",
@@ -771,9 +771,9 @@ dependencies = [
 
 [[package]]
 name = "mediasoup-sys"
-version = "0.24.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91cec10d4689181c97017ca8b8733c2831c50ca03d26fa9d33d1df5e9c941ae7"
+checksum = "920712d2e403f6acde003c6845979ea41951741a8f77241e31695d1c5c8be28e"
 dependencies = [
  "planus",
  "planus-codegen",

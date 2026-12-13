@@ -1,6 +1,7 @@
 import {
   codecLabel,
   computeOutboundVideoSample,
+  extractNativeSendAudioMetrics,
   extractNativeSendMetrics,
   extractRecvAudioMetrics,
   extractRecvVideoMetrics,
@@ -89,20 +90,24 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
       // contexts and remoteConsumers churn constantly, so a captured reference would go
       // stale (a mid-tick resetMediaState just yields fewer streams).
       // A native screen share has no RTCRtpSender: its numbers are the engine's
-      // latest statistics, read synchronously off the producer.
-      const pushNativeSend = (producer, producedType) => {
+      // latest statistics, read synchronously off the producer (for its sound,
+      // their audio part).
+      const pushNativeSend = (producer, kind, producedType) => {
         const key = `send:${producer.id}`
         seenKeys.add(key)
-        const { metrics, snapshot } = extractNativeSendMetrics(
-          producer.debugStats,
-          prevByKey.get(key)
-        )
-        if (snapshot) prevByKey.set(key, snapshot)
+        let metrics
+        if (kind === 'audio') {
+          metrics = extractNativeSendAudioMetrics(producer.debugStats)
+        } else {
+          const extracted = extractNativeSendMetrics(producer.debugStats, prevByKey.get(key))
+          if (extracted.snapshot) prevByKey.set(key, extracted.snapshot)
+          metrics = extracted.metrics
+        }
         jobs.push(
           Promise.resolve({
             key,
             direction: 'send',
-            kind: 'video',
+            kind,
             producedType,
             producerId: producer.id,
             codec: codecLabel(producer.rtpParameters),
@@ -113,7 +118,7 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
 
       const pushSend = (producer, kind, producedType) => {
         if (producer.native) {
-          pushNativeSend(producer, producedType)
+          pushNativeSend(producer, kind, producedType)
           return
         }
         const sender = producer.rtpSender

@@ -16,7 +16,14 @@ import { existsSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { engineGone, failWaiters, refusedAnswer, settleWaiter, waitFor } from './engineWaiters'
 import { mediaEngineHostPath } from './mediaEngineHost'
-import { openBody, openCodec, setCodecBody } from './openRequest'
+import {
+  openAudio,
+  openBody,
+  openCodec,
+  setCodecBody,
+  sidecarArgs,
+  testAudioMode
+} from './openRequest'
 import { previewOverride, previewRequestBody } from './previewRequest'
 import {
   nativeShareSettingApplies,
@@ -44,6 +51,8 @@ const EVENTS = new Set([
   'preview_frame',
   // Not fatal: the share changes its codec (set_codec) or goes elsewhere.
   'encoder_failed',
+  // Not fatal: the share's sound ended, its video goes on.
+  'audio_error',
   'closed'
 ])
 // The events that carry the sharer's screen.
@@ -64,8 +73,10 @@ let unavailableLogged = false
 let quitting = false
 // The last restore token the portal gave, passed with the next capture.
 let restoreToken = null
-// hello.codecs of the last sidecar that said hello, or null before the first.
+// hello.codecs and hello.audio_backends of the last sidecar that said hello, or null before the
+// first.
 let helloCodecs = null
+let helloAudioBackends = null
 // webContents id -> the capture being started for it: { id, cancelled, engine }
 const captures = new Map()
 
@@ -109,6 +120,15 @@ function openSource(configured, requested) {
   return { screen: { fps, max_width: maxWidth, max_height: maxHeight } }
 }
 
+// The test sound native shares send instead of the picker's (openRequest.js testAudioMode):
+// 'tone' or null.
+function testAudio() {
+  return testAudioMode({
+    env: process.env.PYLON_NATIVE_SHARE_AUDIO,
+    harness: process.env.PYLON_TEST === '1'
+  })
+}
+
 // Where the sidecar binary is, or is expected (mediaEngineHost.js).
 function hostBinary() {
   return mediaEngineHostPath({
@@ -143,6 +163,8 @@ function status() {
   return {
     available: available(),
     codecs: helloCodecs ? [...helloCodecs] : null,
+    audioBackends: helloAudioBackends ? [...helloAudioBackends] : null,
+    testAudio: testAudio(),
     source: nativeShareSourceKind(source),
     pattern: source?.pattern ? { ...source.pattern } : null,
     settingShown: settingShown(),
@@ -226,7 +248,7 @@ function lineReader(onEach) {
 
 function startEngine(sender) {
   const binary = hostBinary()
-  const child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn(binary, sidecarArgs(testAudio()), { stdio: ['pipe', 'pipe', 'pipe'] })
   const engine = {
     child,
     pid: child.pid ?? null,
@@ -328,6 +350,12 @@ async function greet(engine, timedOut) {
     : []
   engine.codecs = codecs
   helloCodecs = codecs
+  // Empty for a sidecar built without sound capture.
+  const audioBackends = Array.isArray(greeting.audio_backends)
+    ? greeting.audio_backends.filter((backend) => typeof backend === 'string')
+    : []
+  engine.audioBackends = audioBackends
+  helloAudioBackends = audioBackends
 }
 
 // The window's sidecar, once one that was already shutting down is gone. A share restarted
@@ -438,6 +466,9 @@ async function open(sender, params) {
   if (!configured) throw new Error('The media engine is unavailable')
   const source = openSource(configured, params?.source)
   const body = openBody(params, source)
+  const allowTone = testAudio() != null
+  // Checked before any sidecar is started for it.
+  openAudio(params, { allowTone })
   const existing = await liveEngine(sender)
   const captured = existing && existing.captured && !existing.openSent
   if (existing && !captured) throw new Error('A media engine is already open for this window')
@@ -456,7 +487,17 @@ async function open(sender, params) {
         `media engine cannot send ${body.video.codec} here, its hello lists ${(engine.codecs ?? []).join(', ') || 'none'}`
       )
     }
-    const sent = openBody(params, source, codec)
+    // The share's sound, when this sidecar can capture it; system-exclude-self leaves out this
+    // app's own, whose process tree is main's.
+    const audio = openAudio(params, {
+      allowTone,
+      backends: engine.audioBackends,
+      excludePid: process.pid
+    })
+    if (params?.audio != null && audio == null) {
+      console.log(`[mediaEngine ${engine.pid}] The sidecar captures no sound (no audio backend)`)
+    }
+    const sent = openBody(params, source, codec, audio)
     if (!write(engine, { open: sent })) throw new Error('media engine is gone')
     const opened = waitFor(engine, 'opened')
     const answer = await Promise.race([opened, timedOut])

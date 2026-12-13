@@ -12,10 +12,14 @@ crypto-rust = ["pylon-media/crypto-rust"]
 # Windows pylon-media/src/video/windows/). Linux and Windows: elsewhere the sidecar refuses the
 # source.
 encode = ["pylon-media/encode"]
+# The `tone` audio (pylon-media's `audio`: libopus, built with cmake). Without it `open.audio`
+# asking for the tone is refused.
+audio = ["pylon-media/audio"]
 # The `screen` source (pylon-media's `capture`): on Linux through the desktop portal and PipeWire,
 # on Windows through Windows Graphics Capture of the window or monitor `capture` names. Elsewhere
-# the sidecar refuses the source.
-capture = ["encode", "pylon-media/capture"]
+# the sidecar refuses the source. With it the OS's audio for `open.audio` (PipeWire on Linux,
+# WASAPI process loopback on Windows) and the tone.
+capture = ["encode", "audio", "pylon-media/capture"]
 
 [dependencies]
 pylon-media = { path = "../pylon-media", default-features = false }

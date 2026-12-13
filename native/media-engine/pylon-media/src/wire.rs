@@ -10,6 +10,9 @@ use crate::{Error, VideoCodec, av1::DEPENDENCY_DESCRIPTOR_URI};
 
 /// The mid of the first stream. The stream after each codec change takes the next number.
 pub(crate) const MID: &str = "0";
+/// The mid of the stream's audio, apart from the video streams' numbers, the same across codec
+/// changes.
+pub(crate) const AUDIO_MID: &str = "a0";
 
 const URI_MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 const URI_ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
@@ -179,6 +182,124 @@ impl Wire {
     }
 }
 
+/// What the engine and the audio's signalled RTP parameters must agree on: the router's Opus entry
+/// and its audio header extensions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AudioWire {
+    pub pt: u8,
+    pub bitrate: u32,
+    pub ptime_ms: u8,
+    /// The ids of the extensions str0m writes on audio packets that the router lists for audio,
+    /// `None` for one it does not list (abs-send-time, on mediasoup's routers).
+    pub mid_id: Option<u8>,
+    pub abs_send_time_id: Option<u8>,
+    pub twcc_id: Option<u8>,
+    /// The router's other audio extensions by URI and id: nothing writes them, but none may share
+    /// an id with the extensions str0m writes on every packet.
+    other_ids: Vec<(String, u64)>,
+    /// Of the router's feedback for Opus only transport-cc: nothing can answer a NACK for audio
+    /// (no RTX for Opus).
+    rtcp_feedback: Value,
+}
+
+impl AudioWire {
+    /// The router's 48 kHz stereo Opus entry, sent at `bitrate` in packets of `ptime_ms`.
+    pub fn from_router_capabilities(caps: &Value, bitrate: u32, ptime_ms: u8) -> Result<Self, Error> {
+        let codecs = caps["codecs"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("router capabilities have no codecs"))?;
+        let entry = codecs
+            .iter()
+            .find(|c| is_mime(c, "audio/opus") && c["clockRate"].as_u64() == Some(48_000) && c["channels"].as_u64() == Some(2))
+            .ok_or_else(|| Error::invalid("router has no 48 kHz stereo Opus"))?;
+        let pt = payload_type(entry, "Opus")?;
+        let extensions = caps["headerExtensions"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("router capabilities have no headerExtensions"))?;
+        let ext_id = |uri: &str| {
+            extensions
+                .iter()
+                .find(|e| e["uri"] == uri && e["kind"] == "audio")
+                .and_then(|e| e["preferredId"].as_u64())
+                .filter(|id| (1..=14).contains(id))
+                .map(|id| id as u8)
+        };
+        let rtcp_feedback = entry["rtcpFeedback"]
+            .as_array()
+            .map(|feedback| feedback.iter().filter(|f| f["type"] == "transport-cc").cloned().collect())
+            .unwrap_or_default();
+        Ok(AudioWire {
+            pt,
+            bitrate,
+            ptime_ms,
+            mid_id: ext_id(URI_MID),
+            abs_send_time_id: ext_id(URI_ABS_SEND_TIME),
+            twcc_id: ext_id(URI_TWCC),
+            other_ids: extensions
+                .iter()
+                .filter(|e| e["kind"] == "audio" && ![URI_MID, URI_ABS_SEND_TIME, URI_TWCC].iter().any(|uri| e["uri"] == *uri))
+                .filter_map(|e| Some((e["uri"].as_str()?.to_string(), e["preferredId"].as_u64()?)))
+                .collect(),
+            rtcp_feedback: Value::Array(rtcp_feedback),
+        })
+    }
+
+    /// str0m has one extension map for every media, the video's: an audio extension the router
+    /// numbers differently would go out under the video's id, and str0m's extensions would go out
+    /// on audio packets under an id the router gives another audio extension.
+    pub fn check_extensions(&self, video: &Wire) -> Result<(), Error> {
+        for (uri, audio, video) in [
+            (URI_MID, self.mid_id, video.mid_id),
+            (URI_ABS_SEND_TIME, self.abs_send_time_id, video.abs_send_time_id),
+            (URI_TWCC, self.twcc_id, video.twcc_id),
+        ] {
+            if audio.is_some_and(|id| id != video) {
+                return Err(Error::invalid(format!("router numbers {uri} {} for audio and {video} for video", audio.unwrap_or_default())));
+            }
+        }
+        for (uri, id) in &self.other_ids {
+            for (written, video) in [(URI_MID, video.mid_id), (URI_ABS_SEND_TIME, video.abs_send_time_id), (URI_TWCC, video.twcc_id)] {
+                if *id == u64::from(video) {
+                    return Err(Error::invalid(format!("router numbers {uri} {id} for audio, the id of {written} on every packet")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The RTP parameters a client sends in `CreateSource` for the audio.
+    pub fn rtp_parameters(&self, ssrc: u32, cname: &str) -> Value {
+        let extensions: Vec<Value> = [(URI_MID, self.mid_id), (URI_ABS_SEND_TIME, self.abs_send_time_id), (URI_TWCC, self.twcc_id)]
+            .into_iter()
+            .filter_map(|(uri, id)| id.map(|id| json!({ "uri": uri, "id": id, "encrypt": false, "parameters": {} })))
+            .collect();
+        json!({
+            "mid": AUDIO_MID,
+            "codecs": [
+                {
+                    "mimeType": "audio/opus",
+                    "payloadType": self.pt,
+                    "clockRate": 48000,
+                    "channels": 2,
+                    "parameters": {
+                        "stereo": 1,
+                        "sprop-stereo": 1,
+                        "useinbandfec": 1,
+                        "usedtx": 0,
+                        "maxaveragebitrate": self.bitrate,
+                        "maxplaybackrate": 48000,
+                        "ptime": self.ptime_ms,
+                    },
+                    "rtcpFeedback": self.rtcp_feedback,
+                },
+            ],
+            "headerExtensions": extensions,
+            "encodings": [ { "ssrc": ssrc } ],
+            "rtcp": { "cname": cname, "reducedSize": true },
+        })
+    }
+}
+
 /// The parts of the node's transport parameters the engine uses.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RemoteTransport {
@@ -257,7 +378,7 @@ pub(crate) fn dtls_parameters(hash_func: &str, bytes: &[u8]) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn caps() -> Value {
@@ -447,6 +568,108 @@ mod tests {
         let mut bad_pt = caps();
         bad_pt["codecs"][0]["preferredPayloadType"] = json!(300);
         assert!(Wire::from_router_capabilities(&bad_pt, VideoCodec::H264).is_err());
+    }
+
+    /// `caps` with the Opus entry the node's router makes from its config (stereo, FEC, DTX,
+    /// 128 kbit/s) and mediasoup's feedback for it, at payload type 111.
+    pub(crate) fn with_opus(mut caps: Value) -> Value {
+        caps["codecs"].as_array_mut().unwrap().push(json!({
+            "kind": "audio",
+            "mimeType": "audio/opus",
+            "preferredPayloadType": 111,
+            "clockRate": 48000,
+            "channels": 2,
+            "parameters": { "stereo": 1, "useinbandfec": 1, "usedtx": 1, "maxaveragebitrate": 128000, "maxplaybackrate": 48000 },
+            "rtcpFeedback": [ { "type": "nack", "parameter": "" }, { "type": "transport-cc", "parameter": "" } ],
+        }));
+        caps
+    }
+
+    #[test]
+    fn audio_wire_from_the_routers_opus() {
+        let audio = AudioWire::from_router_capabilities(&with_opus(caps()), 128_000, 20).unwrap();
+        assert_eq!(audio.pt, 111);
+        // The router lists abs-send-time for video only.
+        assert_eq!((audio.mid_id, audio.abs_send_time_id, audio.twcc_id), (Some(1), None, Some(5)));
+        let video = Wire::from_router_capabilities(&caps(), VideoCodec::H264).unwrap();
+        assert!(audio.check_extensions(&video).is_ok());
+
+        let rtp = audio.rtp_parameters(2_941_830_211, "the session's cname");
+        assert_eq!(
+            rtp,
+            json!({
+                "mid": "a0",
+                "codecs": [{
+                    "mimeType": "audio/opus",
+                    "payloadType": 111,
+                    "clockRate": 48000,
+                    "channels": 2,
+                    "parameters": {
+                        "stereo": 1,
+                        "sprop-stereo": 1,
+                        "useinbandfec": 1,
+                        "usedtx": 0,
+                        "maxaveragebitrate": 128000,
+                        "maxplaybackrate": 48000,
+                        "ptime": 20,
+                    },
+                    // No NACK: nothing could answer one.
+                    "rtcpFeedback": [ { "type": "transport-cc", "parameter": "" } ],
+                }],
+                "headerExtensions": [
+                    { "uri": URI_MID, "id": 1, "encrypt": false, "parameters": {} },
+                    { "uri": URI_TWCC, "id": 5, "encrypt": false, "parameters": {} },
+                ],
+                // No RTX.
+                "encodings": [ { "ssrc": 2_941_830_211u32 } ],
+                "rtcp": { "cname": "the session's cname", "reducedSize": true },
+            })
+        );
+        let ten = AudioWire::from_router_capabilities(&with_opus(caps()), 64_000, 10).unwrap().rtp_parameters(1, "c");
+        assert_eq!((ten["codecs"][0]["parameters"]["ptime"].as_u64(), ten["codecs"][0]["parameters"]["maxaveragebitrate"].as_u64()), (Some(10), Some(64_000)));
+    }
+
+    #[test]
+    fn a_router_without_stereo_opus_or_numbering_audio_apart_has_no_audio() {
+        let error = AudioWire::from_router_capabilities(&caps(), 128_000, 20).unwrap_err();
+        assert!(error.to_string().contains("no 48 kHz stereo Opus"), "{error}");
+        for (field, value) in [("channels", json!(1)), ("clockRate", json!(44100)), ("mimeType", json!("audio/PCMU")), ("preferredPayloadType", json!(300))] {
+            let mut caps = with_opus(caps());
+            caps["codecs"][2][field] = value;
+            assert!(AudioWire::from_router_capabilities(&caps, 128_000, 20).is_err(), "{field}");
+        }
+        assert!(AudioWire::from_router_capabilities(&json!(null), 128_000, 20).is_err());
+
+        // A router that numbers transport-cc for audio apart from video's.
+        let video = Wire::from_router_capabilities(&caps(), VideoCodec::H264).unwrap();
+        let mut apart = with_opus(caps());
+        for e in apart["headerExtensions"].as_array_mut().unwrap() {
+            if e["uri"] == URI_TWCC && e["kind"] == "audio" {
+                e["preferredId"] = json!(12);
+            }
+        }
+        let audio = AudioWire::from_router_capabilities(&apart, 128_000, 20).unwrap();
+        assert_eq!(audio.twcc_id, Some(12));
+        assert!(audio.check_extensions(&video).unwrap_err().to_string().contains(URI_TWCC));
+        // A router that gives another audio extension the id of video's mid, abs-send-time or
+        // transport-cc: str0m would write those under it on every audio packet.
+        for taken in [1, 4, 5] {
+            let mut shared = with_opus(caps());
+            for e in shared["headerExtensions"].as_array_mut().unwrap() {
+                if e["uri"] == "urn:ietf:params:rtp-hdrext:ssrc-audio-level" {
+                    e["preferredId"] = json!(taken);
+                }
+            }
+            let audio = AudioWire::from_router_capabilities(&shared, 128_000, 20).unwrap();
+            let error = audio.check_extensions(&video).unwrap_err().to_string();
+            assert!(error.contains("ssrc-audio-level") && error.contains(&format!(" {taken} ")), "{error}");
+        }
+        // One that lists none for audio: nothing signalled, nothing to disagree with.
+        let mut none = with_opus(caps());
+        none["headerExtensions"].as_array_mut().unwrap().retain(|e| e["kind"] != "audio");
+        let audio = AudioWire::from_router_capabilities(&none, 128_000, 20).unwrap();
+        assert!(audio.check_extensions(&video).is_ok());
+        assert_eq!(audio.rtp_parameters(1, "c")["headerExtensions"], json!([]));
     }
 
     #[test]

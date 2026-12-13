@@ -97,6 +97,7 @@
               cargo
               rustc
               rustPlatform.bindgenHook # LIBCLANG_PATH for pipewire-sys / libspa-sys
+              cmake # native/media-engine's `audio` feature builds the libopus opusic-sys carries
 
               # node-gyp, for when uiohook-napi compiles instead of using a prebuild
               python3
