@@ -1,5 +1,11 @@
 import { createContext, useContext, useState, useEffect } from 'react'
-import { setOutputDevice, setMasterVolume, setStreamAttenuation } from '../lib/soup'
+import {
+  setOutputDevice,
+  setMasterVolume,
+  setStreamAttenuation,
+  setNativeInputDevice,
+  setNativeOutputDevice
+} from '../lib/soup'
 import {
   setSoundStateMap,
   setToastStateMap,
@@ -42,6 +48,13 @@ const DEFAULT_SETTINGS = {
   hifiVoice: false,
   outputDeviceId: 'default',
   outputVolume: 100,
+  // The devices native voice uses (lib/soup/nativeVoice.js), apart from deviceId and
+  // outputDeviceId above, which are Chromium's own ids and mean nothing to the voice process:
+  // the OS's device ids ('default' follows the OS's default), each with the device's name
+  // (nativeInputDeviceName, nativeOutputDeviceName, absent for the default) so that a device
+  // that is not there can still be named. A choice made for one path is not carried to the other.
+  nativeInputDeviceId: 'default',
+  nativeOutputDeviceId: 'default',
   // Stream attenuation lowers watched streams' audio while someone talks. Off
   // until the user switches it on, so nothing changes on update. The amount is
   // the percent to lower by, 50 (-12 dB) so that switching it on does something
@@ -338,6 +351,20 @@ export function SettingsProvider({ children }) {
     setOutputDevice(device)
     setSoundOutputDevice(device)
   }, [micSettings.outputDeviceId])
+
+  // Native voice's own choice of devices (the OS's device ids), which soup moves a native call
+  // to (neither is a capture setting the browser path's republish sees); on load and on change,
+  // as above. The output's name goes with it, for Chromium's own sounds to follow by label.
+  useEffect(() => {
+    setNativeInputDevice({ id: micSettings.nativeInputDeviceId || 'default' }).catch(() => {})
+  }, [micSettings.nativeInputDeviceId])
+
+  useEffect(() => {
+    setNativeOutputDevice({
+      id: micSettings.nativeOutputDeviceId || 'default',
+      name: micSettings.nativeOutputDeviceName ?? null
+    }).catch(() => {})
+  }, [micSettings.nativeOutputDeviceId, micSettings.nativeOutputDeviceName])
 
   useEffect(() => {
     setMasterVolume((micSettings.outputVolume ?? 100) / 100)

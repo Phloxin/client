@@ -9,7 +9,8 @@
 #   nix develop <the client's directory> -c cargo build --release --manifest-path native/media-engine/Cargo.toml
 #   nix develop <the backend's directory> -c cargo run --release --manifest-path native/media-probe/Cargo.toml
 # Probe 2 is `media-probe viewer`, driven by viewer/run.mjs; the sync rig is `media-probe sync`,
-# driven by viewer/sync.mjs (its tests: node --test viewer/sync-analysis.test.mjs).
+# driven by viewer/sync.mjs (its tests: node --test viewer/sync-analysis.test.mjs). The receive
+# probe, `media-probe receive`, needs no sidecar: it links pylon-media itself.
 # Keep the mediasoup version equal to the one in the backend's crates/pylon-sfu/Cargo.toml.
 [package]
 name = "media-probe"
@@ -23,3 +24,11 @@ publish = false
 mediasoup = "=0.33.2"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
+# The receive probe drives the engine and the receiving session in process. str0m's Rust crypto
+# backend, so the backend's dev shell builds it as it is; `audio` (libopus, built with cmake) for
+# the microphone probe's tone.
+pylon-media = { path = "../media-engine/pylon-media", default-features = false, features = ["crypto-rust", "audio"] }
+
+# The engine's fork of str0m, as native/media-engine/Cargo.toml patches it.
+[patch.crates-io]
+str0m = { path = "../media-engine/vendor/str0m" }

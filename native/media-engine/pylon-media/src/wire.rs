@@ -17,6 +17,7 @@ pub(crate) const AUDIO_MID: &str = "a0";
 const URI_MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 const URI_ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
 const URI_TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+const URI_AUDIO_LEVEL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 
 /// What the engine and the signalled RTP parameters must agree on.
 #[derive(Clone, Debug, PartialEq)]
@@ -202,28 +203,37 @@ pub(crate) struct AudioWire {
     rtcp_feedback: Value,
 }
 
+/// The router's 48 kHz stereo Opus entry, its payload type and the router's header extensions.
+fn router_opus(caps: &Value) -> Result<(&Value, u8, &[Value]), Error> {
+    let codecs = caps["codecs"]
+        .as_array()
+        .ok_or_else(|| Error::invalid("router capabilities have no codecs"))?;
+    let entry = codecs
+        .iter()
+        .find(|c| is_mime(c, "audio/opus") && c["clockRate"].as_u64() == Some(48_000) && c["channels"].as_u64() == Some(2))
+        .ok_or_else(|| Error::invalid("router has no 48 kHz stereo Opus"))?;
+    let pt = payload_type(entry, "Opus")?;
+    let extensions = caps["headerExtensions"]
+        .as_array()
+        .ok_or_else(|| Error::invalid("router capabilities have no headerExtensions"))?;
+    Ok((entry, pt, extensions))
+}
+
+/// The id the router gives `uri` for audio, if it lists it with a one-byte id.
+fn audio_ext_id(extensions: &[Value], uri: &str) -> Option<u8> {
+    extensions
+        .iter()
+        .find(|e| e["uri"] == uri && e["kind"] == "audio")
+        .and_then(|e| e["preferredId"].as_u64())
+        .filter(|id| (1..=14).contains(id))
+        .map(|id| id as u8)
+}
+
 impl AudioWire {
     /// The router's 48 kHz stereo Opus entry, sent at `bitrate` in packets of `ptime_ms`.
     pub fn from_router_capabilities(caps: &Value, bitrate: u32, ptime_ms: u8) -> Result<Self, Error> {
-        let codecs = caps["codecs"]
-            .as_array()
-            .ok_or_else(|| Error::invalid("router capabilities have no codecs"))?;
-        let entry = codecs
-            .iter()
-            .find(|c| is_mime(c, "audio/opus") && c["clockRate"].as_u64() == Some(48_000) && c["channels"].as_u64() == Some(2))
-            .ok_or_else(|| Error::invalid("router has no 48 kHz stereo Opus"))?;
-        let pt = payload_type(entry, "Opus")?;
-        let extensions = caps["headerExtensions"]
-            .as_array()
-            .ok_or_else(|| Error::invalid("router capabilities have no headerExtensions"))?;
-        let ext_id = |uri: &str| {
-            extensions
-                .iter()
-                .find(|e| e["uri"] == uri && e["kind"] == "audio")
-                .and_then(|e| e["preferredId"].as_u64())
-                .filter(|id| (1..=14).contains(id))
-                .map(|id| id as u8)
-        };
+        let (entry, pt, extensions) = router_opus(caps)?;
+        let ext_id = |uri: &str| audio_ext_id(extensions, uri);
         let rtcp_feedback = entry["rtcpFeedback"]
             .as_array()
             .map(|feedback| feedback.iter().filter(|f| f["type"] == "transport-cc").cloned().collect())
@@ -297,6 +307,181 @@ impl AudioWire {
             "encodings": [ { "ssrc": ssrc } ],
             "rtcp": { "cname": cname, "reducedSize": true },
         })
+    }
+}
+
+/// What a microphone session and its signalled RTP parameters must agree on: the router's Opus
+/// entry and the audio extensions it writes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MicWire {
+    pub pt: u8,
+    /// The router's audio ids of the extensions the session writes, `None` for one the router
+    /// does not list for audio: the mid, the transport-wide sequence number, and the level of each
+    /// packet, which the node's speaking detection reads.
+    pub mid_id: Option<u8>,
+    pub twcc_id: Option<u8>,
+    pub audio_level_id: Option<u8>,
+    /// Of the router's feedback for Opus only transport-cc: the session answers no NACK (str0m
+    /// resends only through RTX, and Opus has none).
+    rtcp_feedback: Value,
+}
+
+/// How the microphone's Opus is signalled in its RTP parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MicCodec {
+    pub bitrate: u32,
+    pub ptime_ms: u8,
+    pub stereo: bool,
+    pub fec: bool,
+    pub dtx: bool,
+}
+
+impl MicWire {
+    pub fn from_router_capabilities(caps: &Value) -> Result<Self, Error> {
+        let (entry, pt, extensions) = router_opus(caps)?;
+        let ext_id = |uri: &str| audio_ext_id(extensions, uri);
+        let twcc_id = ext_id(URI_TWCC);
+        let rtcp_feedback = match twcc_id {
+            Some(_) => entry["rtcpFeedback"]
+                .as_array()
+                .map(|feedback| feedback.iter().filter(|f| f["type"] == "transport-cc").cloned().collect())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Ok(MicWire { pt, mid_id: ext_id(URI_MID), twcc_id, audio_level_id: ext_id(URI_AUDIO_LEVEL), rtcp_feedback: Value::Array(rtcp_feedback) })
+    }
+
+    /// The RTP parameters a client sends in `CreateSource` for its microphone: the Opus parameters
+    /// as the Electron client's mediasoup-client signals them for its microphone profile, which
+    /// tell receivers what the stream is (the bitrate is the encoding's ceiling).
+    pub fn rtp_parameters(&self, mid: &str, ssrc: u32, cname: &str, codec: MicCodec) -> Value {
+        let extensions: Vec<Value> = [(URI_MID, self.mid_id), (URI_AUDIO_LEVEL, self.audio_level_id), (URI_TWCC, self.twcc_id)]
+            .into_iter()
+            .filter_map(|(uri, id)| id.map(|id| json!({ "uri": uri, "id": id, "encrypt": false, "parameters": {} })))
+            .collect();
+        json!({
+            "mid": mid,
+            "codecs": [
+                {
+                    "mimeType": "audio/opus",
+                    "payloadType": self.pt,
+                    "clockRate": 48000,
+                    "channels": 2,
+                    "parameters": {
+                        "minptime": 10,
+                        "useinbandfec": u8::from(codec.fec),
+                        "sprop-stereo": u8::from(codec.stereo),
+                        "usedtx": u8::from(codec.dtx),
+                        "ptime": codec.ptime_ms,
+                    },
+                    "rtcpFeedback": self.rtcp_feedback,
+                },
+            ],
+            "headerExtensions": extensions,
+            "encodings": [ { "ssrc": ssrc, "maxBitrate": codec.bitrate } ],
+            "rtcp": { "cname": cname, "reducedSize": true },
+        })
+    }
+}
+
+/// What a receiving session and its consumers' RTP parameters must agree on: str0m takes its codecs
+/// and header extension ids when it is built, before any consumer exists, and the node's consumers
+/// take the router's.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RecvWire {
+    /// The router's Opus.
+    pub pt: u8,
+    /// The audio ids of the extensions str0m reads on what it receives, `None` for one the router
+    /// does not list for audio: the mid, the transport-wide sequence number its congestion
+    /// control feedback is made from, and the sender's audio level, handed out with each packet.
+    pub mid_id: Option<u8>,
+    pub twcc_id: Option<u8>,
+    pub audio_level_id: Option<u8>,
+}
+
+impl RecvWire {
+    pub fn from_router_capabilities(caps: &Value) -> Result<Self, Error> {
+        let (_, pt, extensions) = router_opus(caps)?;
+        Ok(RecvWire {
+            pt,
+            mid_id: audio_ext_id(extensions, URI_MID),
+            twcc_id: audio_ext_id(extensions, URI_TWCC),
+            audio_level_id: audio_ext_id(extensions, URI_AUDIO_LEVEL),
+        })
+    }
+}
+
+/// One Opus consumer of the node as a `Sink`'s `rtp_parameters` describe it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AudioConsumer {
+    pub mid: String,
+    pub ssrc: u32,
+    /// The consumer's Opus feedback has a plain `nack`: the node resends what is reported lost.
+    pub nack: bool,
+    /// The consumer's Opus feedback has `transport-cc` and its packets carry the transport-wide
+    /// sequence number: the node estimates its sending rate from the feedback.
+    pub transport_cc: bool,
+    /// The consumer lists the audio level extension: its packets carry the sender's level.
+    pub audio_level: bool,
+}
+
+impl AudioConsumer {
+    /// The consumer in `rtp`, which must be Opus on the router's payload type with every
+    /// extension str0m reads at the id the session was built with.
+    pub fn from_rtp_parameters(rtp: &Value, wire: &RecvWire) -> Result<Self, Error> {
+        // str0m keeps at most 16 characters of a mid and turns all but letters and digits into
+        // `_`, so two other mids could become one. The node's are numbers.
+        let mid = rtp["mid"]
+            .as_str()
+            .filter(|mid| (1..=16).contains(&mid.len()) && mid.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .ok_or_else(|| Error::invalid(format!("consumer has no usable mid: {}", rtp["mid"])))?
+            .to_string();
+        // A consumer forwards one codec, the first; Opus has no RTX after it.
+        let codec = rtp["codecs"].get(0).ok_or_else(|| Error::invalid("consumer has no codecs"))?;
+        if !(is_mime(codec, "audio/opus") && codec["clockRate"].as_u64() == Some(48_000) && codec["channels"].as_u64() == Some(2)) {
+            return Err(Error::invalid(format!("consumer is not 48 kHz stereo Opus: {}", codec["mimeType"])));
+        }
+        let pt = codec["payloadType"]
+            .as_u64()
+            .filter(|pt| *pt < 128)
+            .ok_or_else(|| Error::invalid("consumer has no usable payloadType"))?;
+        if pt != u64::from(wire.pt) {
+            return Err(Error::invalid(format!("consumer payload type {pt} is not the router's Opus {}", wire.pt)));
+        }
+        let ssrc = rtp["encodings"][0]["ssrc"]
+            .as_u64()
+            .and_then(|ssrc| u32::try_from(ssrc).ok())
+            .filter(|ssrc| *ssrc != 0)
+            .ok_or_else(|| Error::invalid("consumer has no usable encodings[0].ssrc"))?;
+
+        let extensions = rtp["headerExtensions"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("consumer has no headerExtensions"))?;
+        let (mut twcc_listed, mut audio_level) = (false, false);
+        for extension in extensions {
+            let uri = extension["uri"].as_str().unwrap_or_default();
+            let id = extension["id"].as_u64().ok_or_else(|| Error::invalid(format!("consumer extension {uri} has no usable id")))?;
+            let read = [(URI_MID, wire.mid_id), (URI_TWCC, wire.twcc_id), (URI_AUDIO_LEVEL, wire.audio_level_id)];
+            match read.iter().find(|(read_uri, _)| *read_uri == uri) {
+                Some((_, session)) if session.map(u64::from) != Some(id) => {
+                    return Err(Error::invalid(format!("consumer numbers {uri} {id}, the router {session:?}")));
+                }
+                Some(_) => {
+                    twcc_listed |= uri == URI_TWCC;
+                    audio_level |= uri == URI_AUDIO_LEVEL;
+                }
+                // An extension str0m does not read is skipped, unless it sits on the id of one it
+                // reads: str0m would read it as that one.
+                None if read.iter().any(|(_, session)| session.map(u64::from) == Some(id)) => {
+                    return Err(Error::invalid(format!("consumer numbers {uri} {id}, an id the session reads as another extension")));
+                }
+                None => {}
+            }
+        }
+
+        let feedback = codec["rtcpFeedback"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let has = |kind: &str| feedback.iter().any(|f| f["type"] == kind && f["parameter"].as_str().is_none_or(str::is_empty));
+        Ok(AudioConsumer { mid, ssrc, nack: has("nack"), transport_cc: has("transport-cc") && twcc_listed, audio_level })
     }
 }
 
@@ -725,5 +910,98 @@ pub(crate) mod tests {
     fn dtls_parameters_shape() {
         let p = dtls_parameters("sha-256", &[0xAB, 0x01]);
         assert_eq!(p, json!({ "role": "client", "fingerprints": [ { "algorithm": "sha-256", "value": "AB:01" } ] }));
+    }
+
+    /// The router of the probe's node (mediasoup 0.33.2, Opus first as the node declares it, so at
+    /// payload type 100), as a client gets it.
+    pub(crate) fn caps_opus() -> Value {
+        serde_json::from_str(include_str!("../testdata/router_rtp_capabilities_opus.json")).unwrap()
+    }
+
+    /// A consumer of the engine's stream audio on that router, as mediasoup describes it in the
+    /// node's `Sink` (the probe's `receive` mode printed it), with `mid` and `ssrc`.
+    pub(crate) fn opus_consumer(mid: &str, ssrc: u32) -> Value {
+        let mut consumer: Value = serde_json::from_str(include_str!("../testdata/consumer_opus.json")).unwrap();
+        consumer["mid"] = json!(mid);
+        consumer["encodings"][0]["ssrc"] = json!(ssrc);
+        consumer
+    }
+
+    #[test]
+    fn an_opus_consumer_as_the_node_describes_it() {
+        let wire = RecvWire::from_router_capabilities(&caps_opus()).unwrap();
+        assert_eq!(wire, RecvWire { pt: 100, mid_id: Some(1), twcc_id: Some(5), audio_level_id: Some(6) });
+        let consumer = AudioConsumer::from_rtp_parameters(&opus_consumer("3", 3_000_000_001), &wire).unwrap();
+        assert_eq!(consumer, AudioConsumer { mid: "3".into(), ssrc: 3_000_000_001, nack: false, transport_cc: true, audio_level: true });
+
+        // The feedback decides NACK and transport-cc, with the extension for the latter.
+        let with_feedback = |feedback: Value| {
+            let mut rtp = opus_consumer("0", 7);
+            rtp["codecs"][0]["rtcpFeedback"] = feedback;
+            AudioConsumer::from_rtp_parameters(&rtp, &wire).map(|c| (c.nack, c.transport_cc))
+        };
+        assert_eq!(with_feedback(json!([{ "type": "nack", "parameter": "" }, { "type": "transport-cc", "parameter": "" }])), Ok((true, true)));
+        assert_eq!(with_feedback(json!([{ "type": "nack" }])), Ok((true, false)));
+        // A key frame request is not a NACK.
+        assert_eq!(with_feedback(json!([{ "type": "nack", "parameter": "pli" }])), Ok((false, false)));
+        assert_eq!(with_feedback(json!([])), Ok((false, false)));
+        assert_eq!(with_feedback(Value::Null), Ok((false, false)));
+        let mut no_twcc = opus_consumer("0", 7);
+        no_twcc["headerExtensions"].as_array_mut().unwrap().retain(|e| e["uri"] != URI_TWCC);
+        assert_eq!(AudioConsumer::from_rtp_parameters(&no_twcc, &wire).map(|c| c.transport_cc), Ok(false));
+        // Without the audio level extension its packets carry no level.
+        let mut no_level = opus_consumer("0", 7);
+        no_level["headerExtensions"].as_array_mut().unwrap().retain(|e| e["uri"] != URI_AUDIO_LEVEL);
+        assert_eq!(AudioConsumer::from_rtp_parameters(&no_level, &wire).map(|c| (c.transport_cc, c.audio_level)), Ok((true, false)));
+        // A router that lists none of the three for audio: a consumer without them.
+        let bare = RecvWire { pt: 100, mid_id: None, twcc_id: None, audio_level_id: None };
+        let mut none = opus_consumer("0", 7);
+        none["headerExtensions"].as_array_mut().unwrap().retain(|e| ![URI_TWCC, URI_MID, URI_AUDIO_LEVEL].iter().any(|uri| e["uri"] == *uri));
+        assert_eq!(AudioConsumer::from_rtp_parameters(&none, &bare).map(|c| (c.transport_cc, c.audio_level)), Ok((false, false)));
+    }
+
+    #[test]
+    fn consumers_the_session_cannot_receive_are_refused() {
+        let wire = RecvWire::from_router_capabilities(&caps_opus()).unwrap();
+        let refused = |change: &dyn Fn(&mut Value), why: &str| {
+            let mut rtp = opus_consumer("0", 7);
+            change(&mut rtp);
+            let error = AudioConsumer::from_rtp_parameters(&rtp, &wire).unwrap_err().to_string();
+            assert!(error.contains(why), "{why}: {error}");
+        };
+        refused(&|rtp| rtp["mid"] = Value::Null, "mid");
+        refused(&|rtp| rtp["mid"] = json!(""), "mid");
+        // Two mids str0m would take as one.
+        refused(&|rtp| rtp["mid"] = json!("a-b"), "mid");
+        refused(&|rtp| rtp["mid"] = json!("12345678901234567"), "mid");
+        refused(&|rtp| rtp["codecs"] = json!([]), "no codecs");
+        refused(&|rtp| rtp["codecs"][0]["mimeType"] = json!("video/H264"), "not 48 kHz stereo Opus");
+        refused(&|rtp| rtp["codecs"][0]["channels"] = json!(1), "not 48 kHz stereo Opus");
+        refused(&|rtp| rtp["codecs"][0]["clockRate"] = json!(16000), "not 48 kHz stereo Opus");
+        // str0m knows only the router's payload type, from before the consumer.
+        refused(&|rtp| rtp["codecs"][0]["payloadType"] = json!(111), "is not the router's Opus 100");
+        refused(&|rtp| rtp["codecs"][0]["payloadType"] = json!(200), "payloadType");
+        refused(&|rtp| rtp["encodings"] = json!([]), "ssrc");
+        refused(&|rtp| rtp["encodings"][0]["ssrc"] = json!(0), "ssrc");
+        refused(&|rtp| rtp["encodings"][0]["ssrc"] = json!(1u64 << 32), "ssrc");
+        refused(&|rtp| rtp["headerExtensions"] = Value::Null, "headerExtensions");
+        // An extension str0m reads at another id than the router's, or another on one of its ids.
+        let renumber = |uri: &'static str, id: u64| {
+            move |rtp: &mut Value| {
+                for e in rtp["headerExtensions"].as_array_mut().unwrap() {
+                    if e["uri"] == uri {
+                        e["id"] = json!(id);
+                    }
+                }
+            }
+        };
+        refused(&renumber(URI_TWCC, 12), URI_TWCC);
+        refused(&renumber(URI_MID, 3), URI_MID);
+        refused(&renumber(URI_AUDIO_LEVEL, 7), URI_AUDIO_LEVEL);
+        refused(&renumber("http://www.webrtc.org/experiments/rtp-hdrext/playout-delay", 6), "reads as another extension");
+        refused(&|rtp| rtp["headerExtensions"][0]["id"] = json!("one"), "no usable id");
+        assert!(AudioConsumer::from_rtp_parameters(&json!(null), &wire).is_err());
+        // A router without Opus has nothing to receive.
+        assert!(RecvWire::from_router_capabilities(&caps()).is_err());
     }
 }

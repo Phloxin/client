@@ -20,9 +20,17 @@ audio = ["pylon-media/audio"]
 # the sidecar refuses the source. With it the OS's audio for `open.audio` (PipeWire on Linux,
 # WASAPI process loopback on Windows) and the tone.
 capture = ["encode", "audio", "pylon-media/capture"]
+# The voice of a call (PROTOCOL.md, "Voice"): the microphone with its processing chain, sent by
+# pylon-media's microphone session, and the others' microphones received, decoded and played, on
+# the OS's audio devices (native/voice/pylon-voice-audio: PipeWire on Linux, WASAPI on Windows).
+# Linux and Windows: elsewhere `hello` says no voice and the voice requests are refused. Brings no
+# MLS, TLS or async runtime (see native/voice/Cargo.toml).
+voice = ["audio", "dep:pylon-voice-audio"]
 
 [dependencies]
 pylon-media = { path = "../pylon-media", default-features = false }
+# Its own crypto default off: the backend is pylon-media's, as this crate's features choose it.
+pylon-voice-audio = { path = "../../voice/pylon-voice-audio", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -37,3 +45,9 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # `TerminateProcess`. The C runtime's `_exit` takes its exit lock and calls `ExitProcess` there.
 windows = { version = "0.62.2", default-features = false, features = ["Win32_System_Threading"] }
+
+# The voice tests' stand-in for the node: str0m as the sidecar's sessions run it, and the frame
+# encryption to read what the sidecar sealed.
+[dev-dependencies]
+str0m = { version = "=0.25.0", default-features = false }
+pylon-e2ee = { path = "../../../pylon-e2ee", default-features = false, features = ["frame"] }

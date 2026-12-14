@@ -23,6 +23,7 @@ import {
   subscribeVolume,
   writeVolume
 } from '../lib/audioPlayback'
+import { chromiumOutputRoute, onChromiumOutputChange } from '../lib/soup/playback'
 import './AudioAttachment.css'
 
 const bufferedRanges = (el) =>
@@ -46,7 +47,11 @@ export default function AudioAttachment({ attachment, onDownload }) {
   // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
   const { url, name, size, description } = attachment
   const motion = useAnimationCategory('messages')
-  const outputDeviceId = useSettings().micSettings?.outputDeviceId || 'default'
+  const chosenOutputId = useSettings().micSettings?.outputDeviceId || 'default'
+  // With native voice on, Chromium's sounds follow the native output (playback.js).
+  const [route, setRoute] = useState(() => chromiumOutputRoute())
+  useEffect(() => onChromiumOutputChange(() => setRoute(chromiumOutputRoute())), [])
+  const outputDeviceId = route.following ? route.deviceId : chosenOutputId
   const audioRef = useRef(null)
   const seekRef = useRef(null)
   const draggingRef = useRef(false)

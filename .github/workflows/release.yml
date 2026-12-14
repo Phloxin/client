@@ -1,3 +1,5 @@
+            grep -q -E '"voice": *\{' <<<"$answer" || { echo "::error::the $2's sidecar has no voice: $answer"; exit 1; }
+            for licence in sonora-LICENSE nnnoiseless-COPYING; do test -f "$dir/licenses/$licence" || { echo "::error::no $licence in the $2 ($dir/licenses)"; exit 1; }; done
 name: Release
 
 on:
@@ -223,7 +225,7 @@ jobs:
         run: npm run ${{ matrix.script }} -- --publish=never
 
       # The unpacked app holds its sidecar, and the sidecar answers hello from there with no
-      # FFmpeg on PATH (its DLLs are found beside it), naming an audio backend; libopus' licence
+      # FFmpeg on PATH (its DLLs are found beside it), naming an audio backend and voice; the licences of libopus, sonora and nnnoiseless
       # lies beside it.
       - name: Check the packaged sidecar (Windows)
         if: runner.os == 'Windows'
@@ -238,7 +240,9 @@ jobs:
           $hello = @($answer) | Where-Object { $_ -like '{"hello"*' } | Select-Object -First 1
           if (-not $hello) { throw "the packaged sidecar did not answer hello (exit $LASTEXITCODE): $answer" }
           if ($hello -notmatch '"audio_backends": *\[ *"') { throw "the packaged sidecar lists no audio backend: $hello" }
+          if ($hello -notmatch '"voice": *\{') { throw "the packaged sidecar has no voice: $hello" }
           if (-not (Test-Path "$dir\licenses\libopus-COPYING")) { throw "no libopus licence in $dir\licenses" }
+          foreach ($licence in 'sonora-LICENSE', 'nnnoiseless-COPYING') { if (-not (Test-Path "$dir\licenses\$licence")) { throw "no $licence in $dir\licenses" } }
           "hello: $hello"
 
       # The unpacked app, the AppImage and the deb each hold the sidecar, its libraries are taken

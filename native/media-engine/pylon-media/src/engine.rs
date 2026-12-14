@@ -2,7 +2,6 @@
 // own, fed by a `Source` on a second thread and, with audio, an `AudioSource` on a third.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -16,14 +15,12 @@ use pylon_e2ee::{Codec, Encryptor, FrameError};
 use serde::Serialize;
 use serde_json::Value;
 use str0m::{
-    Candidate, Event as RtcEvent, Input, Output, Rtc, IceConnectionState,
+    Event as RtcEvent, Input, Output, Rtc,
     bwe::{Bitrate, BweKind},
     change::DirectApi,
-    config::Fingerprint,
     format::{Codec as RtpCodec, CodecConfig, FormatParams},
-    ice::IceCreds,
     media::{Frequency, KeyframeRequestKind, MediaKind, Mid},
-    net::{Protocol, Receive, Transmit},
+    net::Transmit,
     rtp::{Extension, ExtensionMap, ExtensionSerializer, ExtensionValues, RtpWrite, SeqNo, Ssrc},
     stats::MediaEgressStats,
 };
@@ -33,9 +30,10 @@ use crate::{
     audio::{AudioControl, AudioSource, EncodedAudioFrame, SAMPLE_RATE, audio_frame_channel},
     av1::{self, DEPENDENCY_DESCRIPTOR_URI, DependencyDescriptor},
     h264::{self, PAYLOAD_LIMIT},
+    link::{self, Link},
     params,
     source::{EncodedFrame, Source, SourceControl, frame_channel},
-    wire::{self, AUDIO_MID, AudioWire, Format, MID, RemoteTransport, Wire},
+    wire::{AUDIO_MID, AudioWire, Format, MID, RemoteTransport, Wire},
 };
 
 /// The Dependency Descriptor of one packet, as `RtpWrite::ext_vals` carries it to the
@@ -88,9 +86,7 @@ const AUDIO_PACKET_OVERHEAD_BYTES: u64 = 83;
 /// The minimum passed to the bandwidth estimator. Zero, so str0m pads only its own floor of
 /// 50 kbps (`PADDING_TARGET` in its pacer) when there is nothing to send.
 const MIN_BITRATE: Bitrate = Bitrate::ZERO;
-const STATS_INTERVAL: Duration = Duration::from_secs(1);
-/// The longest the I/O loop sleeps.
-const MAX_SLEEP: Duration = Duration::from_micros(200);
+pub(crate) const STATS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The minimum passed to the estimator for a share whose source asked to sustain `sustain` toward a
 /// larger picture: that, never over the share's maximum; zero when nothing is asked.
@@ -355,7 +351,7 @@ impl RtpClock {
 /// first after frames were dropped, steps by the capture time since the frame sent before it
 /// instead, and is marked, as is the very first.
 #[derive(Debug)]
-struct AudioRtpClock {
+pub(crate) struct AudioRtpClock {
     next: u32,
     /// The timestamp, capture time and samples of the frame sent last.
     last: Option<(u32, Instant, u32)>,
@@ -364,17 +360,17 @@ struct AudioRtpClock {
 }
 
 impl AudioRtpClock {
-    fn new(base: u32) -> Self {
+    pub(crate) fn new(base: u32) -> Self {
         AudioRtpClock { next: base, last: None, resync: false }
     }
 
     /// A frame after the last sent was dropped.
-    fn dropped(&mut self) {
+    pub(crate) fn dropped(&mut self) {
         self.resync = true;
     }
 
     /// The RTP timestamp and the marker bit of the next frame sent.
-    fn stamp(&mut self, capture: Instant, samples: u32, discontinuity: bool) -> (u32, bool) {
+    pub(crate) fn stamp(&mut self, capture: Instant, samples: u32, discontinuity: bool) -> (u32, bool) {
         let (timestamp, marker) = match self.last {
             None => (self.next, true),
             Some((last, last_capture, last_samples)) if discontinuity || self.resync => {
@@ -395,16 +391,16 @@ impl AudioRtpClock {
 
 /// Frame encryption: one encryptor, so one key and one counter for the video and the audio, and
 /// the binding of each.
-struct Encryption {
+pub(crate) struct Encryption {
     encryptor: Encryptor,
     video: pylon_e2ee::Source,
     /// Stream audio with the video's stream key, while the audio is on.
-    audio: Option<pylon_e2ee::Source>,
+    pub(crate) audio: Option<pylon_e2ee::Source>,
 }
 
 impl Encryption {
     /// The video's encryption as `e2ee` sets it, without audio.
-    fn new(e2ee: &E2eeParams) -> Result<Self, Error> {
+    pub(crate) fn new(e2ee: &E2eeParams) -> Result<Self, Error> {
         let format = params::format(e2ee.format)?;
         let video = e2ee.source.to_source()?;
         let mut encryptor = Encryptor::new(e2ee.kid, e2ee.counter);
@@ -417,7 +413,7 @@ impl Encryption {
     }
 
     /// `None` without an audio binding: nothing is sent in the clear.
-    fn seal_audio(&mut self, packet: &[u8]) -> Option<Result<Vec<u8>, FrameError>> {
+    pub(crate) fn seal_audio(&mut self, packet: &[u8]) -> Option<Result<Vec<u8>, FrameError>> {
         let binding = self.audio.as_ref()?;
         Some(self.encryptor.encrypt(Codec::Opus, binding, packet))
     }
@@ -495,7 +491,7 @@ fn random_u32() -> Result<u32, Error> {
 /// The session's CNAME: 20 random letters and digits. Every RTP parameters the engine hands out
 /// carry it, video after a codec change and audio alike, so the node keeps one capture clock
 /// estimate for all of them. str0m's own SDES CNAMEs differ; mediasoup reads only the signalled one.
-fn session_cname() -> Result<String, Error> {
+pub(crate) fn session_cname() -> Result<String, Error> {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut bytes = [0u8; 20];
     getrandom::fill(&mut bytes).map_err(|e| Error::Io(format!("random: {e}")))?;
@@ -503,15 +499,15 @@ fn session_cname() -> Result<String, Error> {
 }
 
 /// SSRCs, first sequence number and timestamp base for one stream.
-struct Numbers {
-    ssrc: u32,
+pub(crate) struct Numbers {
+    pub(crate) ssrc: u32,
     rtx_ssrc: u32,
-    seq: u64,
-    rtp_base: u32,
+    pub(crate) seq: u64,
+    pub(crate) rtp_base: u32,
 }
 
 impl Numbers {
-    fn pick() -> Result<Self, Error> {
+    pub(crate) fn pick() -> Result<Self, Error> {
         let nonzero = || loop {
             match random_u32() {
                 Ok(0) => continue,
@@ -565,21 +561,9 @@ fn add_codec(config: &mut CodecConfig, wire: &Wire) {
 }
 
 /// Registers the router's Opus with str0m: its clock rate times the sender reports.
-fn add_opus(config: &mut CodecConfig, audio: &AudioWire) {
+pub(crate) fn add_opus(config: &mut CodecConfig, pt: u8) {
     let format = FormatParams { stereo: Some(true), use_inband_fec: Some(true), use_dtx: Some(false), ..Default::default() };
-    config.add_config(audio.pt.into(), None, RtpCodec::Opus, Frequency::FORTY_EIGHT_KHZ, Some(2), format);
-}
-
-/// The local address that reaches `remote`.
-fn local_address_for(remote: SocketAddr) -> Result<IpAddr, Error> {
-    // Connecting a throwaway UDP socket picks the route and sends nothing.
-    let unspecified: IpAddr = match remote {
-        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-    };
-    let probe = UdpSocket::bind(SocketAddr::new(unspecified, 0)).map_err(|e| Error::io("bind", e))?;
-    probe.connect(remote).map_err(|e| Error::io(&format!("route to {remote}"), e))?;
-    Ok(probe.local_addr().map_err(|e| Error::io("local address", e))?.ip())
+    config.add_config(pt.into(), None, RtpCodec::Opus, Frequency::FORTY_EIGHT_KHZ, Some(2), format);
 }
 
 impl Engine {
@@ -618,13 +602,7 @@ impl Engine {
             }
         };
 
-        let local_ip = local_address_for(remote.candidate)?;
-        let socket = UdpSocket::bind(SocketAddr::new(local_ip, 0)).map_err(|e| Error::io("bind", e))?;
-        socket.set_nonblocking(true).map_err(|e| Error::io("non-blocking socket", e))?;
-        let local = socket.local_addr().map_err(|e| Error::io("local address", e))?;
-        let local_candidate = Candidate::host(local, "udp").map_err(|e| Error::invalid(format!("local candidate {local}: {e}")))?;
-        let remote_candidate = Candidate::host(remote.candidate, "udp")
-            .map_err(|e| Error::invalid(format!("remote candidate {}: {e}", remote.candidate)))?;
+        let link = Link::open(remote.candidate)?;
 
         let start = Bitrate::bps(params.video.start_bitrate);
         let max = Bitrate::bps(params.video.max_bitrate);
@@ -662,36 +640,22 @@ impl Engine {
             add_codec(config.codec_config(), wire);
         }
         if let Some((audio, _)) = &audio {
-            add_opus(config.codec_config(), audio);
+            add_opus(config.codec_config(), audio.pt);
         }
         let payload_types = wires.iter().map(|wire| wire.pt).collect();
         let mut rtc = config.build(Instant::now());
-        rtc.add_local_candidate(local_candidate);
-        rtc.add_remote_candidate(remote_candidate);
+        link.add_candidates(&mut rtc);
 
         let dtls_parameters = {
             let mut api = rtc.direct_api();
-            // The node is ICE-lite, so the engine controls. It is also the DTLS client.
-            api.set_ice_controlling(true);
-            api.set_remote_ice_credentials(IceCreds {
-                ufrag: remote.ufrag.clone(),
-                pass: remote.pass.clone(),
-            });
-            api.set_remote_fingerprint(Fingerprint {
-                hash_func: "sha-256".into(),
-                bytes: remote.fingerprint.clone(),
-            });
-            api.start_dtls(true).map_err(|e| Error::invalid(format!("start DTLS: {e}")))?;
-
+            let dtls_parameters = link::connect(&mut api, &remote)?;
             declare_stream(&mut api, MID.into(), &numbers);
             // Audio is unpaced in str0m: its packets go ahead of the video's queue.
             if let Some((_, audio_numbers)) = &audio {
                 api.declare_media(AUDIO_MID.into(), MediaKind::Audio);
                 api.declare_stream_tx(Ssrc::from(audio_numbers.ssrc), None, AUDIO_MID.into(), None);
             }
-
-            let fingerprint = api.local_dtls_fingerprint();
-            wire::dtls_parameters(&fingerprint.hash_func, &fingerprint.bytes)
+            dtls_parameters
         };
         let (floor, ceiling) = estimator_bitrates(0, max.as_u64(), audio.as_ref().map(|(audio, _)| audio));
         rtc.bwe().set_bitrate(floor, ceiling);
@@ -708,7 +672,7 @@ impl Engine {
         }
         let encrypted = encryption.is_some();
         tracing::info!(
-            local = %local,
+            local = %link.local,
             remote = %remote.candidate,
             pt = wire.pt,
             rtx_pt = wire.rtx_pt,
@@ -733,8 +697,7 @@ impl Engine {
         let audio = audio.map(|(wire, numbers)| AudioSend::new(wire, &numbers, opened_at));
         let transport = Transport {
             rtc,
-            socket,
-            local,
+            link,
             cname,
             audio,
             ended_audio_thread: None,
@@ -977,8 +940,7 @@ fn egress_stats(report: &MediaEgressStats, video_mid: Mid, audio: Option<&AudioC
 /// Everything the transport thread owns.
 struct Transport {
     rtc: Rtc,
-    socket: UdpSocket,
-    local: SocketAddr,
+    link: Link,
     /// The session's CNAME, in every RTP parameters handed out.
     cname: String,
     audio: Option<AudioSend>,
@@ -1071,7 +1033,7 @@ fn round_ms(ms: f64) -> f64 {
 }
 
 /// Median and largest of `values`.
-fn median_max(values: &mut [f64]) -> (Option<f64>, Option<f64>) {
+pub(crate) fn median_max(values: &mut [f64]) -> (Option<f64>, Option<f64>) {
     if values.is_empty() {
         return (None, None);
     }
@@ -1192,27 +1154,7 @@ impl Transport {
                 continue;
             }
 
-            // The socket is non-blocking and the wait is a sleep, because a socket read timeout
-            // is rounded up to a kernel tick. With a tick of 1 ms the pacer fell behind and a
-            // queue of over a second built up inside str0m.
-            match self.socket.recv_from(&mut buffer) {
-                Ok((len, source)) => {
-                    // Something that is not STUN, DTLS, RTP or RTCP is not worth stopping for.
-                    if let Ok(receive) = Receive::new(Protocol::Udp, source, self.local, &buffer[..len]) {
-                        self.rtc
-                            .handle_input(Input::Receive(Instant::now(), receive))
-                            .map_err(|e| format!("handle_input receive: {e}"))?;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let wait = timeout.saturating_duration_since(now);
-                    crate::wait::until(&self.socket, now + wait.min(MAX_SLEEP));
-                }
-                // An ICMP error from an earlier send. The node may come back, ICE decides. Windows
-                // reports a port unreachable as `ConnectionReset` (WSAECONNRESET).
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset) => {}
-                Err(e) => return Err(format!("socket: {e}")),
-            }
+            self.link.receive(&mut self.rtc, &mut buffer, timeout, now)?;
         }
     }
 
@@ -1483,7 +1425,7 @@ impl Transport {
                 audio.stats.bytes_sent += data.len() as u64;
             }
         }
-        let _ = self.socket.send_to(data, transmit.destination);
+        self.link.send(data, transmit.destination);
     }
 
     fn rtc_event(&mut self, event: RtcEvent) {
@@ -1497,13 +1439,7 @@ impl Transport {
                 self.emit(Event::Connected);
             }
             RtcEvent::IceConnectionStateChange(state) => {
-                let state = match state {
-                    IceConnectionState::New => IceState::New,
-                    IceConnectionState::Checking => IceState::Checking,
-                    IceConnectionState::Connected => IceState::Connected,
-                    IceConnectionState::Completed => IceState::Completed,
-                    IceConnectionState::Disconnected => IceState::Disconnected,
-                };
+                let state = link::ice_state(state);
                 tracing::info!(?state, ms = self.ms_since_open(), "ice");
                 self.emit(Event::IceState(state));
             }
@@ -1724,14 +1660,20 @@ impl Transport {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::{E2eeParams, FileSource, SourceBinding, VideoParams};
+    use crate::{E2eeParams, FileSource, SourceBinding, VideoParams, wire};
     use serde_json::json;
-    use std::sync::atomic::AtomicBool;
-    use str0m::rtp::RtpPacket;
+    use std::{net::UdpSocket, sync::atomic::AtomicBool};
+    use str0m::{
+        Candidate,
+        config::Fingerprint,
+        ice::IceCreds,
+        net::{Protocol, Receive},
+        rtp::RtpPacket,
+    };
 
-    fn params() -> OpenParams {
+    pub(crate) fn params() -> OpenParams {
         OpenParams {
             router_rtp_capabilities: serde_json::from_str(include_str!("../testdata/router_rtp_capabilities.json")).unwrap(),
             transport: serde_json::from_str(include_str!("../testdata/transport.json")).unwrap(),
@@ -1779,7 +1721,7 @@ mod tests {
     }
 
     /// The node's router: the test data's Baseline entry (100, its RTX 101), then High (102, 103).
-    fn router_with_high() -> Value {
+    pub(crate) fn router_with_high() -> Value {
         let mut caps = params().router_rtp_capabilities;
         let codecs = caps["codecs"].as_array_mut().unwrap();
         let mut entry = codecs[0].clone();
@@ -1814,7 +1756,7 @@ mod tests {
         }
         let audio = AudioWire::from_router_capabilities(caps, 128_000, 20).ok();
         if let Some(audio) = &audio {
-            add_opus(config.codec_config(), audio);
+            add_opus(config.codec_config(), audio.pt);
         }
         let mut rtc = config.build(Instant::now());
         rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
@@ -1890,7 +1832,7 @@ mod tests {
     }
 
     /// The sender's ufrag in a STUN binding request's USERNAME (`receiver:sender`).
-    fn stun_remote_ufrag(packet: &[u8]) -> Option<String> {
+    pub(crate) fn stun_remote_ufrag(packet: &[u8]) -> Option<String> {
         if packet.len() < 20 || packet[..2] != [0x00, 0x01] || packet[4..8] != [0x21, 0x12, 0xa4, 0x42] {
             return None;
         }
@@ -2247,7 +2189,7 @@ mod tests {
     }
 
     /// E2EE for the stream keyed "s", whose binding the audio's is made from.
-    fn stream_e2ee() -> E2eeParams {
+    pub(crate) fn stream_e2ee() -> E2eeParams {
         E2eeParams { format: 1, epoch: 0, key: [7; KEY_LEN], kid: 1, counter: 0, source: SourceBinding { tag: 3, stream_key: Some("s".into()) } }
     }
 
@@ -2289,7 +2231,7 @@ mod tests {
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                let frame = EncodedAudioFrame { data: n.to_be_bytes().to_vec(), capture_time: at, samples: 960, silence: false, discontinuity: false };
+                let frame = EncodedAudioFrame { data: n.to_be_bytes().to_vec(), capture_time: at, samples: 960, silence: false, discontinuity: false, audio_level: None };
                 if control.stopped() || sink.push(frame) == Err(crate::PushError::Closed) {
                     return;
                 }
@@ -2303,13 +2245,13 @@ mod tests {
     /// Audio packets each unlike every other, pushed 20 ms apart on their capture times from the
     /// start: the `n`th sent is `packets[n]`, so a receiver can tell which it got, and which went
     /// missing on the way.
-    struct Numbered {
-        packets: Vec<Vec<u8>>,
+    pub(crate) struct Numbered {
+        pub(crate) packets: Vec<Vec<u8>>,
     }
 
     impl Numbered {
         /// `count` packets: Opus with the `audio` feature, the packet's number without it.
-        fn new(count: usize) -> Self {
+        pub(crate) fn new(count: usize) -> Self {
             #[cfg(feature = "audio")]
             let packets = audio_packets(count);
             #[cfg(not(feature = "audio"))]
@@ -2318,7 +2260,7 @@ mod tests {
         }
 
         /// Which packet `plain` is.
-        fn number_of(&self, plain: &[u8]) -> Option<usize> {
+        pub(crate) fn number_of(&self, plain: &[u8]) -> Option<usize> {
             self.packets.iter().position(|p| p == plain)
         }
     }
@@ -2334,7 +2276,7 @@ mod tests {
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                let frame = EncodedAudioFrame { data: data.clone(), capture_time: at, samples: 960, silence: false, discontinuity: false };
+                let frame = EncodedAudioFrame { data: data.clone(), capture_time: at, samples: 960, silence: false, discontinuity: false, audio_level: None };
                 if control.stopped() || sink.push(frame) == Err(crate::PushError::Closed) {
                     return;
                 }
@@ -2459,14 +2401,14 @@ mod tests {
 
     /// One media packet as the loopback node received it.
     #[derive(Clone, Debug)]
-    struct Packet {
-        pt: u8,
-        ssrc: u32,
-        mid: Option<String>,
-        seq: u16,
-        timestamp: u32,
-        marker: bool,
-        payload: Vec<u8>,
+    pub(crate) struct Packet {
+        pub(crate) pt: u8,
+        pub(crate) ssrc: u32,
+        pub(crate) mid: Option<String>,
+        pub(crate) seq: u16,
+        pub(crate) timestamp: u32,
+        pub(crate) marker: bool,
+        pub(crate) payload: Vec<u8>,
     }
 
     fn packet_of(packet: &RtpPacket) -> Packet {
@@ -2483,17 +2425,17 @@ mod tests {
 
     /// An engine opened with `params` toward a loopback node of its router, the node running and
     /// handing over its packets of payload types `pts`.
-    struct Session {
-        engine: Engine,
-        opened: Opened,
-        events: Receiver<Event>,
-        packets: Receiver<Packet>,
-        stop: Arc<AtomicBool>,
-        node: JoinHandle<()>,
+    pub(crate) struct Session {
+        pub(crate) engine: Engine,
+        pub(crate) opened: Opened,
+        pub(crate) events: Receiver<Event>,
+        pub(crate) packets: Receiver<Packet>,
+        pub(crate) stop: Arc<AtomicBool>,
+        pub(crate) node: JoinHandle<()>,
     }
 
     impl Session {
-        fn open(mut params: OpenParams, pts: &'static [u8]) -> Session {
+        pub(crate) fn open(mut params: OpenParams, pts: &'static [u8]) -> Session {
             let (mut node, socket, transport) = loopback_node(&params.router_rtp_capabilities);
             params.transport = transport;
             let (engine, opened, events) = Engine::open(params).unwrap();
@@ -2513,7 +2455,7 @@ mod tests {
             Session { engine, opened, events, packets, stop, node }
         }
 
-        fn next(&self) -> Packet {
+        pub(crate) fn next(&self) -> Packet {
             self.packets.recv_timeout(Duration::from_secs(5)).expect("a media packet")
         }
 
@@ -2544,7 +2486,7 @@ mod tests {
         }
 
         /// Stops the node and closes the engine: the events left.
-        fn close(mut self) -> Vec<Event> {
+        pub(crate) fn close(mut self) -> Vec<Event> {
             self.stop.store(true, Ordering::Relaxed);
             self.node.join().unwrap();
             self.engine.close();

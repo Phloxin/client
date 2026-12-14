@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# One command that says whether the native code is green: format, clippy, every test suite of
+# the three native workspaces and the JS tests of the voice protocol and of the voice process.
+#
+#   native/check.sh [quick|full] [--base <commit>] [--plan]
+#
+#   quick (default)  Only what the change touches. The change is every file that differs from
+#                    the base commit (committed since, staged or not) plus untracked files. The
+#                    default base is HEAD, so "quick" means "what I have not committed yet";
+#                    pass --base <commit> to include commits as well, e.g. --base HEAD~3. A
+#                    workspace is selected when a file under it or under one of its path
+#                    dependencies changed (below). Tests listed in check-slow-tests.txt are
+#                    skipped. With nothing changed there is nothing to run and the exit status
+#                    is 0. Edits to the gate's own files (check.sh, check.ps1, the two lists)
+#                    select nothing: use full after changing them.
+#   full             Everything, including the slow tests.
+#   --plan           Print which steps would run and exit (no tools are run).
+#
+# Path dependencies, read from the Cargo.toml files:
+#   native/audio-capture-core  <- native/media-engine (pylon-media, feature audio), native/voice
+#   pylon-e2ee                 <- native/media-engine (pylon-media), native/voice (pylon-voice-e2ee)
+#   native/media-engine        <- native/voice (pylon-voice-cli uses pylon-media; the workspace
+#                                 patches str0m from native/media-engine/vendor/str0m)
+#   native/voice (pylon-voice-audio, -capture, -playout) <- native/media-engine (pylon-media-host,
+#                                 feature voice)
+#   src/renderer/src/assets/soundpacks/tts is read by the voice playout tests.
+# so a change in a dependency also runs its dependents.
+#
+# Steps: fmt (native/voice only: the other two workspaces are formatted by hand), clippy and
+# tests per workspace, js. Each is timed and ends PASS, FAIL or SKIP; all of them run even when
+# one fails, then one table is printed and the exit status is 1 if any step failed. Logs of the
+# steps are kept in a temporary folder whose path is printed (removed when everything passed).
+#
+# Re-enters the repository's nix dev shell when it is not in one, so it can be called from
+# anywhere. Never runs #[ignore] tests (those of native/media-engine touch the GPU).
+#
+# Clippy runs with the stable toolchain, in its own target directory (<workspace>/target/clippy,
+# inside the ignored target dirs) so it does not invalidate the test builds. It does not pass
+# -D warnings: the gate itself fails on every warning that check-known-warnings.txt does not
+# list, and on every listed warning that has gone, so the list cannot rot. Linking with lld is
+# switched off for the same reason the tests do not need it: the stable toolchain's bundled
+# linker setup does not work with the dev shell's compiler wrapper.
+
+set -u
+
+MODE=quick
+BASE=HEAD
+PLAN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    quick | full) MODE=$1 ;;
+    --base) shift; BASE=${1:?--base needs a commit} ;;
+    --base=*) BASE=${1#--base=} ;;
+    --plan) PLAN=1 ;;
+    -h | --help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown argument: $1 (usage: native/check.sh [quick|full] [--base <commit>])" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+NATIVE=$(dirname "$SELF")
+ROOT=$(dirname "$NATIVE")
+
+if [ -z "${PYLON_CHECK_IN_SHELL:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
+  export PYLON_CHECK_IN_SHELL=1
+  PLAN_ARG=; [ "$PLAN" = 1 ] && PLAN_ARG=--plan
+  exec nix develop "$ROOT" -c "$SELF" "$MODE" --base "$BASE" $PLAN_ARG
+fi
+for tool in cargo rustup node python3 git; do
+  command -v "$tool" > /dev/null || { echo "$tool is not on PATH, not even in the dev shell" >&2; exit 2; }
+done
+
+cd "$ROOT" || exit 2
+LOGS=$(mktemp -d "${TMPDIR:-/tmp}/native-check.XXXXXX")
+KNOWN="$NATIVE/check-known-warnings.txt"
+SLOW="$NATIVE/check-slow-tests.txt"
+STARTED=$(date +%s.%N)
+
+# ---- what changed ------------------------------------------------------------------------
+
+changed_files() {
+  git diff --name-only "$BASE" --
+  git status --porcelain | sed -e 's/^...//' -e 's/.* -> //' -e 's/^"//' -e 's/"$//'
+}
+
+SEL_VOICE=0 SEL_ENGINE=0 SEL_CORE=0 SEL_JS=0 SEL_FMT=0
+select_all() { SEL_VOICE=1 SEL_ENGINE=1 SEL_CORE=1 SEL_JS=1 SEL_FMT=1; }
+
+if [ "$MODE" = full ]; then
+  select_all
+else
+  if ! git rev-parse --verify --quiet "$BASE^{commit}" > /dev/null; then
+    echo "base $BASE is not a commit" >&2; exit 2
+  fi
+  CHANGED=$(changed_files | sort -u)
+  hit() { printf '%s\n' "$CHANGED" | grep -Eq "^($1)(/|$)"; }
+  hit 'native/audio-capture-core' && SEL_CORE=1 SEL_ENGINE=1 SEL_VOICE=1
+  hit 'native/media-engine|pylon-e2ee' && SEL_ENGINE=1 SEL_VOICE=1
+  hit 'native/voice|src/renderer/src/assets/soundpacks/tts' && SEL_VOICE=1
+  hit 'native/voice/pylon-voice-(audio|capture|playout)' && SEL_ENGINE=1
+  hit 'native/voice' && SEL_FMT=1
+  hit 'src/renderer/src/lib/(soup|e2ee)|src/renderer/src/components/nativeVoice|src/main|src/preload' && SEL_JS=1
+fi
+
+if [ "$((SEL_VOICE + SEL_ENGINE + SEL_CORE + SEL_JS + SEL_FMT))" -eq 0 ]; then
+  echo "nothing changed against $BASE (neither committed since, nor modified, nor untracked in a checked path): nothing to run"
+  rmdir "$LOGS"
+  exit 0
+fi
+
+if [ "$PLAN" = 1 ]; then
+  echo "would run (base $BASE, $MODE): fmt=$SEL_FMT clippy+test voice=$SEL_VOICE media-engine=$SEL_ENGINE audio-capture-core=$SEL_CORE js=$SEL_JS"
+  rmdir "$LOGS"
+  exit 0
+fi
+
+# ---- step bookkeeping --------------------------------------------------------------------
+
+ROWS=()
+FAILED=0
+NOTE=""
+
+# step <name> <selected 0|1> <function>: the function returns 0 for PASS, 1 for FAIL, 2 for
+# SKIP, and may set NOTE. Its output goes to the step's log; the tail of a failing log is shown.
+step() {
+  local name=$1 selected=$2 fn=$3 log status t0 t1 rc
+  log="$LOGS/${name//[: ]/_}.log"
+  if [ "$selected" != 1 ]; then
+    ROWS+=("$(printf '%-28s %-5s %7s  %s' "$name" SKIP - "not touched by the change")")
+    return
+  fi
+  echo ">> $name" >&2
+  NOTE=""
+  t0=$(date +%s.%N)
+  "$fn" > "$log" 2>&1
+  rc=$?
+  t1=$(date +%s.%N)
+  case $rc in
+    0) status=PASS ;;
+    2) status=SKIP ;;
+    *) status=FAIL; FAILED=1 ;;
+  esac
+  if [ "$status" = FAIL ]; then
+    echo "---- $name failed, last lines of $log" >&2
+    tail -n 25 "$log" >&2
+  fi
+  ROWS+=("$(printf '%-28s %-5s %6.1fs  %s' "$name" "$status" "$(awk "BEGIN{print $t1-$t0}")" "$NOTE")")
+}
+
+# ---- fmt ---------------------------------------------------------------------------------
+
+fmt_voice() {
+  # Without --all: that would also format the path dependencies (the other two workspaces and
+  # the pylon-e2ee submodule), which are not formatted by rustfmt.
+  (cd native/voice && cargo fmt --check)
+}
+
+# ---- clippy ------------------------------------------------------------------------------
+
+# clippy_ws <workspace dir name> <cargo clippy arguments>
+clippy_ws() {
+  local ws=$1; shift
+  local dir="$NATIVE/$ws" json="$LOGS/clippy-$ws.json"
+  (
+    cd "$dir" || exit 1
+    export RUSTFLAGS="-Clinker-features=-lld -Clink-self-contained=-linker"
+    export RUSTC
+    RUSTC=$(rustup which --toolchain stable rustc) || exit 1
+    export CARGO_TARGET_DIR="$dir/target/clippy"
+    rustup run stable cargo clippy "$@" --all-targets --no-deps --message-format=json > "$json"
+  )
+  local cargo_rc=$?
+  # Reads cargo's JSON messages; a warning is identified by file and lint (line numbers drift),
+  # counted once per source position because a library and its test build report the same one.
+  python3 - "$ws" "$json" "$KNOWN" "$cargo_rc" << 'PY'
+import json, sys, collections
+ws, jpath, known_path, cargo_rc = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+seen = {}
+for line in open(jpath, errors="replace"):
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("reason") != "compiler-message":
+        continue
+    msg = m["message"]
+    if msg.get("level") not in ("warning", "error"):
+        continue
+    spans = [s for s in msg.get("spans", []) if s.get("is_primary")]
+    if not spans:
+        continue
+    s = spans[0]
+    lint = (msg.get("code") or {}).get("code") or ("error" if msg["level"] == "error" else "rustc")
+    key = (s["file_name"], lint)
+    seen[(s["file_name"], s["line_start"], s["column_start"], lint)] = msg.get("rendered", "")
+have = collections.Counter((f, l) for (f, _, _, l) in seen)
+want = {}
+for line in open(known_path):
+    line = line.split("#", 1)[0].split()
+    if len(line) == 5 and line[0] == "linux" and line[1] == ws:
+        want[(line[2], line[3])] = int(line[4])
+bad = False
+for key, n in sorted(have.items()):
+    if n > want.get(key, 0):
+        bad = True
+        print(f"NEW   {key[0]} {key[1]}: {n} found, {want.get(key, 0)} listed")
+        for pos, text in seen.items():
+            if (pos[0], pos[3]) == key:
+                print(text)
+for key, n in sorted(want.items()):
+    if have.get(key, 0) < n:
+        bad = True
+        print(f"GONE  {key[0]} {key[1]}: {have.get(key, 0)} found, {n} listed: update check-known-warnings.txt")
+if cargo_rc != 0 and not any(l == "error" for (_, l) in have):
+    bad = True
+    print("cargo clippy failed without a diagnostic of its own")
+known_n = sum(min(have.get(k, 0), n) for k, n in want.items())
+print(f"{sum(have.values())} diagnostics, {known_n} of them known")
+sys.exit(1 if bad else 0)
+PY
+  local rc=$?
+  NOTE=$(tail -n 1 "$LOGS/clippy_$ws.log" 2> /dev/null)
+  return $rc
+}
+
+clippy_voice() { clippy_ws voice --workspace; }
+clippy_engine() { clippy_ws media-engine -p pylon-media --features audio -p pylon-media-host --features pylon-media-host/voice; }
+clippy_core() { clippy_ws audio-capture-core; }
+
+# ---- tests -------------------------------------------------------------------------------
+
+SKIPS=()
+if [ "$MODE" = quick ] && [ -f "$SLOW" ]; then
+  while IFS= read -r name; do
+    [ -n "$name" ] && SKIPS+=(--skip "$name")
+  done < <(sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' "$SLOW")
+fi
+
+# tests_ws <workspace dir name> <cargo test arguments>: sums the "test result" lines of every
+# test binary, doc tests included.
+tests_ws() {
+  local ws=$1; shift
+  local log="$LOGS/test_$ws.raw"
+  (cd "$NATIVE/$ws" && cargo test "$@" -- "${SKIPS[@]}") > "$log" 2>&1
+  local rc=$?
+  cat "$log"
+  local sums
+  sums=$(awk '/^test result:/ {
+      for (i = 1; i <= NF; i++) {
+        if ($i == "passed;") p += $(i-1)
+        if ($i == "failed;") f += $(i-1)
+        if ($i == "ignored;") g += $(i-1)
+        if ($i == "out;") o += $(i-2)
+      }
+    } END { printf "%d passed, %d failed, %d ignored, %d filtered out", p, f, g, o }' "$log")
+  NOTE="$sums"
+  return $rc
+}
+
+tests_voice() { tests_ws voice; }
+tests_engine() { tests_ws media-engine -p pylon-media --features audio -p pylon-media-host --features pylon-media-host/voice; }
+tests_core() { tests_ws audio-capture-core; }
+
+# ---- js ----------------------------------------------------------------------------------
+
+js_checks() {
+  local rc=0 f n=0
+  node --test src/renderer/src/lib/soup/protocol.test.mjs src/renderer/src/lib/soup/nativeVoice.test.mjs \
+    src/renderer/src/lib/soup/nativeVoiceCall.test.mjs src/renderer/src/lib/soup/auxTransport.test.mjs \
+    src/main/voiceHost.test.mjs src/main/nativeVoiceSetting.test.mjs \
+    src/renderer/src/lib/e2ee/engineKids.test.mjs src/renderer/src/lib/e2ee/receiveKeys.test.mjs \
+    src/renderer/src/lib/e2ee/receiveKeys.worker.test.mjs \
+    src/renderer/src/components/nativeVoiceAudio.test.mjs \
+    src/renderer/src/lib/soup/nativePlayout.test.mjs src/renderer/src/lib/soup/nativeVoiceStats.test.mjs || rc=1
+  for f in src/renderer/src/lib/e2ee/*.js src/renderer/src/lib/soup/*.js src/renderer/src/lib/soup/*.mjs src/renderer/src/lib/e2ee/*.mjs \
+    src/main/*.js src/main/*.mjs src/preload/*.js; do
+    [ -f "$f" ] || continue
+    n=$((n + 1))
+    node --check "$f" || { echo "syntax error in $f"; rc=1; }
+  done
+  NOTE="protocol, voice process and encryption worker tests, syntax of $n files"
+  return $rc
+}
+
+# ---- run ---------------------------------------------------------------------------------
+
+step "fmt:voice" $SEL_FMT fmt_voice
+step "clippy:voice" $SEL_VOICE clippy_voice
+step "clippy:media-engine" $SEL_ENGINE clippy_engine
+step "clippy:audio-capture-core" $SEL_CORE clippy_core
+step "test:voice" $SEL_VOICE tests_voice
+step "test:media-engine" $SEL_ENGINE tests_engine
+step "test:audio-capture-core" $SEL_CORE tests_core
+step "js" $SEL_JS js_checks
+
+WALL=$(awk "BEGIN{print $(date +%s.%N)-$STARTED}")
+echo
+echo "native check: $MODE, base $BASE"
+printf '%-28s %-5s %7s  %s\n' STEP RESULT TIME DETAIL
+printf '%s\n' "${ROWS[@]}"
+printf 'wall time %.0f s' "$WALL"
+if [ "$MODE" = quick ] && [ "${#SKIPS[@]}" -gt 0 ]; then
+  printf ', slow tests skipped: %d (check-slow-tests.txt; run full for them)' "$((${#SKIPS[@]} / 2))"
+fi
+echo
+if [ "$FAILED" = 1 ]; then
+  echo "RESULT: FAIL (logs in $LOGS)"
+  exit 1
+fi
+echo "RESULT: PASS"
+rm -rf "$LOGS"
+exit 0

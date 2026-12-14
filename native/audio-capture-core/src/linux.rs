@@ -150,7 +150,7 @@ fn descendants(root: u32, parents: impl IntoIterator<Item = (u32, u32)>) -> Hash
 
 // ─── Capabilities / app enumeration ──────────────────────────────
 
-fn connect() -> Result<
+pub(crate) fn connect() -> Result<
   (
     pw::main_loop::MainLoopRc,
     pw::context::ContextRc,
@@ -166,7 +166,7 @@ fn connect() -> Result<
 }
 
 /// Process pending server events until the sync round-trip completes.
-fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) {
+pub(crate) fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) {
   let done = Rc::new(std::cell::Cell::new(false));
   let done_clone = done.clone();
   let loop_clone = mainloop.clone();
@@ -508,7 +508,7 @@ fn connection_lost(id: u32, res: i32) -> bool {
 
 /// CLOCK_MONOTONIC now, in ns: the clock of the stream's time reports (what
 /// `pw_stream_get_nsec` reads, which needs PipeWire 1.1).
-fn monotonic_ns() -> i64 {
+pub(crate) fn monotonic_ns() -> i64 {
   let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
   // SAFETY: writes the timespec given.
   unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
@@ -565,7 +565,12 @@ fn run_capture(
         "media.class" => "Audio/Sink",
         "node.virtual" => "true",
         "audio.position" => "[ FL FR ]",
-        "monitor.channel-volumes" => "true"
+        "monitor.channel-volumes" => "true",
+        // The sink's name carries the process id, so to WirePlumber every share is a device
+        // it has never seen: it would save a volume and a mute for each one, for good, and
+        // restore them to a later share that got the same process id.
+        "state.restore-props" => "false",
+        "state.restore-target" => "false"
       },
     )
     .map_err(|e| format!("null sink create: {e}"))?;
@@ -698,7 +703,11 @@ fn run_capture(
     *pw::keys::STREAM_CAPTURE_SINK => "true",
     *pw::keys::NODE_NAME => "voip-screenshare-capture",
     *pw::keys::NODE_LATENCY => NODE_LATENCY,
-    *pw::keys::TARGET_OBJECT => sink_name.as_str()
+    *pw::keys::TARGET_OBJECT => sink_name.as_str(),
+    // Nothing saved or restored for the capture either: a restored volume or mute would
+    // change the share's sound, and a restored target would point it away from our sink.
+    "state.restore-props" => "false",
+    "state.restore-target" => "false"
   };
 
   let stream = pw::stream::StreamBox::new(&core, "screenshare-audio", stream_props)

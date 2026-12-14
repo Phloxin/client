@@ -44,8 +44,9 @@ capture = [
 ]
 # Opus for the share's audio: the encoder, and the sources that encode (the test tone). libopus
 # 1.5.2 as opusic-sys carries it, built with cmake and linked statically (cmake in shell.nix, and
-# on Windows CMake with the Build Tools). No FFmpeg.
-audio = ["dep:opusic-sys"]
+# on Windows CMake with the Build Tools). No FFmpeg. With it too the source fed with PCM from a
+# real-time thread, through rtrb's wait-free ring buffer.
+audio = ["dep:opusic-sys", "dep:rtrb"]
 
 [dependencies]
 str0m = { version = "=0.25.0", default-features = false }
@@ -56,6 +57,7 @@ tracing = "0.1"
 getrandom = "0.3"
 ffmpeg-sys-next = { version = "9.1.0", default-features = false, features = ["avcodec", "avfilter"], optional = true }
 opusic-sys = { version = "=0.6.0", optional = true }
+rtrb = { version = "0.4", optional = true }
 audio-capture-core = { path = "../../audio-capture-core", optional = true }
 
 # Linux's screen capture.
@@ -64,6 +66,16 @@ ashpd = { version = "0.14", default-features = false, features = ["async-io", "s
 pipewire = { version = "0.10.0", features = ["v0_3_44"], optional = true }
 async-io = { version = "2", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+
+# The receiving session's wait (wait.rs): `poll(2)`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The receiving session's wait (wait.rs): the socket's read event, an event and a waitable timer.
+# Without `encode` too, so not the optional `windows` below.
+[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Threading"]
 
 # Windows' D3D11 device, textures and video processor for the encoder (encode), and with
 # `capture` the features for Windows Graphics Capture.

@@ -1,7 +1,7 @@
 // The seam the share's audio plugs into, as `source.rs` is for video: an audio source runs on a
 // thread of its own, encodes Opus and pushes the packets into a sink the engine gives it. With the
-// `audio` feature also the Opus encoder, the framer and the test tone, and with `capture` the OS's
-// audio.
+// `audio` feature also the Opus encoder, the framer, the test tone and the source fed with PCM (a
+// microphone captured by the host), and with `capture` the OS's audio.
 
 use std::{
     sync::{
@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 
-use crate::PushError;
+use crate::{PushError, wait::Wake};
 
 // The OS's audio, and the framer it goes through. Only the tests and the tone use them without
 // `capture`.
@@ -25,12 +25,16 @@ pub(crate) mod framer;
 #[cfg(feature = "audio")]
 pub(crate) mod opus;
 #[cfg(feature = "audio")]
+mod pcm;
+#[cfg(feature = "audio")]
 mod tone;
 
 #[cfg(feature = "capture")]
 pub use audio_capture_core::CaptureMode;
 #[cfg(feature = "capture")]
 pub use capture::CapturedAudioSource;
+#[cfg(feature = "audio")]
+pub use pcm::{NoProcessing, PCM_BLOCK_FRAMES, PcmAudioSource, PcmCounts, PcmProcessor, PcmProducer, PcmPushError, PcmQueueCounts, pcm_queue};
 #[cfg(feature = "audio")]
 pub use tone::ToneAudioSource;
 
@@ -66,6 +70,74 @@ pub struct EncodedAudioFrame {
     /// The timeline was restarted before it, or frames before it were dropped: its RTP timestamp
     /// steps by the capture time since the frame sent before it, not by that frame's samples.
     pub discontinuity: bool,
+    /// The level of the samples it was encoded from in -dBov, 0 (the loudest) to 127 (silence),
+    /// as `level_dbov` measures it, for the `ssrc-audio-level` extension of a microphone. `None`
+    /// from a source that does not measure it; the share's audio does not send it.
+    pub audio_level: Option<u8>,
+}
+
+/// The quietest level: silence, and anything below -127 dBov.
+pub const MIN_LEVEL: u8 = 127;
+
+/// The RMS level of `pcm` (interleaved, full scale 1.0) in -dBov, 0 to 127, as WebRTC's
+/// `RmsLevel` measures a microphone's audio for the `ssrc-audio-level` extension: the mean square
+/// against full scale in dB, negated and rounded.
+pub fn level_dbov(pcm: &[f32]) -> u8 {
+    if pcm.is_empty() {
+        return MIN_LEVEL;
+    }
+    let mean_square = pcm.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>() / pcm.len() as f64;
+    level_of_mean_square(mean_square)
+}
+
+/// A mean square against full scale in -dBov, as `level_dbov`.
+pub(crate) fn level_of_mean_square(mean_square: f64) -> u8 {
+    // WebRTC's floor, -127 dBov.
+    if mean_square <= 1.995_262_314_968_883e-13 {
+        return MIN_LEVEL;
+    }
+    let db = 10.0 * mean_square.log10();
+    (-db + 0.5).clamp(0.0, f64::from(MIN_LEVEL)) as u8
+}
+
+/// The mean square a level in -dBov stands for, to average the levels of several frames.
+pub(crate) fn mean_square_of_level(level: u8) -> f64 {
+    10f64.powf(-f64::from(level) / 10.0)
+}
+
+/// What libopus is tuned for: `Voip` (speech) or `Audio` (music). libwebrtc encodes a mono
+/// microphone as `Voip` and a stereo one as `Audio`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpusApplication {
+    Voip,
+    Audio,
+}
+
+/// How an audio source's Opus encoder is set up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpusSettings {
+    /// Bits per second.
+    pub bitrate: u32,
+    /// 10 or 20.
+    pub ptime_ms: u8,
+    /// 1 or 2: what the encoder is fed and encodes.
+    pub channels: u8,
+    pub application: OpusApplication,
+    /// In-band forward error correction.
+    pub fec: bool,
+    /// Discontinuous transmission: for a frame libopus finds silent it makes a packet of its
+    /// header alone.
+    pub dtx: bool,
+    /// libopus's effort, 0 to 10.
+    pub complexity: u8,
+}
+
+impl OpusSettings {
+    /// The share's audio: stereo music, FEC on, DTX off (a packet every frame, for lip sync and
+    /// the SFU's score), complexity 6 (well under 1 % of a core).
+    pub fn share(bitrate: u32, ptime_ms: u8) -> Self {
+        OpusSettings { bitrate, ptime_ms, channels: 2, application: OpusApplication::Audio, fec: true, dtx: false, complexity: 6 }
+    }
 }
 
 /// Something that produces Opus packets on its own thread.
@@ -90,8 +162,7 @@ pub struct AudioReport {
 /// What the engine tells a running audio source, and what the source tells it back.
 #[derive(Debug)]
 pub struct AudioControl {
-    bitrate: u32,
-    ptime_ms: u8,
+    settings: OpusSettings,
     stop: AtomicBool,
     loss_perc: AtomicU8,
     report: Mutex<AudioReport>,
@@ -102,9 +173,13 @@ pub struct AudioControl {
 impl AudioControl {
     /// For packets of `ptime_ms` at `bitrate`, as signalled.
     pub(crate) fn new(bitrate: u32, ptime_ms: u8) -> Self {
+        Self::with_settings(OpusSettings::share(bitrate, ptime_ms))
+    }
+
+    /// For a source that encodes with `settings`.
+    pub(crate) fn with_settings(settings: OpusSettings) -> Self {
         AudioControl {
-            bitrate,
-            ptime_ms,
+            settings,
             stop: AtomicBool::new(false),
             loss_perc: AtomicU8::new(INITIAL_LOSS_PERC),
             report: Mutex::new(AudioReport::default()),
@@ -115,17 +190,23 @@ impl AudioControl {
 
     /// The bitrate to encode at, in bits per second: the `maxaveragebitrate` signalled.
     pub fn bitrate(&self) -> u32 {
-        self.bitrate
+        self.settings.bitrate
     }
 
     /// The length of one packet in milliseconds: the `ptime` signalled.
     pub fn ptime_ms(&self) -> u8 {
-        self.ptime_ms
+        self.settings.ptime_ms
+    }
+
+    /// Everything the encoder is set up with: the share's settings for a share's audio, the
+    /// microphone's in a microphone session.
+    pub fn opus_settings(&self) -> OpusSettings {
+        self.settings
     }
 
     /// Samples per channel in one packet.
     pub fn frame_samples(&self) -> u32 {
-        SAMPLE_RATE / 1000 * u32::from(self.ptime_ms)
+        SAMPLE_RATE / 1000 * u32::from(self.settings.ptime_ms)
     }
 
     pub fn stopped(&self) -> bool {
@@ -194,6 +275,8 @@ pub struct AudioFrameSink {
     frames: SyncSender<EncodedAudioFrame>,
     dropped: Arc<AtomicU64>,
     after_drop: bool,
+    /// Wakes a session's thread that blocks between packets, for each packet taken.
+    wake: Option<Wake>,
 }
 
 impl AudioFrameSink {
@@ -203,6 +286,9 @@ impl AudioFrameSink {
         match self.frames.try_send(frame) {
             Ok(()) => {
                 self.after_drop = false;
+                if let Some(wake) = &self.wake {
+                    wake.wake();
+                }
                 Ok(())
             }
             Err(TrySendError::Full(_)) => {
@@ -217,6 +303,12 @@ impl AudioFrameSink {
 
 /// A sink and the engine's end of it. `capacity` packets fit before pushes fail.
 pub(crate) fn audio_frame_channel(capacity: usize) -> (AudioFrameSink, Receiver<EncodedAudioFrame>, Arc<AtomicU64>) {
+    waking_audio_frame_channel(capacity, None)
+}
+
+/// `audio_frame_channel` whose sink also wakes `wake` for each packet it takes.
+#[allow(clippy::type_complexity)]
+pub(crate) fn waking_audio_frame_channel(capacity: usize, wake: Option<Wake>) -> (AudioFrameSink, Receiver<EncodedAudioFrame>, Arc<AtomicU64>) {
     let (frames, receiver) = sync_channel(capacity);
     let dropped = Arc::new(AtomicU64::new(0));
     (
@@ -224,6 +316,7 @@ pub(crate) fn audio_frame_channel(capacity: usize) -> (AudioFrameSink, Receiver<
             frames,
             dropped: dropped.clone(),
             after_drop: false,
+            wake,
         },
         receiver,
         dropped,
@@ -235,7 +328,24 @@ mod tests {
     use super::*;
 
     fn frame(n: u8) -> EncodedAudioFrame {
-        EncodedAudioFrame { data: vec![n], capture_time: Instant::now(), samples: 960, silence: false, discontinuity: false }
+        EncodedAudioFrame { data: vec![n], capture_time: Instant::now(), samples: 960, silence: false, discontinuity: false, audio_level: None }
+    }
+
+    #[test]
+    fn levels_are_measured_as_webrtc_measures_a_microphones() {
+        assert_eq!(level_dbov(&[]), MIN_LEVEL);
+        assert_eq!(level_dbov(&[0.0; 960]), MIN_LEVEL);
+        // A full scale square wave is 0 dBov; half of it -6 dBov (6.02, rounded).
+        assert_eq!(level_dbov(&[1.0, -1.0, 1.0, -1.0]), 0);
+        assert_eq!(level_dbov(&[0.5, -0.5]), 6);
+        // A sine of 0.5: mean square 0.125, -9.03 dBov.
+        let sine: Vec<f32> = (0..960).map(|n| (std::f32::consts::TAU * 440.0 * n as f32 / 48_000.0).sin() * 0.5).collect();
+        assert_eq!(level_dbov(&sine), 9);
+        // Too quiet to tell from silence.
+        assert_eq!(level_dbov(&[1e-7; 10]), MIN_LEVEL);
+        for level in [0, 9, 40, 100, 126] {
+            assert_eq!(level_of_mean_square(mean_square_of_level(level)), level);
+        }
     }
 
     #[test]

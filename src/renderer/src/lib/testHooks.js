@@ -4,6 +4,7 @@ import { setOsNotifyPrefs } from './osNotifications'
 import { setSoundStateMap } from './sounds'
 import { nativePreviewTally } from './soup/nativeShare'
 import { setStreamPreviewBehind, streamPreviewBehind } from './soup/nativeStreamPreview'
+import { nativeConsumerStats, nativeProducerStats, nativeSinkStats } from './soup/nativeVoiceStats'
 import { frameJitterMs, interFrameSnapshot } from './streamStats'
 
 let getRemoteConsumers = () => new Map()
@@ -11,6 +12,11 @@ let getConsumerTransport = () => null
 let getProducers = () => []
 let getShareContexts = () => []
 let getAttenuation = () => null
+// The native call (soup/index.js nativeVoiceView) or null, and which path carries the voice
+// (voicePathView).
+let getNativeVoice = () => null
+let getVoicePath = () => null
+let getChromiumOutput = () => null
 let dropVoiceSocket = () => {}
 
 export function configureTestHooks(dependencies = {}) {
@@ -19,19 +25,35 @@ export function configureTestHooks(dependencies = {}) {
   if (dependencies.getProducers) getProducers = dependencies.getProducers
   if (dependencies.getShareContexts) getShareContexts = dependencies.getShareContexts
   if (dependencies.getAttenuation) getAttenuation = dependencies.getAttenuation
+  if (dependencies.getNativeVoice) getNativeVoice = dependencies.getNativeVoice
+  if (dependencies.getVoicePath) getVoicePath = dependencies.getVoicePath
+  if (dependencies.getChromiumOutput) getChromiumOutput = dependencies.getChromiumOutput
   if (dependencies.dropVoiceSocket) dropVoiceSocket = dependencies.dropVoiceSocket
 }
 
 const ownerOf = (entry) => (entry.clientId == null ? null : String(entry.clientId))
 
+// Every consumer, and each remote microphone the native call plays as one more (`native: true`,
+// no consumer behind it).
 function consumers() {
-  return [...getRemoteConsumers().values()].map((entry) => ({
+  const list = [...getRemoteConsumers().values()].map((entry) => ({
     consumerId: entry.consumerId,
     kind: entry.kind,
     owner: ownerOf(entry),
     sourceKind: entry.consumer?.appData?.source?.kind ?? null,
     sinkNode: entry.sinkNode
   }))
+  for (const sink of getNativeVoice()?.sinks ?? []) {
+    list.push({
+      consumerId: sink.consumerId,
+      kind: 'audio',
+      owner: ownerOf(sink),
+      sourceKind: 'Microphone',
+      sinkNode: sink.sinkNode,
+      native: true
+    })
+  }
+  return list
 }
 
 function localProducers() {
@@ -108,12 +130,23 @@ async function producerStats(producer) {
   }
 }
 
+// The native call's microphone and the remote microphones it plays join the lists in the same
+// shapes, from its process's last stats (`native: true`; the counts of a second ago).
 async function rtcStats() {
   const entries = [...getRemoteConsumers().values()].filter((e) => e.consumer && !e.consumer.closed)
   const [consumerList, producerList] = await Promise.all([
     Promise.all(entries.map(consumerStats)),
     Promise.all(localProducers().map(producerStats))
   ])
+  const native = getNativeVoice()
+  if (native) {
+    for (const sink of native.sinks) {
+      consumerList.push(nativeConsumerStats(sink, nativeSinkStats(native.stats, sink.sinkNode)))
+    }
+    if (native.sourceId != null) {
+      producerList.push(nativeProducerStats(native.sourceId, native.stats?.mic ?? null))
+    }
+  }
   return { consumers: consumerList, producers: producerList }
 }
 
@@ -317,6 +350,19 @@ if (typeof window !== 'undefined' && window.api?.isTestHarness) {
     // target is the gain the streams head for, busGain the stream bus's gain now (null
     // without one), talkers every remote mic.
     attenuation: () => getAttenuation(),
+    // Which path carries this call's voice: { path: 'native' | 'chromium' | null, opening,
+    // receivedMics, knownMics, chromiumOutput: { following, label, deviceId }, native } with
+    // `native` only on the native path: { pid, live, failed, sourceId, sendConnected,
+    // receiveConnected, opus, input, output, speakerDevice, micLevel, speaking: { sound,
+    // talking }, monitor, remoteTalking: [client ids], sinks: [{ sourceId, consumerId, sinkNode,
+    // clientId }], stats } (stats: the process's last `stats`, counters only).
+    voicePath: () => getVoicePath(),
+    // The output Chromium's own sounds (stream audio, UI sounds) use while native voice plays on
+    // an OS device: { following, label (the native output's OS name, null for the OS default),
+    // deviceId (Chromium's output id, 'default' for its default), match ('exact', 'loose',
+    // 'contains', 'contained', 'none', 'os-default', 'enumerate-failed'; null while not
+    // following), chromiumLabel (the Chromium output's label it matched) }.
+    chromiumOutput: () => getChromiumOutput(),
     setStreamPreviewBehind: (value) => setStreamPreviewBehind(value === true),
     dropVoiceSocket: () => dropVoiceSocket(),
     // Desktop notifications (main/osNotifications.js), which main records instead of showing

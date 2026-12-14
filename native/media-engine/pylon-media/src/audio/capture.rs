@@ -111,6 +111,7 @@ fn send_ready(framer: &mut Framer, encoder: &mut opus::OpusEncoder, sink: &mut A
             samples: control.frame_samples(),
             silence: frame.silence,
             discontinuity: frame.discontinuity,
+            audio_level: None,
         };
         // A packet the engine had no room for is counted by the sink.
         if sink.push(packet) == Err(PushError::Closed) {

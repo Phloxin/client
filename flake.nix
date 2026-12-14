@@ -8,7 +8,7 @@
     # don't include git submodules, so this pins the same commit as the
     # pylon-e2ee submodule. Bump the rev whenever the submodule moves.
     pylon-e2ee = {
-      url = "github:Phloxin/pylon-e2ee-v1/b07608e5e4e801b8d76cfac759c397426d7e54c8";
+      url = "github:Phloxin/pylon-e2ee-v1/9667e27cea554e3fa3d98de37b688d632af6ff1f";
       flake = false;
     };
 

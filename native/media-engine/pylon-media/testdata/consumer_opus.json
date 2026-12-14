@@ -1,0 +1,62 @@
+{
+  "codecs": [
+    {
+      "channels": 2,
+      "clockRate": 48000,
+      "mimeType": "audio/opus",
+      "parameters": {
+        "maxaveragebitrate": 128000,
+        "maxplaybackrate": 48000,
+        "ptime": 20,
+        "sprop-stereo": 1,
+        "stereo": 1,
+        "usedtx": 0,
+        "useinbandfec": 1
+      },
+      "payloadType": 100,
+      "rtcpFeedback": [
+        {
+          "parameter": "",
+          "type": "transport-cc"
+        }
+      ]
+    }
+  ],
+  "encodings": [
+    {
+      "ssrc": 3000000001
+    }
+  ],
+  "headerExtensions": [
+    {
+      "encrypt": false,
+      "id": 1,
+      "uri": "urn:ietf:params:rtp-hdrext:sdes:mid"
+    },
+    {
+      "encrypt": false,
+      "id": 5,
+      "uri": "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+    },
+    {
+      "encrypt": false,
+      "id": 6,
+      "uri": "urn:ietf:params:rtp-hdrext:ssrc-audio-level"
+    },
+    {
+      "encrypt": false,
+      "id": 10,
+      "uri": "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+    },
+    {
+      "encrypt": false,
+      "id": 11,
+      "uri": "urn:mediasoup:params:rtp-hdrext:packet-id"
+    }
+  ],
+  "mid": "0",
+  "rtcp": {
+    "cname": "bRgasPfV4GdznpoytT0z",
+    "reducedSize": true
+  }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "pylon-voice-e2ee"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A voice channel's MLS group member, as a state machine: the native counterpart of the Electron
+# client's E2EE worker. No I/O, no threads, nothing async and no clock: callers feed the node's
+# group events and the time in, and send the group requests and install the frame keys that come
+# out. The only crate here that builds MLS (pylon-e2ee's `client` feature); the sidecar never
+# depends on it.
+[dependencies]
+pylon-e2ee = { path = "../../../pylon-e2ee", default-features = false, features = ["client"] }
+pylon-voice-signal = { path = "../pylon-voice-signal" }
+base64 = "0.22"
+getrandom = "0.3"
+tracing = "0.1"
+
+# The node's delivery service (`ds`), to run members against the real one in tests.
+[dev-dependencies]
+pylon-e2ee = { path = "../../../pylon-e2ee", default-features = false, features = ["client", "ds"] }
+serde_json = "1"

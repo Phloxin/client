@@ -1,0 +1,24 @@
+[package]
+name = "pylon-voice-playout"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A voice call's remote audio from Opus packets to the speaker's samples: the Opus decoder, a
+# jitter buffer per remote speaker, and the mixer that sums them. No I/O, no threads and no clock:
+# callers insert the packets with their arrival time and pull the samples with the device's time.
+# libopus 1.5.2 as opusic-sys carries it (the same as pylon-media's `audio` feature), built with
+# cmake and linked statically.
+[dependencies]
+opusic-sys = "=0.6.0"
+
+# For the measurement example only, never the library: the `neteq` crate (a Rust port of WebRTC's
+# NetEQ) run through the same simulated calls for comparison, without its default features
+# (audio devices, a web server), with its pure Rust Opus decoder (`ropus`), which the example also
+# decodes with directly to compare it against libopus. `parity` (no dependencies, no change in
+# behaviour without an observer) exposes the sync buffer, the only place the timestamp of the
+# audio it plays can be read: its reported playout timestamp never moves back, so it stands still
+# while it plays out audio that came late after a long concealment.
+[dev-dependencies]
+neteq = { version = "=1.0.4", default-features = false, features = ["ropus", "parity"] }
+ropus = "=0.12.18"

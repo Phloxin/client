@@ -1,9 +1,11 @@
-// A test tone for sync measurements and tests: a 1 kHz pulse at the start of each whole second
-// after an epoch the host chooses, zeros between, encoded as the share's audio in real time.
+// A test tone for sync measurements and tests: a 1 kHz pulse of 50 ms at the start of each whole
+// second after an epoch the host chooses, zeros between, encoded in real time with the settings
+// its control gives (the share's audio, or a microphone's). Its frequency and the tone's length in
+// each second can be set, up to a steady tone.
 
 use std::time::{Duration, Instant};
 
-use super::{AudioControl, AudioFrameSink, AudioSource, CHANNELS, EncodedAudioFrame, SAMPLE_RATE, framer::STALE, opus};
+use super::{AudioControl, AudioFrameSink, AudioSource, EncodedAudioFrame, SAMPLE_RATE, framer::STALE, level_dbov, opus};
 use crate::PushError;
 
 const PULSE_HZ: f32 = 1000.0;
@@ -19,11 +21,14 @@ pub struct ToneAudioSource {
     epoch: Instant,
     /// How long after its capture time each packet is pushed.
     delay: Duration,
+    hz: f32,
+    /// Samples of tone at the start of each second, the rest of it silent.
+    on_samples: u64,
 }
 
 impl ToneAudioSource {
     pub fn new(epoch: Instant) -> Self {
-        ToneAudioSource { epoch, delay: Duration::ZERO }
+        ToneAudioSource { epoch, delay: Duration::ZERO, hz: PULSE_HZ, on_samples: PULSE_SAMPLES }
     }
 
     /// Pushes each packet `delay` after its capture time instead of the moment it is due, as a real
@@ -33,17 +38,31 @@ impl ToneAudioSource {
         self
     }
 
-    /// `samples` per channel from sample `first` after the epoch on, interleaved.
-    fn pcm(first: u64, samples: u32) -> Vec<f32> {
+    /// A tone of `hz` for `on` at the start of each whole second after the epoch, silence for the
+    /// rest of it: beeps, between which a microphone's DTX stops sending. `on` of a second or more
+    /// is a steady tone.
+    pub fn beeps(mut self, hz: f32, on: Duration) -> Self {
+        self.hz = hz;
+        self.on_samples = (on.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000).min(u128::from(PERIOD_SAMPLES)) as u64;
+        self
+    }
+
+    /// A steady tone of `hz`.
+    pub fn steady(self, hz: f32) -> Self {
+        self.beeps(hz, Duration::from_secs(1))
+    }
+
+    /// `samples` per channel from sample `first` after the epoch on, interleaved for `channels`.
+    fn pcm(&self, first: u64, samples: u32, channels: usize) -> Vec<f32> {
         (first..first + u64::from(samples))
             .flat_map(|n| {
                 let into = n % PERIOD_SAMPLES;
-                let s = if into < PULSE_SAMPLES {
-                    (std::f32::consts::TAU * PULSE_HZ * into as f32 / SAMPLE_RATE as f32).sin() * PULSE_AMPLITUDE
+                let s = if into < self.on_samples {
+                    (std::f32::consts::TAU * self.hz * into as f32 / SAMPLE_RATE as f32).sin() * PULSE_AMPLITUDE
                 } else {
                     0.0
                 };
-                [s; CHANNELS]
+                std::iter::repeat_n(s, channels)
             })
             .collect()
     }
@@ -70,7 +89,9 @@ fn ms(d: Duration) -> f64 {
 impl AudioSource for ToneAudioSource {
     fn run(&mut self, mut sink: AudioFrameSink, control: &AudioControl) {
         let samples = control.frame_samples();
-        let mut encoder = match opus::OpusEncoder::new(control.bitrate(), samples, control.loss_perc()) {
+        let settings = control.opus_settings();
+        let channels = usize::from(settings.channels);
+        let mut encoder = match opus::OpusEncoder::with_settings(&settings, control.loss_perc()) {
             Ok(encoder) => encoder,
             Err(error) => {
                 control.fail(error);
@@ -78,7 +99,7 @@ impl AudioSource for ToneAudioSource {
             }
         };
         let frame_ns = u64::from(samples) * 1_000_000_000 / u64::from(SAMPLE_RATE);
-        tracing::info!(libopus = %opus::version(), bitrate = control.bitrate(), ptime_ms = control.ptime_ms(), "tone audio source");
+        tracing::info!(libopus = %opus::version(), bitrate = control.bitrate(), ptime_ms = control.ptime_ms(), channels, dtx = settings.dtx, hz = self.hz, on_ms = self.on_samples * 1000 / u64::from(SAMPLE_RATE), "tone audio source");
         // The source starts once the transport connects, after the epoch: from the frame due then
         // on, so the pulses stay on the epoch's seconds.
         let elapsed = Instant::now().saturating_duration_since(self.epoch).as_nanos() as u64;
@@ -95,7 +116,7 @@ impl AudioSource for ToneAudioSource {
                 control.update_report(|report| report.frames_dropped_stale += 1);
                 continue;
             }
-            let pcm = Self::pcm(n * u64::from(samples), samples);
+            let pcm = self.pcm(n * u64::from(samples), samples, channels);
             let silence = pcm.iter().all(|s| *s == 0.0);
             let data = match encoder.set_loss_perc(control.loss_perc()).and_then(|()| encoder.encode(&pcm)) {
                 Ok(data) => data,
@@ -109,7 +130,8 @@ impl AudioSource for ToneAudioSource {
                 report.encode_ms.push(encode_ms);
                 report.capture_delay_ms.push(ms(began.saturating_duration_since(at)));
             });
-            let frame = EncodedAudioFrame { data, capture_time: at, samples, silence, discontinuity: std::mem::take(&mut after_stale) };
+            let audio_level = Some(level_dbov(&pcm));
+            let frame = EncodedAudioFrame { data, capture_time: at, samples, silence, discontinuity: std::mem::take(&mut after_stale), audio_level };
             if sink.push(frame) == Err(PushError::Closed) {
                 return;
             }
@@ -120,8 +142,12 @@ impl AudioSource for ToneAudioSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{audio_frame_channel, opus::OpusDecoder};
+    use crate::audio::{CHANNELS, OpusApplication, OpusSettings, audio_frame_channel, opus::OpusDecoder};
     use std::sync::Arc;
+
+    fn pulse() -> ToneAudioSource {
+        ToneAudioSource::new(Instant::now())
+    }
 
     fn rms(pcm: &[f32]) -> f32 {
         (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len().max(1) as f32).sqrt()
@@ -129,17 +155,17 @@ mod tests {
 
     #[test]
     fn a_50ms_pulse_starts_each_second() {
-        let first = ToneAudioSource::pcm(0, 960);
+        let first = pulse().pcm(0, 960, CHANNELS);
         assert_eq!(first.len(), 960 * CHANNELS);
         assert_eq!(first[0], 0.0);
         // 48 samples a cycle: a quarter in (sample 12), the peak, on both channels.
         assert!((first[24] - 0.5).abs() < 1e-6 && first[24] == first[25]);
         assert!((rms(&first) - 0.5 / 2f32.sqrt()).abs() < 0.01);
         // The pulse ends at 2400 samples, the next starts at 48000, the same as the first.
-        assert!(ToneAudioSource::pcm(2399, 1)[0] != 0.0);
-        assert!(ToneAudioSource::pcm(2400, 45_600).iter().all(|s| *s == 0.0));
-        assert_eq!(ToneAudioSource::pcm(48_000, 960), first);
-        assert_eq!(ToneAudioSource::pcm(5 * 48_000 + 960, 480), ToneAudioSource::pcm(960, 480));
+        assert!(pulse().pcm(2399, 1, CHANNELS)[0] != 0.0);
+        assert!(pulse().pcm(2400, 45_600, CHANNELS).iter().all(|s| *s == 0.0));
+        assert_eq!(pulse().pcm(48_000, 960, CHANNELS), first);
+        assert_eq!(pulse().pcm(5 * 48_000 + 960, 480, CHANNELS), pulse().pcm(960, 480, CHANNELS));
     }
 
     #[test]
@@ -238,5 +264,56 @@ mod tests {
         let (sink, _frames, _) = audio_frame_channel(8);
         ToneAudioSource::new(Instant::now()).run(sink, &control);
         assert!(control.failure().is_some_and(|f| f.contains("opus")), "{:?}", control.failure());
+    }
+
+    #[test]
+    fn beeps_and_a_steady_tone_take_their_frequency_and_length() {
+        let beeps = pulse().beeps(440.0, Duration::from_millis(300));
+        // 300 ms of tone a second, mono, then silence to the next second.
+        let second = beeps.pcm(0, 48_000, 1);
+        assert_eq!(second.len(), 48_000);
+        assert!((rms(&second[..14_400]) - 0.5 / 2f32.sqrt()).abs() < 0.01);
+        assert!(second[14_400..].iter().all(|s| *s == 0.0));
+        assert_eq!(beeps.pcm(48_000, 960, 1), beeps.pcm(0, 960, 1));
+        // 440 Hz: a cycle in 109.1 samples, so the first peak is at sample 27.
+        assert!((second[27] - 0.5).abs() < 0.001, "{}", second[27]);
+        // Stereo carries the same sample on both channels.
+        let stereo = beeps.pcm(0, 960, 2);
+        assert!(stereo.chunks(2).zip(&second[..960]).all(|(pair, s)| pair == [*s, *s]));
+        let steady = pulse().steady(440.0);
+        assert!((rms(&steady.pcm(0, 48_000, 1)) - 0.5 / 2f32.sqrt()).abs() < 0.01);
+        assert!(steady.pcm(30_000, 960, 1).iter().any(|s| *s != 0.0));
+        // The pulse as it always was.
+        assert_eq!(pulse().on_samples, 2_400);
+        assert_eq!(pulse().hz, 1000.0);
+    }
+
+    #[test]
+    fn a_microphones_beeps_are_mono_voice_packets_with_their_level_and_dtx_between() {
+        let settings = OpusSettings { bitrate: 96_000, ptime_ms: 20, channels: 1, application: OpusApplication::Voip, fec: true, dtx: true, complexity: 9 };
+        let control = Arc::new(AudioControl::with_settings(settings));
+        let (sink, frames, _) = audio_frame_channel(128);
+        let epoch = Instant::now();
+        let running = {
+            let control = control.clone();
+            std::thread::spawn(move || ToneAudioSource::new(epoch).beeps(440.0, Duration::from_millis(300)).run(sink, &control))
+        };
+        let packets: Vec<EncodedAudioFrame> = (0..60).map(|_| frames.recv_timeout(Duration::from_secs(2)).expect("a packet")).collect();
+        control.stop();
+        running.join().unwrap();
+        let mut decoder = OpusDecoder::new();
+        for (n, packet) in packets.iter().enumerate() {
+            assert_eq!(packet.samples, 960);
+            let beeping = n % 50 < 15;
+            assert_eq!(packet.silence, !beeping, "packet {n}");
+            // A sine of 0.5 is -9 dBov; silence the floor.
+            assert_eq!(packet.audio_level, Some(if beeping { 9 } else { 127 }), "packet {n}");
+            if beeping {
+                assert!(packet.data.len() > 2, "packet {n}: {}", packet.data.len());
+            }
+            assert!(decoder.decode(&packet.data).is_ok());
+        }
+        // Between the beeps the encoder goes into DTX: packets of its header alone.
+        assert!(packets[15..50].iter().filter(|p| p.data.len() <= 2).count() > 15, "{:?}", packets.iter().map(|p| p.data.len()).collect::<Vec<_>>());
     }
 }

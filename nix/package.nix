@@ -206,9 +206,10 @@ buildNpmPackage {
 
     # The app looks for its sidecar at media-engine/ beside itself
     install -Dm755 ${lib.getExe mediaEngine} $appDir/media-engine/pylon-media-host
-    # libopus' licence beside it, where the staged builds put it
-    install -Dm644 ${mediaEngine}/share/licenses/pylon-media-host/libopus-COPYING \
-      $appDir/media-engine/licenses/libopus-COPYING
+    # The licence texts of what is linked into it (libopus, sonora, nnnoiseless), beside it where
+    # the staged builds put them
+    install -d $appDir/media-engine/licenses
+    install -m644 ${mediaEngine}/share/licenses/pylon-media-host/* $appDir/media-engine/licenses/
 
     install -Dm644 resources/icon.png $out/share/icons/hicolor/512x512/apps/pylon.png
 

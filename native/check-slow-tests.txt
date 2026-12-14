@@ -1,0 +1,54 @@
+# Tests that "quick" skips, one name per line; the gate passes each as `cargo test -- --skip
+# <name>`, which matches any test whose full path contains the name. "full" runs them.
+# The seconds are each test run alone on the dev box (Linux, debug build), measured 2026-12-14.
+# A test belongs here when it takes 5 s or more because it paces in real time or waits out a
+# timeout, when its assertions hang on real time (a bound in milliseconds, a count within a
+# window) so that load alone could fail it, or when it is known to fail now and then without a
+# defect behind it.
+
+# native/voice: pylon-voice-playout
+time_scaled_speech_stays_close_to_the_clean_decode  # 35.1 s
+a_sender_clock_300_ppm_off_keeps_the_delay_bounded_through_continuous_speech  # 25.3 s
+expand_keeps_a_slow_sender_from_running_the_stream_dry  # 7.9 s
+a_lasting_step_of_the_paths_latency_starts_the_window_afresh_within_a_few_underruns  # 5.1 s
+
+# native/voice: pylon-voice-capture (the two realtime tests of both crates share this name)
+drifting_clocks_are_followed_through_the_time_stamps  # 23.7 s
+an_alignment_restart_starts_the_drift_afresh_and_keeps_every_stage_as_it_was  # 14.0 s
+a_reference_that_stalls_and_then_comes_all_at_once_is_followed_again  # 12.6 s
+one_nan_or_infinite_microphone_sample_costs_one_block_at_most  # 8.9 s
+a_delay_stated_30_ms_early_or_late_cancels_as_well  # 6.8 s
+pulling_and_inserting_never_allocate_once_the_streams_exist  # 5.5 s
+
+# native/voice: pylon-voice-cli
+a_send_that_times_out_ends_the_task_so_nothing_after_it_waits_again  # 5.1 s
+
+# native/media-engine: pylon-media
+five_percent_loss_each_way_for_30_s_is_never_taken_for_a_dead_path  # 30.6 s
+a_two_second_stall_is_never_taken_for_a_dead_path  # 13.4 s
+a_restart_while_the_path_is_still_dead_keeps_checking_until_the_path_returns_within_its_limit  # 10.8 s
+a_beeping_microphone_sends_its_level_voice_and_dtx_silences_as_libwebrtc_does  # 7.0 s
+a_dead_path_is_found_dead_within_the_voice_timing  # 6.7 s
+a_transport_that_never_connected_is_checked_until_its_caller_gives_up  # 5.3 s
+# fast (2.0 s) but fails now and then on the Windows laptop
+mic::tests::in_the_clear_it_reaches_a_receiving_session_through_a_relay  # 2.0 s
+
+# native/media-engine: pylon-media-host (the voice process through its binary). Every test there
+# whose assertions hang on real time (a bound in milliseconds, or a count within a window).
+each_form_of_recv_key_remove_drops_the_frames_of_the_keys_it_names_as_no_key_spares_the_others_and_a_removed_sink_stops_counting  # 29.1 s
+the_peers_microphone_is_received_opened_decoded_and_counted_and_requests_written_before_voice_opened_take_effect  # 5.1 s
+the_preview_meters_the_test_tone_every_40_ms_with_stats_each_second_and_test_mic_opens_the_output  # 5.1 s
+an_input_slow_to_open_is_answered_null_within_a_second_told_once_open_and_holds_back_neither_stats_nor_close  # 3.6 s
+muted_nothing_is_sent_while_mic_level_goes_on_and_unmuting_and_muting_again_take_effect_within_60_ms  # 3.4 s
+an_open_voice_that_does_not_fit_is_fatal_and_one_in_the_clear_needs_insecure_plain  # 2.2 s
+the_microphone_is_sealed_with_its_key_kid_and_counter_bound_as_the_microphone_and_key_replaces_the_key  # 2.1 s
+a_profile_change_moves_sending_to_the_new_session_on_its_transport_and_a_key_given_while_it_waits_reaches_both  # 2.1 s
+restart_ice_on_each_transport_ends_in_one_ice_restart_for_it  # 1.6 s
+
+# native/audio-capture-core
+setup_against_a_daemon_that_never_answers_ends_in_its_stated_time_with_an_error  # 9.0 s
+
+# native/media-engine: pylon-media, fails now and then (2 of 12 runs on 2026-12-14, at either
+# of two `offer` assertions): the test offers a frame while the worker may still hold the one
+# before
+the_worker_makes_pictures_for_what_is_asked_and_stops_on_a_failure  # 0.2 s

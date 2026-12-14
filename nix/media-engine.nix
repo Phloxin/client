@@ -1,5 +1,6 @@
 # The native media engine's sidecar, pylon-media-host, with the `capture` feature (the `screen`
-# and `pattern` sources and the hardware encoder). Its inputs are what
+# and `pattern` sources and the hardware encoder) and the `voice` feature (a call's microphone and
+# playout). Its inputs are what
 # native/media-engine/shell.nix lists. The app finds it at media-engine/pylon-media-host beside
 # itself (nix/package.nix copies it there).
 {
@@ -25,8 +26,9 @@ rustPlatform.buildRustPackage {
   version = (lib.importTOML ../native/media-engine/pylon-media-host/Cargo.toml).package.version;
 
   # The workspace sits at native/media-engine and reaches ../../../pylon-e2ee and
-  # ../../audio-capture-core from pylon-media, so the source keeps the repository's layout from
-  # its root
+  # ../../audio-capture-core from pylon-media, and ../../voice/pylon-voice-audio from the host
+  # (feature `voice`, with the two voice crates that one uses), so the source keeps the
+  # repository's layout from its root
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -40,6 +42,12 @@ rustPlatform.buildRustPackage {
       ../native/media-engine/pylon-media/testdata
       ../native/media-engine/pylon-media-host/Cargo.toml
       ../native/media-engine/pylon-media-host/src
+      ../native/voice/pylon-voice-audio/Cargo.toml
+      ../native/voice/pylon-voice-audio/src
+      ../native/voice/pylon-voice-capture/Cargo.toml
+      ../native/voice/pylon-voice-capture/src
+      ../native/voice/pylon-voice-playout/Cargo.toml
+      ../native/voice/pylon-voice-playout/src
     ];
   };
   sourceRoot = "source/native/media-engine";
@@ -55,7 +63,10 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../native/media-engine/Cargo.lock;
 
-  buildFeatures = [ "pylon-media-host/capture" ];
+  buildFeatures = [
+    "pylon-media-host/capture"
+    "pylon-media-host/voice"
+  ];
 
   # nixpkgs 26.11's cargoSetupHook exports AWS_LC_SYS_USE_SYSTEM=1, which makes aws-lc-sys
   # refuse to build the AWS-LC it vendors. Keep the vendored one, the build str0m's crypto
@@ -80,15 +91,22 @@ rustPlatform.buildRustPackage {
   # The tests open the GPU's encoder
   doCheck = false;
 
-  # libopus is linked in statically: its licence text goes with the sidecar, from the opusic-sys
-  # crate it was built from. No build without it.
+  # libopus and the microphone's echo canceller and noise suppressor (sonora, nnnoiseless) are
+  # linked in statically: their licence texts go with the sidecar, from the crates they were built
+  # from. Sonora's six crates carry one identical text; the top-level crate's is shipped.
+  # No build without them.
   postInstall = ''
-    licences=( "$cargoDeps"/opusic-sys-*/opus/COPYING )
-    if [ "''${#licences[@]}" -ne 1 ] || [ ! -f "''${licences[0]}" ]; then
-      echo "libopus's COPYING not found in the vendored opusic-sys: ''${licences[*]}" >&2
-      exit 1
-    fi
-    install -Dm644 "''${licences[0]}" $out/share/licenses/pylon-media-host/libopus-COPYING
+    install_licence() { # <name shipped> <glob of the file in the vendored crates>
+      local found=( $2 )
+      if [ "''${#found[@]}" -ne 1 ] || [ ! -f "''${found[0]}" ]; then
+        echo "$1 not found in the vendored crates: ''${found[*]}" >&2
+        exit 1
+      fi
+      install -Dm644 "''${found[0]}" "$out/share/licenses/pylon-media-host/$1"
+    }
+    install_licence libopus-COPYING "$cargoDeps/opusic-sys-*/opus/COPYING"
+    install_licence sonora-LICENSE "$cargoDeps/sonora-[0-9]*/LICENSE"
+    install_licence nnnoiseless-COPYING "$cargoDeps/nnnoiseless-[0-9]*/COPYING"
   '';
 
   passthru = { inherit ffmpeg; };

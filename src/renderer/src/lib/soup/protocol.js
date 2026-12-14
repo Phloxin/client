@@ -80,8 +80,8 @@ export const Request = Object.freeze({
   // Names a new transport `newTransport`, sending or receiving (Direction).
   // Answered with Transport { transport, parameters }, the node's transport
   // parameters (snake_case at the top, see mapTransportParams). Allowed before
-  // the session is ready too. A session has at most 4 transports; a fifth is
-  // refused with InvalidState.
+  // the session is ready too. A session has at most 8 transports; one more is
+  // refused with InvalidState (a node not updated yet allows 4).
   createTransport: (newTransport, direction) => ({
     CreateTransport: { new_transport: localId('new_transport', newTransport), direction }
   }),
@@ -1627,9 +1627,10 @@ function snowflake(value) {
 }
 
 // ─── Close codes ─────────────────────────────────────────────────
-// One table for both sockets, the backend's /ws and the voice node's /voice
-// (server: crates/utils/src/close_code.rs, `utils::CloseCode`). Callers switch
-// on the action, not on the socket.
+// The numbers of both sockets, the backend's /ws and the voice node's /voice
+// (server: crates/utils/src/close_code.rs, `utils::CloseCode`). Some mean
+// something else on /voice, so a close is classified with its socket; callers
+// switch on the action.
 export const CloseCode = Object.freeze({
   ServerShutdown: 1001,
   UpdateRequired: 4000,
@@ -1683,10 +1684,30 @@ const CLOSE_TABLE = Object.freeze({
   [CloseCode.RateLimited]: ['RateLimited', CloseAction.Resume, 'rate limited']
 })
 
-// What a close means: { name, action, reason }. Anything not in the table (no
-// code, 1006, 1005, 1000) is a dropped connection, which resumes.
-export function classifyClose(code) {
-  const known = CLOSE_TABLE[code]
+export const CloseSocket = Object.freeze({ Events: 'events', Voice: 'voice' })
+
+// The voice node ends the session on every close it sends with a code (it holds
+// one for a resume only when the socket drops without a close), so a resume
+// after one could only be refused. Banned is not sent on it; its Stop stands.
+const VOICE_CLOSE_TABLE = Object.freeze({
+  // Its media server closed the session.
+  [CloseCode.ServerShutdown]: ['ServerShutdown', CloseAction.Fresh, 'server shutting down'],
+  // No first frame within its 30 s: nothing was authenticated.
+  [CloseCode.AuthFailed]: [
+    'IdentifyTimeout',
+    CloseAction.Fresh,
+    "no first frame within the voice node's 30 s"
+  ],
+  // Not sent on the voice socket: a silent peer is dropped without a close.
+  [CloseCode.HeartbeatTimeout]: ['HeartbeatTimeout', CloseAction.Fresh, 'heartbeat timeout'],
+  [CloseCode.InternalError]: ['InternalError', CloseAction.Fresh, 'server error'],
+  [CloseCode.RateLimited]: ['RateLimited', CloseAction.Fresh, 'rate limited']
+})
+
+// What a close on `socket` means: { name, action, reason }. Anything not in the
+// table (no code, 1006, 1005, 1000) is a dropped connection, which resumes.
+export function classifyClose(code, socket = CloseSocket.Events) {
+  const known = (socket === CloseSocket.Voice && VOICE_CLOSE_TABLE[code]) || CLOSE_TABLE[code]
   if (!known) return { name: null, action: CloseAction.Resume, reason: 'connection lost' }
   const [name, action, reason] = known
   return { name, action, reason }

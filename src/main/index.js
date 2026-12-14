@@ -24,7 +24,7 @@ import { setupGlobalKeybinds, stopGlobalKeybinds } from './keybinds'
 import { matchScreenSource } from './screenSourceMatch'
 import { appRoot, pickFollowTarget } from './windowFollow'
 import { setupAudioCapture, stopAudioCaptureHost } from './audioCapture'
-import { setupMediaEngine } from './mediaEngine'
+import { setupMediaEngine, setupNativeVoice } from './mediaEngine'
 import { captureTarget } from './captureTarget'
 import { setupUpdater } from './updater'
 import { setupTray, setTrayUnread, setTrayVoiceState, destroyTray } from './tray'
@@ -151,6 +151,9 @@ const DEFAULT_APP_SETTINGS = {
   checkUpdatesOnLaunch: true
   // nativeScreenShare (absent means off): screen shares through the native media engine
   // where it can run (main/mediaEngine.js). Read at each share, not only at startup.
+  // nativeVoice (absent means off): a call's voice, and the settings' microphone, through the
+  // native media engine's voice process (main/voiceHost.js); PYLON_NATIVE_VOICE=on|off wins
+  // over it (main/nativeVoiceSetting.js). Read at each start of a voice process.
   // nativeShareMaxBitrateMbps (absent means the default): the most a native share may send,
   // in Mbps, one of the slider's stops. Passed on as stored; the stops and the default live
   // in the renderer's lib/nativeShareBitrate.js. Read at each share.
@@ -1214,6 +1217,12 @@ app.whenReady().then(() => {
           bounds: screen.dipToScreenRect(null, display.bounds)
         }))
       })
+  })
+
+  // The native media engine's voice processes (nativevoice:* IPC), with PYLON_NATIVE_VOICE as
+  // the override of the setting (nativeVoiceSetting.js), read at each start.
+  setupNativeVoice({
+    nativeVoiceEnabled: () => readAppSettings().nativeVoice === true
   })
 
   app.on('activate', function () {

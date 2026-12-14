@@ -36,6 +36,8 @@ const workerRequests = new Map()
 const transformSinks = new Map()
 // Native encoder (engine) id -> what to tell it when the sending key changes.
 const engineListeners = new Map()
+// Native receiver (engine) id -> what to tell it when the keys held change.
+const receiveListeners = new Map()
 
 let handlers = {}
 let status = {
@@ -84,6 +86,7 @@ function onWorkerMessage({ data }) {
     case 'formats':
     case 'stats':
     case 'engine-key':
+    case 'recv-keys-register':
       workerRequests.get(data.request)?.(data)
       workerRequests.delete(data.request)
       break
@@ -91,6 +94,11 @@ function onWorkerMessage({ data }) {
     case 'engine-key-lost':
       engineListeners.get(data.engine)?.(data)
       break
+    case 'recv-keys': {
+      const listener = receiveListeners.get(data.engine)
+      if (listener) deliverReceiveKeys(listener, data.changes)
+      break
+    }
     case 'capture':
       saveCapture(data)
       break
@@ -191,13 +199,18 @@ export function e2eeLeave() {
   worker?.postMessage({ type: 'leave' })
 }
 
-// The voice socket closed and a reconnect may follow. The group and its keys stay, since the
-// reconnect's rejoin replaces our leaf in it; only the join timeout stops until then.
+// The voice session ended and a new one will join. The group and its keys stay, since the new
+// session's rejoin replaces our leaf in it; only the join timeout stops until then.
 export function e2eeSuspend() {
   worker?.postMessage({ type: 'suspend' })
 }
 
-// The voice session resumed. A key package lost with the old socket is sent again.
+// The voice socket is down and the session waits to be resumed: the join's timers stop.
+export function e2eeDetach() {
+  worker?.postMessage({ type: 'session-detached' })
+}
+
+// The detached voice session resumed. A member waiting for keys sends a fresh key package.
 export function e2eeResume() {
   worker?.postMessage({ type: 'resume' })
 }
@@ -241,6 +254,55 @@ export function e2eeReleaseEngineKey(engine) {
   if (engine == null) return
   engineListeners.delete(engine)
   worker?.postMessage({ type: 'engine-release', engine })
+}
+
+// ─── Native receivers ────────────────────────────────────────────
+// A native receiver opens the other members' frames itself, with each sender's key of each epoch
+// this member holds. The keys are secret: they go to the receiver and nowhere else, never into a log or
+// an error. The worker decides when epochs come and go; the receiver only follows.
+
+function deliverReceiveKeys(onChange, changes) {
+  for (const change of changes) {
+    try {
+      onChange(change)
+    } catch (err) {
+      // Only the error's name: its message might quote the change, key and all.
+      console.error('[E2EE] a native receiver failed to take a key change:', err?.name ?? 'error')
+    }
+  }
+}
+
+// Registers a receiver with the worker; resolves with { engine }. `onChange` is called once per
+// change, in the order the receiver must apply them:
+//   { type: 'add', sender, format, epoch, key }  `sender`'s key of `epoch`: sender a client id
+//                                                (decimal string), format the format id, epoch
+//                                                the trailer's epoch byte (0 to 255), key base64
+//                                                of 16 bytes. Replaces any key held for that
+//                                                sender and epoch.
+//   { type: 'remove', sender, epoch }            that key is no longer held (retired or evicted)
+//   { type: 'remove-all' }                       no key is held any more (leave, move, another
+//                                                group, another account)
+// Every key held at registration comes first, as adds, before the promise resolves; everything
+// later follows in order, with nothing missed in between. The keys are those of every other
+// member of each epoch held, never this client's own. An epoch's keys are added when this member
+// enters it (a Welcome, a Commit, founding): for a Commit before it reports Ready, so before the
+// node lets anyone send under it. They are removed when the worker retires the epoch (10 s after
+// the Execute that replaced it) or evicts it.
+export async function e2eeReceiveKeys(onChange) {
+  const reply = await askWorker({ type: 'recv-keys-register' }, (data) => {
+    // Registered before anything else runs, so no change can come in between.
+    if (!data.ok) return
+    receiveListeners.set(data.engine, onChange)
+    deliverReceiveKeys(onChange, data.changes)
+  })
+  return { engine: reply.engine }
+}
+
+// The receiver is gone: its `onChange` hears nothing more, not even a change already on its way.
+export function e2eeReleaseReceiveKeys(engine) {
+  if (engine == null) return
+  receiveListeners.delete(engine)
+  worker?.postMessage({ type: 'recv-keys-release', engine })
 }
 
 // ─── UI ──────────────────────────────────────────────────────────

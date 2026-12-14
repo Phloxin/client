@@ -1,4 +1,5 @@
-// libopus's encoder (standalone, no FFmpeg) for the share's 48 kHz stereo audio.
+// libopus's encoder (standalone, no FFmpeg) for the share's 48 kHz stereo audio, and for a
+// microphone's 48 kHz audio as its own settings ask.
 
 use std::{
     ffi::{CStr, c_int},
@@ -7,7 +8,7 @@ use std::{
 
 use opusic_sys as sys;
 
-use super::{CHANNELS, SAMPLE_RATE};
+use super::{CHANNELS, OpusApplication, OpusSettings, SAMPLE_RATE};
 
 /// Encoder effort: well under 1 % of a core for 48 kHz stereo.
 const COMPLEXITY: c_int = 6;
@@ -32,6 +33,7 @@ pub(crate) fn version() -> String {
 pub(crate) struct OpusEncoder {
     raw: NonNull<sys::OpusEncoder>,
     frame_samples: usize,
+    channels: usize,
     loss_perc: u8,
     /// Where libopus writes each packet before it is copied out at its size.
     scratch: Box<[u8; MAX_PACKET]>,
@@ -44,17 +46,45 @@ impl OpusEncoder {
     /// Frames of `frame_samples` per channel (480 or 960) at `bitrate`, protected against
     /// `loss_perc` percent packet loss.
     pub(crate) fn new(bitrate: u32, frame_samples: u32, loss_perc: u8) -> Result<Self, String> {
+        Self::create(bitrate, frame_samples, loss_perc, CHANNELS, sys::OPUS_APPLICATION_AUDIO, true, false, COMPLEXITY)
+    }
+
+    /// An encoder as `settings` ask, protected against `loss_perc` percent packet loss when FEC
+    /// is on.
+    pub(crate) fn with_settings(settings: &OpusSettings, loss_perc: u8) -> Result<Self, String> {
+        if ![1, 2].contains(&settings.channels) {
+            return Err(format!("opus with {} channels", settings.channels));
+        }
+        let application = match settings.application {
+            OpusApplication::Voip => sys::OPUS_APPLICATION_VOIP,
+            OpusApplication::Audio => sys::OPUS_APPLICATION_AUDIO,
+        };
+        let frame_samples = SAMPLE_RATE / 1000 * u32::from(settings.ptime_ms);
+        Self::create(
+            settings.bitrate,
+            frame_samples,
+            loss_perc,
+            usize::from(settings.channels),
+            application,
+            settings.fec,
+            settings.dtx,
+            c_int::from(settings.complexity),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create(bitrate: u32, frame_samples: u32, loss_perc: u8, channels: usize, application: c_int, fec: bool, dtx: bool, complexity: c_int) -> Result<Self, String> {
         let mut error: c_int = 0;
         // SAFETY: libopus allocates the state; `error` is written.
-        let raw = unsafe { sys::opus_encoder_create(SAMPLE_RATE as i32, CHANNELS as c_int, sys::OPUS_APPLICATION_AUDIO, &mut error) };
+        let raw = unsafe { sys::opus_encoder_create(SAMPLE_RATE as i32, channels as c_int, application, &mut error) };
         let raw = NonNull::new(raw).filter(|_| error == sys::OPUS_OK).ok_or_else(|| format!("opus encoder: {}", error_text(error)))?;
-        let mut encoder = OpusEncoder { raw, frame_samples: frame_samples as usize, loss_perc, scratch: Box::new([0; MAX_PACKET]) };
+        let mut encoder = OpusEncoder { raw, frame_samples: frame_samples as usize, channels, loss_perc, scratch: Box::new([0; MAX_PACKET]) };
         let bitrate = c_int::try_from(bitrate).map_err(|_| format!("opus bitrate {bitrate}"))?;
         encoder.ctl(sys::OPUS_SET_BITRATE_REQUEST, bitrate)?;
-        encoder.ctl(sys::OPUS_SET_COMPLEXITY_REQUEST, COMPLEXITY)?;
-        encoder.ctl(sys::OPUS_SET_INBAND_FEC_REQUEST, 1)?;
+        encoder.ctl(sys::OPUS_SET_COMPLEXITY_REQUEST, complexity)?;
+        encoder.ctl(sys::OPUS_SET_INBAND_FEC_REQUEST, c_int::from(fec))?;
         encoder.ctl(sys::OPUS_SET_PACKET_LOSS_PERC_REQUEST, c_int::from(loss_perc))?;
-        encoder.ctl(sys::OPUS_SET_DTX_REQUEST, 0)?;
+        encoder.ctl(sys::OPUS_SET_DTX_REQUEST, c_int::from(dtx))?;
         Ok(encoder)
     }
 
@@ -74,10 +104,10 @@ impl OpusEncoder {
         Ok(())
     }
 
-    /// One packet from one frame of interleaved stereo samples.
+    /// One packet from one frame of samples, interleaved when stereo.
     pub(crate) fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>, String> {
-        if pcm.len() != self.frame_samples * CHANNELS {
-            return Err(format!("opus frame of {} samples, not {}", pcm.len(), self.frame_samples * CHANNELS));
+        if pcm.len() != self.frame_samples * self.channels {
+            return Err(format!("opus frame of {} samples, not {}", pcm.len(), self.frame_samples * self.channels));
         }
         // SAFETY: `pcm` holds one frame of interleaved samples and `scratch` MAX_PACKET bytes.
         let len = unsafe {
@@ -187,6 +217,45 @@ mod tests {
             let packet = encoder.encode(&[0.0; 960 * CHANNELS]).unwrap();
             assert!(packet.len() > 2, "{}", packet.len());
         }
+    }
+
+    #[test]
+    fn a_mono_voice_encoder_with_dtx_makes_header_only_packets_for_silence_and_refreshes_now_and_then() {
+        let settings = OpusSettings { bitrate: 96_000, ptime_ms: 20, channels: 1, application: OpusApplication::Voip, fec: true, dtx: true, complexity: 9 };
+        let mut encoder = OpusEncoder::with_settings(&settings, 5).unwrap();
+        let mut decoder = OpusDecoder::new();
+        // A second of tone, then two of silence.
+        let tone: Vec<usize> = (0..50)
+            .map(|n| {
+                let pcm: Vec<f32> = sine(n * 960, 960, 0.5).into_iter().step_by(2).collect();
+                encoder.encode(&pcm).unwrap().len()
+            })
+            .collect();
+        assert!(tone.iter().all(|len| *len > 2), "{tone:?}");
+        let silence: Vec<usize> = (0..100)
+            .map(|_| {
+                let packet = encoder.encode(&[0.0; 960]).unwrap();
+                // Every packet decodes, the header-only ones too.
+                assert!(decoder.decode(&packet).is_ok());
+                packet.len()
+            })
+            .collect();
+        let header_only = silence.iter().filter(|len| **len <= 2).count();
+        assert!(header_only > 70, "{silence:?}");
+        // Once in DTX, a refresh comes within every 21 frames.
+        let first = silence.iter().position(|len| *len <= 2).unwrap();
+        assert!(first < 30, "{silence:?}");
+        let mut run = 0;
+        for len in &silence[first..] {
+            run = if *len <= 2 { run + 1 } else { 0 };
+            assert!(run <= 21, "{silence:?}");
+        }
+        assert!(silence[first..].iter().any(|len| *len > 2), "{silence:?}");
+        // The stereo share's settings are what `new` makes.
+        assert_eq!(OpusSettings::share(128_000, 20).channels, 2);
+        assert!(OpusEncoder::with_settings(&OpusSettings { channels: 3, ..settings }, 5).is_err());
+        // A mono encoder takes mono frames only.
+        assert!(encoder.encode(&[0.0; 960 * 2]).is_err());
     }
 
     #[test]

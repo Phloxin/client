@@ -1,3 +1,4 @@
+/* eslint-disable react/prop-types -- The renderer does not use runtime PropTypes. */
 import { useState, useEffect, useRef } from 'react'
 import {
   acquireMicCapture,
@@ -8,10 +9,15 @@ import {
   setLiveMicTestPlayback,
   setMicTestActive
 } from '../lib/soup'
+import { speechLevel } from './nativeVoiceAudio'
 
 // What a running Test Mic plays: the call's committed chain, or this meter's own
 // graph ({ ctx, graph }) out of a call.
 const LIVE_TEST = 'live'
+
+// With native voice, a reading of the voice process older than this (it sends one every 40 ms
+// while the input is open, none while it is lost) no longer stands: the bar drops to zero.
+const NATIVE_READING_STALE_MS = 200
 
 // Ends a running test's playback. Only refs and soup, so effect cleanups can call it.
 function stopTestPlayback(test) {
@@ -27,7 +33,82 @@ function stopTestPlayback(test) {
   setMicTestActive(false)
 }
 
-function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnabled }) {
+// What the meter draws, whichever path feeds it.
+function GateMeterView({
+  threshold,
+  onThresholdChange,
+  audioLevel,
+  inCall,
+  testPlaying,
+  onStartTest,
+  onStopTest,
+  meterGated,
+  meterGateOpen
+}) {
+  // The gate threshold is stored as a unitless 0-100 level (the same scale the
+  // live meter reports). The slider presents it in dB from -50 to +50, a plain
+  // linear relabel of that 0-100 range, so nothing downstream has to change.
+  const thresholdDb = Math.round(threshold - 50)
+  const dbLabel = `${thresholdDb > 0 ? '+' : ''}${thresholdDb} dB`
+
+  return (
+    <div className="volume-gate-meter">
+      <div className="vg-slider-row">
+        <div className="vg-meter">
+          {/* Live mic level, behind the slider so the threshold thumb reads
+              against your actual input on a shared 0-100 scale. */}
+          <div className="vg-track">
+            <div className="vg-fill" style={{ width: `${audioLevel}%` }} />
+          </div>
+          <input
+            type="range"
+            className="vg-slider"
+            min={-50}
+            max={50}
+            step={1}
+            value={thresholdDb}
+            onChange={(e) => onThresholdChange(Number(e.target.value) + 50)}
+            aria-label="Voice gate threshold"
+            aria-valuetext={dbLabel}
+          />
+        </div>
+        <span className="vg-value">{dbLabel}</span>
+      </div>
+      {inCall && (
+        <p className="settings-section-desc" style={{ marginTop: 8 }}>
+          You&apos;re in a voice channel, so this shows what your mic is sending with the applied
+          settings. Changes preview after you hit Apply.
+        </p>
+      )}
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
+        <button
+          className="vg-test-btn"
+          onClick={() => (testPlaying ? onStopTest() : onStartTest())}
+        >
+          {testPlaying ? 'Stop Test' : 'Test Mic'}
+        </button>
+        {testPlaying && (
+          <p className="volume-gate-info" style={{ margin: 0 }}>
+            {meterGated ? (
+              meterGateOpen ? (
+                <span className="vg-status vg-on">Audio transmitting</span>
+              ) : (
+                <span className="vg-status vg-off">Audio filtered</span>
+              )
+            ) : (
+              <span className="vg-status" style={{ color: 'var(--color-text-secondary)' }}>
+                Gate disabled
+              </span>
+            )}
+          </p>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// The browser's path: the call's committed chain, or a capture and graph of its own.
+function BrowserVolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnabled }) {
   const [audioLevel, setAudioLevel] = useState(0)
   const [ownGraph, setOwnGraph] = useState(null)
   const [testPlaying, setTestPlaying] = useState(false)
@@ -209,63 +290,202 @@ function VolumeGateMeter({ threshold, onThresholdChange, micSettings, gateEnable
     setTestPlaying(true)
   }
 
-  // The gate threshold is stored as a unitless 0-100 level (the same scale the
-  // live meter reports). The slider presents it in dB from -50 to +50, a plain
-  // linear relabel of that 0-100 range, so nothing downstream has to change.
-  const thresholdDb = Math.round(threshold - 50)
-  const dbLabel = `${thresholdDb > 0 ? '+' : ''}${thresholdDb} dB`
+  return (
+    <GateMeterView
+      threshold={threshold}
+      onThresholdChange={onThresholdChange}
+      audioLevel={audioLevel}
+      inCall={liveMicStream != null}
+      testPlaying={testPlaying}
+      onStartTest={startTest}
+      onStopTest={stopTest}
+      meterGated={meterGated}
+      meterGateOpen={meterGateOpen}
+    />
+  )
+}
+
+// Ends a native test: the call's through soup (LIVE_TEST), or the preview's monitor. Only soup and
+// the session, so effect cleanups can call it.
+function stopNativeTest(test) {
+  if (test === LIVE_TEST) {
+    stopTestPlayback(test)
+    return
+  }
+  test.setMonitor(false).catch(() => {})
+  setMicTestActive(false)
+}
+
+// Native voice (lib/soup/nativeVoice.js). In a call, as the browser's meter in a call: soup's
+// reading of the call (readLiveMicMeter, from its mic_level) each frame, so the meter shows the
+// applied settings, and Test Mic through soup (setLiveMicTestPlayback, which turns the call's
+// monitor on and holds our speaking signal off). Out of a call, the settings page's preview,
+// which follows the draft: its mic_level readings, and Test Mic as its monitor, our speaking
+// signal held off meanwhile as for the browser's path.
+//   session  the voice session: the preview's, or the call's (a new one is a replaced call, which
+//            ends a running test); null while there is none (the bar rests)
+//   inCall   whether a native call holds the microphone
+function NativeVolumeGateMeter({
+  session,
+  inCall,
+  threshold,
+  onThresholdChange,
+  micSettings,
+  gateEnabled
+}) {
+  const [audioLevel, setAudioLevel] = useState(0)
+  const [callGated, setCallGated] = useState(false)
+  const [meterGateOpen, setMeterGateOpen] = useState(false)
+  const [testPlaying, setTestPlaying] = useState(false)
+  const testRef = useRef(null)
+
+  const stopTest = () => {
+    const test = testRef.current
+    if (!test) return
+    testRef.current = null
+    stopNativeTest(test)
+    setTestPlaying(false)
+  }
+
+  // Closing settings mid-test stops the monitor and lifts the test's hold on our speaking.
+  useEffect(
+    () => () => {
+      const test = testRef.current
+      testRef.current = null
+      if (test) stopNativeTest(test)
+    },
+    []
+  )
+
+  // The same stops as the browser's meter: the gate switched, a setting that changes what is
+  // captured, and the call or the preview coming, going or being replaced (a call starting ends
+  // the test).
+  const gateEnabledPrevRef = useRef(gateEnabled)
+  useEffect(() => {
+    if (gateEnabledPrevRef.current !== gateEnabled) {
+      gateEnabledPrevRef.current = gateEnabled
+      stopTest()
+    }
+  }, [gateEnabled])
+
+  useEffect(() => {
+    stopTest()
+  }, [
+    micSettings.nativeInputDeviceId,
+    micSettings.echoCancellation,
+    micSettings.noiseSuppression,
+    micSettings.autoGainControl,
+    micSettings.useRnnoise,
+    micSettings.hifiVoice,
+    session,
+    inCall
+  ])
+
+  // ── In a call: soup's reading of the call, each frame ──
+  useEffect(() => {
+    if (!inCall) return
+    let frame = null
+    const loop = () => {
+      const reading = readLiveMicMeter()
+      setAudioLevel(speechLevel(reading?.level))
+      setCallGated(reading?.gated === true)
+      setMeterGateOpen(reading?.gateOpen === true)
+      frame = requestAnimationFrame(loop)
+    }
+    loop()
+    return () => {
+      cancelAnimationFrame(frame)
+      // The call's last reading is not the microphone's once the call is gone: silence until
+      // the preview's first.
+      setAudioLevel(0)
+      setMeterGateOpen(false)
+    }
+  }, [inCall])
+
+  // ── Out of a call: the preview's readings, every 40 ms while its input is open ──
+  useEffect(() => {
+    if (inCall || !session) return
+    let stale = null
+    const rest = () => {
+      clearTimeout(stale)
+      setAudioLevel(0)
+      setMeterGateOpen(false)
+    }
+    const take = (reading) => {
+      if (!reading) return
+      setAudioLevel(speechLevel(reading.level))
+      setMeterGateOpen(reading.gate_open === true)
+      clearTimeout(stale)
+      stale = setTimeout(rest, NATIVE_READING_STALE_MS)
+    }
+    take(session.lastMicLevel)
+    const stopLevels = session.on('mic_level', take)
+    const stopDevices = session.on('mic_device', (device) => {
+      if (device?.state === 'lost') rest()
+    })
+    return () => {
+      stopLevels()
+      stopDevices()
+      rest()
+    }
+  }, [session, inCall])
+
+  const startTest = () => {
+    if (testRef.current) return
+    if (inCall) {
+      setLiveMicTestPlayback(true)
+      testRef.current = LIVE_TEST
+    } else {
+      if (!session) return
+      session.setMonitor(true).catch((err) => {
+        console.error('[VolumeGateMeter] test monitor failed', err)
+      })
+      testRef.current = session
+      // We are hearing ourselves; peers in a call must not.
+      setMicTestActive(true)
+    }
+    setTestPlaying(true)
+  }
 
   return (
-    <div className="volume-gate-meter">
-      <div className="vg-slider-row">
-        <div className="vg-meter">
-          {/* Live mic level, behind the slider so the threshold thumb reads
-              against your actual input on a shared 0-100 scale. */}
-          <div className="vg-track">
-            <div className="vg-fill" style={{ width: `${audioLevel}%` }} />
-          </div>
-          <input
-            type="range"
-            className="vg-slider"
-            min={-50}
-            max={50}
-            step={1}
-            value={thresholdDb}
-            onChange={(e) => onThresholdChange(Number(e.target.value) + 50)}
-            aria-label="Voice gate threshold"
-            aria-valuetext={dbLabel}
-          />
-        </div>
-        <span className="vg-value">{dbLabel}</span>
-      </div>
-      {liveMicStream && (
-        <p className="settings-section-desc" style={{ marginTop: 8 }}>
-          You&apos;re in a voice channel, so this shows what your mic is sending with the applied
-          settings. Changes preview after you hit Apply.
-        </p>
-      )}
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
-        <button className="vg-test-btn" onClick={() => (testPlaying ? stopTest() : startTest())}>
-          {testPlaying ? 'Stop Test' : 'Test Mic'}
-        </button>
-        {testPlaying && (
-          <p className="volume-gate-info" style={{ margin: 0 }}>
-            {meterGated ? (
-              meterGateOpen ? (
-                <span className="vg-status vg-on">Audio transmitting</span>
-              ) : (
-                <span className="vg-status vg-off">Audio filtered</span>
-              )
-            ) : (
-              <span className="vg-status" style={{ color: 'var(--color-text-secondary)' }}>
-                Gate disabled
-              </span>
-            )}
-          </p>
-        )}
-      </div>
-    </div>
+    <GateMeterView
+      threshold={threshold}
+      onThresholdChange={onThresholdChange}
+      audioLevel={audioLevel}
+      inCall={inCall}
+      testPlaying={testPlaying}
+      onStartTest={startTest}
+      onStopTest={stopTest}
+      meterGated={inCall ? callGated : micSettings.useVolumeGate === true}
+      meterGateOpen={meterGateOpen}
+    />
   )
+}
+
+// The settings' voice gate meter and Test Mic. `mode` says which path feeds it
+// (useNativeVoiceMic): 'chromium', the browser's; 'native', the voice process (`session`,
+// `inCall`); 'pending', neither yet (main has not said whether native voice is on), so nothing
+// is opened.
+function VolumeGateMeter({ mode = 'chromium', session = null, inCall = false, ...props }) {
+  if (mode === 'native') {
+    return <NativeVolumeGateMeter session={session} inCall={inCall} {...props} />
+  }
+  if (mode === 'pending') {
+    return (
+      <GateMeterView
+        threshold={props.threshold}
+        onThresholdChange={props.onThresholdChange}
+        audioLevel={0}
+        inCall={false}
+        testPlaying={false}
+        onStartTest={() => {}}
+        onStopTest={() => {}}
+        meterGated={false}
+        meterGateOpen={false}
+      />
+    )
+  }
+  return <BrowserVolumeGateMeter {...props} />
 }
 
 export default VolumeGateMeter

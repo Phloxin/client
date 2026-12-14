@@ -1,11 +1,17 @@
 // The sidecar: a host program starts it and drives one `pylon_media::Engine` with JSON lines on
-// stdin and stdout (PROTOCOL.md). Logs go to stderr, stdout carries nothing but the protocol.
+// stdin and stdout (PROTOCOL.md), or, in a build with the `voice` feature, the voice of a call
+// (`voice`). Logs go to stderr, stdout carries nothing but the protocol.
 //
 //   pylon-media-host [--insecure-plain] [--test-hooks]
 //
 // PYLON_MEDIA_LOG sets the log filter (default `info`).
 
 mod protocol;
+#[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+mod voice;
+#[cfg(test)]
+mod voice_host_tests;
+mod voice_protocol;
 
 use std::{
     io::{BufRead, Write},
@@ -62,6 +68,9 @@ enum Input {
     /// A frame of the stream preview, with the generation of the tap it came through.
     /// Plaintext video: never logged.
     PreviewFrame(u64, PreviewFrame),
+    /// What the voice's sessions and audio tell.
+    #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+    Voice(voice::VoiceInput),
 }
 
 /// What the sharer's preview reports. No `Debug`: it holds the picture.
@@ -150,11 +159,16 @@ struct Host<W: FnMut(&str) -> bool> {
     /// Armed on the first decision to exit, `None` in tests.
     exit_watchdog: Option<Duration>,
     exiting: bool,
+    /// The voice of a call, idle until `open_voice` or `open_voice_preview`.
+    #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+    voice: voice::Voice,
 }
 
 impl<W: FnMut(&str) -> bool> Host<W> {
     fn new(flags: Flags, write: W, inputs: Sender<Input>) -> Self {
         Host {
+            #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+            voice: voice::Voice::new(flags, inputs.clone()),
             exit_watchdog: None,
             exiting: false,
             flags,
@@ -226,6 +240,8 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         }
         // After the engine, whose source takes frames from it. Closes the portal's session.
         self.capture = None;
+        #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+        self.voice.close();
     }
 
     /// Stops the engine, writes `closed` while it still can, and exits with `code`.
@@ -250,6 +266,10 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         }
         let request = match protocol::parse(line) {
             Ok(request) => request,
+            // A share's request in a voice process is refused before its fields are read.
+            Err(ParseError::Invalid { name, .. }) if self.hello && self.is_voice() && voice_protocol::SHARE_ONLY.contains(&name.as_str()) => {
+                return self.error(format!("{name}: not in a voice process"));
+            }
             // A malformed `open` is a failed open, which ends the process like any other.
             Err(ParseError::Invalid { name, message }) if name == "open" && self.hello && !self.open_tried => {
                 self.open_tried = true;
@@ -273,6 +293,17 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                     if self.flags.test_hooks {
                         sources.push("synthetic");
                     }
+                    if VOICE {
+                        // The share's fields, and what this sidecar's voice takes.
+                        return self.go_on(Reply::Voice(voice_protocol::Message::Hello {
+                            protocol: protocol::PROTOCOL,
+                            engine: env!("CARGO_PKG_VERSION"),
+                            codecs: hello_codecs(),
+                            sources,
+                            audio_backends: pylon_media::audio::CAPTURE_BACKEND.into_iter().collect(),
+                            voice: voice_protocol::HELLO,
+                        }));
+                    }
                     self.go_on(Reply::Hello {
                         protocol: protocol::PROTOCOL,
                         engine: env!("CARGO_PKG_VERSION"),
@@ -286,7 +317,23 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             };
         }
 
+        if let Some(name) = share_only(&request)
+            && self.is_voice()
+        {
+            return self.error(format!("{name}: not in a voice process"));
+        }
         match request {
+            Request::Voice(request) => self.voice_request(request.name, request.body),
+            #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+            Request::Start {} if self.is_voice() => {
+                let steps = self.voice.start();
+                self.voice_steps(steps)
+            }
+            #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+            Request::Key(key) if self.is_voice() => {
+                let steps = self.voice.key(&key);
+                self.voice_steps(steps)
+            }
             Request::Hello { .. } => self.error("hello was already answered"),
             Request::Capture(protocol::Capture::Screen(screen)) => {
                 if self.open_tried {
@@ -372,6 +419,65 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             }
             Request::Close {} => self.finish("close", 0),
         }
+    }
+
+    /// Whether `capture` or `open` made this a share process.
+    fn is_share(&self) -> bool {
+        self.capture_tried || self.open_tried
+    }
+
+    /// Whether `open_voice` or `open_voice_preview` made this a voice process.
+    fn is_voice(&self) -> bool {
+        #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+        return self.voice.is_open();
+        #[cfg(not(all(feature = "voice", any(target_os = "linux", target_os = "windows"))))]
+        false
+    }
+
+    /// A voice request: refused in a share process and in a sidecar without voice, as
+    /// PROTOCOL.md says ("Voice processes and share processes", "Finding voice").
+    fn voice_request(&mut self, name: &'static str, body: Value) -> Next {
+        if self.is_share() {
+            return self.error(format!("{name}: not in a share process"));
+        }
+        #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+        {
+            let steps = self.voice.request(name, body);
+            self.voice_steps(steps)
+        }
+        #[cfg(not(all(feature = "voice", any(target_os = "linux", target_os = "windows"))))]
+        {
+            drop(body);
+            let message = format!("{name}: this sidecar has no voice");
+            if matches!(name, "open_voice" | "open_voice_preview") { self.fatal(message) } else { self.error(message) }
+        }
+    }
+
+    /// What the voice's sessions and audio tell.
+    #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+    fn voice_input(&mut self, input: voice::VoiceInput) -> Next {
+        let steps = self.voice.input(input);
+        self.voice_steps(steps)
+    }
+
+    /// Writes and does what the voice says, in order, until one of them exits.
+    #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+    fn voice_steps(&mut self, steps: Vec<voice::Step>) -> Next {
+        for step in steps {
+            let next = match step {
+                voice::Step::Say(message) => self.go_on(Reply::Voice(*message)),
+                voice::Step::Refuse { message, sink } => {
+                    tracing::warn!(%message, sink, "error");
+                    self.go_on(Reply::Voice(voice_protocol::Message::Error { message, fatal: false, sink }))
+                }
+                voice::Step::Fatal(message) => self.fatal(message),
+                voice::Step::Finish(reason, code) => self.finish(reason, code),
+            };
+            if let Next::Exit(code) = next {
+                return Next::Exit(code);
+            }
+        }
+        Next::Continue
     }
 
     /// Runs request `name` on the opened engine. Before `opened`, or when `call` fails, an error
@@ -666,6 +772,23 @@ fn preview_codec(codec: VideoCodec) -> &'static str {
         VideoCodec::H264 => "h264",
         VideoCodec::H264High => "h264high",
         VideoCodec::Av1 => "av1",
+    }
+}
+
+/// Whether this sidecar carries voice: built with the `voice` feature, on Linux or Windows.
+const VOICE: bool = cfg!(all(feature = "voice", any(target_os = "linux", target_os = "windows")));
+
+/// The name of a request only a share process takes.
+fn share_only(request: &Request) -> Option<&'static str> {
+    match request {
+        Request::Capture(_) => Some("capture"),
+        Request::Open(_) => Some("open"),
+        Request::SetMaxBitrate { .. } => Some("set_max_bitrate"),
+        Request::SetCodec { .. } => Some("set_codec"),
+        Request::Preview(_) => Some("preview"),
+        Request::TestDropMedia { .. } => Some("test_drop_media"),
+        Request::TestEndAudio {} => Some("test_end_audio"),
+        _ => None,
     }
 }
 
@@ -976,6 +1099,8 @@ fn main() {
             Ok(Input::Capture(news)) => host.capture_news(news),
             Ok(Input::Preview(news)) => host.preview_news(news),
             Ok(Input::PreviewFrame(generation, frame)) => host.preview_frame(generation, frame),
+            #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+            Ok(Input::Voice(input)) => host.voice_input(input),
             Ok(Input::EndOfInput) | Err(_) => host.end_of_input(),
         };
         if let Next::Exit(code) = next {

@@ -8,6 +8,10 @@
 //   media-probe chrome ...       probe 3's Chromium baseline, driven by viewer/sender.mjs
 //   media-probe sync ...         the sync rig: picture and sound to a Chromium viewer that
 //                                measures them (driven by viewer/sync.mjs)
+//   media-probe receive          the receiving session: the engine's Opus through a router and a
+//                                consumer into `pylon_media::RecvSession`, in process
+//   media-probe mic              the microphone session: a beeping tone into a router as the node's,
+//                                its producer's score, the speaking detection, a consumer opening it
 //
 // The sidecar is PYLON_MEDIA_HOST, else `pylon-media-host` beside this executable.
 // PROBE_LISTEN_IP (default 127.0.0.1) is where the node's WebRtcServer and probe 3's relay listen.
@@ -17,6 +21,8 @@ mod node;
 mod probe1;
 mod probe2;
 mod probe3;
+mod mic;
+mod receive;
 mod relay;
 mod sidecar;
 mod sync;
@@ -38,8 +44,10 @@ async fn main() {
         Some("probe3") => probe3::run(&args[1..]).await,
         Some("chrome") => chrome::run(&args[1..]).await,
         Some("sync") => sync::run(&args[1..]).await,
+        Some("receive") => receive::run().await,
+        Some("mic") => mic::run().await,
         Some(other) => {
-            eprintln!("unknown mode {other}, expected no arguments (probe 1), `viewer`, `probe3`, `chrome` or `sync`");
+            eprintln!("unknown mode {other}, expected no arguments (probe 1), `viewer`, `probe3`, `chrome`, `sync`, `receive` or `mic`");
             2
         }
     };

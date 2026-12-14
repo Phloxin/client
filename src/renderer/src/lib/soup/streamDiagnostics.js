@@ -8,12 +8,21 @@ import {
   extractSendAudioMetrics,
   extractTransportHealth
 } from '../streamStats'
+import {
+  nativeConnectionSample,
+  nativeMicMetrics,
+  nativeRecvAudioMetrics,
+  nativeSinkStats
+} from './nativeVoiceStats'
 
 let getProducerTransport = () => null
 let getConsumerTransport = () => null
 let getProducers = () => []
 let getShareContexts = () => []
 let getRemoteConsumers = () => new Map()
+// The native call (soup/index.js nativeVoiceView): { sourceId, stats, sinks: [{ sourceId,
+// consumerId, sinkNode, clientId }] }, or null when the call's voice is Chromium's.
+let getNativeVoice = () => null
 let getVoiceUrl = () => null
 
 export function configureStreamDiagnostics(dependencies = {}) {
@@ -22,7 +31,53 @@ export function configureStreamDiagnostics(dependencies = {}) {
   if (dependencies.getProducers) getProducers = dependencies.getProducers
   if (dependencies.getShareContexts) getShareContexts = dependencies.getShareContexts
   if (dependencies.getRemoteConsumers) getRemoteConsumers = dependencies.getRemoteConsumers
+  if (dependencies.getNativeVoice) getNativeVoice = dependencies.getNativeVoice
   if (dependencies.getVoiceUrl) getVoiceUrl = dependencies.getVoiceUrl
+}
+
+// The native call's microphone and the remote microphones it plays as the debug panel's rows,
+// from its process's last stats (no getStats: the process sends them once a second).
+function nativeVoiceRows(native, prevByKey, seenKeys) {
+  const rows = []
+  const stats = native.stats
+  if (native.sourceId != null) {
+    const key = `send:${native.sourceId}`
+    seenKeys.add(key)
+    rows.push({
+      key,
+      direction: 'send',
+      kind: 'audio',
+      producedType: 'Audio',
+      producerId: native.sourceId,
+      codec: 'opus',
+      metrics: nativeMicMetrics(stats?.mic ?? null)
+    })
+  }
+  const atMs = stats?.receive?.ms_since_open
+  const leadMs = stats?.speaker?.lead_ms ?? null
+  for (const sink of native.sinks) {
+    const key = `recv:${sink.consumerId}`
+    seenKeys.add(key)
+    const { metrics, snapshot } = nativeRecvAudioMetrics(
+      nativeSinkStats(stats, sink.sinkNode),
+      atMs,
+      prevByKey.get(key),
+      leadMs
+    )
+    if (snapshot) prevByKey.set(key, snapshot)
+    rows.push({
+      key,
+      direction: 'recv',
+      kind: 'audio',
+      producedType: 'Audio',
+      producerId: sink.sourceId,
+      consumerId: sink.consumerId,
+      clientId: sink.clientId,
+      codec: 'opus',
+      metrics
+    })
+  }
+  return rows
 }
 
 // ─── Live per-stream debug stats (send + recv) ───────────────────
@@ -219,6 +274,12 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
         if (entry.consumer?.closed) continue
         pushRecv(producerId, entry)
       }
+      const native = getNativeVoice()
+      if (native) {
+        for (const row of nativeVoiceRows(native, prevByKey, seenKeys)) {
+          jobs.push(Promise.resolve(row))
+        }
+      }
 
       // Enumeration above already kicked off the per-stream getStats jobs, so
       // starting the transport-wide BWE read now still runs it concurrently with
@@ -286,10 +347,24 @@ function voiceServerUrl() {
 // prefers the send transport's selected ICE pair (our mic is always on it) and
 // falls back to the receive transport's. serverUrl is the voice server the
 // session's socket is on, null without a session. Returns stop().
+// With the native call, the microphones are on its process's transports: RTT and the loss
+// both ways come from its stats, Chromium's transports standing in for a number it lacks.
 export function startVoiceConnectionStats(onSample, intervalMs = 2000) {
   const prevByLabel = new Map()
   let stopped = false
   let inFlight = false
+
+  const readNative = () => {
+    const native = getNativeVoice()
+    if (!native?.stats) {
+      prevByLabel.delete('native')
+      return null
+    }
+    const { metrics, snapshot } = nativeConnectionSample(native.stats, prevByLabel.get('native'))
+    if (snapshot) prevByLabel.set('native', snapshot)
+    else prevByLabel.delete('native')
+    return metrics
+  }
 
   const read = async (label, transport) => {
     if (!transport || transport.closed || !transport.getStats) {
@@ -318,12 +393,13 @@ export function startVoiceConnectionStats(onSample, intervalMs = 2000) {
         read('recv', getConsumerTransport())
       ])
       if (stopped) return
+      const native = readNative()
       onSample?.({
         ts: Date.now(),
         serverUrl: voiceServerUrl(),
-        rttMs: send?.rttMs ?? recv?.rttMs ?? null,
-        inboundLoss: recv?.inboundLoss ?? null,
-        outboundLoss: send?.outboundLoss ?? null
+        rttMs: native?.rttMs ?? send?.rttMs ?? recv?.rttMs ?? null,
+        inboundLoss: native ? native.inboundLoss : (recv?.inboundLoss ?? null),
+        outboundLoss: native ? native.outboundLoss : (send?.outboundLoss ?? null)
       })
     } finally {
       inFlight = false

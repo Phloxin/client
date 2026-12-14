@@ -2,7 +2,7 @@
 # Builds the Linux sidecar against our FFmpeg (ffmpeg-build.sh beside this script) and stages what
 # the AppImage and deb ship with it into native/media-engine/dist: pylon-media-host, FFmpeg's
 # libraries beside it (each under its soname, as a plain file), and the licence texts (FFmpeg's,
-# and that of libopus, which is linked into the sidecar statically).
+# and those of libopus, sonora and nnnoiseless, which are linked into the sidecar statically).
 # electron-builder.yml copies that folder to <resources>/media-engine, where a packaged app looks
 # for the sidecar (src/main/mediaEngineHost.js). The Linux twin of windows/stage-sidecar.ps1. Run
 # by `npm run build:media-engine:linux`; arguments after `--` reach this script:
@@ -17,8 +17,8 @@
 # that folder and nothing else of ours. libva, libdrm, PipeWire, libEGL, glibc and the VA-API
 # driver are the user's system's. The folder is emptied first, except its tracked .gitkeep. After
 # staging, `ldd` must find every FFmpeg library in that folder, nothing missing and no shared
-# libopus, and the sidecar must answer `hello` with LD_LIBRARY_PATH unset and an audio backend
-# listed, or the script fails.
+# libopus, and the sidecar must answer `hello` with LD_LIBRARY_PATH unset, an audio backend
+# listed and the `voice` object a sidecar built with the `voice` feature has, or the script fails.
 #
 # Needs, besides ffmpeg-build.sh's: cargo, clang's libclang (the bindings), cmake (the libopus
 # that the opusic-sys crate carries is built with it), PipeWire's and libEGL's development files,
@@ -48,25 +48,34 @@ compgen -G "$ffmpeg/lib/libavcodec.so.*" >/dev/null || { echo "no FFmpeg librari
 
 if [ "$build" = 1 ]; then
   # ffmpeg-sys-next takes the headers and libraries from FFMPEG_DIR; the feature is the Nix
-  # package's (nix/media-engine.nix).
+  # package's (nix/media-engine.nix), as `voice` is: the call's microphone and playout.
   (cd "$engine" && FFMPEG_DIR=$ffmpeg CARGO_TARGET_DIR=$target \
     PKG_CONFIG_PATH=$ffmpeg/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH} \
-    cargo build --release --locked --features pylon-media-host/capture)
+    cargo build --release --locked --features pylon-media-host/capture,pylon-media-host/voice)
 fi
 exe=$target/release/pylon-media-host
 [ -x "$exe" ] || { echo "no sidecar at $exe" >&2; exit 1; }
-# libopus's licence text, from the opusic-sys crate the sidecar was built with: cargo says where
-# that crate's source is. The ${...} below is JavaScript's.
+# The licence texts of what is linked into the sidecar statically besides FFmpeg's own: libopus
+# (the opusic-sys crate), and the microphone's echo canceller and noise suppressor (the sonora
+# crates, which carry one identical text, and nnnoiseless). Each comes from the crate the sidecar
+# was built with: cargo says where that crate's source is. The ${...} below is JavaScript's.
 # shellcheck disable=SC2016
-opus_licence=$(cd "$engine" && cargo metadata --format-version 1 --locked \
-  --features pylon-media-host/capture --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" |
+licences=$(cd "$engine" && cargo metadata --format-version 1 --locked \
+  --features pylon-media-host/capture,pylon-media-host/voice \
+  --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" |
   node -e '
-    const crates = JSON.parse(require("fs").readFileSync(0, "utf8")).packages
-      .filter((p) => p.name === "opusic-sys");
-    if (crates.length !== 1) throw new Error(`${crates.length} opusic-sys crates in the build`);
-    console.log(require("path").join(require("path").dirname(crates[0].manifest_path), "opus", "COPYING"));
+    const path = require("path");
+    const packages = JSON.parse(require("fs").readFileSync(0, "utf8")).packages;
+    for (const [crate, file] of [["opusic-sys", "opus/COPYING"], ["sonora", "LICENSE"], ["nnnoiseless", "COPYING"]]) {
+      const found = packages.filter((p) => p.name === crate);
+      if (found.length !== 1) throw new Error(`${found.length} ${crate} crates in the build`);
+      console.log(path.join(path.dirname(found[0].manifest_path), file));
+    }
   ')
-[ -f "$opus_licence" ] || { echo "no libopus licence text at $opus_licence" >&2; exit 1; }
+{ read -r opus_licence; read -r sonora_licence; read -r nnnoiseless_licence; } <<<"$licences"
+for f in "$opus_licence" "$sonora_licence" "$nnnoiseless_licence"; do
+  [ -f "$f" ] || { echo "no licence text at $f" >&2; exit 1; }
+done
 
 install -d -m755 "$dist"
 find "$dist" -mindepth 1 -maxdepth 1 ! -name .gitkeep -exec rm -rf {} +
@@ -88,6 +97,8 @@ done
 install -d -m755 "$dist/licenses"
 install -m644 "$ffmpeg"/share/licenses/* "$dist/licenses/"
 install -m644 "$opus_licence" "$dist/licenses/libopus-COPYING"
+install -m644 "$sonora_licence" "$dist/licenses/sonora-LICENSE"
+install -m644 "$nnnoiseless_licence" "$dist/licenses/nnnoiseless-COPYING"
 install -m644 "$here/FFMPEG-NOTICE.txt" "$dist/"
 
 # The checks, with nothing of ours on the library path.
@@ -107,6 +118,9 @@ hello=$(printf '{"hello":{"protocol":1}}\n' | env -u LD_LIBRARY_PATH "$staged" 2
 # A sidecar built with `capture` names the OS audio capture it has.
 grep -q -E '"audio_backends": *\[ *"' <<<"$hello" || {
   echo "the staged sidecar lists no audio backend: $hello" >&2; exit 1; }
+# A sidecar built with `voice` carries a `voice` object (the app uses native voice only then).
+grep -q -E '"voice": *\{' <<<"$hello" || {
+  echo "the staged sidecar has no voice (built without the voice feature?): $hello" >&2; exit 1; }
 
 echo "staged in $dist:"
 (cd "$dist" && find . -type f ! -name .gitkeep -printf '  %P  %s\n' | sort)

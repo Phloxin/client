@@ -28,6 +28,23 @@ pub enum Request {
     /// Ends the running audio as a failure would, under `--test-hooks`.
     TestEndAudio {},
     Close {},
+    /// A request of the voice (PROTOCOL.md, "Voice"), by its name, with its fields as they came:
+    /// `voice_protocol` reads them, once the process's kind allows the request.
+    #[serde(skip)]
+    Voice(VoiceRequest),
+}
+
+/// A voice request's name and its fields, which may hold a key: never printed.
+#[derive(PartialEq)]
+pub struct VoiceRequest {
+    pub name: &'static str,
+    pub body: Value,
+}
+
+impl std::fmt::Debug for VoiceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceRequest").field("name", &self.name).finish_non_exhaustive()
+    }
 }
 
 /// What the sharer's preview should be, after `open`.
@@ -386,6 +403,10 @@ pub fn parse(line: &str) -> Result<Request, ParseError> {
         Some(object) if object.len() == 1 => object.keys().next().cloned().unwrap_or_default(),
         _ => return Err(ParseError::Unknown("(not one object with one name)".into())),
     };
+    if let Some(voice) = crate::voice_protocol::REQUESTS.iter().find(|voice| **voice == name) {
+        let body = value.as_object().and_then(|object| object.values().next()).cloned().unwrap_or(Value::Null);
+        return Ok(Request::Voice(VoiceRequest { name: voice, body }));
+    }
     if !REQUESTS.contains(&name.as_str()) {
         return Err(ParseError::Unknown(if plain_name(&name) { name } else { "(not a plain name)".into() }));
     }
@@ -402,7 +423,7 @@ fn plain_name(name: &str) -> bool {
 }
 
 /// A missing field is named (the name is ours), anything else gets a fixed text.
-fn field_error(serde: &str) -> String {
+pub(crate) fn field_error(serde: &str) -> String {
     if let Some(rest) = serde.strip_prefix("missing field `")
         && let Some((field, _)) = rest.split_once('`')
     {
@@ -532,6 +553,10 @@ pub enum Reply {
         t_ms: f64,
         data: FrameData,
     },
+    /// A message of the voice (PROTOCOL.md, "Voice: sidecar to host"), with its own name.
+    #[serde(untagged)]
+    #[cfg_attr(not(all(feature = "voice", any(target_os = "linux", target_os = "windows"))), allow(dead_code))]
+    Voice(crate::voice_protocol::Message),
 }
 
 impl Reply {

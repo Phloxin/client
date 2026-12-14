@@ -4,17 +4,28 @@
 //!
 //! The backends hand on what the OS delivers, as it comes, stamped with the OS's capture time of
 //! its first sample. Nothing is filled in here: a target that renders nothing delivers nothing.
+//!
+//! The same OS interfaces also give the voice client its devices (`devices`), its microphone and
+//! its playback (`stream`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod devices;
 #[cfg(target_os = "linux")]
 mod linux;
+mod stream;
 mod stub;
 #[cfg(target_os = "windows")]
 mod windows;
+
+pub use devices::{list_devices, watch_devices, DeviceInfo, DeviceList, DeviceWatch, Direction, EnginePeriods};
+pub use stream::{
+  open_input, open_output, Device, InputBlock, InputConfig, InputStream, OutputBlock, OutputConfig, OutputStream,
+  StreamEvent, StreamInfo, DEFAULT_PERIOD_FRAMES, MAX_PERIOD_FRAMES, MAX_PULL_FRAMES, MIN_PERIOD_FRAMES, OUTPUT_CHANNELS,
+};
 
 /// Every backend delivers interleaved f32 stereo at 48kHz, resampling or rechanneling to it.
 pub const SAMPLE_RATE: u32 = 48_000;

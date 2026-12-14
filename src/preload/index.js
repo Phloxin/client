@@ -133,6 +133,30 @@ const api = {
     preview: (pid, request) => ipcRenderer.invoke('mediaengine:preview', pid, request),
     onEvent: (cb) => listen('mediaengine:event', (_e, event) => cb(event))
   },
+  // The native media engine's voice process, one per window (main/voiceHost.js), driven by
+  // renderer/src/lib/soup/nativeVoice.js, which documents its use. Whether native voice is on
+  // (PYLON_NATIVE_VOICE, else the "Native voice" setting) is main's call. Requests carry keys
+  // and are never logged.
+  nativeVoice: {
+    // { enabled, available, settingShown, setting, override, voice }: whether native voice is
+    // on, and a sidecar is there to try; whether the setting's row belongs in the settings; the
+    // setting as stored (true only when on); PYLON_NATIVE_VOICE as given ('on', 'off',
+    // 'invalid' or null); hello.voice of the last voice sidecar ({ opus, noise_suppression,
+    // echo_reference }) or null before the first.
+    status: () => ipcRenderer.invoke('nativevoice:status'),
+    // Starts this window's voice process and says hello: resolves with { pid, hello: {
+    // protocol, engine, voice } }, rejects (the process gone) when native voice is off, there
+    // is no sidecar, or it does not carry voice.
+    start: () => ipcRenderer.invoke('nativevoice:start'),
+    // Writes { [name]: body } to the process `pid`, in the order of the calls. Resolves true
+    // once written, false when not (another or a gone process, a name the protocol lacks).
+    request: (pid, name, body) => ipcRenderer.invoke('nativevoice:request', pid, name, body),
+    // close, then a kill after 2 s; resolves once the process is gone.
+    close: (pid) => ipcRenderer.invoke('nativevoice:close', pid),
+    // cb({ pid, name, body }) for every message of this window's voice processes, and
+    // { pid, name: 'exit', body: { code, signal } } once one is gone. Returns the unsubscribe.
+    onEvent: (cb) => listen('nativevoice:event', (_e, event) => cb(event))
+  },
   screenAudio: {
     getCapabilities: () => ipcRenderer.invoke('audiocapture:get-capabilities'),
     listApps: () => ipcRenderer.invoke('audiocapture:list-apps'),

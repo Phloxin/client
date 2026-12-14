@@ -2,7 +2,12 @@ import { useState, useEffect } from 'react'
 import { IconAlertTriangle, IconCircleCheck, IconDownload } from '@tabler/icons-react'
 import BitrateWaveSlider from './BitrateWaveSlider'
 import SettingsToggleRow from './SettingsToggleRow'
-import { resetCameraCodecPreference, resetScreenCodecPreference } from '../lib/soup'
+import {
+  nativeVoiceSettingChanged,
+  resetCameraCodecPreference,
+  resetScreenCodecPreference
+} from '../lib/soup'
+import { nativeVoiceStatus } from '../lib/soup/nativeVoice'
 import {
   NATIVE_SHARE_BITRATE_STOPS_MBPS,
   NATIVE_SHARE_DEFAULT_BITRATE_MBPS,
@@ -20,6 +25,10 @@ let cachedSettings = null
 // Whether main said the native screen share's row belongs here (Windows or Wayland, and a
 // sidecar binary): asked at each mount, cached like the settings above.
 let cachedNativeShareShown = null
+// Main's word on native voice (lib/soup/nativeVoice.js nativeVoiceStatus): whether its row
+// belongs here (Windows or Linux, and a sidecar binary) and PYLON_NATIVE_VOICE as given. Asked
+// at each mount, cached like the settings above.
+let cachedNativeVoiceStatus = null
 
 // Persists one main-process setting and keeps the module cache in step with it.
 function saveAppSetting(key, value) {
@@ -27,9 +36,24 @@ function saveAppSetting(key, value) {
   window.electron?.ipcRenderer?.send('set-app-settings', { [key]: value })
 }
 
+// What the "Native Voice" row says while PYLON_NATIVE_VOICE decides in place of the switch
+// (main/nativeVoiceSetting.js: on, off, or any other value, which is off); null while it does not.
+function nativeVoiceOverrideNote(override) {
+  if (override === 'on') {
+    return 'PYLON_NATIVE_VOICE=on is set, so native voice is on whatever this switch says.'
+  }
+  if (override === 'off') {
+    return 'PYLON_NATIVE_VOICE=off is set, so native voice is off whatever this switch says.'
+  }
+  if (override === 'invalid') {
+    return 'PYLON_NATIVE_VOICE is set to something other than on or off, so native voice is off whatever this switch says.'
+  }
+  return null
+}
+
 // Advanced settings: hardware acceleration, keep system awake and diagnostic logs, then the two
 // native share rows under a "Screen Share" heading, shown only where main says the native share
-// can work.
+// can work, and the native voice row under a "Voice" heading, likewise.
 //   - Hardware acceleration: a Chromium startup flag the MAIN process applies
 //     before app 'ready', so it's persisted main-side and needs a relaunch.
 //   - Keep system awake: a power-save blocker main starts/stops on the fly.
@@ -39,6 +63,10 @@ function saveAppSetting(key, value) {
 //     stops in lib/nativeShareBitrate.js (nativeShareMaxBitrateMbps in app-settings.json,
 //     absent means the default). Main passes it on in the media engine's status at each
 //     share, so it applies to the next share. Usable only while the native share is on.
+//   - Native voice: a call's voice and the audio settings' microphone through the native media
+//     engine's voice process (nativeVoice in app-settings.json, which PYLON_NATIVE_VOICE
+//     overrides). Main reads it at each start of a voice process; changed during a call, soup
+//     moves the call's voice to the other path without a leave, so no relaunch.
 function AdvancedSettings() {
   // Seed from the cache so a remount shows the right state immediately; null
   // only on the very first mount, before the main process has ever answered.
@@ -57,6 +85,10 @@ function AdvancedSettings() {
     nativeShareLimitMbps(cachedSettings?.nativeShareMaxBitrateMbps)
   )
   const [nativeShareShown, setNativeShareShown] = useState(cachedNativeShareShown === true)
+  const [nativeVoice, setNativeVoice] = useState(
+    cachedSettings ? cachedSettings.nativeVoice === true : null
+  )
+  const [nativeVoiceInfo, setNativeVoiceInfo] = useState(cachedNativeVoiceStatus)
   const [diagnosticsAvailable, setDiagnosticsAvailable] = useState(false)
   const [exportStatus, setExportStatus] = useState('idle')
   const [exportError, setExportError] = useState('')
@@ -74,6 +106,7 @@ function AdvancedSettings() {
         setPreventSleep(settings?.preventSleep === true)
         setNativeShare(settings?.nativeScreenShare === true)
         setNativeShareLimit(nativeShareLimitMbps(settings?.nativeShareMaxBitrateMbps))
+        setNativeVoice(settings?.nativeVoice === true)
       })
       .catch((error) => {
         console.error('[AdvancedSettings] Failed to load app settings:', error)
@@ -83,6 +116,7 @@ function AdvancedSettings() {
         setPreventSleep(false)
         setNativeShare(false)
         setNativeShareLimit(NATIVE_SHARE_DEFAULT_BITRATE_MBPS)
+        setNativeVoice(false)
       })
     return () => {
       cancelled = true
@@ -100,6 +134,18 @@ function AdvancedSettings() {
       .catch((error) => {
         console.error('[AdvancedSettings] Failed to ask about the native screen share:', error)
       })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    // Answers all off when main cannot be asked, so the row stays hidden.
+    nativeVoiceStatus().then((status) => {
+      cachedNativeVoiceStatus = status
+      if (!cancelled) setNativeVoiceInfo(status)
+    })
     return () => {
       cancelled = true
     }
@@ -130,6 +176,17 @@ function AdvancedSettings() {
     setNativeShare(enabled)
     saveAppSetting('nativeScreenShare', enabled)
   }
+
+  const toggleNativeVoice = (enabled) => {
+    setNativeVoice(enabled)
+    saveAppSetting('nativeVoice', enabled)
+    // Soup moves a call's voice to the path main's status now asks for, without a leave.
+    nativeVoiceSettingChanged().catch((error) => {
+      console.error('[AdvancedSettings] Native voice could not follow the setting:', error)
+    })
+  }
+  const nativeVoiceShown = nativeVoiceInfo?.settingShown === true
+  const nativeVoiceNote = nativeVoiceOverrideNote(nativeVoiceInfo?.override)
 
   const changeNativeShareLimit = (mbps) => {
     setNativeShareLimit(mbps)
@@ -304,6 +361,33 @@ function AdvancedSettings() {
                 <span className="settings-volume-value">{nativeShareLimit} Mbps</span>
               </div>
             </div>
+          </div>
+        </>
+      )}
+
+      {nativeVoiceShown && (
+        <>
+          <div className="theme-switcher-header">
+            <h3>Voice</h3>
+          </div>
+
+          <div className="settings-panel-group">
+            <SettingsToggleRow
+              id="native-voice-toggle"
+              label="Native Voice (Experimental)"
+              checked={nativeVoice ?? false}
+              disabled={nativeVoice == null}
+              onChange={toggleNativeVoice}
+            >
+              <p className="settings-section-desc">
+                Captures, processes and plays your call audio with Pylon&apos;s own native audio
+                engine instead of the browser&apos;s. If it cannot start, calls fall back to the
+                standard method automatically. Changing this during a call switches over without
+                leaving it. Your microphone and speaker are chosen separately for each method in
+                Audio settings.
+              </p>
+              {nativeVoiceNote && <p className="settings-section-desc">{nativeVoiceNote}</p>}
+            </SettingsToggleRow>
           </div>
         </>
       )}

@@ -217,7 +217,7 @@ fn wire_format() -> WAVEFORMATEX {
   }
 }
 
-fn init_com() {
+pub(crate) fn init_com() {
   // S_FALSE (already initialized) is fine; ignore the result.
   unsafe {
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -250,7 +250,7 @@ impl Drop for Mmcss {
 }
 
 /// The performance counter now, in 100ns units, as the audio engine stamps packets.
-fn counter_now(frequency: i64) -> Option<i64> {
+pub(crate) fn counter_now(frequency: i64) -> Option<i64> {
   let mut counter = 0i64;
   unsafe { QueryPerformanceCounter(&mut counter) }.ok()?;
   i64::try_from(i128::from(counter) * 10_000_000 / i128::from(frequency)).ok()

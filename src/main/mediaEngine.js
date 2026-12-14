@@ -30,6 +30,12 @@ import {
   nativeShareSource,
   nativeShareSourceKind
 } from './nativeShareSource'
+import {
+  nativeVoiceEnabled,
+  nativeVoiceOverride,
+  nativeVoiceSettingApplies
+} from './nativeVoiceSetting'
+import { createVoiceHost } from './voiceHost'
 
 const PROTOCOL = 1
 // A sidecar whose stdin was closed and that hasn't exited by then is killed.
@@ -579,5 +585,137 @@ export function setupMediaEngine({
     quitting = true
     event.preventDefault()
     Promise.all(live.map(shutdown)).finally(() => app.quit())
+  })
+}
+
+// ---- Voice -------------------------------------------------------------------------------
+// The voice processes (voiceHost.js): one per window, beside the share's sidecar, for a call's
+// voice or the settings' microphone with no call. Whether to start one is the "Native voice"
+// setting's, or PYLON_NATIVE_VOICE's (nativeVoiceSetting.js), read at each start. The renderer
+// reaches it over nativevoice:* IPC (the preload's window.api.nativeVoice) and hears every
+// message of its process, then `exit`, as 'nativevoice:event' messages { pid, name, body }.
+// Requests carry keys: none is logged, here or in voiceHost.js.
+
+// () => whether the "Native voice" setting is on (index.js, app-settings.json).
+let nativeVoiceSetting = () => false
+let voiceUnavailableLogged = false
+let voiceQuitting = false
+
+function readNativeVoiceSetting() {
+  try {
+    return nativeVoiceSetting() === true
+  } catch (err) {
+    console.warn('[nativeVoice] Could not read the native voice setting:', err?.message ?? err)
+    return false
+  }
+}
+
+function voiceEnabled() {
+  return nativeVoiceEnabled({
+    env: process.env.PYLON_NATIVE_VOICE,
+    setting: readNativeVoiceSetting()
+  })
+}
+
+function voiceBinary() {
+  const binary = hostBinary()
+  if ((!binary || !existsSync(binary)) && !voiceUnavailableLogged) {
+    voiceUnavailableLogged = true
+    console.warn(`[nativeVoice] Native voice unavailable: no sidecar at ${binary ?? '(none)'}`)
+  }
+  return binary
+}
+
+const voices = createVoiceHost({
+  binary: voiceBinary,
+  exists: existsSync,
+  enabled: voiceEnabled,
+  spawn
+})
+
+// The answer to window.api.nativeVoice.status(): the setting as stored, the override as given,
+// whether native voice is on, whether a sidecar binary is there to try, whether the setting's
+// row belongs in the settings, and hello.voice of the last voice sidecar (null before the
+// first).
+function voiceStatus() {
+  const binary = hostBinary()
+  const binaryThere = binary != null && existsSync(binary)
+  const enabled = voiceEnabled()
+  return {
+    enabled,
+    available: enabled && binaryThere,
+    settingShown: nativeVoiceSettingApplies({ platform: process.platform }) && binaryThere,
+    setting: readNativeVoiceSetting(),
+    override: nativeVoiceOverride(process.env.PYLON_NATIVE_VOICE),
+    voice: voices.lastVoice()
+  }
+}
+
+// What closes a window's voice process with it: the window going, the page leaving (a reload or
+// a navigation of the main frame) or the renderer process going, as for the share's sidecar.
+function watchVoiceOwner(sender) {
+  return (closeIt) => {
+    // Gone already: its 'destroyed' will not come again.
+    if (sender.isDestroyed()) {
+      closeIt()
+      return () => {}
+    }
+    const onDestroyed = () => closeIt()
+    const onNavigation = (details) => {
+      if (!details?.isMainFrame || details.isSameDocument) return
+      console.log('[nativeVoice] The page left (navigation), closing the voice sidecar')
+      closeIt()
+    }
+    const onRendererGone = (_event, details) => {
+      console.log(
+        `[nativeVoice] The renderer is gone (${details?.reason}), closing the voice sidecar`
+      )
+      closeIt()
+    }
+    sender.once('destroyed', onDestroyed)
+    sender.on('did-start-navigation', onNavigation)
+    sender.on('render-process-gone', onRendererGone)
+    return () => {
+      if (sender.isDestroyed()) return
+      sender.off('destroyed', onDestroyed)
+      sender.off('did-start-navigation', onNavigation)
+      sender.off('render-process-gone', onRendererGone)
+    }
+  }
+}
+
+function startVoice(sender) {
+  return voices.start(sender.id, {
+    deliver: (event) => {
+      if (!sender.isDestroyed()) sender.send('nativevoice:event', event)
+    },
+    watch: watchVoiceOwner(sender)
+  })
+}
+
+// nativeVoiceEnabled: () => whether the "Native voice" setting is on.
+export function setupNativeVoice({ nativeVoiceEnabled: setting } = {}) {
+  if (setting) nativeVoiceSetting = setting
+  ipcMain.handle('nativevoice:status', () => voiceStatus())
+  ipcMain.handle('nativevoice:start', (event) => startVoice(event.sender))
+  // Written before the handler returns, so requests reach the sidecar in the order they came.
+  ipcMain.handle('nativevoice:request', (event, pid, name, body) =>
+    voices.request(event.sender.id, pid, name, body)
+  )
+  ipcMain.handle('nativevoice:close', (event, pid) => voices.close(event.sender.id, pid))
+
+  // Every voice process goes with the app, each given its time to exit. The share's sidecars
+  // are closed by their own handler; the quit waits for them too, so that whichever handler
+  // finishes first does not quit with the other's processes still running.
+  app.on('before-quit', (event) => {
+    const live = voices.live()
+    if (live.length === 0) return
+    event.preventDefault()
+    if (voiceQuitting) return
+    voiceQuitting = true
+    const shares = [...engines.values()].filter((engine) => !engine.gone)
+    Promise.all([voices.closeAll(), ...shares.map((engine) => engine.exited)]).finally(() =>
+      app.quit()
+    )
   })
 }
