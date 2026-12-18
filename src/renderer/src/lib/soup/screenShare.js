@@ -1919,6 +1919,8 @@ function nativeShareAudioEnded(ctx, message) {
   if (isActiveShare(ctx) && ctx.producer) getCallbacks().onScreenAudioError?.(message)
 }
 
+/*
+// Only used by the disabled mid-share Chromium fallback in fallBackFromNativeShare below.
 // A native share's sound goes with its sidecar's transport. Its source leaves the node before
 // that transport does, so the transport's close is not taken for the server ending the share.
 function dropNativeShareAudio(ctx) {
@@ -1928,6 +1930,7 @@ function dropNativeShareAudio(ctx) {
   closeLocalProducer(audioProducer)
   void closeServerProducer(audioProducer.id)
 }
+*/
 
 // The live native share failed: the share carries on through Chromium. A new
 // capture, got the way recovery gets one, is produced with today's code, which
@@ -1939,6 +1942,18 @@ async function fallBackFromNativeShare(ctx, reason) {
   const native = ctx.producer
   if (!isActiveShare(ctx) || !native?.native || ctx.nativeFallback) return
   ctx.nativeFallback = true
+
+  // Mid-share Chromium fallback is intentionally disabled: silently migrating a live native
+  // share to Chromium leaves clients with a significantly degraded experience (e.g. libwebrtc
+  // scaling resolution down as low as 320x180) for the remainder of the share. Ending the share
+  // cleanly so the user can restart on the native encoder is preferred.
+  console.warn(
+    `[Soup] Native screen share failed (${reason}); ending share (mid-share Chromium fallback disabled)`
+  )
+  // The sidecar's own reasons are for the log; the caller only tells these two apart.
+  await finalStopShare(ctx, reason === 'codec-not-allowed' ? reason : 'native-failed')
+
+  /*
   console.warn(`[Soup] Native screen share failed (${reason}); carrying on through Chromium`)
 
   const transition = (async () => {
@@ -2012,6 +2027,7 @@ async function fallBackFromNativeShare(ctx, reason) {
     if (ctx.screenTransition === transition) ctx.screenTransition = null
   }
   applyChannelCodecsTo(ctx)
+  */
 }
 
 // ─── Camera codec probing and fallback ───────────────────────────

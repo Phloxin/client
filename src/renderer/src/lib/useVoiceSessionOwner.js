@@ -59,6 +59,12 @@ function shareEndedMessage(reason) {
     // The backend ended the stream, or the voice server lost its link to it.
     case 'server-closed':
       return 'Stream ended by the server'
+    // The native engine failed while the share was live.
+    case 'native-failed':
+      return 'Stream ended because screen sharing failed. Share again to restart it'
+    // The channel's codecs changed and the share could not move to one of them.
+    case 'codec-not-allowed':
+      return 'Stream ended because it could not switch to a codec this channel allows'
     default:
       return 'Stream ended because the shared window closed'
   }

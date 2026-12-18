@@ -13,8 +13,7 @@ debug = false
 # A panic on any thread ends the sidecar, instead of leaving one that captures and sends nothing.
 panic = "abort"
 
-# Our fork of str0m 0.25.0 with the four line fix to the delay controller's timing
-# a submodule pinned to cfb77a1c. Its
+# Our fork of str0m (pylon-0.1.9, pinned to 44a6720e) with BWE recovery fixes. Its
 # helper crates are path dependencies inside it, so they come from the fork too.
 [patch.crates-io]
 str0m = { path = "vendor/str0m" }
