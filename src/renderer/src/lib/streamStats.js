@@ -246,6 +246,34 @@ export function extractNativeSendMetrics(stats, previous) {
   }
 }
 
+// A native screen share's sound, from the `audio` part of the engine's latest statistics
+// (snake_case, null while it sends none), in extractSendAudioMetrics's shape where the two
+// have the same number. The engine's own: the time from capture to the encoder and the encode
+// per 20 ms frame (medians), frames sent and how many were silence, frames dropped before
+// sending (capture queue full, too late, not sealed).
+export function extractNativeSendAudioMetrics(audio) {
+  const engine = { native: true, implementation: 'Pylon native engine' }
+  if (!audio) return engine
+  const dropped = [
+    audio.frames_dropped_capture,
+    audio.frames_dropped_stale,
+    audio.frames_dropped_encryption
+  ]
+  const bitrateBps = finiteOrNull(audio.bitrate_bps)
+  return {
+    ...engine,
+    sendKbps: bitrateBps == null ? null : bitrateBps / 1000,
+    packetsSent: finiteOrNull(audio.packets_sent),
+    framesSent: finiteOrNull(audio.frames_sent),
+    silenceFramesSent: finiteOrNull(audio.silence_frames_sent),
+    framesDropped: dropped.some(Number.isFinite)
+      ? dropped.reduce((sum, count) => sum + (Number.isFinite(count) ? count : 0), 0)
+      : null,
+    captureDelayMs: finiteOrNull(audio.capture_delay_ms_median),
+    encodeMs: finiteOrNull(audio.encode_ms_median)
+  }
+}
+
 export function extractSendAudioMetrics(report, previous) {
   let outbound = null
   let remoteInbound = null

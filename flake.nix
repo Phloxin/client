@@ -16,7 +16,7 @@
     # native/media-engine/vendor/str0m submodule (flakes don't carry git submodules,
     # as above). Bump the rev whenever the submodule moves.
     str0m = {
-      url = "github:Phloxin/str0m/cfb77a1cdb7279008c3b3c3a047b03e502dc6a57";
+      url = "github:Phloxin/str0m/44a6720e8d25b6374af08222e3bba2fcb4e210a8";
       flake = false;
     };
   };
@@ -97,6 +97,7 @@
               cargo
               rustc
               rustPlatform.bindgenHook # LIBCLANG_PATH for pipewire-sys / libspa-sys
+              cmake # native/media-engine's `audio` feature builds the libopus opusic-sys carries
 
               # node-gyp, for when uiohook-napi compiles instead of using a prebuild
               python3

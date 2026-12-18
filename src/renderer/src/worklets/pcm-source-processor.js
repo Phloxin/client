@@ -7,13 +7,43 @@
 // Buffering policy:
 //   - jitter buffer: playback holds silence until PREBUFFER_MS of audio arrived
 //   - underrun: emit silence, re-arm the prebuffer, count it
+//   - high water: more than HIGH_WATER_MS buffered (a burst of frames at once,
+//     or a capture clock running faster than this one) drops the oldest audio
+//     back to TARGET_MS, faded over CROSSFADE_MS so the cut does not click, and
+//     counts it. Without it the delay a burst adds would stay for the whole share
 //   - overrun: drop oldest samples, count it
 // Counters are reported to the node every STATS_INTERVAL_MS for diagnostics.
 
 const CHANNELS = 2
 const RING_SECONDS = 0.5
-const PREBUFFER_MS = 60
+const PREBUFFER_MS = 25
+const HIGH_WATER_MS = 55
+const TARGET_MS = 25
+const CROSSFADE_MS = 2
 const STATS_INTERVAL_MS = 5000
+
+// Drops the oldest audio of a ring so that `target` of its `buffered` frames
+// stay, and returns the new read position. The first `fade` frames kept are
+// faded in from the frames that would have played next, so the cut does not
+// click. `ring` is one Float32Array per channel. Nothing happens unless more
+// than `target` frames are buffered.
+export function trimOldest(ring, readPos, buffered, target, fade) {
+  const drop = buffered - target
+  if (drop <= 0) return readPos
+  const size = ring[0].length
+  const next = (readPos + drop) % size
+  // The frames faded out are the oldest ones, which are dropped, so the fade
+  // never reads a frame it has already written.
+  const frames = Math.min(fade, target, drop)
+  for (const channel of ring) {
+    for (let i = 0; i < frames; i++) {
+      const gain = (i + 1) / (frames + 1)
+      const at = (next + i) % size
+      channel[at] = channel[(readPos + i) % size] * (1 - gain) + channel[at] * gain
+    }
+  }
+  return next
+}
 
 class PcmSourceProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -24,9 +54,13 @@ class PcmSourceProcessor extends AudioWorkletProcessor {
     this.writePos = 0
     this.buffered = 0
     this.prebufferFrames = Math.floor((sampleRate * PREBUFFER_MS) / 1000)
+    this.highWaterFrames = Math.floor((sampleRate * HIGH_WATER_MS) / 1000)
+    this.targetFrames = Math.floor((sampleRate * TARGET_MS) / 1000)
+    this.fadeFrames = Math.floor((sampleRate * CROSSFADE_MS) / 1000)
     this.priming = true
     this.underruns = 0
     this.overruns = 0
+    this.trims = 0
     this.lastStats = 0
     this.ended = false
     this.receivedFirstFrame = false
@@ -68,6 +102,17 @@ class PcmSourceProcessor extends AudioWorkletProcessor {
     }
     this.writePos = w
     this.buffered += frames
+    if (this.buffered > this.highWaterFrames) {
+      this.readPos = trimOldest(
+        this.ring,
+        this.readPos,
+        this.buffered,
+        this.targetFrames,
+        this.fadeFrames
+      )
+      this.buffered = this.targetFrames
+      this.trims++
+    }
   }
 
   process(_inputs, outputs) {
@@ -106,6 +151,7 @@ class PcmSourceProcessor extends AudioWorkletProcessor {
         type: 'stats',
         underruns: this.underruns,
         overruns: this.overruns,
+        trims: this.trims,
         bufferedMs: Math.round((this.buffered / sampleRate) * 1000)
       })
     }

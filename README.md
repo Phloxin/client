@@ -108,6 +108,7 @@ system-wide (WASAPI process loopback on Windows, PipeWire on Linux).
 - Appearance settings: background transparency (Acrylic on Windows 11 / compositor blur on Linux), surface gradients, shadows, interface font, cozy/compact messages, and per-category animation toggles (respects OS reduced-motion).
 - Configurable UI sound effects (join/leave, message, stream start/stop) with per-category toggles.
 - System tray (Windows) with a live mic indicator — idle / talking / muted / deafened — and an Open/Mute/Deafen/Quit menu.
+- Unread badge on the taskbar or dock icon (unread DMs and mentions, by conversation) and a flashing taskbar button for a DM, mention, poke or call; each has its own toggle.
 - General settings: app version + update controls, launch on startup, and window size/position retention (Windows).
 - Advanced settings: hardware-acceleration toggle (a Chromium startup flag, so it needs a relaunch), keep-system-awake blocker (Windows/Linux), and the stream codec badge.
 
@@ -133,6 +134,7 @@ pylon/
 │   │   ├── audioCapture.js         # Bridges renderer ↔ native audio-capture host
 │   │   ├── audioCaptureHost.js     # Child-process host for the native capture module
 │   │   ├── tray.js                 # Windows tray icon (live mic state) + menu
+│   │   ├── attention.js            # Unread badge + taskbar flash
 │   │   └── updater.js              # electron-updater flow (check / download / install)
 │   ├── preload/
 │   │   └── index.js                # Context-isolated bridge (window.electron + window.api)
@@ -213,7 +215,8 @@ The Node.js backbone. Responsibilities:
 - **`get-channel-messages`** — history fetch proxy: the endpoint is `GET` but expects a JSON body (`limit`/`before`/`after`/`around`), which the Fetch spec forbids, so the request is made from the main process via `http`/`https` and handed back parsed.
 - **`download-file`** — native save dialog + fetch + write for chat attachments.
 - **Global keybinds** — sets up/tears down the passive OS key hook.
-- **System tray (Windows)** — tray icon reflecting live voice state (idle / talking / muted / deafened) with an Open/Mute/Deafen/Quit menu; closing the window hides to tray. No-op elsewhere (`tray.js`).
+- **System tray (Windows)** — tray icon reflecting live voice state (idle / talking / muted / deafened) with an Open/Mute/Deafen/Quit menu, with a dot on the icon while conversations are unread. No-op elsewhere (`tray.js`).
+- **Unread badge and taskbar flash** (`attention.js`) — the count the renderer sends goes on the taskbar button as an overlay picture (Windows) or through `app.setBadgeCount` (macOS, and Linux docks with the LauncherEntry API); the taskbar button flashes until a window gains focus.
 - **Updates** (`updater.js`) — `electron-updater` driven manually from General settings (check → download → restart & install), with an opt-out silent check on launch. Nothing auto-downloads; a downloaded update installs on quit.
 - **App settings** (`app-settings.json`) — main-process-owned prefs that can't live in the renderer: hardware acceleration (a pre-`ready` Chromium flag, hence `relaunch-app`), keep-system-awake `powerSaveBlocker` (Windows/Linux), window-bounds retention (Windows), and the on-launch update check. Launch-on-startup goes through Electron's login-item settings.
 
@@ -381,6 +384,7 @@ time in `serverConfig.js`). All authenticated requests send
 | `keybinds:set` / `keybinds:get-status`                                      | Renderer → Main          | Push binds / query hook availability        |
 | `keybinds:trigger`                                                          | Main → Renderer          | Fire a bound action (mute/deafen)           |
 | `tray:voice-state`                                                          | Renderer → Main          | Live mic state for the tray icon            |
+| `attention:badge` / `attention:flash`                                       | Renderer → Main          | Unread count on the app icon / flash the taskbar button |
 | `get-app-settings` / `set-app-settings` / `relaunch-app`                    | Renderer ↔ Main          | Main-owned prefs (hardware accel, window bounds, …) + relaunch |
 | `get-launch-on-startup` / `set-launch-on-startup`                           | Renderer ↔ Main          | Login-item registration                     |
 | `set-idle-inhibitor`                                                        | Renderer → Main          | Keep the system awake (Windows/Linux)       |

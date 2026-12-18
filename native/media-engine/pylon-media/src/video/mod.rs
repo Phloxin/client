@@ -279,13 +279,33 @@ impl OutputMeter {
         if now.saturating_duration_since(since) < OUTPUT_WINDOW {
             return None;
         }
-        let bytes: u64 = self
-            .frames
-            .iter()
-            .filter(|(at, _, _)| now.saturating_duration_since(*at) < OUTPUT_WINDOW)
-            .map(|(_, bytes, _)| bytes)
-            .sum();
-        Some(bytes * 8 * 1000 / OUTPUT_WINDOW.as_millis() as u64)
+        let mut count = 0usize;
+        let mut first_at = now;
+        let mut last_at = now;
+        let mut all_bytes = 0u64;
+        let mut bytes_after_first = 0u64;
+        for &(at, bytes, _) in &self.frames {
+            if now.saturating_duration_since(at) >= OUTPUT_WINDOW {
+                continue;
+            }
+            if count == 0 {
+                first_at = at;
+            } else {
+                bytes_after_first += bytes;
+            }
+            last_at = at;
+            all_bytes += bytes;
+            count += 1;
+        }
+        let over_window = all_bytes * 8 * 1000 / OUTPUT_WINDOW.as_millis() as u64;
+        if count >= 2 {
+            let span = now.max(last_at).saturating_duration_since(first_at);
+            if !span.is_zero() {
+                let over_span = ((bytes_after_first as f64 * 8.0) / span.as_secs_f64()).round() as u64;
+                return Some(over_span.min(over_window));
+            }
+        }
+        Some(over_window)
     }
 
     fn asked_bps(&self) -> Option<u64> {
@@ -315,8 +335,9 @@ const DIVISORS: [u32; 6] = [1, 2, 3, 4, 6, 10];
 /// scale at its floor.
 const OVER_SHARE: f64 = 1.15;
 const STEP_UP_AFTER: Duration = Duration::from_secs(1);
-/// N steps down after the output has met the target for `STEP_DOWN_AFTER` with the scale above
-/// `ROOM_SHARE`.
+/// N steps down after the output has stayed within `MET_SHARE` of the target for
+/// `STEP_DOWN_AFTER` with the scale above `ROOM_SHARE`.
+const MET_SHARE: f64 = 1.05;
 const ROOM_SHARE: f64 = 0.85;
 const STEP_DOWN_AFTER: Duration = Duration::from_secs(3);
 
@@ -367,7 +388,7 @@ impl Cadence {
             if now.saturating_duration_since(since) >= STEP_UP_AFTER && self.index + 1 < DIVISORS.len() {
                 self.step(1);
             }
-        } else if (output as f64) <= target && scale > ROOM_SHARE {
+        } else if (output as f64) <= target * MET_SHARE && scale > ROOM_SHARE {
             self.over_since = None;
             let since = *self.met_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= STEP_DOWN_AFTER && self.index > 0 {
@@ -387,6 +408,18 @@ impl Cadence {
         // Start the new cadence on the next frame.
         self.seen = 0;
         tracing::info!(from, to = self.divisor(), "frame rate divisor");
+    }
+
+    /// Resets N back to 1 when the encoder has been idle for `STEP_DOWN_AFTER`.
+    fn relax_idle(&mut self) {
+        if self.index > 0 {
+            let from = self.divisor();
+            self.index = 0;
+            self.over_since = None;
+            self.met_since = None;
+            self.seen = 0;
+            tracing::info!(from, to = self.divisor(), "frame rate divisor relaxed while idle");
+        }
     }
 
     /// Its timers start afresh, N stays.
@@ -436,8 +469,8 @@ struct SizeLadder {
     under_since: Option<Instant>,
     /// Since when the output has been over the target with the scale at its floor.
     over_since: Option<Instant>,
-    /// Since when there has been room for the size of the rung above.
-    room_since: Option<Instant>,
+    /// Since when there has been room for each rung above the one in force.
+    room_since: [Option<Instant>; RUNGS.len()],
     /// When the last change was decided.
     changed: Option<Instant>,
     steps_down: u64,
@@ -485,7 +518,33 @@ impl SizeLadder {
     fn restart(&mut self) {
         self.under_since = None;
         self.over_since = None;
-        self.room_since = None;
+        self.room_since = [None; RUNGS.len()];
+    }
+
+    /// Tracks how long there has been room for each rung above the one in force, at the full frame
+    /// rate and under the share's maximum.
+    fn update_room(&mut self, now: Instant, sizes: &[(u32, u32); 3], fps: f64, floor: f64, target_f: f64, divisor: u32) {
+        let current_area = area(sizes[self.rung]);
+        for i in 0..RUNGS.len() {
+            if i < self.rung
+                && area(sizes[i]) > current_area
+                && divisor == 1
+                && self.room(sizes[i], fps, floor).is_some_and(|room| target_f >= room)
+            {
+                self.room_since[i].get_or_insert(now);
+            } else {
+                self.room_since[i] = None;
+            }
+        }
+    }
+
+    /// The highest rung above the one in force whose room has held for `ROOM_FOR`.
+    fn ready_step_up(&self, now: Instant, sizes: &[(u32, u32); 3]) -> Option<usize> {
+        let current_area = area(sizes[self.rung]);
+        (0..self.rung).find(|&i| {
+            area(sizes[i]) > current_area
+                && self.room_since[i].is_some_and(|s| now.saturating_duration_since(s) >= ROOM_FOR)
+        })
     }
 
     /// After an encoded frame: the rung to change to, if one is due. `sizes` are the sizes the
@@ -507,7 +566,6 @@ impl SizeLadder {
         let target_f = target as f64;
         let held = |since: Option<Instant>, d: Duration| since.is_some_and(|s| now.saturating_duration_since(s) >= d);
         let below = self.below(sizes);
-        let above = self.above(sizes);
 
         // The target under what the size in force needs.
         if below.is_some() && target_f < needed(sizes[self.rung], fps, floor) {
@@ -523,34 +581,52 @@ impl SizeLadder {
                 self.over_since = None;
             }
         }
-        // Room for the size above, at the full frame rate, under the share's maximum.
-        match above.and_then(|up| self.room(sizes[up], fps, floor)) {
-            Some(room) if divisor == 1 && target_f >= room => {
-                self.room_since.get_or_insert(now);
-            }
-            _ => self.room_since = None,
-        }
+        self.update_room(now, sizes, fps, floor, target_f, divisor);
 
         // A change the spacing holds back waits for its end, if its condition still holds.
         if self.changed.is_some_and(|at| now.saturating_duration_since(at) < SIZE_SPACING) {
             return None;
         }
-        let to = match (below, above) {
-            (Some(down), _) if held(self.under_since, UNDER_FOR) || held(self.over_since, STEP_UP_AFTER) => {
-                self.steps_down += 1;
-                down
-            }
-            (_, Some(up)) if held(self.room_since, ROOM_FOR) => {
-                self.steps_up += 1;
-                up
-            }
-            _ => return None,
+        let to = if let Some(down) = below.filter(|_| held(self.under_since, UNDER_FOR) || held(self.over_since, STEP_UP_AFTER)) {
+            self.steps_down += 1;
+            down
+        } else if let Some(up) = self.ready_step_up(now, sizes) {
+            self.steps_up += 1;
+            up
+        } else {
+            return None;
         };
         tracing::info!(from = ?sizes[self.rung], to = ?sizes[to], cap = ?RUNGS[to], target, "picture size step");
         self.rung = to;
         self.changed = Some(now);
         self.restart();
         Some(to)
+    }
+
+    /// Step-up-only ladder turn while the screen is still: lets a BWE recovery lift the cap
+    /// without down-stepping on transient idle dips.
+    fn update_idle(
+        &mut self,
+        now: Instant,
+        sizes: &[(u32, u32); 3],
+        fps: f64,
+        floor: f64,
+        target: u64,
+        divisor: u32,
+    ) -> Option<usize> {
+        self.under_since = None;
+        self.over_since = None;
+        self.update_room(now, sizes, fps, floor, target as f64, divisor);
+        if self.changed.is_some_and(|at| now.saturating_duration_since(at) < SIZE_SPACING) {
+            return None;
+        }
+        let up = self.ready_step_up(now, sizes)?;
+        self.steps_up += 1;
+        tracing::info!(from = ?sizes[self.rung], to = ?sizes[up], cap = ?RUNGS[up], target, "picture size step while idle");
+        self.rung = up;
+        self.changed = Some(now);
+        self.restart();
+        Some(up)
     }
 }
 
@@ -824,6 +900,24 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
             self.sustain(control, self.ladder.rung, 0);
         }
         let target = control.target_bitrate();
+        // Content slower than the share's rate has an idle turn between any two of its frames, and
+        // that is no still screen: the loops' times under and over the target go on through it.
+        let still = self.last_encoded.is_some_and(|at| now.saturating_duration_since(at) >= STEP_DOWN_AFTER);
+        if still && self.cadence.divisor() > 1 {
+            self.cadence.relax_idle();
+            let divisor = self.cadence.divisor();
+            control.update_report(|r| r.frame_rate_divisor = Some(divisor));
+        }
+        if still && let Some((sizes, floor)) = self.ladder_sizes() {
+            let fps = 1.0 / interval.as_secs_f64();
+            self.ladder.max = Some(control.max_bitrate()).filter(|&max| max > 0);
+            if let Some(rung) = self.ladder.update_idle(now, &sizes, fps, floor, target, self.cadence.divisor()) {
+                self.encoder.set_size_cap(RUNGS[rung]);
+                self.cadence.restart();
+                let steps_up = self.ladder.steps_up;
+                control.update_report(|r| r.size_steps_up = steps_up);
+            }
+        }
         if self.last.is_some() && !backlogged(control.queued_bytes(), target) {
             let skipped = self.last_skipped && now >= self.skipped_due(now, interval);
             let resize = self.encoder.resize_due().is_some_and(|at| now >= at);
@@ -1069,7 +1163,7 @@ mod tests {
         assert_eq!(meter.bitrate_for(t, 8_000_000), 8_000_000);
         // 60 frames a second of 20,000 bytes asked at 8 Mbps: 9.6 Mbps out.
         for n in 0..=60u64 {
-            meter.record(t + Duration::from_micros(n * 16_667), 20_000, 8_000_000);
+            meter.record(t + Duration::from_nanos(n * 1_000_000_000 / 60), 20_000, 8_000_000);
         }
         let now = t + Duration::from_millis(1000);
         assert_eq!(meter.output_bps(now), Some(9_600_000));
@@ -1077,15 +1171,158 @@ mod tests {
         // Never below 0.7 of the target.
         let mut meter = OutputMeter::default();
         for n in 0..=60u64 {
-            meter.record(t + Duration::from_micros(n * 16_667), 50_000, 8_000_000);
+            meter.record(t + Duration::from_nanos(n * 1_000_000_000 / 60), 50_000, 8_000_000);
         }
         assert_eq!(meter.bitrate_for(now, 8_000_000), 5_600_000);
         // A quiet encoder is asked for the target, never more.
         let mut meter = OutputMeter::default();
         for n in 0..=60u64 {
-            meter.record(t + Duration::from_micros(n * 16_667), 100, 8_000_000);
+            meter.record(t + Duration::from_nanos(n * 1_000_000_000 / 60), 100, 8_000_000);
         }
         assert_eq!(meter.bitrate_for(now, 3_000_000), 3_000_000);
+    }
+
+    #[test]
+    fn meter_has_no_window_aliasing_across_divisors_or_jitter() {
+        let target = 2_000_000u64;
+        let base_interval_ns = 1_000_000_000u64 / 60; // 16_666_666 ns (integer truncation)
+        for &div in &DIVISORS {
+            let t = Instant::now();
+            let mut meter = OutputMeter::default();
+            let period_ns = base_interval_ns * u64::from(div);
+            // Exact bytes per frame for `target` at this period.
+            let bytes = ((target as f64 / 8.0) * (period_ns as f64 / 1e9)).round() as u64;
+            let frames = (3_000_000_000 / period_ns) + 1;
+            for n in 0..frames {
+                let at = t + Duration::from_nanos(n * period_ns);
+                meter.record(at, bytes, target);
+                if let Some(out) = meter.output_bps(at) {
+                    let ratio = out as f64 / target as f64;
+                    assert!(
+                        (0.99..=1.01).contains(&ratio),
+                        "div={div} n={n}: out={out} target={target} ratio={ratio:.4}"
+                    );
+                }
+            }
+        }
+
+        // Idle for 990 ms then 2 frames 1 ms apart must not report a false 1 ms spike.
+        let t = Instant::now();
+        let mut meter = OutputMeter::default();
+        meter.record(t, 10_000, target);
+        meter.record(t + Duration::from_millis(1500), 10_000, target);
+        meter.record(t + Duration::from_millis(1501), 10_000, target);
+        let out = meter.output_bps(t + Duration::from_millis(1501)).unwrap();
+        assert_eq!(out, 160_000, "two 10 KB frames in 1 s window = 160 kbps");
+    }
+
+    #[test]
+    fn cadence_steps_down_within_vbr_tolerance_without_flapping() {
+        let t = Instant::now();
+        let ms = |v: u64| t + Duration::from_millis(v);
+        let mut cadence = Cadence::default();
+        cadence.index = 2; // divisor = 3
+        // Quick Sync 1.01x and mild VBR variance up to 1.05x still allow stepping down.
+        cadence.update(ms(0), Some(1_040_000), 1_000_000, 0.96);
+        cadence.update(ms(1500), Some(1_050_000), 1_000_000, 0.95);
+        cadence.update(ms(2999), Some(1_020_000), 1_000_000, 0.98);
+        assert_eq!(cadence.divisor(), 3);
+        cadence.update(ms(3000), Some(1_030_000), 1_000_000, 0.97);
+        assert_eq!(cadence.divisor(), 2);
+        // Output above MET_SHARE resets the step-down streak.
+        cadence.update(ms(4000), Some(1_020_000), 1_000_000, 0.98);
+        cadence.update(ms(5500), Some(1_080_000), 1_000_000, 0.92);
+        cadence.update(ms(7000), Some(1_020_000), 1_000_000, 0.98);
+        assert_eq!(cadence.divisor(), 2);
+        cadence.update(ms(10_000), Some(1_020_000), 1_000_000, 0.98);
+        assert_eq!(cadence.divisor(), 1);
+    }
+
+    #[test]
+    fn ladder_jumps_directly_to_highest_rung_with_sustained_room() {
+        let t = Instant::now();
+        let ms = |v: u64| t + Duration::from_millis(v);
+        // Start at 540p with target already above 1080p's room (4.67 Mbps): jump straight to 1080p in 5 s.
+        let mut l = SizeLadder { on: true, rung: 2, ..SizeLadder::default() };
+        assert_eq!(l.update(ms(0), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(4999), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(5000), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), Some(0));
+        assert_eq!((l.rung, l.steps_up), (0, 1));
+
+        // Brief spike to 1080p room at 4.9 s after 720p room held from 0 s: step to 720p, not 1080p.
+        let mut l = SizeLadder { on: true, rung: 2, ..SizeLadder::default() };
+        assert_eq!(l.update(ms(0), &HD, 60.0, FLOOR_H264, 2_500_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(4900), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(5000), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), Some(1));
+    }
+
+    #[test]
+    fn idle_pipeline_relaxes_divisor_and_steps_ladder_up_on_still_screen() {
+        let encoder = Laddered::new(20_000);
+        let caps = encoder.caps.clone();
+        // One frame, then still screen.
+        let mut pipeline = VideoPipeline::new(
+            Script(VecDeque::from(vec![true, false, false, false])),
+            encoder,
+        );
+        pipeline.set_degrade(crate::Degrade::Size);
+        let control = SourceControl::default();
+        // Script's interval is 5 ms (200 fps): 1080p room is ~15.55 Mbps.
+        control.set_target_bitrate(20_000_000);
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        // Simulate having been knocked down to 540p with divisor = 3, then going still for > 3 s.
+        pipeline.ladder.rung = 2;
+        pipeline.encoder.cap = RUNGS[2];
+        pipeline.cadence.index = 2;
+        pipeline.last_encoded = Some(Instant::now() - Duration::from_secs(4));
+        // First idle turn relaxes divisor to 1 and starts room_since timers.
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.cadence.divisor(), 1);
+        assert!(pipeline.ladder.room_since[0].is_some());
+        // Backdate room_since by ROOM_FOR so the next idle turn steps straight up to 1080p.
+        pipeline.ladder.room_since[0] = Some(Instant::now() - ROOM_FOR);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.ladder.rung, 0);
+        assert_eq!(*caps.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn the_size_steps_down_for_content_slower_than_the_shares_rate() {
+        // A frame, then a turn with nothing new, over and over: 30 fps content in a 60 fps share.
+        let encoder = Laddered::new(1_000);
+        let caps = encoder.caps.clone();
+        let mut pipeline = VideoPipeline::new(Script(VecDeque::from(vec![true, false, true])), encoder);
+        pipeline.set_degrade(crate::Degrade::Size);
+        let control = SourceControl::default();
+        // Under what 1080p needs at the script's 200 frames a second (12.4 Mbps), over 720p's 5.5.
+        control.set_target_bitrate(6_000_000);
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert!(pipeline.ladder.under_since.is_some());
+        // That has gone on for long enough; the turn between two frames does not start it afresh.
+        pipeline.ladder.under_since = Some(Instant::now() - UNDER_FOR);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert!(caps.lock().unwrap().is_empty());
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(*caps.lock().unwrap(), vec![Some((1280, 720))]);
+    }
+
+    #[test]
+    fn a_still_screen_forgets_the_time_under_and_over_the_target() {
+        let mut pipeline = VideoPipeline::new(Script(VecDeque::from(vec![true, false, false])), Laddered::new(1_000));
+        pipeline.set_degrade(crate::Degrade::Size);
+        let control = SourceControl::default();
+        control.set_target_bitrate(6_000_000);
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        let long_ago = Some(Instant::now() - Duration::from_secs(10));
+        (pipeline.ladder.under_since, pipeline.ladder.over_since) = (long_ago, long_ago);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!((pipeline.ladder.under_since, pipeline.ladder.over_since), (long_ago, long_ago));
+        pipeline.last_encoded = Some(Instant::now() - STEP_DOWN_AFTER);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!((pipeline.ladder.under_since, pipeline.ladder.over_since), (None, None));
     }
 
     #[test]

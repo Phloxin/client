@@ -18,12 +18,17 @@
 // the new stream's source replaces the old one on the node, so its `id` changes. An encoder
 // that did not open goes to onEncoderFailed, the sidecar going on and sending nothing.
 //
+// The sidecar can send the share's sound too, on the same transport (soup/nativeShareAudio.js):
+// a StreamAudio source in the same stream, whose producer-like object is `audioProducer`. A
+// codec change leaves it alone. Sound that cannot be had, or ends, leaves the share video-only.
+//
 // The frame key never goes into a log, an error or the test hooks.
 import { e2eeEngineKey, e2eeReleaseEngineKey } from '../e2ee'
 import { nativeShareBitrates } from '../nativeShareBitrate'
 import { screenEncodingFor } from '../screenVideoProfile'
 import { engineDtlsParameters } from './auxTransport'
 import { nativeCodecLabel, nativeCodecMime } from './nativeCodec'
+import { createNativeShareAudio } from './nativeShareAudio'
 import {
   STREAM_PREVIEW_HOLD_MS,
   createPreviewGate,
@@ -116,17 +121,19 @@ function fittedSize(width, height, maxWidth, maxHeight) {
 
 const SOURCE_KINDS = new Set(['screen', 'file', 'pattern'])
 
-// Whether the main process can run the sidecar at all, the codecs the last sidecar's hello
-// listed (null while none has said hello), the configured source's kind ('screen', 'file',
-// 'pattern' or null) with the pattern's { width, height, fps }, whether the setting's row is
-// shown, PYLON_NATIVE_PREVIEW's { fps, max_width, max_height } in development (else null), and
-// the bitrate limit setting as stored (else null; lib/nativeShareBitrate.js checks it):
-// { available, codecs, source, pattern, settingShown, preview, maxBitrateMbps }. Asked anew at
-// each share.
+// Whether the main process can run the sidecar at all, the codecs and audio backends the last
+// sidecar's hello listed (null while none has said hello), the test sound native shares send
+// instead of the picker's ('tone' under the e2e harness, else null), the configured source's
+// kind ('screen', 'file', 'pattern' or null) with the pattern's { width, height, fps }, whether
+// the setting's row is shown, PYLON_NATIVE_PREVIEW's { fps, max_width, max_height } in
+// development (else null), and the bitrate limit setting as stored (else null;
+// lib/nativeShareBitrate.js checks it): { available, codecs, audioBackends, testAudio, source,
+// pattern, settingShown, preview, maxBitrateMbps }. Asked anew at each share.
 export async function nativeEngineStatus() {
   try {
     const status = await mediaEngine()?.available?.()
     const codecs = Array.isArray(status?.codecs) ? status.codecs : null
+    const audioBackends = Array.isArray(status?.audioBackends) ? status.audioBackends : null
     const source = SOURCE_KINDS.has(status?.source) ? status.source : null
     const pattern = source === 'pattern' && status?.pattern ? { ...status.pattern } : null
     const override = status?.preview
@@ -137,6 +144,8 @@ export async function nativeEngineStatus() {
     return {
       available: status?.available === true,
       codecs,
+      audioBackends,
+      testAudio: status?.testAudio === 'tone' ? 'tone' : null,
       source,
       pattern,
       settingShown: status?.settingShown === true,
@@ -147,6 +156,8 @@ export async function nativeEngineStatus() {
     return {
       available: false,
       codecs: null,
+      audioBackends: null,
+      testAudio: null,
       source: null,
       pattern: null,
       settingShown: false,
@@ -232,6 +243,11 @@ export function nativePreviewTally() {
 //                  or null (development only)
 //   maxBitrateMbps the "Native share bitrate limit" setting from main's status, as stored, or
 //                  null for the default (lib/nativeShareBitrate.js)
+//   audio          the sound the sidecar is asked for (nativeShareAudioRequest), or null. Main
+//                  leaves it out for a sidecar that captures no sound: the result's
+//                  audioOnSidecar says whether it took it
+//   onAudioError(message)  the sidecar's sound ended once live: the share is video-only. Its
+//                  audioProducer is already closed here and on the node
 export async function startNativeShare({
   streamKey,
   aux,
@@ -248,7 +264,9 @@ export async function startNativeShare({
   configured = null,
   previewSeen = () => false,
   previewOverride = null,
-  maxBitrateMbps = null
+  maxBitrateMbps = null,
+  audio = null,
+  onAudioError = null
 }) {
   const engine = mediaEngine()
   if (!engine || !configured) throw new Error('The native media engine is not configured')
@@ -296,6 +314,8 @@ export async function startNativeShare({
   let sourceId = null
   // What aux.create() gave: the share's transport on the session it was made on.
   let auxHandle = null
+  // The share's sound on that transport (nativeShareAudio.js), once there is one.
+  let sound = null
   let engineOpen = capture != null
   let preview = null
   // The canvas the preview stream is captured from, what draws the sidecar's pictures on it,
@@ -458,6 +478,10 @@ export async function startNativeShare({
         else earlyEncoderFailure = told
         break
       }
+      // Not fatal: the sound stopped and its source goes, the video goes on.
+      case 'audio_error':
+        if (!failed) sound?.ended(event.message)
+        break
       case 'closed':
         failure(`engine-closed-${event.reason}`)
         break
@@ -502,6 +526,7 @@ export async function startNativeShare({
     closeEngine()
     // Before the transport's close takes it down on the node, so its Closed is no surprise.
     if (ownSource && sourceId != null) auxHandle?.closeSource(sourceId)
+    sound?.close({ ownSource })
     auxHandle?.close().catch((err) => {
       console.log('[Soup] Closing the native share transport:', err?.message ?? err)
     })
@@ -645,6 +670,16 @@ export async function startNativeShare({
     step('create-transport')
     const handle = await aux.create()
     auxHandle = handle
+    sound = createNativeShareAudio({
+      request: audio,
+      aux: handle,
+      streamKey,
+      stats: () => lastStats,
+      onEnded: (message) => {
+        note('audio-ended')
+        onAudioError?.(message)
+      }
+    })
     step('transport')
     const transport = handle.parameters
     if (!transport) throw new Error('The voice node sent no transport parameters')
@@ -691,7 +726,8 @@ export async function startNativeShare({
           max_bitrate: maxBitrate,
           ...(openList ? { codecs: openList } : { codec }),
           degrade: optimizeFor === 'motion' ? 'size' : 'rate'
-        }
+        },
+        ...(audio ? { audio } : {})
       })
     } catch (err) {
       engineOpen = false
@@ -701,7 +737,8 @@ export async function startNativeShare({
     openedRtp = opened.rtp_parameters
     // With the list, main opened with the first the sidecar has.
     if (typeof opened.codec === 'string') codec = opened.codec
-    note('opened', { pid, kid, codec })
+    sound.opened(opened)
+    note('opened', { pid, kid, codec, audio: sound.onSidecar })
     for (const event of early.splice(0)) onEvent(event)
     early = null
     // A key that changed while the open was on its way.
@@ -714,6 +751,12 @@ export async function startNativeShare({
     await handle.connect(dtlsParameters)
     step('create-source')
     sourceId = await handle.createSource(opened.rtp_parameters, streamKey)
+    // The sound's source is on the node before the engine sends any.
+    if (sound.onSidecar) {
+      step('create-audio-source')
+      const audioSourceId = await sound.createSource(isActive)
+      if (audioSourceId != null) note('audio-source', { sourceId: audioSourceId })
+    }
     step('start')
     if ((await engine.start(pid)) !== true) throw new Error('media engine is gone')
 
@@ -742,11 +785,15 @@ export async function startNativeShare({
     }
     step('live')
     live = true
+    sound.goLive()
     const placeholder = placeholderStream()
     preview = placeholder.stream
     previewCanvas = placeholder.canvas
     placeholderTrack = preview.getVideoTracks()[0] ?? null
-    console.log(`[Soup] Native screen share live: source ${sourceId}, engine pid ${pid}, ${codec}`)
+    console.log(
+      `[Soup] Native screen share live: source ${sourceId}, engine pid ${pid}, ${codec}` +
+        (sound.producer ? `, sound source ${sound.producer.id}` : '')
+    )
     startRateLog()
     rateTimer = setInterval(() => {
       if (closed || failed || !lastStats) return
@@ -821,6 +868,18 @@ export async function startNativeShare({
     get codec() {
       return codec
     },
+    // The share's sound from the sidecar: its producer-like object while it is sent, else null;
+    // why there is none, to be told once (null when there is nothing to tell); and whether the
+    // sidecar took the share's sound at all, so that a move to Chromium takes it over.
+    get audioProducer() {
+      return sound?.producer ?? null
+    },
+    get audioError() {
+      return sound?.error ?? null
+    },
+    get audioOnSidecar() {
+      return sound?.onSidecar === true
+    },
     kind: 'video',
     appData: { produced: 'ScreenShare', streamKey },
     rtpSender: null,
@@ -870,6 +929,7 @@ export async function startNativeShare({
       failed,
       closed,
       stats: lastStats,
+      audio: sound ? sound.testInfo() : null,
       events: history.map((entry) => ({ ...entry })),
       preview: tally
         ? {

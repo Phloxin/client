@@ -51,8 +51,9 @@ impl RawFrame for D3d11Frame {
     }
 }
 
-/// The pattern source of the protocol: a test pattern through the hardware encoder. H264 only:
-/// there is no AV1 encoder on Windows.
+/// The pattern source of the protocol: a test pattern through the hardware encoder, with the flash
+/// from `flash`'s epoch on when it is given. H264 only: there is no AV1 encoder on Windows.
+#[allow(clippy::too_many_arguments)]
 pub fn pattern_source(
     width: u32,
     height: u32,
@@ -61,10 +62,14 @@ pub fn pattern_source(
     kind: PatternKind,
     max_bitrate: u64,
     codec: crate::VideoCodec,
+    flash: Option<Instant>,
 ) -> Result<Box<dyn Source>, Error> {
     refuse_other_than_h264(codec)?;
     let device = device::Device::open()?;
-    let producer = PatternProducer::new(device.clone(), width, height, fps, still, kind)?;
+    let mut producer = PatternProducer::new(device.clone(), width, height, fps, still, kind)?;
+    if let Some(epoch) = flash {
+        producer.flash_from(epoch);
+    }
     let encoder = D3d11Encoder::new(
         EncoderConfig {
             width,

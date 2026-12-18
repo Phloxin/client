@@ -10,8 +10,8 @@ pylon-media-host [--insecure-plain] [--test-hooks]
 
 - `--insecure-plain`: allows `open` with `"e2ee": null` (media in the clear). Without it such an
   `open` is a fatal error.
-- `--test-hooks`: allows the `synthetic` source and `test_drop_media`. Without it they are
-  refused.
+- `--test-hooks`: allows the `synthetic` source, `test_drop_media`, `test_end_audio` and the `tone`
+  audio. Without it they are refused.
 - Any other argument: a usage line on stderr and exit status 2.
 - `PYLON_MEDIA_LOG`: the log filter for stderr, in `tracing` env-filter syntax (`info`,
   `debug`, `info,pylon_media=debug`). Default `info`. Key bytes are never logged.
@@ -114,6 +114,19 @@ stream the node takes as a new source:
 An encoder that does not open in the session's codec is not fatal (an addition): the sidecar says
 `encoder_failed` and sends nothing, and the host changes the codec as above (or closes).
 
+A share sends its audio on the same transport (an addition), when `open` asks for it:
+
+```
+{"open": {... "audio": {"mode": "app", "targets": [...]}}} ->
+                                         <-   {"opened": {..., "audio_rtp_parameters": {...}}}
+                                              or {"opened": {..., "audio_error": "..."}}, video only
+  host: CreateSource with rtp_parameters, and with audio_rtp_parameters for the stream's audio
+{"start": {}}                            ->   the capture starts with the video, once connected
+                                         <-   {"audio_error": {...}}         if it cannot, or stops
+```
+
+Audio is never fatal to the share: whatever goes wrong with it, the video goes on.
+
 ## Host to sidecar
 
 ### `hello`
@@ -168,12 +181,13 @@ another system, `capture` is a fatal error and `hello` does not list `screen`. A
 ### `open`
 
 Opens the one session of this process: binds the socket, starts ICE and DTLS toward the node's
-transport. Answered with `opened`. All five fields are required (`e2ee` may be `null` but must
-be present).
+transport. Answered with `opened`. The first five fields are required (`e2ee` may be `null` but
+must be present); `audio` may be left out.
 
 A second `open` is an error that is not fatal. An `open` that fails for any reason (fields that
 do not parse, parameters the engine cannot use, a refused `null` or `synthetic`, a file that
-cannot be read) is a fatal error.
+cannot be read) is a fatal error. Audio that cannot be had is not: `opened` says why in
+`audio_error` and the session is video only (see "audio" below).
 
 | field | type | |
 |---|---|---|
@@ -182,6 +196,7 @@ cannot be read) is a fatal error.
 | `e2ee` | object or `null` | frame encryption, see below. `null` is refused without `--insecure-plain` |
 | `source` | object | where frames come from, see below |
 | `video` | object | `start_bitrate`, `max_bitrate`, integers 1 to 1000000000, and `codec` (optional): `"H264"` (the default, Constrained Baseline), `"H264High"` (an addition, H264 High) or `"AV1"`, anything else is a fatal error. See "H264High" and "AV1" below. `degrade` (optional, an addition): `"rate"` (the default) or `"size"`, what gives way first on a tight link, see below; anything else is a fatal error |
+| `audio` | object or `null` | optional, an addition: the stream's audio on the same transport, see "audio" below. Absent or `null`: video only, and `opened` is as before |
 
 `e2ee`, fixed for the life of the session except for what `key` replaces:
 
@@ -239,7 +254,8 @@ at 0.4 to 0.9 dB less). If that encoder does not open, the share is encoded as a
 is. NVENC and VA-API have no such choice.
 
 While the picture is below full size with `"size"`, the engine asks its transport to sustain
-the rate the next step up needs (the step up's threshold above, so at most the maximum):
+the rate the next step up needs (the step up's threshold above, so at most the maximum, and the
+audio's reserve on top while the audio is on, as told below):
 when the media sends less, padding on the RTX stream fills the gap, capped by the bandwidth
 estimate and never during overuse, so the estimate can grow to where the step up is taken. At
 full size, with no step up the maximum allows, and with `"rate"` nothing is sustained beyond the
@@ -283,6 +299,78 @@ frames sent. The `pattern` and `screen` sources encode with `av1_vaapi` (level 5
 `file` reads IVF. On Windows an AV1 `open` is a fatal error. Frames are encrypted with the E2EE
 format's AV1 codec.
 
+`audio` (an addition), the stream's audio:
+
+| field | type | |
+|---|---|---|
+| `mode` | string | `"app"`: one application's audio. On Windows the process of the first target (a desktopCapturer window id `"window:<handle>:<n>"`, or a pid as a string) and the processes it started, through WASAPI process loopback; on Linux the playback streams of every pid in `targets`, through PipeWire. `"system"`: everything played. `"system-exclude-self"`: everything but the process tree rooted at `exclude_pid`, or without one the tree of the sidecar's parent (the Electron main process that started it). `"tone"`: the test tone, see below, only under `--test-hooks` |
+| `targets` | array of strings | for `"app"`, at least one; ignored by the other modes |
+| `exclude_pid` | integer or `null` | for `"system-exclude-self"` (optional there); ignored by the other modes |
+| `bitrate` | integer or `null` | the Opus bitrate, 16000 to 510000, 128000 when absent or `null`. It is the `maxaveragebitrate` signalled |
+| `ptime_ms` | integer or `null` | the packet length in milliseconds, 10 or 20, 20 when absent or `null` |
+| `delay_ms` | integer or `null` | for `"tone"` only (any other mode with a number here is refused): each packet is pushed this many milliseconds after its capture time, 0 to 100, 0 when absent or `null`. See the tone below |
+
+The audio is 48 kHz stereo Opus (libopus 1.5.2 in the sidecar, application "audio", in-band FEC
+for the loss the node reports on the audio, held to 1 to 15 %, 5 % before its first report; DTX
+off, so a packet every `ptime_ms`). It goes on mid `"a0"` with the router's Opus payload type,
+unpaced ahead of the video, with `transport-cc` but no NACK and no RTX (nothing on the node could
+answer one). With `e2ee` it is sealed with the same key and the same counter as the video,
+bound as stream audio (tag 4) with the video binding's `stream_key`. Its RTP parameters carry
+the session's CNAME, the one the video's carry, so the node estimates one capture clock for both.
+
+Nothing is captured before `start`: the capture starts with the video's first `start`, once the
+transport is connected. Each packet's capture time is the OS's for its first sample (on Windows
+the audio engine's performance counter stamp, on Linux PipeWire's graph time less the device's
+delay; the arrival when there is none), the clock the video's capture times come from. The
+RTP timestamps step by each packet's samples; the sender reports follow the capture times. When
+the target renders nothing (Windows process loopback then delivers nothing), silence is sent,
+50 packets a second at 20 ms. A gap of up to 500 ms in what the OS delivers is filled with
+silence, a longer jump starts the audio's timeline anew (the packet after it is marked). A packet
+finished more than 120 ms after its capture (the sidecar fell behind) is not sent. While the
+audio is on, the video's target is 0.9 of the estimate less the audio's reserve: its bitrate and
+83 bytes of packet overhead a packet (RTP, SRTP and frame encryption, UDP and IPv4), 33.2 kbps at
+20 ms and 66.4 kbps at 10 ms. The estimator may grow to the video's maximum plus that, so the audio
+does not lower the video's ceiling, and a rate sustained toward a step up (below) has the reserve
+added, so the step up needs no more over what is sent than without the audio.
+
+What `open` can tell at once is `opened.audio_error`, and the session is video only: `audio` that
+does not parse, a mode that is none of the four, `"app"` without targets, `"tone"` without
+`--test-hooks` or in a sidecar without the `audio` feature, the other modes in one without the
+`capture` feature or on a system other than Linux and Windows, a `bitrate`, `ptime_ms` or
+`delay_ms` out of range, a `delay_ms` with a mode other than `"tone"`, a router without 48 kHz
+stereo Opus, one with other header extension ids for audio than for video, or one
+that gives another audio header extension the id of video's mid, abs-send-time or
+transport-wide-cc, an `e2ee.source` that is not a stream (tag 3). What only the OS can tell
+comes later as the `audio_error` message, the video going on: a capture that cannot start (PipeWire not there,
+a Linux target that is not a pid, a Windows window that closed, a WASAPI activation refused or
+not answered within 3 s), and a capture or an encoder that fails or ends later. After it the
+audio's media is gone from the transport and `stats` have no `audio`.
+
+The `tone` (under `--test-hooks`, in a sidecar built with the `audio` or `capture` feature): a
+1 kHz sine at half scale for the first 50 ms of each whole second after an epoch the sidecar takes
+at `open`, zeros between, encoded in real time; each packet's capture time is when it is due, on
+the epoch's grid of packets. With `delay_ms` each packet is encoded and pushed that long after its
+capture time instead of at once, as a real capture's packets come late by what the OS and the
+framing hold them (its capture times stay; `stats.audio.capture_delay_ms_median` shows the delay).
+`opened` then carries the epoch as the system clock read it, `tone_epoch_unix_ms`, so a test can
+put the pulses and the flashes on a clock of its own.
+With the `pattern` source the picture flashes on the same epoch: a square at the bottom right,
+black on every frame and white on the frames captured in the first 50 ms of each whole second
+after the epoch (a frame's capture time is the one its RTP timestamp is made from). While it
+flashes, the pattern's frames are captured on the epoch's grid, `epoch + n / fps` for whole `n`
+(the first frame is the one due at or after the source starts), so the first white frame of each
+second is captured on the whole second, as the pulse starts. For a
+`width` by `height` pattern the square's side is `height / 8` rounded down to even, at least 16
+(`side = max(floor(height / 16) * 2, 16)`), and it lies `pad = 2 * max(floor(height / 120), 2)`
+from the right and the bottom edges: its top left corner is `x = width - pad - side`,
+`y = height - pad - side` (0 where that would be less). 1920x1080: side 134 at 1768,928;
+1280x720: side 90 at 1178,618. A `still` pattern redraws the square whenever it changes. The
+pattern draws no square unless the tone was asked for and the sidecar accepted the request, and
+the tone with another source flashes nothing. The square and the epoch follow that accepted
+request, not the engine's answer: when the engine then refuses the audio, `opened` carries
+`audio_error` and the epoch, and the pattern flashes with no tone.
+Without the flash the pattern's frames are on a grid of their own, from when the source starts.
+
 ```json
 {"open": {
   "router_rtp_capabilities": {"codecs": [...], "headerExtensions": [...]},
@@ -293,9 +381,19 @@ format's AV1 codec.
   "video": {"start_bitrate": 1500000, "max_bitrate": 8000000}}}
 ```
 
+With audio, the same and one of:
+
+```json
+"audio": {"mode": "app", "targets": ["window:1311922:0"]}
+"audio": {"mode": "system-exclude-self", "exclude_pid": 4210, "bitrate": 128000, "ptime_ms": 20}
+"audio": {"mode": "tone"}
+"audio": {"mode": "tone", "ptime_ms": 10, "delay_ms": 19}
+```
+
 ### `start`
 
-Hands the source to the engine. Media flows once the transport is connected. After a
+Hands the source to the engine, and the audio's when `opened` gave `audio_rtp_parameters`. Media
+flows once the transport is connected. After a
 `codec_set` (an addition), once more: the host has made the new stream's source, and the stream's
 media flows, from its first frame in the new codec, a key frame. A `codec_set` before the first
 `start` is the stream that `start` begins with. Before `opened`, or a second time without a
@@ -441,6 +539,19 @@ exercise NACK and RTX. Refused (an error that is not fatal) without `--test-hook
 {"test_drop_media": {"count": 40}}
 ```
 
+### `test_end_audio`
+
+Test hook (an addition): ends the running audio as a failed source would, whatever its mode (the
+tone or a capture): the `audio_error` message with `"message": "test: audio ended"`, the audio's
+media gone from the transport, the video going on. The audio is running from the `start` that
+started it until it ends. Refused (an error that is not fatal) without `--test-hooks`, before
+`opened`, and with no audio running (`test_end_audio: no audio is running`: opened without audio,
+not started yet, or ended already, by this too). No answer but the `audio_error` that follows.
+
+```json
+{"test_end_audio": {}}
+```
+
 ### `close`
 
 Stops the engine. The sidecar answers `closed` with reason `close` and exits with status 0.
@@ -460,9 +571,12 @@ Accepted at any time.
 | `engine` | the `pylon-media-host` crate version |
 | `codecs` | `["H264"]`; `"H264High"` directly after it when this sidecar can encode H264 High here: built with `encode` on Linux, FFmpeg with `h264_vaapi`, and a driver with an H264 High encode config (asked once per process, no encoder opened), or built with `encode` on Windows (Quick Sync and NVENC both encode it); and `"AV1"` after those when this sidecar can encode AV1 here: built with `encode` on Linux, FFmpeg with `av1_vaapi`, and a driver with an AV1 Profile 0 encode config (asked once per process, no encoder opened) |
 | `sources` | the sources `open` accepts: `["file"]`, `"pattern"` in a sidecar built with the `encode` feature, `"screen"` (and with it `capture`) in one built with the `capture` feature, both on Linux and Windows only, `"synthetic"` under `--test-hooks` |
+| `audio_backends` | the OS audio capture `open.audio` can use (an addition): `["pipewire"]` on Linux and `["wasapi-process-loopback"]` on Windows in a sidecar built with the `capture` feature, `[]` otherwise. By the build, nothing is probed: a capture may still fail when it starts (`audio_error`). The `tone` is not listed |
 
 ```json
-{"hello": {"protocol": 1, "engine": "0.1.0", "codecs": ["H264"], "sources": ["file"], "t_ms": 0.05}}
+{"hello": {"protocol": 1, "engine": "0.1.0", "codecs": ["H264"], "sources": ["file"], "audio_backends": [], "t_ms": 0.05}}
+{"hello": {"protocol": 1, "engine": "0.1.0", "codecs": ["H264", "H264High"], "sources": ["file", "pattern", "screen"],
+  "audio_backends": ["pipewire"], "t_ms": 0.06}}
 ```
 
 ### `capture_ready`
@@ -506,12 +620,17 @@ at.
 
 ### `opened`
 
-Both values are for the host to forward to the node untouched.
+The parameters are for the host to forward to the node untouched. With `audio` asked for, exactly
+one of `audio_rtp_parameters` and `audio_error` is there; without it neither, and `opened` is as
+it was before audio.
 
 | field | |
 |---|---|
 | `dtls_parameters` | for `ConnectTransport`: `{"role": "client", "fingerprints": [{"algorithm": "sha-256", "value": "AB:..."}]}` |
-| `rtp_parameters` | for `CreateSource`: mid `"0"`, the session's codec (H264, H264High as `video/H264` with the High entry's parameters, or AV1) and RTX with the router's payload types, the three header extensions (four with AV1: the Dependency Descriptor), one encoding with a random SSRC and RTX SSRC, and str0m's random CNAME |
+| `rtp_parameters` | for `CreateSource`: mid `"0"`, the session's codec (H264, H264High as `video/H264` with the High entry's parameters, or AV1) and RTX with the router's payload types, the three header extensions (four with AV1: the Dependency Descriptor), one encoding with a random SSRC and RTX SSRC, and the session's random CNAME (20 letters and digits) |
+| `audio_rtp_parameters` | an addition, when the audio asked for can be sent: for `CreateSource` of the stream's audio (`StreamAudio`): mid `"a0"`, the router's Opus with `stereo`, `sprop-stereo`, `useinbandfec` 1, `usedtx` 0, `maxaveragebitrate` (the bitrate), `maxplaybackrate` 48000 and `ptime`, `transport-cc` feedback, the audio's mid, abs-send-time and transport-wide-cc extensions where the router lists them for audio, one encoding with a random SSRC, and the session's CNAME |
+| `audio_error` | an addition, when the audio asked for cannot be had (see "audio" under `open`): why, as a string. The session is video only |
+| `tone_epoch_unix_ms` | an addition, only under `--test-hooks` with the `tone` (whether or not the router took the audio, since the pattern flashes on it too): the epoch the tone and the flash keep to, in milliseconds since 1970 on the system clock, read beside the epoch (a number with a fraction). Absent otherwise |
 
 ```json
 {"opened": {
@@ -520,6 +639,28 @@ Both values are for the host to forward to the node untouched.
                      "encodings": [{"ssrc": 4074920211, "rtx": {"ssrc": 1292475779}}],
                      "rtcp": {"cname": "Qx3...", "reducedSize": true}},
   "t_ms": 30.75}}
+{"opened": {"dtls_parameters": {...}, "rtp_parameters": {...},
+  "audio_rtp_parameters": {"mid": "a0", "codecs": [{"mimeType": "audio/opus", "payloadType": 111, ...}],
+                           "headerExtensions": [...], "encodings": [{"ssrc": 2941830211}],
+                           "rtcp": {"cname": "Qx3...", "reducedSize": true}},
+  "t_ms": 31.2}}
+{"opened": {"dtls_parameters": {...}, "rtp_parameters": {...},
+  "audio_error": "audio: the tone is refused without --test-hooks", "t_ms": 30.9}}
+```
+
+### `audio_error`
+
+An addition. The audio stopped, or could not start once `start` came: a capture that cannot
+start or that failed, an encoder that failed (see "audio" under `open`). Not fatal: the audio's
+media is gone from the transport, the video goes on, `stats` have no `audio` from then. The host
+closes the stream's audio at the node. It comes at most once.
+
+| field | |
+|---|---|
+| `message` | what went wrong, from the capture (`audio capture: ...`) or the encoder |
+
+```json
+{"audio_error": {"message": "audio capture: pipewire connect: Creation failed", "t_ms": 48210.4}}
 ```
 
 ### `codec_set`
@@ -530,13 +671,13 @@ untouched, replacing the source of the stream before.
 | field | |
 |---|---|
 | `codec` | the codec, as `set_codec` named it |
-| `rtp_parameters` | for `CreateSource`, exactly of the shape `opened` carries: the stream's mid (`"1"` after the first change, one more after each), the codec's router entry and its RTX, the header extensions, one encoding with new random SSRCs, a new CNAME |
+| `rtp_parameters` | for `CreateSource`, exactly of the shape `opened` carries: the stream's mid (`"1"` after the first change, one more after each), the codec's router entry and its RTX, the header extensions, one encoding with new random SSRCs, the session's CNAME as before. The audio goes on as it was |
 
 ```json
 {"codec_set": {"codec": "H264",
   "rtp_parameters": {"mid": "1", "codecs": [...], "headerExtensions": [...],
                      "encodings": [{"ssrc": 2214011879, "rtx": {"ssrc": 3790232144}}],
-                     "rtcp": {"cname": "Lm0...", "reducedSize": true}},
+                     "rtcp": {"cname": "Qx3...", "reducedSize": true}},
   "t_ms": 9120.4}}
 ```
 
@@ -629,6 +770,7 @@ Once a second after `connected`. Counters are totals since `open`, across codec 
 | `rtt_ms`, `loss_fraction` | when str0m has them, else `null` |
 | `nacks`, `plis`, `firs` | received from the node |
 | `dtls_version` | e.g. `"DTLS1_2"` |
+| `audio` | the audio's counters (an addition), from an `opened` with `audio_rtp_parameters` until an `audio_error`; absent otherwise. Totals since `open` unless said: `frames_sent` (packets handed to the transport), `silence_frames_sent` (of those, ones whose every sample was zero, whoever made the zeros: the OS while the target is quiet, or the sidecar filling in when the target renders nothing or for a gap), `frames_dropped_capture` (packets the transport had no room for), `frames_dropped_stale` (packets not encoded because they were finished more than 120 ms after their capture), `frames_dropped_encryption` (never sent in the clear), `packets_sent` and `bytes_sent` (SRTP, on the socket), `bitrate_bps` (those bytes since the last `stats`), `capture_delay_ms_median` (since the last `stats`, from a packet's capture time, its first sample's, to the encoder taking it: with the OS's audio a packet's own length and the OS's delivery; with the tone about 0, or its `delay_ms`) and `encode_ms_median` (since the last `stats`), the two medians `null` without packets |
 
 ```json
 {"stats": {"ms_since_open": 2019, "frames_sent": 60, "key_frames_sent": 1,
@@ -637,6 +779,14 @@ Once a second after `connected`. Counters are totals since `open`, across codec 
   "bandwidth_estimate_bps": 8253766, "target_bitrate_bps": 7428389, "rtt_ms": 0.37,
   "loss_fraction": 0.0, "nacks": 0, "plis": 0, "firs": 0, "dtls_version": "DTLS1_2",
   "t_ms": 2042.5}}
+```
+
+With audio, also:
+
+```json
+"audio": {"frames_sent": 500, "silence_frames_sent": 12, "frames_dropped_capture": 0,
+  "frames_dropped_stale": 0, "frames_dropped_encryption": 0, "packets_sent": 500,
+  "bytes_sent": 158400, "bitrate_bps": 126720, "capture_delay_ms_median": 30.4, "encode_ms_median": 0.35}
 ```
 
 ### `preview`
@@ -678,9 +828,10 @@ Only to the host, never logged: it is the sharer's screen in the clear.
 | `fatal` | `true`: the session is over, `closed` follows and the sidecar exits with status 1. `false`: the request was ignored and everything else carries on |
 
 Not fatal: a line that is not JSON, an unknown message, a request with fields that do not
-parse (other than `open`), a request out of order, a refused `test_drop_media`, a second
+parse (other than `open`), a request out of order, a refused `test_drop_media` or `test_end_audio`, a second
 `open`, a second `capture` or one after `open`, a refused `preview` and a preview that stopped, a
-refused `set_codec`. An encoder that did not open is `encoder_failed`, not an `error`. Fatal: a protocol other than 1, any failed
+refused `set_codec`. An encoder that did not open is `encoder_failed`, not an `error`, and audio
+that cannot be had or stops is `opened.audio_error` or `audio_error`, never an `error`. Fatal: a protocol other than 1, any failed
 `open`, `capture` without the feature, a capture that failed (the portal or PipeWire, Windows Graphics Capture, a Windows target that does not exist), an
 engine failure after `open` (also a source that stopped, an encoder that failed after it encoded
 a frame, or an engine thread that ended without closing).
@@ -722,4 +873,6 @@ has gone does not keep running or sending.
 Once the sidecar has decided to exit, for any reason, it is gone within 2 s: if stopping the
 capture and the engine takes longer (a GPU call that hangs), it ends itself with the exit
 status it had decided on, without writing `closed`. The capture is stopped before the engine
-is waited for. A release build aborts on a panic in any thread.
+is waited for. The audio's capture is stopped first thing when the engine stops, and never
+waited for: one stuck in the OS (a WASAPI activation waits up to 3 s) holds up nothing. A release
+build aborts on a panic in any thread.

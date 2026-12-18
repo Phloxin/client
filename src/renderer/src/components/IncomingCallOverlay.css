@@ -82,6 +82,24 @@
   text-overflow: ellipsis;
 }
 
+/* Wraps, unlike the lines above: what is being left must stay readable. */
+.ic-leaving {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: var(--font-size-sm);
+  line-height: 1.35;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.ic-leaving svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--color-warning);
+}
+
 .ic-actions {
   display: flex;
   gap: var(--spacing-sm);

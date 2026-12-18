@@ -63,6 +63,7 @@ function Sidebar({
   onDeleteChannel,
   canEditChannels,
   onReorderChannel,
+  onJoinChannel,
   onMoveClient,
   onPreviewChannel,
   onShowChannelSummary,
@@ -614,7 +615,7 @@ function Sidebar({
             error={voice.errorChannelId === ch.id ? voice.error : null}
             speaking={voice.channelId === ch.id ? voice.speaking : null}
             tileClientIds={voice.channelId === ch.id ? tileIds : EMPTY_SET}
-            onJoin={voice.join}
+            onJoin={onJoinChannel}
             onDeleteChannel={setPendingDeleteId}
             canEditChannels={canEditChannels}
             onRequestCreateChannel={openCreateChannel}

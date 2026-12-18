@@ -7,6 +7,7 @@ import {
   setActiveSoundpack,
   setSoundVolume
 } from '../lib/sounds'
+import { setBadgeEnabled } from '../lib/attention'
 import { setOsNotifyPrefs } from '../lib/osNotifications'
 import { applyAppearanceSettings, applyAnimationSettings, UI_FONTS } from '../lib/uiSettings'
 import { prefersReducedMotion } from '../lib/animation'
@@ -254,10 +255,32 @@ export function SettingsProvider({ children }) {
   )
   const [osNotifyState, setOsNotifyStateObj] = useState(() => loadSaved('osNotifyState', {}))
 
-  // Mirror both into the (non-React) desktop-notification gate, on load and on change.
+  // The unread count on the taskbar icon, and the taskbar button flashing for a DM,
+  // mention, poke or call (both absent = on).
+  const [unreadBadge, setUnreadBadgeState] = useState(
+    () => localStorage.getItem('unreadBadge') !== 'false'
+  )
+  const [taskbarFlash, setTaskbarFlashState] = useState(
+    () => localStorage.getItem('taskbarFlash') !== 'false'
+  )
+
+  // Mirror them into the (non-React) modules that act on them, on load and on change.
   useEffect(() => {
-    setOsNotifyPrefs({ enabled: osNotifyEnabled, rows: osNotifyState })
-  }, [osNotifyEnabled, osNotifyState])
+    setOsNotifyPrefs({ enabled: osNotifyEnabled, rows: osNotifyState, flash: taskbarFlash })
+  }, [osNotifyEnabled, osNotifyState, taskbarFlash])
+  useEffect(() => {
+    setBadgeEnabled(unreadBadge)
+  }, [unreadBadge])
+
+  const setUnreadBadge = (on) => {
+    localStorage.setItem('unreadBadge', on ? 'true' : 'false')
+    setUnreadBadgeState(!!on)
+  }
+
+  const setTaskbarFlash = (on) => {
+    localStorage.setItem('taskbarFlash', on ? 'true' : 'false')
+    setTaskbarFlashState(!!on)
+  }
 
   const setOsNotifyEnabled = (enabled) => {
     localStorage.setItem('osNotifyEnabled', enabled ? 'true' : 'false')
@@ -362,6 +385,10 @@ export function SettingsProvider({ children }) {
         setOsNotifyEnabled,
         osNotifyState,
         setOsNotifyState,
+        unreadBadge,
+        setUnreadBadge,
+        taskbarFlash,
+        setTaskbarFlash,
         soundpack,
         setSoundpack,
         soundVolume,

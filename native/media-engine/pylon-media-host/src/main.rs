@@ -14,16 +14,18 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pylon_media::{
     CloseReason, Engine, Event, FileSource, OpenParams, PreviewFrame, PreviewTap, Source, SyntheticSource, VideoCodec,
+    audio::AudioSource,
     video::{Preview, PreviewEvent},
 };
+use serde_json::Value;
 
-use protocol::{ParseError, PreviewMode, Reply, Request, SourceSpec};
+use protocol::{AudioMode, ParseError, PreviewMode, Reply, Request, SourceSpec};
 
 #[cfg(all(feature = "capture", any(target_os = "linux", target_os = "windows")))]
 use pylon_media::video::capture::{CaptureEvent, ScreenCapture};
@@ -121,6 +123,10 @@ struct Host<W: FnMut(&str) -> bool> {
     open_tried: bool,
     engine: Option<Engine>,
     source: Option<Box<dyn Source>>,
+    /// The audio's source, when the open gave its RTP parameters, until the first `start`.
+    audio_source: Option<Box<dyn AudioSource>>,
+    /// The audio was started and has not ended.
+    audio_running: bool,
     started: bool,
     /// The codec of the stream being sent, and what the session's source may change it to.
     codec: VideoCodec,
@@ -159,6 +165,8 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             open_tried: false,
             engine: None,
             source: None,
+            audio_source: None,
+            audio_running: false,
             started: false,
             codec: VideoCodec::H264,
             source_kind: None,
@@ -270,6 +278,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                         engine: env!("CARGO_PKG_VERSION"),
                         codecs: hello_codecs(),
                         sources,
+                        audio_backends: pylon_media::audio::CAPTURE_BACKEND.into_iter().collect(),
                     })
                 }
                 Request::Hello { protocol } => self.fatal(format!("protocol {protocol} is not spoken here, only {}", protocol::PROTOCOL)),
@@ -312,7 +321,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                 match result {
                     Ok(()) => {
                         self.started = true;
-                        Next::Continue
+                        self.start_audio()
                     }
                     Err(e) => self.error(format!("start: {e}")),
                 }
@@ -347,6 +356,20 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                 }
                 self.with_engine("test_drop_media", |engine| engine.drop_media_packets(count))
             }
+            Request::TestEndAudio {} => {
+                if !self.flags.test_hooks {
+                    return self.error("test_end_audio is refused without --test-hooks");
+                }
+                if self.engine.is_none() {
+                    return self.error("test_end_audio before opened");
+                }
+                if !self.audio_running {
+                    return self.error("test_end_audio: no audio is running");
+                }
+                // The engine ends it as a failed source, which says `audio_error`.
+                self.audio_running = false;
+                self.with_engine("test_end_audio", |engine| engine.fail_audio("test: audio ended"))
+            }
             Request::Close {} => self.finish("close", 0),
         }
     }
@@ -377,6 +400,20 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         if codec == VideoCodec::Av1 && cfg!(target_os = "windows") {
             return self.fatal(format!("open: {} is not supported on Windows, only H264", codec.name()));
         }
+        // The audio asked for, when this sidecar can have it; the engine then says whether the
+        // router takes it. Audio that cannot be had is never fatal: `opened` says why and the video
+        // opens without it. The tone and the pattern's flash keep to one epoch. Its system time is
+        // read beside it, for a test to put the epoch on its own clock.
+        let epoch_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+        let epoch = Instant::now();
+        let (audio_params, audio_source, audio_refused, flash) = match open.audio.map(|asked| self.audio_source_for(asked, epoch)) {
+            None => (None, None, None, None),
+            Some(Ok((audio, source))) => (Some(audio.params), Some(source), None, (audio.mode == AudioMode::Tone).then_some(epoch)),
+            Some(Err(why)) => {
+                tracing::warn!(%why, "no audio, the video opens without it");
+                (None, None, Some(why), None)
+            }
+        };
         // Only the pattern and the screen have a picture to preview, and an encoder.
         let (preview_refused, source_kind) = match &open.source {
             SourceSpec::File { .. } => (Some("the file source has no picture to preview"), SourceKind::Bitstream("file")),
@@ -404,7 +441,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                     Err(e) => return self.fatal(format!("open: source: {e}")),
                 }
             }
-            SourceSpec::Pattern(pattern) => match pattern_source(&pattern, open.video.max_bitrate, codec) {
+            SourceSpec::Pattern(pattern) => match pattern_source(&pattern, open.video.max_bitrate, codec, flash) {
                 Ok(source) => source,
                 Err(e) => return self.fatal(format!("open: source: {e}")),
             },
@@ -430,6 +467,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             transport: open.transport,
             e2ee,
             video: open.video.to_params(),
+            audio: audio_params,
         };
         // Made nothing until asked, on Linux and Windows.
         let preview = preview_refused.is_none()
@@ -443,13 +481,50 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         self.preview_refused = preview_refused;
         self.engine = Some(engine);
         self.source = Some(source);
+        // Started with the video, when the engine took the audio.
+        self.audio_source = audio_source.filter(|_| opened.audio_rtp_parameters.is_some());
         self.codec = codec;
         self.source_kind = Some(source_kind);
         forward(events, self.inputs.clone());
         self.go_on(Reply::Opened {
             dtls_parameters: opened.dtls_parameters,
             rtp_parameters: opened.rtp_parameters,
+            audio_rtp_parameters: opened.audio_rtp_parameters,
+            audio_error: audio_refused.or(opened.audio_error),
+            // Only the tone has an epoch, and only under the test hooks.
+            tone_epoch_unix_ms: flash.map(|_| epoch_unix_ms),
         })
+    }
+
+    /// The source of the audio `asked` for, with what the engine needs, or why this sidecar cannot
+    /// have it (`opened.audio_error`). Nothing is captured before `start`.
+    fn audio_source_for(&self, asked: Value, epoch: Instant) -> Result<(protocol::Audio, Box<dyn AudioSource>), String> {
+        let audio = protocol::Audio::parse(asked)?;
+        let source = match audio.mode {
+            AudioMode::Tone if !self.flags.test_hooks => return Err("audio: the tone is refused without --test-hooks".into()),
+            AudioMode::Tone => tone_source(epoch, Duration::from_millis(audio.delay_ms.into()))?,
+            mode => captured_audio_source(mode, &audio.targets, audio.exclude_pid)?,
+        };
+        Ok((audio, source))
+    }
+
+    /// Starts the audio with the video's first `start`, when the open gave it. One that cannot
+    /// start ends the audio alone, as the engine's own audio failures do.
+    fn start_audio(&mut self) -> Next {
+        let (Some(engine), Some(source)) = (self.engine.as_mut(), self.audio_source.take()) else {
+            return Next::Continue;
+        };
+        match engine.start_audio(source) {
+            Ok(()) => {
+                self.audio_running = true;
+                Next::Continue
+            }
+            Err(e) => {
+                let message = format!("audio: {e}");
+                tracing::warn!(%message, "audio failed");
+                self.go_on(Reply::AudioError { message })
+            }
+        }
     }
 
     /// Ends the stream being sent and makes the next in `codec`, answered with `codec_set`; its
@@ -482,6 +557,12 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             Event::Stats(stats) => self.go_on(Reply::Stats(stats)),
             Event::Error { message, fatal } => self.go_on(Reply::Error { message, fatal }),
             Event::EncoderFailed { codec, message } => self.go_on(Reply::EncoderFailed { codec: codec.name(), message }),
+            // The engine has ended the audio and logged why; the video goes on.
+            Event::AudioFailed { message } => {
+                self.audio_running = false;
+                self.audio_source = None;
+                self.go_on(Reply::AudioError { message })
+            }
             Event::Closed(reason) => {
                 // The engine stopped by itself: the transport is gone or a fatal error came first.
                 let (reason, code) = match reason {
@@ -601,19 +682,44 @@ fn hello_codecs() -> Vec<&'static str> {
     codecs
 }
 
-/// The pattern source, or why there is none in this build.
+/// The test tone from `epoch` on, each packet pushed `delay` after its capture time, or why there is
+/// none in this build.
+#[cfg(feature = "audio")]
+fn tone_source(epoch: Instant, delay: Duration) -> Result<Box<dyn AudioSource>, String> {
+    Ok(Box::new(pylon_media::audio::ToneAudioSource::new(epoch).delayed(delay)))
+}
+
+#[cfg(not(feature = "audio"))]
+fn tone_source(_epoch: Instant, _delay: Duration) -> Result<Box<dyn AudioSource>, String> {
+    Err("audio: the tone needs a sidecar built with the audio feature".into())
+}
+
+/// The OS's audio in `mode`, or why there is none in this build or on this system.
+#[cfg(feature = "capture")]
+fn captured_audio_source(mode: AudioMode, targets: &[String], exclude_pid: Option<u32>) -> Result<Box<dyn AudioSource>, String> {
+    let mode = pylon_media::audio::CaptureMode::parse(mode.name(), Some(targets), exclude_pid).map_err(|e| format!("audio: {e}"))?;
+    Ok(Box::new(pylon_media::audio::CapturedAudioSource::new(mode)))
+}
+
+#[cfg(not(feature = "capture"))]
+fn captured_audio_source(mode: AudioMode, _targets: &[String], _exclude_pid: Option<u32>) -> Result<Box<dyn AudioSource>, String> {
+    Err(format!("audio: {} needs a sidecar built with the capture feature", mode.name()))
+}
+
+/// The pattern source, flashing from `flash` on when it is given, or why there is none in this
+/// build.
 #[cfg(all(feature = "encode", any(target_os = "linux", target_os = "windows")))]
-fn pattern_source(pattern: &protocol::Pattern, max_bitrate: u64, codec: VideoCodec) -> Result<Box<dyn Source>, String> {
+fn pattern_source(pattern: &protocol::Pattern, max_bitrate: u64, codec: VideoCodec, flash: Option<Instant>) -> Result<Box<dyn Source>, String> {
     let kind = match pattern.kind {
         protocol::PatternKind::Screen => pylon_media::video::PatternKind::Screen,
         protocol::PatternKind::Stress => pylon_media::video::PatternKind::Stress,
     };
-    pylon_media::video::pattern_source(pattern.width, pattern.height, pattern.fps, pattern.still, kind, max_bitrate, codec)
+    pylon_media::video::pattern_source(pattern.width, pattern.height, pattern.fps, pattern.still, kind, max_bitrate, codec, flash)
         .map_err(|e| e.to_string())
 }
 
 #[cfg(not(all(feature = "encode", any(target_os = "linux", target_os = "windows"))))]
-fn pattern_source(_pattern: &protocol::Pattern, _max_bitrate: u64, _codec: VideoCodec) -> Result<Box<dyn Source>, String> {
+fn pattern_source(_pattern: &protocol::Pattern, _max_bitrate: u64, _codec: VideoCodec, _flash: Option<Instant>) -> Result<Box<dyn Source>, String> {
     if cfg!(feature = "encode") {
         return Err("the pattern source is not implemented on this system".into());
     }
@@ -968,6 +1074,15 @@ mod tests {
             json!(["file"])
         };
         assert_eq!(lines.borrow()[1]["hello"]["sources"], sources);
+        // The OS's audio capture where this build has one, nothing else (not the tone).
+        let audio_backends = if cfg!(all(feature = "capture", target_os = "linux")) {
+            json!(["pipewire"])
+        } else if cfg!(all(feature = "capture", target_os = "windows")) {
+            json!(["wasapi-process-loopback"])
+        } else {
+            json!([])
+        };
+        assert_eq!(lines.borrow()[1]["hello"]["audio_backends"], audio_backends);
         // H264High and AV1 only where this build on this machine encodes them, in that order.
         let high = pylon_media::video::h264_high_encode_available();
         let av1 = pylon_media::video::av1_encode_available();
@@ -1154,6 +1269,266 @@ mod tests {
         let mut open = open_clear(caps, json!({ "file": { "path": path, "fps": 30 } }));
         open["open"]["video"]["codec"] = json!(codec);
         open.to_string()
+    }
+
+    /// The test data's router with the node's 48 kHz stereo Opus.
+    fn router_with_opus() -> Value {
+        let mut caps = testdata_caps();
+        caps["codecs"].as_array_mut().unwrap().push(json!({
+            "kind": "audio",
+            "mimeType": "audio/opus",
+            "preferredPayloadType": 111,
+            "clockRate": 48000,
+            "channels": 2,
+            "parameters": { "stereo": 1, "useinbandfec": 1, "usedtx": 1, "maxaveragebitrate": 128000, "maxplaybackrate": 48000 },
+            "rtcpFeedback": [ { "type": "nack", "parameter": "" }, { "type": "transport-cc", "parameter": "" } ],
+        }));
+        caps
+    }
+
+    /// An `open` of a file source on `caps` in the clear, with `audio` as given (left out for
+    /// `None`), and the file.
+    fn open_with_audio(stem: &str, caps: &Value, audio: Option<Value>) -> (String, std::path::PathBuf) {
+        let path = idr_file(stem);
+        let mut open = open_clear(caps, json!({ "file": { "path": path, "fps": 30 } }));
+        if let Some(audio) = audio {
+            open["open"]["audio"] = audio;
+        }
+        (open.to_string(), path)
+    }
+
+    #[test]
+    fn an_open_without_audio_is_answered_as_before() {
+        let _serial = serial();
+        for audio in [None, Some(Value::Null)] {
+            let (mut host, lines) = greeted(BOTH_FLAGS);
+            let (open, path) = open_with_audio("no-audio", &router_with_opus(), audio);
+            let next = host.line(&open);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+            let opened = lines.borrow()[1]["opened"].as_object().unwrap().clone();
+            assert_eq!(opened.keys().collect::<Vec<_>>(), ["dtls_parameters", "rtp_parameters", "t_ms"]);
+            assert!(host.audio_source.is_none());
+            assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+            assert_eq!(lines.borrow().len(), 2, "{:?}", lines.borrow().last());
+            assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+        }
+    }
+
+    #[test]
+    fn audio_that_cannot_be_had_is_an_audio_error_in_opened_and_the_video_opens() {
+        let _serial = serial();
+        let hooks = BOTH_FLAGS;
+        let plain = Flags { insecure_plain: true, test_hooks: false };
+        let tone = json!({ "mode": "tone" });
+        let mut cases = vec![
+            (plain, router_with_opus(), tone.clone(), "audio: the tone is refused without --test-hooks".to_string()),
+            (hooks, router_with_opus(), json!({ "mode": "mic" }), "audio: the mode is not app, system, system-exclude-self or tone".into()),
+            (hooks, router_with_opus(), json!("system"), "audio: the fields do not fit the message".into()),
+            (hooks, router_with_opus(), json!({ "mode": "app", "targets": [] }), "audio: app needs at least one target".into()),
+            (hooks, router_with_opus(), json!({ "mode": "system", "delay_ms": 29 }), "audio: delay_ms is only for the tone".into()),
+            (hooks, router_with_opus(), json!({ "mode": "tone", "delay_ms": 500 }), "audio: delay_ms 500 is not in 0 to 100".into()),
+        ];
+        // What the build and the system cannot do.
+        if cfg!(feature = "audio") {
+            // The engine's own: a router without Opus, a bitrate or a packet length it does not take.
+            cases.push((hooks, testdata_caps(), tone.clone(), "router has no 48 kHz stereo Opus".into()));
+            cases.push((hooks, router_with_opus(), json!({ "mode": "tone", "bitrate": 8000 }), "audio bitrate 8000 is not in 16000 to 510000".into()));
+            cases.push((hooks, router_with_opus(), json!({ "mode": "tone", "ptime_ms": 40 }), "audio ptime 40 ms is not 10 or 20".into()));
+        } else {
+            cases.push((hooks, router_with_opus(), tone.clone(), "audio: the tone needs a sidecar built with the audio feature".into()));
+        }
+        if !cfg!(feature = "capture") {
+            for mode in ["app", "system", "system-exclude-self"] {
+                cases.push((hooks, router_with_opus(), json!({ "mode": mode, "targets": ["4321"] }), format!("audio: {mode} needs a sidecar built with the capture feature")));
+            }
+        } else if !cfg!(any(target_os = "linux", target_os = "windows")) {
+            cases.push((hooks, router_with_opus(), json!({ "mode": "system" }), "audio: capture mode 'system' is not supported by this build".into()));
+        }
+        for (flags, caps, audio, why) in cases {
+            let (mut host, lines) = greeted(flags);
+            let (open, path) = open_with_audio("audio-refused", &caps, Some(audio.clone()));
+            let next = host.line(&open);
+            std::fs::remove_file(&path).unwrap();
+            // Never fatal: the video opened, the audio says why not.
+            assert_eq!(exit_code(next), None, "{audio}: {:?}", lines.borrow().last());
+            let opened = lines.borrow()[1]["opened"].clone();
+            assert_eq!(opened["audio_error"], why.as_str(), "{audio}");
+            assert!(opened.get("audio_rtp_parameters").is_none(), "{audio}: {opened}");
+            // The epoch is told whenever the tone was taken, even when the router refused it
+            // (the pattern flashes on it); never otherwise.
+            let tone_taken = flags.test_hooks && audio["mode"] == "tone" && cfg!(feature = "audio") && !why.starts_with("audio: ");
+            assert_eq!(opened.get("tone_epoch_unix_ms").is_some_and(Value::is_f64), tone_taken, "{audio}: {opened}");
+            assert!(opened["rtp_parameters"]["encodings"][0]["ssrc"].as_u64().is_some());
+            assert!(host.audio_source.is_none());
+            // The video starts, and nothing is said of audio.
+            assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+            assert_eq!(lines.borrow().len(), 2, "{:?}", lines.borrow().last());
+            assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+        }
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn the_tone_is_opened_with_the_video_and_started_with_it() {
+        let _serial = serial();
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        let (open, path) = open_with_audio("tone", &router_with_opus(), Some(json!({ "mode": "tone", "bitrate": 96000, "ptime_ms": 10, "delay_ms": 29 })));
+        let unix_ms = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0;
+        let before = unix_ms();
+        let next = host.line(&open);
+        let after = unix_ms();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        let opened = lines.borrow()[1]["opened"].clone();
+        assert!(opened.get("audio_error").is_none(), "{opened}");
+        // The epoch on the system clock, taken while the open was handled, with its fraction.
+        let epoch = opened["tone_epoch_unix_ms"].as_f64().expect("the tone's epoch");
+        assert!(before <= epoch && epoch <= after, "{before} {epoch} {after}");
+        let audio = &opened["audio_rtp_parameters"];
+        assert_eq!(audio["mid"], "a0");
+        assert_eq!(audio["codecs"][0]["mimeType"], "audio/opus");
+        assert_eq!(audio["codecs"][0]["parameters"]["maxaveragebitrate"], 96_000);
+        assert_eq!(audio["codecs"][0]["parameters"]["ptime"], 10);
+        // One CNAME for the video and the audio.
+        assert_eq!(audio["rtcp"]["cname"], opened["rtp_parameters"]["rtcp"]["cname"]);
+        assert!(host.audio_source.is_some());
+        // The first `start` starts both; nothing more is said.
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert!(host.audio_source.is_none());
+        assert_eq!(lines.borrow().len(), 2, "{:?}", lines.borrow().last());
+        // A codec change and its start leave the audio as it is.
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "H264"}}"#)), None);
+        assert_eq!(lines.borrow()[2]["codec_set"]["rtp_parameters"]["rtcp"]["cname"], audio["rtcp"]["cname"]);
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert_eq!(lines.borrow().len(), 3, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    /// Opened, never started: nothing is captured before `start`.
+    #[cfg(all(feature = "capture", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn the_os_audio_modes_are_opened_with_the_video() {
+        let _serial = serial();
+        for audio in [
+            json!({ "mode": "app", "targets": ["4321"] }),
+            json!({ "mode": "system" }),
+            json!({ "mode": "system-exclude-self", "exclude_pid": 4210 }),
+            json!({ "mode": "system-exclude-self" }),
+        ] {
+            let (mut host, lines) = greeted(Flags::default());
+            let mut open: Value = serde_json::from_str(&open_with_audio("os-audio", &router_with_opus(), Some(audio.clone())).0).unwrap();
+            // As the app sends it: encrypted, bound to the stream.
+            open["open"]["e2ee"] = e2ee();
+            let path = std::path::PathBuf::from(open["open"]["source"]["file"]["path"].as_str().unwrap());
+            let next = host.line(&open.to_string());
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(exit_code(next), None, "{audio}: {:?}", lines.borrow().last());
+            let opened = lines.borrow()[1]["opened"].clone();
+            assert!(opened.get("audio_error").is_none(), "{audio}: {opened}");
+            assert_eq!(opened["audio_rtp_parameters"]["mid"], "a0", "{audio}");
+            // Only the tone has an epoch to tell.
+            assert!(opened.get("tone_epoch_unix_ms").is_none(), "{audio}: {opened}");
+            assert!(host.audio_source.is_some());
+            assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+        }
+    }
+
+    const TEST_END_AUDIO: &str = r#"{"test_end_audio": {}}"#;
+
+    #[test]
+    fn ending_the_audio_is_a_test_hook_for_running_audio_only() {
+        let _serial = serial();
+        // Without the flag, refused as test_drop_media is, not fatal.
+        let (mut host, lines) = greeted(Flags { insecure_plain: true, test_hooks: false });
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[1]["error"]["message"], "test_end_audio is refused without --test-hooks");
+        assert_eq!(lines.borrow()[1]["error"]["fatal"], false);
+
+        // With it: before opened, and opened without audio.
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[1]["error"]["message"], "test_end_audio before opened");
+        let (open, path) = open_with_audio("end-audio-none", &router_with_opus(), None);
+        let next = host.line(&open);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[3]["error"], json!({"message": "test_end_audio: no audio is running", "fatal": false, "t_ms": lines.borrow()[3]["error"]["t_ms"]}));
+        assert!(host.engine.is_some());
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn ending_the_running_audio_goes_through_the_engine_and_once() {
+        let _serial = serial();
+        // The host's inputs kept, for the engine's own events.
+        let lines = Lines::default();
+        let sink = lines.clone();
+        let write = move |line: &str| {
+            sink.borrow_mut().push(serde_json::from_str(line).unwrap());
+            true
+        };
+        let (inputs, engine_inputs) = mpsc::channel();
+        let mut host = Host::new(BOTH_FLAGS, write, inputs);
+        host.line(HELLO);
+        let (open, path) = open_with_audio("end-audio", &router_with_opus(), Some(json!({ "mode": "tone" })));
+        let next = host.line(&open);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        assert!(lines.borrow()[1]["opened"].get("audio_rtp_parameters").is_some());
+        // Not running before `start`.
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[2]["error"]["message"], "test_end_audio: no audio is running");
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        // Handed to the engine: no answer here, the engine's `audio_error` follows.
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow().len(), 3, "{:?}", lines.borrow().last());
+        // Once.
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[3]["error"]["message"], "test_end_audio: no audio is running");
+        // The engine ends the audio and says so itself; the host passes that on as it comes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let failed = loop {
+            match engine_inputs.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Input::Engine(event @ Event::AudioFailed { .. })) => break event,
+                Ok(Input::Engine(Event::Closed(reason))) => panic!("closed: {reason:?}"),
+                Ok(_) => {}
+                Err(error) => panic!("the engine did not end the audio: {error}"),
+            }
+        };
+        assert_eq!(failed, Event::AudioFailed { message: "test: audio ended".into() });
+        assert_eq!(exit_code(host.engine_event(failed)), None);
+        assert_eq!(lines.borrow()[4]["audio_error"]["message"], "test: audio ended");
+        // Only once.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!engine_inputs.try_iter().any(|input| matches!(input, Input::Engine(Event::AudioFailed { .. }))));
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[5]["error"]["message"], "test_end_audio: no audio is running");
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    #[test]
+    fn an_audio_failure_is_reported_and_the_share_goes_on() {
+        let _serial = serial();
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        let (open, path) = open_with_audio("audio-failed", &router_with_opus(), None);
+        let next = host.line(&open);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        // As the engine reports it.
+        let failed = Event::AudioFailed { message: "audio capture: pipewire connect: Creation failed".into() };
+        assert_eq!(exit_code(host.engine_event(failed)), None);
+        let line = lines.borrow()[2].clone();
+        assert_eq!(line["audio_error"]["message"], "audio capture: pipewire connect: Creation failed");
+        assert_eq!(line["audio_error"].as_object().unwrap().keys().collect::<Vec<_>>(), ["message", "t_ms"]);
+        assert!(host.engine.is_some());
+        assert_eq!(exit_code(host.line(r#"{"set_max_bitrate": {"bps": 4000000}}"#)), None);
+        assert_eq!(lines.borrow().len(), 3, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
     }
 
     #[test]

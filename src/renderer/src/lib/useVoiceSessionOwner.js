@@ -59,6 +59,12 @@ function shareEndedMessage(reason) {
     // The backend ended the stream, or the voice server lost its link to it.
     case 'server-closed':
       return 'Stream ended by the server'
+    // The native engine failed while the share was live.
+    case 'native-failed':
+      return 'Stream ended because screen sharing failed. Share again to restart it'
+    // The channel's codecs changed and the share could not move to one of them.
+    case 'codec-not-allowed':
+      return 'Stream ended because it could not switch to a codec this channel allows'
     default:
       return 'Stream ended because the shared window closed'
   }
@@ -98,11 +104,18 @@ export function useVoiceSessionOwner({
   // The session's channel when the error was raised; the banner stays there
   // after the session has left it.
   const [errorChannelId, setErrorChannelId] = useState(null)
+  // Set while the error on show is a share's lost sound that has not yet run
+  // its ERROR_DISMISS_MS: media becoming ready again (the share's sound source
+  // leaving the node is one cause) must not take it off screen at once.
+  const screenAudioErrorRef = useRef(false)
   // Auto-dismiss. A later failure with a different message restarts the timer;
   // an identical one is a React no-op, so the original countdown stands.
   useEffect(() => {
     if (!error) return undefined
-    const timer = setTimeout(() => setErrorMessage(null), ERROR_DISMISS_MS)
+    const timer = setTimeout(() => {
+      screenAudioErrorRef.current = false
+      setErrorMessage(null)
+    }, ERROR_DISMISS_MS)
     return () => clearTimeout(timer)
   }, [error])
   // Which of our two shares are live; each kind has its own slot in soup.
@@ -197,6 +210,7 @@ export function useVoiceSessionOwner({
     setPendingChannelId(id)
   }
   const setError = (message) => {
+    screenAudioErrorRef.current = false
     setErrorMessage(message)
     setErrorChannelId(message ? channelIdRef.current : null)
   }
@@ -366,7 +380,7 @@ export function useVoiceSessionOwner({
       // session stays up; the ladder gets the capture back.
       if (joinedRef.current && !publishActiveRef.current) void publishMic()
     } else if (state?.state === 'ready') {
-      if (!inputFallbackRef.current) setError(null)
+      if (!inputFallbackRef.current && !screenAudioErrorRef.current) setError(null)
       // Zero known producers looks the same as a healthy empty room in soup,
       // so the roster is the only way to tell a missed producer replay from
       // an actually empty channel. Read via ref because this callback is
@@ -507,6 +521,8 @@ export function useVoiceSessionOwner({
       `Screen share audio is unavailable (${message}). Video is still sharing - ` +
         `restart the share to retry or choose another supported audio source.`
     )
+    // After setError, which clears the mark.
+    screenAudioErrorRef.current = true
   }
 
   // The sharer paused or resumed their stream. The tile stays and shows it

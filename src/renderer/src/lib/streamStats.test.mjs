@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   codecLabel,
   computeOutboundVideoSample,
+  extractNativeSendAudioMetrics,
   extractRecvAudioMetrics,
   extractRecvVideoMetrics,
   extractSendAudioMetrics,
@@ -357,4 +358,49 @@ test('frameJitterMs is null without the fields, a previous sample, or two frames
     first.snapshot
   )
   assert.ok(Math.abs(next.metrics.frameJitterMs - 8) < 1e-6)
+})
+
+test("a native share's sound reads the engine's audio statistics", () => {
+  const metrics = extractNativeSendAudioMetrics({
+    frames_sent: 500,
+    silence_frames_sent: 12,
+    frames_dropped_capture: 1,
+    frames_dropped_stale: 2,
+    frames_dropped_encryption: 0,
+    packets_sent: 500,
+    bytes_sent: 158_400,
+    bitrate_bps: 126_720,
+    capture_delay_ms_median: 2.4,
+    encode_ms_median: 0.35
+  })
+  assert.deepEqual(metrics, {
+    native: true,
+    implementation: 'Pylon native engine',
+    sendKbps: 126.72,
+    packetsSent: 500,
+    framesSent: 500,
+    silenceFramesSent: 12,
+    framesDropped: 3,
+    captureDelayMs: 2.4,
+    encodeMs: 0.35
+  })
+})
+
+test("a native share's sound without statistics, or with fields missing, reads as unknown", () => {
+  for (const audio of [null, undefined]) {
+    assert.deepEqual(extractNativeSendAudioMetrics(audio), {
+      native: true,
+      implementation: 'Pylon native engine'
+    })
+  }
+  const metrics = extractNativeSendAudioMetrics({ frames_sent: 10, bitrate_bps: 'x' })
+  assert.equal(metrics.native, true)
+  assert.equal(metrics.framesSent, 10)
+  assert.equal(metrics.sendKbps, null)
+  assert.equal(metrics.packetsSent, null)
+  assert.equal(metrics.framesDropped, null)
+  assert.equal(metrics.captureDelayMs, null)
+  assert.equal(metrics.encodeMs, null)
+  // One drop count is enough to sum.
+  assert.equal(extractNativeSendAudioMetrics({ frames_dropped_stale: 4 }).framesDropped, 4)
 })

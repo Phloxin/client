@@ -38,6 +38,7 @@ import FileViewer from '../components/FileViewer'
 import ScreenSourcePicker from '../components/ScreenSourcePicker'
 import IdleAnimation from '../components/IdleAnimation'
 import { DmCallBarSlot } from '../components/DmCallBar'
+import ConfirmDialog from '../components/ConfirmDialog'
 import IncomingCallOverlay from '../components/IncomingCallOverlay'
 import PaneLayout from '../components/PaneLayout'
 import ActivityView, { ActivityEndDialog, ActivityLeaveDialog } from '../components/ActivityView'
@@ -73,6 +74,7 @@ import { JOIN_WATCH_TIMEOUT_MS, pendingWatchStep } from '../lib/clientProfile'
 import { selfScreenTileSeen, selfScreenTileWatched } from '../lib/selfPreviewPlayback'
 import { usePreviewWindow } from '../lib/useSelfPreviewWindow'
 import { playUiSound, isToastEnabled, setSoundsDeafened } from '../lib/sounds'
+import { setWaitingCount, waitingCount } from '../lib/attention'
 import {
   closeOsNotification,
   notifyOs,
@@ -153,7 +155,13 @@ import { endRoom, listActivities, openRoom, roomTicket } from '../lib/activities
 import { activitySessions } from '../lib/activities/sessionStore'
 import { WATCH_TOGETHER, addVideo } from '../lib/activities/watchTogether'
 import { dmDisplayName, dmOthers, inCallText } from '../lib/dm'
-import { callBarEntries, callStartedAt, dmCallState } from '../lib/dmCall'
+import {
+  callBarEntries,
+  callStartedAt,
+  dmCallState,
+  leavingText,
+  voiceSwitchText
+} from '../lib/dmCall'
 import {
   createdFold,
   deletedFold,
@@ -197,6 +205,7 @@ import {
   startOutgoing
 } from '../lib/rings'
 import {
+  isDmMoveFirstHalf,
   isVoiceRecoveryReady,
   nextVoiceRebuildKind,
   selfChannelChime
@@ -897,6 +906,9 @@ function Main() {
   const [notifications, setNotifications] = useState([])
   const [dmNotifications, setDmNotifications] = useState([])
   const [readStates, setReadStates] = useState({})
+  // The newest message that mentioned us in each channel (channel id -> message id),
+  // as seen this session: the server keeps none. For the unread badge.
+  const [lastMentions, setLastMentions] = useState({})
   // Where each chat's "new messages" divider sits (lib/unreadMarker).
   const [unreadMarkers, setUnreadMarkers] = useState({})
   // The chat tabs whose list is at the bottom of a window that reaches the
@@ -1538,6 +1550,7 @@ function Main() {
     setNotifications([])
     setDmNotifications([])
     setReadStates({})
+    setLastMentions({})
     setUnreadMarkers({})
     readingChatIdsRef.current = new Set()
     caughtUpChatIdsRef.current = new Set()
@@ -1722,6 +1735,15 @@ function Main() {
     }
     return set
   }, [channels, readStates])
+
+  // The unread badge on the taskbar icon. It counts on under Do Not Disturb, which
+  // only silences interruptions.
+  const waiting = useMemo(
+    () => waitingCount(channels, readStates, lastMentions),
+    [channels, readStates, lastMentions]
+  )
+  useEffect(() => setWaitingCount(waiting), [waiting])
+  useEffect(() => () => setWaitingCount(0), [])
 
   // Ack our read cursor in a channel up to `messageId` (the channel's latest).
   const markChannelRead = useCallback(
@@ -2235,10 +2257,47 @@ function Main() {
     [client, showError, showWarning]
   )
 
+  // A move between a call and another channel or call, waiting on the
+  // confirmation that it leaves the one we are in: { kind, toId, to, args },
+  // `kind` and `args` naming the action so that confirming runs it on the state
+  // of that moment. Dropped once we are in another channel or none, which is no
+  // longer what was asked about.
+  const [pendingMove, setPendingMove] = useState(null)
+  const cancelPendingMove = useCallback(() => setPendingMove(null), [])
+  useEffect(() => setPendingMove(null), [voice.channelId])
+  // Run a voice move now, or ask first when it would leave a call, or a channel
+  // for a call. Going from one voice channel to another never asks. With a
+  // switch in flight there is nothing to ask about yet: what we are in is
+  // already being left.
+  const requestMove = (kind, toId, to, ...args) => {
+    const isDm = (id) => channels.find((c) => c.id === id)?.type === 'dm'
+    const leaves =
+      voice.channelId != null && voice.pendingChannelId == null && voice.channelId !== toId
+    // Calling someone for the first time creates the DM, so there is no id yet.
+    const asks = leaves && (kind === 'user' || isDm(toId) || isDm(voice.channelId))
+    if (asks) setPendingMove({ kind, toId, to, args })
+    else runMove(kind, args)
+  }
+  const runMove = (kind, args) => {
+    if (kind === 'channel') void voice.join(...args)
+    else if (kind === 'dm') startDmCall(...args)
+    else if (kind === 'user') void callUser(...args)
+    else joinAndWatch(...args)
+  }
+  const confirmPendingMove = () => {
+    setPendingMove(null)
+    if (pendingMove) runMove(pendingMove.kind, pendingMove.args)
+  }
+
+  // Join a voice channel (the sidebar's double-click, a profile's Join).
+  const handleJoinChannel = (channelId) =>
+    requestMove('channel', channelId, channelName(channelOf(channelId)), channelId)
+
   // Start or join a DM's call. Starting one rings every online participant,
   // which only shows here as the local "Ringing…".
   // `tab`: the DM's chat tab the call was started from.
-  const handleJoinDmCall = (dm, tab) => {
+  const handleJoinDmCall = (dm, tab) => requestMove('dm', dm.id, channelName(dm), dm, tab)
+  const startDmCall = (dm, tab) => {
     // Starting or joining a call from a preview tab pins it.
     if (tab && !tab.pinned) dispatchTabs({ type: 'pin', tabId: tab.id })
     if (!clients.some((c) => c.channel_id === dm.id)) {
@@ -2253,8 +2312,15 @@ function Main() {
   // Call a client from their context menu: open our 1:1 DM with them (created on
   // first use) and start its call, or join it if one is already running. The
   // chat tab opens pinned, as starting a call from a preview tab pins it.
-  const handleCallUser = async (userId) => {
+  const handleCallUser = (userId) => {
     if (!userId || userId === client?.id) return
+    const dm = channels.find((c) => {
+      const others = c.type === 'dm' ? dmOthers(c, client?.id) : []
+      return others.length === 1 && others[0].id === userId
+    })
+    requestMove('user', dm?.id, nameOf(userId) ?? 'Someone', userId)
+  }
+  const callUser = async (userId) => {
     let id
     try {
       id = await ensureDmChannel(userId)
@@ -2268,7 +2334,7 @@ function Main() {
     // While another switch is in flight the composer's call button is disabled
     // too, since a second move would race it.
     if (voice.channelId === id || voice.pendingChannelId != null) return
-    handleJoinDmCall({ id, type: 'dm', recipients: [client?.id, userId] })
+    startDmCall({ id, type: 'dm', recipients: [client?.id, userId] })
   }
 
   // Watch someone's screen share from outside its channel (their profile's
@@ -2284,6 +2350,10 @@ function Main() {
   }
   const handleJoinAndWatch = (channelId, clientId) => {
     const channel = visibleChannels.find((c) => c.id === channelId)
+    if (channel) requestMove('watch', channelId, channelName(channel), channelId, clientId)
+  }
+  const joinAndWatch = (channelId, clientId) => {
+    const channel = visibleChannels.find((c) => c.id === channelId)
     if (!channel) return
     dropPendingWatch()
     pendingWatchRef.current = {
@@ -2291,7 +2361,7 @@ function Main() {
       clientId,
       timer: setTimeout(dropPendingWatch, JOIN_WATCH_TIMEOUT_MS)
     }
-    if (channel.type === 'dm') handleJoinDmCall(channel)
+    if (channel.type === 'dm') startDmCall(channel)
     else voice.join(channelId)
   }
   useEffect(() => {
@@ -3420,6 +3490,7 @@ function Main() {
       setComposerScope(null)
       setRosterReady(false)
       setReadStates({})
+      setLastMentions({})
       setUnreadMarkers({})
       readingChatIdsRef.current = new Set()
       caughtUpChatIdsRef.current = new Set()
@@ -3822,6 +3893,23 @@ function Main() {
         const newChannelId = data.channel_id ?? null
         const previous = clientsRef.current.find((c) => c.id === clientId)
         const oldChannelId = previous?.channel_id ?? null
+        // What channel WE last declared (pre-sync). If it still differs from what
+        // the server now reports for us, we never asked for this change — it was
+        // forced (a moderator kick/move), not our own leave/switch.
+        const selfDeclaredChannel = voiceStateRef.current.channel_id
+        // Moving into a DM call: the update naming the DM follows this one.
+        if (
+          isSelf &&
+          isDmMoveFirstHalf({
+            oldChannelId,
+            newChannelId,
+            selfDeclaredChannel,
+            declaredIsDm:
+              channelsRef.current.find((c) => c.id === selfDeclaredChannel)?.type === 'dm'
+          })
+        ) {
+          return
+        }
         // A change to our own server_mute is a gag/ungag by a moderator (our own
         // mic mute is self_mute, not this). Chime on the transition only.
         if (isSelf) {
@@ -3844,11 +3932,6 @@ function Main() {
           prev.map((c) => (c.id === clientId ? { ...c, ...voiceFields(data) } : c))
         )
         if (oldChannelId === newChannelId) return
-
-        // What channel WE last declared (pre-sync). If it still differs from what
-        // the server now reports for us, we never asked for this change — it was
-        // forced (a moderator kick/move), not our own leave/switch.
-        const selfDeclaredChannel = voiceStateRef.current.channel_id
 
         // A forced move (a moderator's PATCH /client) changes our channel without
         // us sending a VoiceStateUpdate, so sync the voice-state intent. Otherwise
@@ -4036,6 +4119,12 @@ function Main() {
           (data.mentions || []).some((id) => String(id) === String(selfIdRef.current))
         if (mentioned && fromOther) {
           const now = Date.now()
+          if (data.id != null) {
+            setLastMentions((prev) => ({
+              ...prev,
+              [data.channel_id]: newerMessageId(prev[data.channel_id], data.id)
+            }))
+          }
           pushNotification({
             id: `mention-${data.id ?? now}`,
             channelId: data.channel_id,
@@ -4196,6 +4285,9 @@ function Main() {
           data !== null && typeof data === 'object' ? (data.id ?? data.message_id) : data
         setChatFeed(
           patchFeed((prev) => prev.filter((e) => !(e.type === 'message' && e.id === removedId)))
+        )
+        setLastMentions((prev) =>
+          prev[data?.channel_id] === removedId ? { ...prev, [data.channel_id]: null } : prev
         )
         // The event carries the channel's new newest-message id (null if now
         // empty); keep last_message_id in sync so unread derivation stays correct.
@@ -5226,6 +5318,9 @@ function Main() {
       .filter(Boolean)
 
   const nameOf = (id) => clients.find((c) => c.id === id)?.name
+  const channelOf = (id) => channels.find((c) => c.id === id)
+  const channelName = (ch) =>
+    ch?.type === 'dm' ? dmDisplayName(ch, client?.id, nameOf) : (ch?.name ?? 'Channel')
   // A DM's header icon: the other participant's avatar in a 1:1, a group glyph
   // (isGroupDm) otherwise.
   const dmAvatarOf = (dm) => {
@@ -5247,6 +5342,24 @@ function Main() {
     ) : null
   }
 
+  // The voice channel or call we are in, as a warning before leaving it names it.
+  const voiceChannel =
+    voice.channelId != null ? channels.find((c) => c.id === voice.channelId) : null
+  const leavingVoice = voiceChannel
+    ? leavingText(channelName(voiceChannel), voiceChannel.type === 'dm')
+    : null
+  const movingToCall =
+    pendingMove && (pendingMove.kind === 'user' || channelOf(pendingMove.toId)?.type === 'dm')
+  const callRunning = pendingMove && clients.some((c) => c.channel_id === pendingMove.toId)
+  const voiceSwitch =
+    pendingMove && leavingVoice
+      ? voiceSwitchText({
+          leaving: leavingVoice,
+          to: pendingMove.to,
+          into: !movingToCall ? 'channel' : callRunning ? 'running-call' : 'call'
+        })
+      : null
+
   // One card per DM call ringing us; a group DM's card also names the group.
   const incomingCalls = [...rings].map(([channelId, ring]) => {
     const dm = channels.find((c) => c.id === channelId)
@@ -5256,7 +5369,8 @@ function Main() {
       deadline: ring.deadline,
       callerName: caller?.name || 'Someone',
       callerAvatar: caller?.avatar,
-      groupName: dm && isGroupDm(dm) ? dmDisplayName(dm, client?.id, nameOf) : null
+      groupName: dm && isGroupDm(dm) ? dmDisplayName(dm, client?.id, nameOf) : null,
+      leaving: voice.channelId !== channelId ? leavingVoice : null
     }
   })
 
@@ -5273,9 +5387,6 @@ function Main() {
     [layout, selfChannelId]
   )
 
-  const channelOf = (id) => channels.find((c) => c.id === id)
-  const channelName = (ch) =>
-    ch?.type === 'dm' ? dmDisplayName(ch, client?.id, nameOf) : (ch?.name ?? 'Channel')
   // A channel's icon for its tab: a DM's partner avatar (a group glyph for a
   // group DM), a channel's own icon, else `fallback`.
   const channelIconOf = (ch, fallback) => {
@@ -5560,7 +5671,7 @@ function Main() {
             roomTabs={activityTabRefs}
             liveStreams={liveStreams}
             activityNameOf={activityNameOf}
-            onJoinChannel={voice.join}
+            onJoinChannel={handleJoinChannel}
             onJoinDmCall={handleJoinDmCall}
             onJoinAndWatch={handleJoinAndWatch}
             onJoinRoom={handleJoinRoom}
@@ -5989,6 +6100,18 @@ function Main() {
               onCancel={voice.closeSourcePicker}
             />
           )}
+          <AnimatePresence>
+            {voiceSwitch && (
+              <ConfirmDialog
+                title={voiceSwitch.title}
+                confirmLabel={voiceSwitch.confirmLabel}
+                onCancel={cancelPendingMove}
+                onConfirm={confirmPendingMove}
+              >
+                <p>{voiceSwitch.body}</p>
+              </ConfirmDialog>
+            )}
+          </AnimatePresence>
           {ringOverlayOpen && (
             <IncomingCallOverlay
               calls={incomingCalls}
@@ -6040,6 +6163,7 @@ function Main() {
               onDeleteChannel={handleDeleteChannel}
               canEditChannels={canEditChannels}
               onReorderChannel={handleReorderChannel}
+              onJoinChannel={handleJoinChannel}
               onMoveClient={handleMoveClientToChannel}
               onPreviewChannel={handlePreviewChannel}
               onShowChannelSummary={handleShowChannelSummary}

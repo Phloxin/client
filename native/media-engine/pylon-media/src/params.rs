@@ -15,6 +15,8 @@ pub struct OpenParams {
     /// Frame encryption, or `None` to send in the clear.
     pub e2ee: Option<E2eeParams>,
     pub video: VideoParams,
+    /// The stream's audio on the same transport, or `None` for video only.
+    pub audio: Option<AudioParams>,
 }
 
 /// The video codec of a session. H264 when nothing is said.
@@ -64,6 +66,37 @@ pub struct VideoParams {
     pub codec: VideoCodec,
 }
 
+/// The stream's audio: 48 kHz stereo Opus at `bitrate`, in packets of `ptime_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioParams {
+    /// 16000 to 510000 bits per second.
+    pub bitrate: u32,
+    /// 10 or 20.
+    pub ptime_ms: u8,
+}
+
+impl Default for AudioParams {
+    /// 128 kbit/s in 20 ms packets.
+    fn default() -> Self {
+        AudioParams { bitrate: 128_000, ptime_ms: 20 }
+    }
+}
+
+/// The Opus bitrates a host may ask for.
+const AUDIO_BITRATES: std::ops::RangeInclusive<u32> = 16_000..=510_000;
+
+impl AudioParams {
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if !AUDIO_BITRATES.contains(&self.bitrate) {
+            return Err(Error::invalid(format!("audio bitrate {} is not in {} to {}", self.bitrate, AUDIO_BITRATES.start(), AUDIO_BITRATES.end())));
+        }
+        if ![10, 20].contains(&self.ptime_ms) {
+            return Err(Error::invalid(format!("audio ptime {} ms is not 10 or 20", self.ptime_ms)));
+        }
+        Ok(())
+    }
+}
+
 /// Frame encryption for the life of an engine.
 #[derive(Clone, PartialEq, Eq)]
 pub struct E2eeParams {
@@ -102,6 +135,10 @@ pub struct Opened {
     pub dtls_parameters: Value,
     /// For `CreateSource`.
     pub rtp_parameters: Value,
+    /// For `CreateSource` of the stream's audio, when it was asked for and can be sent.
+    pub audio_rtp_parameters: Option<Value>,
+    /// Why the audio asked for cannot be sent. The video opened all the same.
+    pub audio_error: Option<String>,
 }
 
 pub(crate) fn format(id: u8) -> Result<pylon_e2ee::Format, Error> {
@@ -112,6 +149,14 @@ impl SourceBinding {
     pub(crate) fn to_source(&self) -> Result<pylon_e2ee::Source, Error> {
         pylon_e2ee::Source::new(self.tag, self.stream_key.as_deref())
             .ok_or_else(|| Error::invalid(format!("source tag {} does not fit stream key {:?}", self.tag, self.stream_key)))
+    }
+
+    /// The binding of the stream's audio: stream audio (tag 4) with this stream binding's key.
+    pub(crate) fn to_stream_audio(&self) -> Result<pylon_e2ee::Source, Error> {
+        match (self.tag, self.stream_key.as_deref()) {
+            (3, Some(key)) => pylon_e2ee::Source::stream_audio(key).ok_or_else(|| Error::invalid(format!("stream key {key:?} cannot bind stream audio"))),
+            (tag, _) => Err(Error::invalid(format!("the audio is bound to the stream's key, and source tag {tag} is not a stream"))),
+        }
     }
 }
 
@@ -144,6 +189,30 @@ mod tests {
         assert!(SourceBinding { tag: 3, stream_key: None }.to_source().is_err());
         assert!(SourceBinding { tag: 1, stream_key: Some("x".into()) }.to_source().is_err());
         assert!(SourceBinding { tag: 9, stream_key: None }.to_source().is_err());
+    }
+
+    #[test]
+    fn the_audio_is_bound_as_stream_audio_with_the_streams_key() {
+        let stream = SourceBinding { tag: 3, stream_key: Some("probe-stream".into()) };
+        assert_eq!(stream.to_stream_audio().unwrap(), pylon_e2ee::Source::stream_audio("probe-stream").unwrap());
+        assert_eq!(stream.to_stream_audio().unwrap().tag(), 4);
+        // A webcam or mic binding has no stream key to bind the audio with.
+        assert!(SourceBinding { tag: 2, stream_key: None }.to_stream_audio().is_err());
+        assert!(SourceBinding { tag: 1, stream_key: None }.to_stream_audio().is_err());
+        assert!(SourceBinding { tag: 4, stream_key: Some("s".into()) }.to_stream_audio().is_err());
+    }
+
+    #[test]
+    fn audio_parameters_are_bounded() {
+        assert_eq!(AudioParams::default(), AudioParams { bitrate: 128_000, ptime_ms: 20 });
+        assert!(AudioParams::default().check().is_ok());
+        assert!(AudioParams { bitrate: 16_000, ptime_ms: 10 }.check().is_ok());
+        assert!(AudioParams { bitrate: 510_000, ptime_ms: 20 }.check().is_ok());
+        assert!(AudioParams { bitrate: 15_999, ptime_ms: 20 }.check().is_err());
+        assert!(AudioParams { bitrate: 510_001, ptime_ms: 20 }.check().is_err());
+        for ptime_ms in [0, 5, 40, 60] {
+            assert!(AudioParams { bitrate: 128_000, ptime_ms }.check().is_err(), "{ptime_ms}");
+        }
     }
 
     #[test]

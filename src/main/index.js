@@ -11,7 +11,8 @@ import {
   powerMonitor,
   powerSaveBlocker,
   Menu,
-  Notification
+  Notification,
+  nativeImage
 } from 'electron'
 import { basename, join } from 'path'
 import { createRequire } from 'node:module'
@@ -26,7 +27,8 @@ import { setupAudioCapture, stopAudioCaptureHost } from './audioCapture'
 import { setupMediaEngine } from './mediaEngine'
 import { captureTarget } from './captureTarget'
 import { setupUpdater } from './updater'
-import { setupTray, setTrayVoiceState, destroyTray } from './tray'
+import { setupTray, setTrayUnread, setTrayVoiceState, destroyTray } from './tray'
+import { createAttention } from './attention'
 import { createOsNotifier } from './osNotifications'
 import {
   authorizationFor,
@@ -1133,10 +1135,11 @@ app.whenReady().then(() => {
   // its renderer what to open. With PYLON_TEST=1 popups are recorded, not shown,
   // so e2e clients never pop up on the real desktop.
   const notificationsTestMode = process.env.PYLON_TEST === '1'
+  const anyWindowFocused = () =>
+    BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isFocused())
   const notifier = createOsNotifier({
     Notification,
-    anyWindowFocused: () =>
-      BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isFocused()),
+    anyWindowFocused,
     onActivate: (target) => {
       focusMainWindow()
       sendToMainWindow('notifications:activate', target)
@@ -1147,12 +1150,33 @@ app.whenReady().then(() => {
   })
   ipcMain.handle('notifications:supported', () => notifier.supported())
   ipcMain.handle('notifications:show', (_, payload) => notifier.show(payload))
-  ipcMain.on('notifications:close', (_, key) => notifier.close(key))
+
+  // ─── Unread badge and taskbar flash (see attention.js) ───────────────
+  const attention = createAttention({
+    platform: process.platform,
+    getWindow: () => mainWindow,
+    anyWindowFocused,
+    setBadgeCount: (count) => app.setBadgeCount(count),
+    imageFrom: (dataUrl) => nativeImage.createFromDataURL(dataUrl),
+    setTrayUnread,
+    testMode: notificationsTestMode
+  })
+  ipcMain.on('attention:badge', (_, count, image) => attention.setBadge(count, image))
+  ipcMain.on('attention:flash', (_, key) => attention.flash(key))
+  app.on('browser-window-focus', () => attention.settleAll())
+
+  // A popup and a flash raised for the same thing share its key and end together.
+  ipcMain.on('notifications:close', (_, key) => {
+    notifier.close(key)
+    attention.settle(key)
+  })
   if (notificationsTestMode) {
     ipcMain.handle('notifications:test-recorded', () => notifier.recorded())
-    ipcMain.handle('notifications:test-assume-unfocused', (_, value) =>
+    ipcMain.handle('attention:test-state', () => attention.testState())
+    ipcMain.handle('notifications:test-assume-unfocused', (_, value) => {
       notifier.setAssumeUnfocused(value === true)
-    )
+      attention.setAssumeUnfocused(value === true)
+    })
   }
 
   createWindow()

@@ -36,6 +36,8 @@ libavdevice. LGPL only. The script's header lists why each piece is there. Its p
    set LIBCLANG_PATH=C:\Program Files\LLVM\bin
    cargo build --release --features pylon-media-host/encode
    ```
+   The `capture` feature (step 5) also needs CMake (3.16 or later) on `PATH`: its `audio` builds the
+   libopus that the `opusic-sys` crate carries and links it into `pylon-media-host.exe` statically.
 5. The sidecar needs the prefix's `bin` on `PATH` when it runs, or FFmpeg's DLLs beside it.
    `build-sidecar.ps1` (this directory) builds it with `capture` and copies the DLLs beside
    `pylon-media-host.exe`, so it runs with no `PATH` change:
@@ -44,8 +46,10 @@ libavdevice. LGPL only. The script's header lists why each piece is there. Its p
    ```
 6. For the installer, `stage-sidecar.ps1` (this directory, run by `npm run build:media-engine:win`
    from the client's root) runs `build-sidecar.ps1` and stages `pylon-media-host.exe`, the DLLs,
-   `licenses\` and `FFMPEG-NOTICE.txt` into `native/media-engine/dist`, then checks that the
-   staged sidecar answers `hello` with no FFmpeg on `PATH`. `electron-builder.yml` ships that
+   `licenses\` (with libopus's `COPYING` from that crate as `libopus-COPYING`) and
+   `FFMPEG-NOTICE.txt` into `native/media-engine/dist`, then checks that the staged sidecar answers
+   `hello` with no FFmpeg on `PATH` and lists an audio backend, and that nothing staged imports an
+   Opus DLL. `electron-builder.yml` ships that
    folder as `resources\media-engine`, where a packaged app looks for the sidecar:
    ```
    set FFMPEG_DIR=<prefix>

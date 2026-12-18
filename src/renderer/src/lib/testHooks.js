@@ -7,6 +7,7 @@ import { setStreamPreviewBehind, streamPreviewBehind } from './soup/nativeStream
 import { frameJitterMs, interFrameSnapshot } from './streamStats'
 
 let getRemoteConsumers = () => new Map()
+let getConsumerTransport = () => null
 let getProducers = () => []
 let getShareContexts = () => []
 let getAttenuation = () => null
@@ -14,6 +15,7 @@ let dropVoiceSocket = () => {}
 
 export function configureTestHooks(dependencies = {}) {
   if (dependencies.getRemoteConsumers) getRemoteConsumers = dependencies.getRemoteConsumers
+  if (dependencies.getConsumerTransport) getConsumerTransport = dependencies.getConsumerTransport
   if (dependencies.getProducers) getProducers = dependencies.getProducers
   if (dependencies.getShareContexts) getShareContexts = dependencies.getShareContexts
   if (dependencies.getAttenuation) getAttenuation = dependencies.getAttenuation
@@ -79,7 +81,8 @@ async function producerStats(producer) {
   const base = {
     producerId: producer.id,
     kind: producer.kind,
-    produced: producer.appData?.produced ?? null
+    produced: producer.appData?.produced ?? null,
+    paused: producer.paused ?? null
   }
   try {
     const report = await producer.getStats()
@@ -112,6 +115,124 @@ async function rtcStats() {
     Promise.all(localProducers().map(producerStats))
   ])
   return { consumers: consumerList, producers: producerList }
+}
+
+// The msid of each m-section of an SDP: mid -> { stream, track }.
+function msidByMid(sdp) {
+  const byMid = new Map()
+  const sections = String(sdp ?? '').split(/\r?\nm=/)
+  for (const section of sections.slice(1)) {
+    const mid = /\r?\na=mid:(\S+)/.exec(section)?.[1]
+    const msid = /\r?\na=msid:(\S+) (\S+)/.exec(section)
+    if (mid != null) byMid.set(mid, msid ? { stream: msid[1], track: msid[2] } : null)
+  }
+  return byMid
+}
+
+const INBOUND_FIELDS = [
+  'estimatedPlayoutTimestamp',
+  'jitterBufferDelay',
+  'jitterBufferEmittedCount',
+  'jitterBufferTargetDelay',
+  'jitterBufferMinimumDelay',
+  'concealedSamples',
+  'concealmentEvents',
+  'totalSamplesReceived',
+  // Not the receiver's own audioLevel: it reads 0, as the app pulls tracks through a muted
+  // element (streamSoundLevel reads the decoded sound instead).
+  'packetsReceived',
+  'packetsLost',
+  'framesDecoded',
+  'timestamp'
+]
+
+// The received streams' picture and sound as Chromium syncs them, from ONE getStats() of the
+// receive PeerConnection, so the two playout estimates are read at the same moment:
+// { at, streams: { [streamKey]: { owner, video, audio } } }, each of video and audio the stream's
+// live sink of that kind or null: { consumerId, sourceKind, mid, msid: { stream, track } (from
+// the remote description), jitterBufferTarget (the receiver's setting), inbound: the inbound-rtp
+// fields above }. Plain data only.
+async function streamSync() {
+  const transport = getConsumerTransport()
+  if (!transport || transport.closed) return { at: Date.now(), streams: {} }
+  const report = await transport.getStats()
+  // mediasoup-client keeps the PeerConnection on its handler; the msid is only in the SDP.
+  const msids = msidByMid(transport.handler?._pc?.remoteDescription?.sdp)
+  const inboundByMid = new Map()
+  const inboundByTrack = new Map()
+  for (const s of report.values()) {
+    if (s.type !== 'inbound-rtp') continue
+    if (s.mid != null) inboundByMid.set(String(s.mid), s)
+    if (s.trackIdentifier != null) inboundByTrack.set(s.trackIdentifier, s)
+  }
+  const streams = {}
+  for (const entry of getRemoteConsumers().values()) {
+    const consumer = entry.consumer
+    const source = consumer?.appData?.source
+    if (!consumer || consumer.closed || source?.streamKey == null) continue
+    const mid = consumer.localId == null ? null : String(consumer.localId)
+    const inbound = inboundByMid.get(mid) ?? inboundByTrack.get(consumer.track?.id) ?? null
+    const stream = (streams[source.streamKey] ??= {
+      owner: ownerOf(entry),
+      video: null,
+      audio: null
+    })
+    stream[entry.kind] = {
+      consumerId: entry.consumerId,
+      sourceKind: source.kind ?? null,
+      mid,
+      msid: msids.get(mid) ?? null,
+      jitterBufferTarget: consumer.rtpReceiver?.jitterBufferTarget ?? null,
+      inbound: inbound
+        ? Object.fromEntries(INBOUND_FIELDS.map((field) => [field, inbound[field] ?? null]))
+        : null
+    }
+  }
+  return { at: Date.now(), streams }
+}
+
+// The decoded sound of the received stream `streamKey` (its StreamAudio sink) as this viewer gets
+// it, before the app's own gain: the track read for `ms` through an analyser every 50 ms, in an
+// AudioContext of its own that plays nothing, closed afterwards. { rms, peak } in dBFS, null for
+// digital silence; null without such a sink.
+async function streamSoundLevel(streamKey, ms = 2000) {
+  const entry = [...getRemoteConsumers().values()].find((e) => {
+    const source = e.consumer?.appData?.source
+    return !e.consumer?.closed && source?.kind === 'StreamAudio' && source.streamKey === streamKey
+  })
+  const track = entry?.consumer?.track
+  if (!track || track.readyState !== 'live') return null
+  const context = new AudioContext()
+  const source = context.createMediaStreamSource(new MediaStream([track]))
+  const analyser = context.createAnalyser()
+  const silent = context.createGain()
+  silent.gain.value = 0
+  source.connect(analyser)
+  analyser.connect(silent)
+  silent.connect(context.destination)
+  const buffer = new Float32Array(analyser.fftSize)
+  let squares = 0
+  let count = 0
+  let peak = 0
+  try {
+    await context.resume()
+    for (const end = Date.now() + ms; Date.now() < end; ) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      analyser.getFloatTimeDomainData(buffer)
+      for (const value of buffer) {
+        squares += value * value
+        peak = Math.max(peak, Math.abs(value))
+      }
+      count += buffer.length
+    }
+  } finally {
+    source.disconnect()
+    analyser.disconnect()
+    silent.disconnect()
+    await context.close()
+  }
+  const dbfs = (value) => (value > 0 ? Math.round(200 * Math.log10(value)) / 10 : null)
+  return { rms: dbfs(count ? Math.sqrt(squares / count) : 0), peak: dbfs(peak) }
 }
 
 // The live screen share's native engine (soup/nativeShare.js): whether the share is native, its
@@ -159,11 +280,11 @@ function nativePreview() {
   }
 }
 
-// Desktop-notification settings for a test: the master switch, a row's desktop toggle and a
-// row's three-way state ('off' | 'on' | 'pin'), handed to the modules the popup gate reads, as
+// Desktop-notification settings for a test: the master switch, the taskbar flash, a row's
+// desktop toggle and a row's three-way state ('off' | 'on' | 'pin'), handed to the modules the popup gate reads, as
 // SettingsContext mirrors them in. Laid over what the profile has saved and never saved
 // themselves, so a reload goes back to the saved ones.
-const osPrefs = { enabled: null, rows: {}, states: {} }
+const osPrefs = { enabled: null, flash: null, rows: {}, states: {} }
 
 function savedMap(key) {
   try {
@@ -176,7 +297,8 @@ function savedMap(key) {
 function applyOsPrefs() {
   setOsNotifyPrefs({
     enabled: osPrefs.enabled ?? localStorage.getItem('osNotifyEnabled') !== 'false',
-    rows: { ...savedMap('osNotifyState'), ...osPrefs.rows }
+    rows: { ...savedMap('osNotifyState'), ...osPrefs.rows },
+    flash: osPrefs.flash ?? localStorage.getItem('taskbarFlash') !== 'false'
   })
   setSoundStateMap({ ...savedMap('soundState'), ...osPrefs.states })
 }
@@ -186,6 +308,8 @@ if (typeof window !== 'undefined' && window.api?.isTestHarness) {
   window.pylonTest = {
     consumers,
     rtcStats,
+    streamSync,
+    streamSoundLevel,
     nativeShare,
     nativePreview,
     // Stream attenuation (soup/playback.js), read only: { settings, selfTalking, target,
@@ -205,6 +329,13 @@ if (typeof window !== 'undefined' && window.api?.isTestHarness) {
       assumeUnfocused: (value) => window.api.notifications.testAssumeUnfocused(value === true),
       setEnabled: (value) => {
         osPrefs.enabled = value === true
+        applyOsPrefs()
+      },
+      // { count, flashing: [keys] }: the unread badge and what the taskbar flashes for
+      // (main/attention.js), which main only notes down under PYLON_TEST=1.
+      attention: () => window.api.attention.testState(),
+      setFlash: (value) => {
+        osPrefs.flash = value === true
         applyOsPrefs()
       },
       setRow: (id, value) => {

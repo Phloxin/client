@@ -3,14 +3,14 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, UdpSocket},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroU8},
 };
 
 use mediasoup::prelude::*;
 use mediasoup::types::data_structures::{ListenInfo, Protocol as MsProtocol};
 use mediasoup::types::rtp_parameters::{
-    MediaKind as MsMediaKind, MimeTypeVideo, RtpCodecCapability, RtpCodecParametersParameters,
-    RtpParameters,
+    MediaKind as MsMediaKind, MimeTypeAudio, MimeTypeVideo, RtpCodecCapability,
+    RtpCodecParametersParameters, RtpParameters,
 };
 use mediasoup::webrtc_server::{WebRtcServerListenInfos, WebRtcServerOptions};
 use serde_json::{Value, json};
@@ -67,6 +67,16 @@ impl Node {
 
     /// With `vp8`, the router also offers VP8 (for Chromium as a sender).
     pub async fn start_with(vp8: bool) -> Node {
+        Self::start_with_codecs(vp8, false).await
+    }
+
+    /// The router with Opus first, as crates/pylon-sfu/src/config/router.rs declares it, for a
+    /// share's sound beside its picture.
+    pub async fn start_with_opus() -> Node {
+        Self::start_with_codecs(false, true).await
+    }
+
+    async fn start_with_codecs(vp8: bool, opus: bool) -> Node {
         let manager = WorkerManager::new();
         let worker = manager
             .create_worker(WorkerSettings::default())
@@ -101,6 +111,25 @@ impl Node {
             ]),
             rtcp_feedback: vec![],
         }];
+        if opus {
+            codecs.insert(
+                0,
+                RtpCodecCapability::Audio {
+                    mime_type: MimeTypeAudio::Opus,
+                    preferred_payload_type: None,
+                    clock_rate: NonZeroU32::new(48000).unwrap(),
+                    channels: NonZeroU8::new(2).unwrap(),
+                    parameters: RtpCodecParametersParameters::from([
+                        ("stereo", 1_u32.into()),
+                        ("useinbandfec", 1_u32.into()),
+                        ("usedtx", 1_u32.into()),
+                        ("maxaveragebitrate", 128_000_u32.into()),
+                        ("maxplaybackrate", 48_000_u32.into()),
+                    ]),
+                    rtcp_feedback: vec![],
+                },
+            );
+        }
         if vp8 {
             codecs.insert(
                 0,
@@ -201,4 +230,14 @@ pub async fn produce(transport: &WebRtcTransport, rtp_parameters: Value) -> Prod
     let mut options = ProducerOptions::new(MsMediaKind::Video, rtp_parameters);
     options.key_frame_request_delay = VIDEO_KEY_FRAME_REQUEST_DELAY_MS;
     transport.produce(options).await.expect("producer")
+}
+
+/// `CreateSource` of a stream's sound on the send transport.
+pub async fn produce_audio(transport: &WebRtcTransport, rtp_parameters: Value) -> Producer {
+    let rtp_parameters: RtpParameters =
+        serde_json::from_value(rtp_parameters).expect("audio rtp parameters");
+    transport
+        .produce(ProducerOptions::new(MsMediaKind::Audio, rtp_parameters))
+        .await
+        .expect("audio producer")
 }

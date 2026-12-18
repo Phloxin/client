@@ -56,15 +56,20 @@ let
     pname = "pylon-audio-capture";
     version = (lib.importTOML ../native/audio-capture/Cargo.toml).package.version;
 
+    # The addon reaches its capture code as ../audio-capture-core, so the source is rooted at
+    # native/ and keeps both folders
     src = lib.fileset.toSource {
-      root = ../native/audio-capture;
+      root = ../native;
       fileset = lib.fileset.unions [
         ../native/audio-capture/Cargo.toml
         ../native/audio-capture/Cargo.lock
         ../native/audio-capture/build.rs
         ../native/audio-capture/src
+        ../native/audio-capture-core/Cargo.toml
+        ../native/audio-capture-core/src
       ];
     };
+    sourceRoot = "source/audio-capture";
 
     cargoLock.lockFile = ../native/audio-capture/Cargo.lock;
 
@@ -146,7 +151,7 @@ buildNpmPackage {
   };
 
   nodejs = nodejs_22; # matches engines in package.json
-  npmDepsHash = "sha256-t4AXKZZz5Oir33O/v+1j+SD+6JZaYEx+UlHLfwXZRAk=";
+  npmDepsHash = "sha256-QZGNl87CN62e84vhwmtCBEoGRX4X7akRGetkvNPbrQo=";
 
   # Skip npm install scripts since the native modules are built below
   npmRebuildFlags = [ "--ignore-scripts" ];
@@ -201,6 +206,9 @@ buildNpmPackage {
 
     # The app looks for its sidecar at media-engine/ beside itself
     install -Dm755 ${lib.getExe mediaEngine} $appDir/media-engine/pylon-media-host
+    # libopus' licence beside it, where the staged builds put it
+    install -Dm644 ${mediaEngine}/share/licenses/pylon-media-host/libopus-COPYING \
+      $appDir/media-engine/licenses/libopus-COPYING
 
     install -Dm644 resources/icon.png $out/share/icons/hicolor/512x512/apps/pylon.png
 

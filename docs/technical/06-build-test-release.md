@@ -16,6 +16,7 @@ document covers how that is organised, how it is verified, and how it ships.
 | Rust toolchain | stable, + `wasm32-unknown-unknown` | The audio addon, the E2EE WASM, the media engine |
 | `wasm-bindgen-cli` | **exactly** the version `pylon-e2ee/Cargo.lock` pins | The E2EE WASM (a mismatch produces broken glue, so CI reads the version out of the lockfile) |
 | FFmpeg build deps | MSYS2/UCRT64 on Windows; nasm, libva, libdrm, libegl, libclang on Linux | The media engine's lean LGPL FFmpeg |
+| CMake | 3.16 or later | The media engine's libopus, which the `opusic-sys` crate builds from the source it carries and links into the sidecar statically |
 | Nix (optional) | flakes enabled | `nix develop` dev shell and a reproducible package |
 
 A prebuilt Windows binary of the audio addon is committed, so a plain
@@ -143,7 +144,9 @@ the AppImage *and* the deb — it:
 2. runs `ldd` with `LD_LIBRARY_PATH` unset and fails on any `not found`,
 3. asserts `libavcodec`, `libavfilter` and `libavutil` resolve **to the
    artifact's own directory** (`$ORIGIN`), not to the system,
-4. pipes `{"hello":{"protocol":1}}` into the binary and requires a `hello` back.
+4. pipes `{"hello":{"protocol":1}}` into the binary and requires a `hello` back
+   that lists an audio backend (`audio_backends`, which only a build with the
+   `capture` feature fills).
 
 Windows does the same, additionally **stripping every PATH entry containing
 `avcodec-*.dll`** first, to prove the DLLs are found beside the executable
@@ -172,7 +175,7 @@ testing was made pure so it *could* be tested without a browser.
 | Media policy | `screenVideoProfile`, `nativeShareBitrate`, `nativeCodec`, `shareRate`, `micGraph`, `micRepublishScope`, `voiceAudio`, `streamStats`, `streamView`, `streamTiles`, `watchIntent`, `cropFrame` |
 | Recovery | `mediaRecovery`, `voiceRecoveryState`, `screenShareRecovery`, `engineWaiters` |
 | Protocol-adjacent | `activities/frames`, `activities/bridge`, `activities/sessionStore`, `activities/rooms`, `whiteboardNet`, `watchTogether`, `luckySevenSteps`, `codewordsSteps` |
-| Main process | `session`, `desktopSession`, `captureTarget`, `screenSourceMatch`, `windowFollow`, `openRequest`, `previewRequest`, `nativeShareSource`, `mediaEngineHost`, `osNotifications` |
+| Main process | `session`, `desktopSession`, `captureTarget`, `screenSourceMatch`, `windowFollow`, `openRequest`, `previewRequest`, `nativeShareSource`, `mediaEngineHost`, `osNotifications`, `attention` |
 | Pure utilities | `markdownParse`, `messageLength`, `permissions.check.mjs`, `invite`, `dm`, `dmCall`, `callMessages`, `menuPosition`, `mermaidSize`, `textPreview`, `attachments`, `rings`, `autoIdle`, `serialQueue`, `uiSettings`, `useWheelSlider`, `http`, `auth`, `serverConfig`, `e2ee/engineKids` |
 
 ### What the self-checks cannot cover
