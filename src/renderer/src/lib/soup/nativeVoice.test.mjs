@@ -84,6 +84,7 @@ test('every request is written as PROTOCOL.md words it, and the fake takes each'
   assert.equal(
     await session.addSink({
       sink: 41,
+      kind: 'microphone',
       client: BigInt(SNOWFLAKE),
       rtp_parameters: { mid: '3', codecs: [], encodings: [{ ssrc: 30419112 }] },
       gain: 1.5,
@@ -153,6 +154,7 @@ test('every request is written as PROTOCOL.md words it, and the fake takes each'
         },
         muted: false,
         deafened: false,
+        video: false,
         volume: 0.8
       }
     },
@@ -170,6 +172,7 @@ test('every request is written as PROTOCOL.md words it, and the fake takes each'
       add_sink: {
         sink: 41,
         client: SNOWFLAKE,
+        kind: 'microphone',
         rtp_parameters: { mid: '3', codecs: [], encodings: [{ ssrc: 30419112 }] },
         gain: 1.5,
         muted: false
@@ -264,6 +267,8 @@ test('every message of the process reaches its subscribers, as the sidecar sent 
     mic_device: { state: 'lost', id: 'x', name: 'X' },
     speaker_device: { state: 'open', id: 'y', name: 'Y' },
     remote_talking: { client: SNOWFLAKE, talking: true },
+    video_sink_opened: { sink: 57, codec: 'AV1', decoder: 'av1 (vaapi)', hardware: true },
+    video_sink_failed: { sink: 57, reason: 'decoder', message: 'libdav1d: decode' },
     profile_set: { opus: 'hifi', dtls_parameters: {}, rtp_parameters: {} },
     ice_restart: { transport: 'send', outcome: 'failed', reason: 'not connected within 10 s' },
     ice_state: { state: 'disconnected', transport: 'receive' },
@@ -372,17 +377,21 @@ test('a request with a field that does not fit is refused before anything is wri
   await assert.rejects(session.setMic({ noise_suppression: 'loud' }), {
     message: 'set_mic: this sidecar does not take noise_suppression loud'
   })
-  await assert.rejects(session.addSink({ sink: 0, client: '1', rtp_parameters: {} }), {
-    message: 'add_sink: sink is not an integer from 1 to 4294967295'
-  })
+  await assert.rejects(
+    session.addSink({ sink: 0, client: '1', kind: 'microphone', rtp_parameters: {} }),
+    {
+      message: 'add_sink: sink is not an integer from 1 to 4294967295'
+    }
+  )
   await assert.rejects(session.setStream({ client: '1', gain: 3 }), {
     message: 'set_stream: gain is not a number from 0 to 2'
   })
   await assert.rejects(session.restartIce({ transport: 'both', ice_parameters: {} }), {
     message: 'restart_ice: transport is not send or receive'
   })
-  await turn(20)
-  assert.equal(rig.received.length, before)
+  // Whatever was written has been read once the fake is flushed.
+  await rig.flush()
+  assert.equal(rig.received.length, before, 'a refused request was written')
   assertNothingLogged(rig, TEST_KEY)
 })
 
@@ -398,7 +407,12 @@ test('requests written before voice_opened arrives are on the wire after it, in 
       wrote(
         Promise.all([
           pending.recvKey({ sender: SNOWFLAKE, format: 1, epoch: 5, key: TEST_RECV_KEY }),
-          pending.addSink({ sink: 41, client: SNOWFLAKE, rtp_parameters: { mid: '3' } }),
+          pending.addSink({
+            sink: 41,
+            client: SNOWFLAKE,
+            kind: 'microphone',
+            rtp_parameters: { mid: '3' }
+          }),
           pending.setMuted(true),
           pending.start()
         ])
@@ -410,7 +424,8 @@ test('requests written before voice_opened arrives are on the wire after it, in 
   assert.deepEqual(results, [true, true, true, true])
   await open
   await rig.waitReceived((message) => 'start' in message)
-  await turn(20)
+  // A refusal of start would be told after the fake said it read it.
+  await rig.flush()
   assert.deepEqual(
     wire(rig).map((message) => Object.keys(message)[0]),
     ['open_voice', 'recv_key', 'add_sink', 'set_muted', 'start']
@@ -448,7 +463,7 @@ test('a refusal that names its request fails that wait only', async (t) => {
   // A refusal of another request (start twice) fails no wait and not the session.
   await session.start()
   await session.start()
-  await turn(50)
+  await rig.flush()
   assert.equal(rig.protocolErrors.at(-1), 'start: already started')
   assert.equal(session.state, 'open')
   assert.equal(session.failure, null)
@@ -519,6 +534,11 @@ for (const [label, act, reason] of [
 
 test('the failure signal never fires for devices that come and go or errors that are not fatal', async (t) => {
   const { rig, session, failures } = await openWatched(t)
+  const heard = []
+  for (const name of ['mic_device', 'speaker_device', 'devices_changed', 'error', 'ice_restart']) {
+    session.on(name, () => heard.push(name))
+  }
+  session.on('ice_state', (body) => heard.push(`ice_state ${body.state}`))
   rig.control({ emit: { mic_device: { state: 'lost', id: 'x', name: null } } })
   rig.control({ emit: { speaker_device: { state: 'lost', id: null, name: null } } })
   rig.control({ emit: { devices_changed: { inputs: [], outputs: [] } } })
@@ -528,6 +548,15 @@ test('the failure signal never fires for devices that come and go or errors that
   rig.control({ emit: { ice_state: { state: 'disconnected', transport: 'send' } } })
   rig.control({ emit: { ice_restart: { transport: 'send', outcome: 'failed', reason: 'x' } } })
   await session.removeSink(99)
+  // The messages come from another process: each must have reached the session, the refusal of
+  // remove_sink 99 the second error, before the wait below says anything.
+  const all = () =>
+    heard.filter((name) => name === 'error').length >= 2 &&
+    ['mic_device', 'speaker_device', 'devices_changed', 'ice_state disconnected', 'ice_restart'].every(
+      (name) => heard.includes(name)
+    )
+  for (let waited = 0; !all() && waited < 3000; waited += 5) await turn(5)
+  assert.ok(all(), `not every message reached the session: ${heard.join(', ')}`)
   // Longer than the stall time, stats flowing.
   await turn(700)
   assert.deepEqual(failures, [])
@@ -633,7 +662,8 @@ test('status says what main says, and all off when it cannot be asked', async (t
     settingShown: false,
     setting: false,
     override: null,
-    voice: null
+    voice: null,
+    video: null
   })
   await assert.rejects(none.openCall(callParams()), /no bridge to the main process/)
 })
@@ -658,7 +688,7 @@ test('errors about a field never carry its value', () => {
     () => recvKeyBody({ sender: secret, format: 1, epoch: 1, key: TEST_KEY }),
     () => recvKeyBody({ sender: '1', format: 1, epoch: 1, key: `${secret}x` }),
     () => openVoiceBody({ ...callParams(), send: { ...callParams().send, e2ee: { key: secret } } }),
-    () => addSinkBody({ sink: 1, client: secret, rtp_parameters: {} }),
+    () => addSinkBody({ sink: 1, client: secret, kind: 'microphone', rtp_parameters: {} }),
     () => setMicBody({ [secret]: true }),
     () => keyBody({ format: 1, epoch: 6, key: `${secret}x` }),
     () => keyBody({ format: secret, epoch: 6, key: TEST_KEY }),

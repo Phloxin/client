@@ -83,6 +83,28 @@ let
     doCheck = false;
   };
 
+  # Rust addon that is a window's end of the media engine's frame channel (received video; the
+  # frame channel exists on Linux x64 only)
+  frameBridge = rustPlatform.buildRustPackage {
+    pname = "pylon-frame-bridge";
+    version = (lib.importTOML ../native/frame-bridge/Cargo.toml).package.version;
+
+    src = lib.fileset.toSource {
+      root = ../native/frame-bridge;
+      fileset = lib.fileset.unions [
+        ../native/frame-bridge/Cargo.toml
+        ../native/frame-bridge/Cargo.lock
+        ../native/frame-bridge/build.rs
+        ../native/frame-bridge/src
+      ];
+    };
+
+    cargoLock.lockFile = ../native/frame-bridge/Cargo.lock;
+
+    # Tests cannot link outside of node or Electron
+    doCheck = false;
+  };
+
   # The wasm-bindgen CLI must match the wasm-bindgen crate in Cargo.lock exactly
   e2eeLock = lib.importTOML "${pylonE2eeSrc}/Cargo.lock";
   wasmBindgenVersion =
@@ -211,6 +233,12 @@ buildNpmPackage {
     install -d $appDir/media-engine/licenses
     install -m644 ${mediaEngine}/share/licenses/pylon-media-host/* $appDir/media-engine/licenses/
 
+    # The frame bridge, named as the app names it. A packaged app looks for it in its Electron's
+    # own resources folder, which is Electron's store path here, so the wrapper below points the
+    # app to this copy.
+    install -Dm755 ${frameBridge}/lib/libframe_bridge.so \
+      $appDir/frame-bridge/frame-bridge.linux-${stdenv.hostPlatform.node.arch}-gnu.node
+
     install -Dm644 resources/icon.png $out/share/icons/hicolor/512x512/apps/pylon.png
 
     # Add libva for hardware video, mark the app as packaged, and bake in the
@@ -219,6 +247,8 @@ buildNpmPackage {
       --add-flags $appDir \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ libva ]} \
       --set-default ELECTRON_FORCE_IS_PACKAGED 1 \
+      --set-default PYLON_FRAME_BRIDGE \
+      $appDir/frame-bridge/frame-bridge.linux-${stdenv.hostPlatform.node.arch}-gnu.node \
       ${lib.escapeShellArgs wrapperEnv}
 
     runHook postInstall
@@ -247,6 +277,7 @@ buildNpmPackage {
     inherit
       audioCapture
       e2eeWasm
+      frameBridge
       mediaEngine
       electron
       ;

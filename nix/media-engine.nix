@@ -1,8 +1,8 @@
 # The native media engine's sidecar, pylon-media-host, with the `capture` feature (the `screen`
-# and `pattern` sources and the hardware encoder) and the `voice` feature (a call's microphone and
-# playout). Its inputs are what
-# native/media-engine/shell.nix lists. The app finds it at media-engine/pylon-media-host beside
-# itself (nix/package.nix copies it there).
+# and `pattern` sources and the hardware encoder), the `voice` feature (a call's microphone and
+# playout) and the `video` feature (received pictures decoded and handed out on the frame
+# channel). Its inputs are what native/media-engine/shell.nix lists. The app finds it at
+# media-engine/pylon-media-host beside itself (nix/package.nix copies it there).
 {
   lib,
   rustPlatform,
@@ -20,6 +20,12 @@
 
 let
   ffmpeg = callPackage ./ffmpeg-pylon.nix { };
+  # The dav1d this FFmpeg links for AV1 in software, found among its inputs so that its licence
+  # text is the one of the build that is shipped. No build without it.
+  dav1d =
+    lib.findFirst (p: (p.pname or "") == "dav1d")
+      (throw "pylon: the FFmpeg for the media engine links no dav1d, whose licence text is shipped")
+      ffmpeg.buildInputs;
 in
 rustPlatform.buildRustPackage {
   pname = "pylon-media-host";
@@ -66,6 +72,7 @@ rustPlatform.buildRustPackage {
   buildFeatures = [
     "pylon-media-host/capture"
     "pylon-media-host/voice"
+    "pylon-media-host/video"
   ];
 
   # nixpkgs 26.11's cargoSetupHook exports AWS_LC_SYS_USE_SYSTEM=1, which makes aws-lc-sys
@@ -94,7 +101,8 @@ rustPlatform.buildRustPackage {
   # libopus and the microphone's echo canceller and noise suppressor (sonora, nnnoiseless) are
   # linked in statically: their licence texts go with the sidecar, from the crates they were built
   # from. Sonora's six crates carry one identical text; the top-level crate's is shipped.
-  # No build without them.
+  # dav1d is linked into libavcodec: its text is the COPYING of its source, the file the staged
+  # builds take from the release they build. No build without them.
   postInstall = ''
     install_licence() { # <name shipped> <glob of the file in the vendored crates>
       local found=( $2 )
@@ -107,6 +115,7 @@ rustPlatform.buildRustPackage {
     install_licence libopus-COPYING "$cargoDeps/opusic-sys-*/opus/COPYING"
     install_licence sonora-LICENSE "$cargoDeps/sonora-[0-9]*/LICENSE"
     install_licence nnnoiseless-COPYING "$cargoDeps/nnnoiseless-[0-9]*/COPYING"
+    install_licence dav1d-COPYING "${dav1d.src}/COPYING"
   '';
 
   passthru = { inherit ffmpeg; };

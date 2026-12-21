@@ -9,10 +9,11 @@
 //!   muted, monitored, between two sessions): capture callback → ring → chain → levels, speaking,
 //!   figures → then the block goes to the encoder attached (`attach_encoder`,
 //!   `encoder_source`), unless muted or monitored, and to the monitor while it is on (`chain`).
-//! - The speaker's pull callback runs the mixer of every remote stream and the monitor
-//!   (`playback`): the host feeds the receiving session's packets in through the `Feeder` and
-//!   sets each stream's gain and mute, the output volume and deafen there; talking per sender
-//!   comes back from it.
+//! - The speaker's pull callback runs the mixer of every remote stream (voices, and the sound of
+//!   streams) and the monitor (`playback`): the host feeds the receiving session's packets in
+//!   through the `Feeder` and sets each stream's gain and mute, the output volume, deafen and the
+//!   stream bus there; talking per sender comes back from it, and each stream's played time goes
+//!   into the `Feeder::played_clocks` table, for the pictures that follow it.
 //! - For tests, `VoiceAudio::open_with(.., Devices::Test)` opens every stream on made-up devices
 //!   (a tone, silence, an output that throws its sound away) and nothing of the OS's.
 //!
@@ -42,7 +43,7 @@ pub use audio_capture_core::{
 pub use chain::{BlockSink, ChainReport, MicLevel, MonitorBlock, RawCounts, Speaking};
 pub use playback::{
     AudioSide, CallbackCounts, Feeder, FeederCounts, MAX_PACKET, MAX_STREAMS, OutputState, Report,
-    playback,
+    StreamKind, playback,
 };
 pub use pylon_voice_capture::{NoiseSuppression, Profile, Settings, StageState, StageStates};
 pub use pylon_voice_playout::{PlayoutConfig, PlayoutStats};

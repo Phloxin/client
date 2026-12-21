@@ -26,6 +26,9 @@ capture = ["encode", "audio", "pylon-media/capture"]
 # Linux and Windows: elsewhere `hello` says no voice and the voice requests are refused. Brings no
 # MLS, TLS or async runtime (see native/voice/Cargo.toml).
 voice = ["audio", "dep:pylon-voice-audio"]
+# Received pictures handed out on the frame channel (PROTOCOL.md, "The frame channel"): the
+# surfaces they go out in (pylon-media's `decode`). With --test-hooks a synthetic picture source.
+video = ["voice", "pylon-media/decode"]
 
 [dependencies]
 pylon-media = { path = "../pylon-media", default-features = false }

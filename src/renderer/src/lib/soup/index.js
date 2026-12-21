@@ -36,6 +36,8 @@ import {
   getPlaybackContext,
   nativeRemoteTalking,
   nativeSinksChanged,
+  nativeStreamSoundAdded,
+  nativeStreamSoundStateFor,
   nativeStreamStateFor,
   onChromiumOutputChange,
   playbackDiagnostics,
@@ -61,6 +63,15 @@ import { configureStreamDiagnostics } from './streamDiagnostics'
 import { stopStreamTracks } from './streamTracks'
 import { nativeVoiceStatus, openNativeVoiceCall } from './nativeVoice'
 import { startNativeVoiceCall } from './nativeVoiceCall'
+import { nativeVideo } from './nativeVideo'
+import { createNativeFrames } from './nativeFrames'
+import {
+  createNativeStreamFailures,
+  harnessKeepsReceiveOnChromium,
+  picturePath,
+  streamFailureKey,
+  videoSinkKind
+} from './nativeStreams'
 import { configureTestHooks } from '../testHooks'
 import {
   e2eeDetach,
@@ -299,6 +310,12 @@ configureStreamDiagnostics({
   getShareContexts,
   getRemoteConsumers: () => remoteConsumers,
   getNativeVoice: nativeVoiceView,
+  // Whether a stream moved to Chromium after failing in the native call (its overlay says so).
+  streamFellBack: (producerId) =>
+    streamFailures.fellBack(streamFailureKey(channelState.source(producerId))),
+  // Why it moved, for the overlay's Failed line.
+  streamFallbackReason: (producerId) =>
+    streamFailures.reasonOf(streamFailureKey(channelState.source(producerId))),
   getVoiceUrl: () => signal?.url ?? null
 })
 configureTestHooks({
@@ -310,6 +327,7 @@ configureTestHooks({
   getNativeVoice: nativeVoiceView,
   getVoicePath: voicePathView,
   getChromiumOutput: chromiumOutputRoute,
+  getCallbacks: () => activeCallbacks,
   dropVoiceSocket: () =>
     forceVoiceReconnect('Test harness dropped the voice socket', CloseAction.Resume)
 })
@@ -1099,8 +1117,8 @@ function closeSinkWhenItLands(id, { forceClose = false } = {}) {
 
 // ─── Remote microphones on the native call ───────────────────────
 // While a native call is live the others' microphones are received by its process, on its own
-// receive transport: no consumer, no receive transform, no audio element. Otherwise (and for
-// every video and stream sound) Chromium receives them as before.
+// receive transport: no consumer, no receive transform, no audio element. Otherwise Chromium
+// receives them as before. Pictures and streams' sounds: see the section after this one.
 const micPath = () => (nativeCall ? 'native' : 'chromium')
 
 const micPathChangedError = () =>
@@ -1194,6 +1212,329 @@ async function createNativeMicSink(id, source) {
   startAudioHealthMonitor()
   console.log(`[Soup] Receiving Audio source ${id} through native sink ${sinkNode}`)
   return { stream: null, kind: 'audio', consumerId: ownId(sinkNode) }
+}
+
+// ─── Pictures and streams' sounds on the native call ─────────────
+// While a native call is live and takes pictures, the webcams and shares it can decode, and the
+// sound of every share whose picture it takes, are received by its process on its receive
+// transport (nativeStreams.js, picturePath). They are held in remoteConsumers like Chromium's
+// sinks, marked `native`, with a stand-in for the consumer: view roles, watch intent, pause,
+// replacement, Closed and the encryption-ready gate reach them through the same code. A picture
+// is a MediaStream made from the window's frame channel (nativeVideo.js); a stream's sound plays
+// in the process, its volume, mute and the stream bus set there (playback.js).
+
+// Every failure of a native picture or stream's sound goes through this, and nothing else
+// decides what becomes of it (nativeStreams.js, NATIVE_STREAM_FALLBACK).
+const streamFailures = createNativeStreamFailures({
+  release: (id) => {
+    removeRemoteConsumer(id, { closeSink: true })
+  },
+  receive: (id) => receiveStreamAgain(id),
+  showFailed: (id) => {
+    const known = knownVideoProducers.get(id)
+    if (!known) return
+    activeCallbacks.onVideoStream?.({
+      stream: null,
+      kind: 'video',
+      producerId: id,
+      clientId: known.clientId,
+      producedType: known.producedType,
+      paused: channelState.source(id)?.paused === true,
+      failed: true
+    })
+  },
+  // The other half of a share held or being made on the native path.
+  partnerOf: (id) => {
+    const key = channelState.source(id)?.streamKey
+    if (key == null) return []
+    return channelState
+      .streamSources(key)
+      .map((source) => source.node)
+      .filter(
+        (node) => node !== id && (remoteConsumers.get(node)?.native || pendingSinks.has(node))
+      )
+  },
+  keyOf: (id) => streamFailureKey(channelState.source(id))
+})
+
+// A picture or a stream's sound received again, by the path receivePathFor gives it now, if it
+// is still wanted.
+function receiveStreamAgain(id) {
+  if (!signal?.ready || channelState.source(id) == null) return
+  if (!knownVideoProducers.has(id) && !knownScreenAudioProducers.has(id)) return
+  if (!sourceIsWatched(id) || isConsumingSource(id)) return
+  consumeSource(id).catch((err) =>
+    console.error(`[Soup] Failed to receive source ${id} again:`, err)
+  )
+}
+
+// The window's frame channel to the native call's process (nativeFrames.js): opened once per
+// call, a failed open kept for the call, its end failing the pictures it carried.
+const nativeFrames = createNativeFrames({
+  video: nativeVideo,
+  currentCall: () => nativeCall,
+  failures: streamFailures,
+  nativePictures: () =>
+    [...remoteConsumers]
+      .filter(([, entry]) => entry.native && entry.kind === 'video')
+      .map(([id]) => id)
+})
+
+// A picture the window cannot show (nativeVideo.js): the one failure path, as video_sink_failed.
+nativeVideo.onSinkFailed((sink, reason) => {
+  if (!nativeCall) return
+  const id = sinkSources.get(sink)
+  const entry = id == null ? null : remoteConsumers.get(id)
+  if (!entry?.native || entry.kind !== 'video' || entry.sinkNode !== sink) return
+  console.warn(`[Soup] Native sink ${sink}: ${reason}`)
+  streamFailures.failed(id, reason)
+})
+
+function nativeFailedError(id) {
+  return Object.assign(new Error(`Source ${id} failed in the native voice process`), {
+    nativeFailed: true
+  })
+}
+
+// The picture a stream's sound belongs to (its share's), or null.
+function streamPictureOf(source) {
+  if (source?.streamKey == null) return null
+  return (
+    channelState
+      .streamSources(source.streamKey)
+      .find((other) => other.kind === SourceType.Stream) ?? null
+  )
+}
+
+// The one place that decides whether a picture or a stream's sound is received by the native
+// call or by Chromium, asked before its sink is made: from the channel's source list (its kind
+// and codec), what the call's process decodes (its hello), whether the call takes pictures and
+// the window's frame channel is up, whether its stream failed natively in this call, and whether
+// the test harness keeps received media on Chromium. A stream's sound goes where its picture
+// goes. 'native', 'chromium', or 'frames-failed': native but the call's frame channel did not
+// open (createSinkFor sends it through the one failure path).
+async function receivePathFor(source) {
+  const call = nativeCall
+  if (!call?.live || !call.video || harnessKeepsReceiveOnChromium()) return 'chromium'
+  if (source?.kind !== SourceType.StreamAudio && videoSinkKind(source?.kind) == null) {
+    return 'chromium'
+  }
+  const picture = source.kind === SourceType.StreamAudio ? streamPictureOf(source) : source
+  if (!picture || streamFailures.keptOff(streamFailureKey(picture))) return 'chromium'
+  if (picturePath(picture, call.video) !== 'native') return 'chromium'
+  const framesUp = await nativeFrames.framesFor(call)
+  if (nativeCall !== call || !call.live) return 'chromium'
+  return framesUp ? 'native' : 'frames-failed'
+}
+
+// What removeRemoteConsumer and the test hooks hold of a native sink in place of a consumer.
+// Closing it stops the process receiving the sink and ends its picture's track.
+function nativeSinkConsumer({ call, sinkNode, kind, rtpParameters, track, source }) {
+  const consumer = {
+    id: ownId(sinkNode),
+    kind,
+    closed: false,
+    paused: false,
+    track,
+    rtpParameters,
+    appData: {
+      owner: source.owner,
+      source: { kind: source.kind, streamKey: source.streamKey },
+      sink: sinkNode,
+      native: true
+    },
+    // Its counters are the process's (its stats), not a receiver's.
+    getStats: async () => new Map(),
+    close() {
+      if (consumer.closed) return
+      consumer.closed = true
+      call.releaseSink(sinkNode)
+      if (kind === 'video') nativeVideo.removeSink(sinkNode)
+    }
+  }
+  return consumer
+}
+
+// CreateSink on the native call's receive transport, then add_video_sink (a picture, which its
+// view role resumes) or add_sink of a stream's sound (resumed at once), with the bookkeeping
+// createSinkFor keeps for Chromium's sinks. A refusal or a failure while it is made goes through
+// the one failure path; the call gone meanwhile receives it again on the path in use.
+// `failuresBefore`: its stream's failures (streamFailures.failuresOf) before its path was asked.
+async function createNativeStreamSink(id, source, failuresBefore) {
+  const call = nativeCall
+  const generation = mediaStateGeneration
+  const isCurrent = () => generation === mediaStateGeneration && nativeCall === call
+  const picture = source.kind !== SourceType.StreamAudio
+  const kind = picture ? 'video' : 'audio'
+  const producedType = producedTypeForSource(source.kind)
+  const clientId = source.owner
+  let sinkNode = null
+  const sinkGone = () =>
+    !isCurrent() || sinkSources.get(sinkNode) !== id || channelState.source(id) == null
+  const onSink = (node) => {
+    sinkNode = node
+    if (isCurrent()) sinkSources.set(node, id)
+  }
+  // The sharer's stream volume and mute go with add_sink; a change meanwhile is set once it is
+  // registered (nativeStreamSoundAdded).
+  const soundState = picture ? null : nativeStreamSoundStateFor(clientId)
+  let sink
+  try {
+    sink = picture
+      ? await call.receiveVideo({
+          sourceId: id,
+          clientId,
+          kind: videoSinkKind(source.kind),
+          streamKey: source.streamKey,
+          onSink,
+          gone: sinkGone
+        })
+      : await call.receiveStreamAudio({
+          sourceId: id,
+          clientId,
+          streamKey: source.streamKey,
+          gain: soundState.gain,
+          muted: soundState.muted,
+          onSink,
+          gone: sinkGone
+        })
+  } catch (err) {
+    if (sinkNode != null && sinkSources.get(sinkNode) === id) sinkSources.delete(sinkNode)
+    if (generation !== mediaStateGeneration) throw mediaResetError()
+    if (err?.sourceGone) throw sourceGoneError(id)
+    // The call went (or was left) meanwhile: received on the path in use now.
+    if (nativeCall !== call) return createSinkFor(id)
+    // The call can take no sink any more (it failed, or its process went) and its leave still
+    // waits its turn: this stream goes the way the call's failure takes the others.
+    if (err?.callUnusable) {
+      if (call.failed) streamFailures.callGone([id], call.failed)
+      else streamFailures.failed(id, err.message)
+      if (streamFailures.fallback) return createSinkFor(id)
+      throw nativeFailedError(id)
+    }
+    if (err?.nativeRefused) {
+      streamFailures.failed(id, err.message)
+      if (streamFailures.fallback) return createSinkFor(id)
+      throw nativeFailedError(id)
+    }
+    throw err
+  }
+  const discard = () => {
+    call.releaseSink(sink.node, { closeSink: sinkSources.get(sink.node) === id })
+    if (sinkSources.get(sink.node) === id) sinkSources.delete(sink.node)
+  }
+  if (!isCurrent()) {
+    discard()
+    if (generation !== mediaStateGeneration) throw mediaResetError()
+    return createSinkFor(id)
+  }
+  // Its stream failed while this was made (its other half, or this one's last sink): it goes the
+  // way that failure took the stream, and does not land natively beside it.
+  const picturesSource = picture ? source : streamPictureOf(source)
+  if (
+    streamFailures.keptOff(streamFailureKey(picturesSource)) ||
+    streamFailures.failuresOf(streamFailureKey(source)) !== failuresBefore
+  ) {
+    discard()
+    if (streamFailures.fallback) return createSinkFor(id)
+    throw nativeFailedError(id)
+  }
+
+  const stream = picture ? nativeVideo.stream(sink.node) : null
+  const consumer = nativeSinkConsumer({
+    call,
+    sinkNode: sink.node,
+    kind,
+    rtpParameters: sink.rtp_parameters,
+    track: stream?.getVideoTracks?.()[0] ?? null,
+    source
+  })
+  const entry = {
+    consumer,
+    consumerId: ownId(sink.node),
+    sinkNode: sink.node,
+    kind,
+    clientId,
+    producedType,
+    stream,
+    cleanup: null,
+    audioEl: null,
+    gain: null,
+    // A picture's sink is made paused and its view role resumes it; a sound's is resumed.
+    sinkConfig: { paused: picture },
+    layerCapabilities: picture ? sinkLayerCapabilities(sink.rtp_parameters) : null,
+    currentLayers: null,
+    native: true,
+    // video_sink_opened's last word: { codec, decoder, hardware }.
+    decoder: null
+  }
+  if (remoteConsumers.has(id)) {
+    console.warn(`[Soup] Replacing an existing sink for source ${id}`)
+    removeRemoteConsumer(id, { closeSink: true })
+  }
+  remoteConsumers.set(id, entry)
+  if (picture) {
+    activeCallbacks.onVideoStream?.({
+      stream,
+      kind,
+      consumerId: entry.consumerId,
+      producerId: id,
+      clientId,
+      producedType,
+      codec: codecLabel(sink.rtp_parameters),
+      paused: channelState.source(id)?.paused === true
+    })
+    applyViewRole(entry)
+  } else {
+    nativeStreamSoundAdded(sink.node, soundState)
+  }
+  console.log(
+    `[Soup] Receiving ${producedType} source ${id} through native sink ${sink.node}` +
+      (picture ? ` (${codecLabel(sink.rtp_parameters)})` : '')
+  )
+  return { stream, kind, consumerId: entry.consumerId }
+}
+
+// Every native picture and stream's sound forgotten here, without a word to the node or the
+// process (the call's receive transport goes, and its sinks with it). Returns their source ids.
+function dropNativeStreamSinks() {
+  const ids = []
+  for (const [id, entry] of [...remoteConsumers]) {
+    if (!entry.native) continue
+    ids.push(id)
+    remoteConsumers.delete(id)
+    sinkSources.delete(entry.sinkNode)
+    entry.consumer.closed = true
+    if (entry.kind === 'video') nativeVideo.removeSink(entry.sinkNode)
+  }
+  if (ids.length > 0) nativeSinksChanged()
+  return ids
+}
+
+// The pictures and streams' sounds held on the path they no longer belong to (a native call
+// came or went, or its frame channel came up): each one's sink goes and a new one is made on
+// the path receivePathFor gives now. Sinks still being made are waited for first.
+async function moveStreamSinks() {
+  const generation = mediaStateGeneration
+  await Promise.allSettled([...pendingSinks.values()])
+  if (generation !== mediaStateGeneration) return
+  const moves = []
+  for (const [id, entry] of [...remoteConsumers]) {
+    const stream = entry.kind === 'video' || entry.producedType === 'ScreenShareAudio'
+    if (!stream) continue
+    const source = channelState.source(id)
+    if (!source) continue
+    const path = await receivePathFor(source)
+    if (generation !== mediaStateGeneration) return
+    if ((path === 'native') !== (entry.native === true)) moves.push(id)
+  }
+  for (const id of moves) {
+    const entry = remoteConsumers.get(id)
+    if (!entry) continue
+    console.log(`[Soup] Moving source ${id} to ${entry.native ? 'Chromium' : 'the native call'}`)
+    removeRemoteConsumer(id, { closeSink: true })
+    receiveStreamAgain(id)
+  }
 }
 
 // Remove the registry entry before tearing down its consumer and optional audio
@@ -2933,9 +3274,16 @@ function nativeVoiceNode() {
     closeSource: (id) => {
       if (isCurrent()) closeServerProducer(id)
     },
+    // A stream's source (a share's picture or sound) with its stream's watch first, as
+    // Chromium's sinks have it.
     createSink: (transport, sourceId) =>
       isCurrent()
-        ? requestCreate((node) => Request.createSink(node, transport, sourceId))
+        ? requestSink(
+            sourceId,
+            channelState.source(sourceId)?.streamKey ?? null,
+            isCurrent,
+            transport
+          )
         : stale(),
     // ConfigureSink has no success answer; the Sync behind it says the resume went through.
     resumeSink: (node) =>
@@ -3308,6 +3656,20 @@ async function nativeVoiceWanted() {
   return status.enabled && status.available
 }
 
+// Whether this window can show a native call's pictures (main's word): its frame bridge is
+// there, the app's hardware acceleration is on, Chromium composites on the GPU, and no window of
+// this run of the app found that it cannot show them. Without, every picture stays with Chromium
+// and the voice is native all the same.
+async function nativePicturesShown() {
+  const status = await nativeVoiceStatus()
+  return (
+    status.video?.frameBridge === true &&
+    status.video?.hardwareAcceleration === true &&
+    status.video?.gpuCompositing === true &&
+    status.video?.notShown == null
+  )
+}
+
 // What the e2e hooks and the diagnostics read of the native call, or null without one: its
 // source, its process's last stats (counters only, no key) and the remote microphones it plays.
 function nativeVoiceView() {
@@ -3321,8 +3683,26 @@ function nativeVoiceView() {
       consumerId: ownId(sinkNode),
       sinkNode,
       clientId
-    }))
+    })),
+    // The pictures and streams' sounds it receives, and what the window's frame channel counted.
+    streams: nativeStreamsView(),
+    frames: call.video ? nativeVideo.stats() : null
   }
+}
+
+function nativeStreamsView() {
+  return [...remoteConsumers]
+    .filter(([, entry]) => entry.native)
+    .map(([sourceId, entry]) => ({
+      sourceId,
+      consumerId: entry.consumerId,
+      sinkNode: entry.sinkNode,
+      clientId: entry.clientId,
+      kind: entry.kind,
+      producedType: entry.producedType,
+      sinkConfig: { ...entry.sinkConfig },
+      decoder: entry.decoder ? { ...entry.decoder } : null
+    }))
 }
 
 // Which path carries this call's voice, for the e2e hooks (pylonTest.voicePath): 'native' while
@@ -3359,6 +3739,10 @@ function voicePathView() {
       monitor: call.monitor,
       remoteTalking: nativeRemoteTalking(),
       sinks: nativeVoiceView()?.sinks ?? [],
+      video: call.video,
+      streams: nativeStreamsView(),
+      frames: call.video ? nativeVideo.stats() : null,
+      streamFallback: streamFailures.fallback,
       stats: session?.lastStats ?? null
     }
   }
@@ -3374,6 +3758,8 @@ async function openNativeMic(micSettings, generation, { replaces = null } = {}) 
     signal === current &&
     generation === mediaStateGeneration &&
     current?.ready === true
+  const pictures = await nativePicturesShown()
+  if (!isActive()) throw mediaResetError()
   const opening = startNativeVoiceCall({
     voice: nativeVoiceProcess,
     node: nativeVoiceNode(),
@@ -3383,9 +3769,29 @@ async function openNativeMic(micSettings, generation, { replaces = null } = {}) 
     deafened: soundMuted,
     volume: playbackOutputVolume(),
     replaces,
+    video: pictures,
     isActive,
     superseded: mediaResetError,
     hooks: {
+      // A picture or a stream's sound will not be received there: the one failure path.
+      onStreamSinkFailed: ({ sink, sourceId, reason, message }, call) => {
+        if (nativeCall !== call) return
+        const entry = remoteConsumers.get(sourceId)
+        if (!entry?.native || entry.sinkNode !== sink) return
+        if (message) console.warn(`[Soup] Native sink ${sink}: ${message}`)
+        streamFailures.failed(sourceId, reason)
+      },
+      onVideoSinkOpened: (body, call) => {
+        if (nativeCall !== call) return
+        const id = sinkSources.get(body.sink)
+        const entry = id == null ? null : remoteConsumers.get(id)
+        if (!entry?.native || entry.sinkNode !== body.sink) return
+        entry.decoder = { codec: body.codec, decoder: body.decoder, hardware: body.hardware }
+        console.log(
+          `[Soup] Native sink ${body.sink} decodes ${body.codec} with ${body.decoder}` +
+            (body.hardware ? ' (hardware)' : ' (software)')
+        )
+      },
       onSpeaking: ({ sound, talking }, call) => {
         if (nativeCall !== call) return
         setLocalSpeaking(sound)
@@ -3445,12 +3851,22 @@ async function openNativeMic(micSettings, generation, { replaces = null } = {}) 
 // The live native call carries the microphone from now on.
 function adoptNativeCall(call) {
   nativeCall = call
-  // The others' voices it plays get the stored volumes, the output volume and deafen.
+  streamFailures.reset()
+  // The others' voices it plays get the stored volumes, the output volume and deafen; the
+  // streams' sounds it plays the sharers' stream volumes and the stream bus.
   setNativePlayout({
     sinks: () => nativeMicSinks.values(),
+    streamSinks: () =>
+      [...remoteConsumers.values()].filter((entry) => entry.native && entry.kind === 'audio'),
     setStream: (params) => call.setStream(params),
-    setOutput: (params) => call.setOutput(params)
+    setOutput: (params) => call.setOutput(params),
+    setSinkAudio: (params) => call.setSinkAudio(params),
+    setStreamBus: (params) => call.setStreamBus(params)
   })
+  if (call.video) {
+    console.log('[Soup] The native voice process receives the pictures it can decode')
+    void nativeFrames.framesFor(call)
+  }
   call.setMuted(micSilenced())
   if (liveMicTestPlaying) call.setMonitor(true)
   setLocalSpeaking(call.speaking.sound)
@@ -3460,6 +3876,8 @@ function adoptNativeCall(call) {
   console.log(`[Soup] Publishing audio through the native voice process [id:${call.sourceId}]`)
   emitMediaState('local-producer-ready')
   moveMicSinks()
+  // Watched pictures and streams' sounds it can take move to it.
+  void moveStreamSinks()
   scheduleMediaReadyCheck()
   // Settings changed while it opened (devices, the threshold, the chain, the profile) reached no
   // call then: the call takes the difference now.
@@ -3471,17 +3889,23 @@ function adoptNativeCall(call) {
 // Takes the native call off the microphone: its sinks are forgotten here (its receive
 // transport's close takes them at the node), it is closed, and every remote microphone moves to
 // Chromium. `keepSource`: its send transport and source stay until call.closeSource().
-function leaveNativeCall(call, { keepSource = false } = {}) {
+// The pictures and streams' sounds it received move to Chromium too: by the setting, always;
+// after a failure (`failed`, its reason), as the one failure path says.
+function leaveNativeCall(call, { keepSource = false, failed = null } = {}) {
   if (nativeCall !== call) return
   nativeCall = null
   for (const { sinkNode } of nativeMicSinks.values()) sinkSources.delete(sinkNode)
   nativeMicSinks.clear()
   nativeSinkHealth.clear()
+  const streamIds = dropNativeStreamSinks()
+  nativeFrames.close()
   // Chromium's consumers take the stored volumes, deafen and the talking detectors from here.
   setNativePlayout(null)
   call.close({ keepSource })
   notifyMicInCall()
   moveMicSinks()
+  if (failed) streamFailures.callGone(streamIds, failed)
+  else for (const id of streamIds) receiveStreamAgain(id)
 }
 
 // The live native call failed: the microphone moves to Chromium.
@@ -3489,7 +3913,7 @@ function nativeCallFailed(call, reason) {
   // A call being left on purpose ends by its close; whatever it says meanwhile is no failure.
   if (!call || nativeCall !== call || intentionalClose) return
   console.warn(`[Soup] Native voice failed (${reason}); the microphone moves to Chromium`)
-  void moveMicToChromium(call, { failed: true })
+  void moveMicToChromium(call, { failed: reason })
 }
 
 // Runs a move of the microphone between the paths in turn with republishes, as the publish in
@@ -3525,7 +3949,7 @@ async function micToChromium(call, generation, { failed = false } = {}) {
   const settings = latestMicSettings ?? {}
   const source = call.sourceId
   const captureLostBefore = localCaptureLost
-  if (failed) leaveNativeCall(call, { keepSource: true })
+  if (failed) leaveNativeCall(call, { keepSource: true, failed })
   const replaces = source != null && localSources.has(ownNode(source)) ? source : null
   try {
     try {
@@ -4372,7 +4796,10 @@ function stopAudioHealthMonitor() {
 }
 
 function runAudioHealthTick() {
-  const audioEntries = [...remoteConsumers.entries()].filter(([, entry]) => entry.kind === 'audio')
+  // A stream's sound the native call plays has no receiver here to read.
+  const audioEntries = [...remoteConsumers.entries()].filter(
+    ([, entry]) => entry.kind === 'audio' && !entry.native
+  )
   // Nothing left to watch — release the interval; the next audio sink restarts it.
   if (audioEntries.length === 0 && nativeMicSinks.size === 0) {
     stopAudioHealthMonitor()
@@ -4662,6 +5089,20 @@ async function createSinkFor(id) {
   const source = channelState.source(id)
   if (!source) throw sourceGoneError(id)
   if (source.kind === SourceType.Microphone && nativeCall) return createNativeMicSink(id, source)
+  if (source.kind !== SourceType.Microphone) {
+    const failuresBefore = streamFailures.failuresOf(streamFailureKey(source))
+    const path = await receivePathFor(source)
+    if (path !== 'chromium') {
+      if (generation !== mediaStateGeneration || !signal?.ready) throw mediaResetError()
+      if (channelState.source(id) == null) throw sourceGoneError(id)
+      if (path === 'native') return createNativeStreamSink(id, source, failuresBefore)
+      // The call's frame channel did not open: the one failure path, then Chromium or failed.
+      if (!nativeFrames.failStream(id)) throw nativeFailedError(id)
+    }
+  }
+  if (generation !== mediaStateGeneration || consumerTransport !== transport || transport.closed) {
+    throw mediaResetError()
+  }
   const kind = sourceMediaKind(source.kind)
   const producedType = producedTypeForSource(source.kind)
   const clientId = source.owner
@@ -4875,6 +5316,9 @@ function endNativeVoice() {
   nativeCall = null
   nativeMicSinks.clear()
   nativeSinkHealth.clear()
+  // Its pictures' entries go with the session's (resetMediaState); their tracks end here.
+  nativeFrames.close()
+  streamFailures.reset()
   if (call) setNativePlayout(null)
   call?.close()
 }

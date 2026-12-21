@@ -7,6 +7,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use pylon_voice_capture::{Profile, Settings};
 
 use pylon_voice_audio::EchoReference;
+use pylon_voice_signal::{SinkLayers, SourceType};
 
 pub const USAGE: &str = "\
 usage: pylon-voice-cli join --user <name> --channel <id or name> [--host <host:port>] [--for <seconds>]
@@ -117,6 +118,52 @@ pub struct Join {
     /// Diagnostic: the UDP address the media transports send to instead of the node's (a local
     /// relay that can drop, delay or move what passes).
     pub media_via: Option<SocketAddr>,
+    /// Diagnostic: other members' video sources received, and what is done with them.
+    pub watch: WatchVideo,
+}
+
+/// Received video (`--watch`, `--decode-adapter`) and its diagnostics (`--capture-video`,
+/// `--key-frame-at`, `--layers-at`): other members' video sources received, decoded and presented
+/// to an output that only counts, their packets written as they came, and timed requests to the
+/// node. Nothing is shown. Empty `kinds`: no video is received.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WatchVideo {
+    pub kinds: Vec<SourceType>,
+    /// The GPU the pictures are decoded on, when not the system's: on Linux a render node's path,
+    /// on Windows an adapter's index in DXGI's order or its vendor (intel, nvidia, amd).
+    pub decode_adapter: Option<String>,
+    /// A folder where each watched sink's packets are written, still encrypted.
+    pub capture: Option<PathBuf>,
+    /// Key frame requests to each watched sink's sender, this long after the sink was added.
+    pub key_frames_at: Vec<Duration>,
+    /// Preferred layers asked of the node for each watched sink, this long after it was added.
+    pub layers_at: Vec<(Duration, SinkLayers)>,
+}
+
+/// `<ms>`: a time after a sink was added.
+fn after_ms(text: &str, flag: &str) -> Result<Duration, String> {
+    text.parse()
+        .map(Duration::from_millis)
+        .map_err(|_| format!("{flag} takes milliseconds, got {text:?}"))
+}
+
+/// `<ms>:<spatial>[:<temporal>]`.
+fn layers_at(text: &str) -> Result<(Duration, SinkLayers), String> {
+    let wrong = || format!("--layers-at takes <ms>:<spatial>[:<temporal>], got {text:?}");
+    let mut parts = text.split(':');
+    let at = after_ms(parts.next().ok_or_else(wrong)?, "--layers-at")?;
+    let spatial = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(wrong)?;
+    let temporal = match parts.next() {
+        None => None,
+        Some(t) => Some(t.parse().map_err(|_| wrong())?),
+    };
+    if parts.next().is_some() {
+        return Err(wrong());
+    }
+    Ok((at, SinkLayers { spatial, temporal }))
 }
 
 /// `devices`: list them, and with `watch` their changes.
@@ -229,6 +276,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let mut echo_reference = None;
     let mut voice_via = None;
     let mut media_via = None;
+    let mut watch = WatchVideo::default();
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -329,6 +377,23 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                         .map_err(|_| format!("--media-via takes an ip:port, got {text:?}"))?,
                 );
             }
+            // Left out of the usage too: diagnostics of received video.
+            "--watch" => {
+                let kind = match value()?.as_str() {
+                    "webcam" => SourceType::Webcam,
+                    "stream" => SourceType::Stream,
+                    other => return Err(format!("--watch is webcam or stream, got {other:?}")),
+                };
+                if !watch.kinds.contains(&kind) {
+                    watch.kinds.push(kind);
+                }
+            }
+            "--decode-adapter" => watch.decode_adapter = Some(value()?),
+            "--capture-video" => watch.capture = Some(PathBuf::from(value()?)),
+            "--key-frame-at" => watch
+                .key_frames_at
+                .push(after_ms(&value()?, "--key-frame-at")?),
+            "--layers-at" => watch.layers_at.push(layers_at(&value()?)?),
             "-h" | "--help" => return Ok(Command::Help),
             "--password" => {
                 return Err(format!(
@@ -356,6 +421,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--echo-reference loopback records the --speaker device: it needs --speaker".into(),
         );
     }
+    if watch.kinds.is_empty()
+        && (watch.capture.is_some()
+            || !watch.key_frames_at.is_empty()
+            || !watch.layers_at.is_empty())
+    {
+        return Err("--capture-video, --key-frame-at and --layers-at need --watch".into());
+    }
+    if watch.kinds.is_empty() && watch.decode_adapter.is_some() {
+        return Err("--decode-adapter needs --watch".into());
+    }
     let tone = tone_hz.map(|hz| Tone {
         hz,
         pattern: pattern.unwrap_or(TonePattern::Beeps),
@@ -376,6 +451,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         echo_reference: echo_reference.unwrap_or_default(),
         voice_via,
         media_via,
+        watch,
     }))
 }
 
@@ -426,6 +502,7 @@ mod tests {
                 echo_reference: EchoReference::Own,
                 voice_via: None,
                 media_via: None,
+                watch: WatchVideo::default(),
             }))
         );
         assert!(matches!(
@@ -448,6 +525,76 @@ mod tests {
             Ok(Command::Join(Join { dump_opus: Some(dir), .. })) if dir == std::path::Path::new("/tmp/opus")
         ));
         assert!(parse(args("join --user u --channel c --dump-opus")).is_err());
+    }
+
+    #[test]
+    fn the_video_diagnostics_flags_parse_and_need_watch() {
+        let Ok(Command::Join(join)) = parse(args(
+            "join --user u --channel c --watch webcam --watch stream --watch webcam --capture-video /tmp/v \
+             --key-frame-at 3000 --layers-at 2000:0 --layers-at 4000:2:1",
+        )) else {
+            panic!("the flags parse");
+        };
+        assert_eq!(
+            join.watch,
+            WatchVideo {
+                kinds: vec![SourceType::Webcam, SourceType::Stream],
+                decode_adapter: None,
+                capture: Some(PathBuf::from("/tmp/v")),
+                key_frames_at: vec![Duration::from_secs(3)],
+                layers_at: vec![
+                    (
+                        Duration::from_secs(2),
+                        SinkLayers {
+                            spatial: 0,
+                            temporal: None
+                        }
+                    ),
+                    (
+                        Duration::from_secs(4),
+                        SinkLayers {
+                            spatial: 2,
+                            temporal: Some(1)
+                        }
+                    ),
+                ],
+            }
+        );
+        for wrong in [
+            "--watch mic",
+            "--capture-video /tmp/v",
+            "--watch webcam --layers-at 2000",
+            "--watch webcam --layers-at 2000:1:2:3",
+            "--watch webcam --key-frame-at soon",
+        ] {
+            assert!(
+                parse(args(&format!("join --user u --channel c {wrong}"))).is_err(),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_decode_adapter_is_named_with_watch_only() {
+        let named =
+            join("join --user u --channel c --watch stream --decode-adapter nvidia").unwrap();
+        assert_eq!(named.watch.decode_adapter.as_deref(), Some("nvidia"));
+        let node =
+            join("join --user u --channel c --decode-adapter /dev/dri/renderD129 --watch webcam")
+                .unwrap();
+        assert_eq!(
+            node.watch.decode_adapter.as_deref(),
+            Some("/dev/dri/renderD129")
+        );
+        assert_eq!(
+            join("join --user u --channel c --watch webcam")
+                .unwrap()
+                .watch
+                .decode_adapter,
+            None
+        );
+        assert!(join("join --user u --channel c --decode-adapter 1").is_err());
+        assert!(join("join --user u --channel c --watch webcam --decode-adapter").is_err());
     }
 
     #[test]

@@ -1648,6 +1648,8 @@ dependencies = [
  "opusic-sys",
  "pipewire",
  "pylon-e2ee",
+ "pylon-video-count",
+ "pylon-video-output",
  "rtrb",
  "serde",
  "serde_json",
@@ -1673,6 +1675,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows",
+]
+
+[[package]]
+name = "pylon-video-count"
+version = "0.1.0"
+dependencies = [
+ "pylon-video-output",
+ "serde",
+]
+
+[[package]]
+name = "pylon-video-output"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

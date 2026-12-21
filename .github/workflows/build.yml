@@ -1,5 +1,3 @@
-            grep -q -E '"voice": *\{' <<<"$answer" || { echo "::error::the $2's sidecar has no voice: $answer"; exit 1; }
-            for licence in sonora-LICENSE nnnoiseless-COPYING; do test -f "$dir/licenses/$licence" || { echo "::error::no $licence in the $2 ($dir/licenses)"; exit 1; }; done
 name: Build Client
 
 on:
@@ -135,12 +133,14 @@ jobs:
         with:
           msystem: UCRT64
           update: true
-          # The packages of native/media-engine/windows/ffmpeg.md.
+          # The packages of native/media-engine/windows/ffmpeg.md (meson and ninja build dav1d).
           install: >-
             make diffutils patch tar xz curl
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-libvpl
             mingw-w64-ucrt-x86_64-ffnvcodec-headers
 
@@ -175,12 +175,13 @@ jobs:
       # libdrm and glibc), then the sidecar built against it and staged with its libraries ($ORIGIN
       # run path) and licence texts into native/media-engine/dist. libva, libdrm, PipeWire and
       # libEGL are the user's system's. The package lists are refreshed by the X11 step above.
-      # CMake builds the libopus that the opusic-sys crate carries.
+      # CMake builds the libopus that the opusic-sys crate carries; meson and ninja build the dav1d
+      # that ffmpeg-build.sh links into libavcodec.
       - name: Install the media engine's build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y --no-install-recommends \
-            nasm pkg-config patchelf cmake libva-dev libdrm-dev libegl-dev libclang-dev
+            nasm meson ninja-build pkg-config patchelf cmake libva-dev libdrm-dev libegl-dev libclang-dev
 
       - name: Read the runner's distribution (Linux)
         id: os-release
@@ -216,12 +217,19 @@ jobs:
           FFMPEG_DIR: ${{ github.workspace }}/native/media-engine/ffmpeg-linux
         run: npm run build:media-engine:linux
 
+      # The frame bridge, the addon through which a window takes the sidecar's pictures. The
+      # frame channel exists on Linux x64 only: electron-builder.yml ships it there, as
+      # resources/frame-bridge/frame-bridge.linux-x64-gnu.node.
+      - name: Build the frame bridge (Linux)
+        if: runner.os == 'Linux'
+        run: bash native/media-engine/linux/build-frame-bridge.sh
+
       - name: Build + Package
         run: npm run ${{ matrix.script }} -- --publish=never
 
       # The unpacked app holds its sidecar, and the sidecar answers hello from there with no
-      # FFmpeg on PATH (its DLLs are found beside it), naming an audio backend and voice; the licences of libopus, sonora and nnnoiseless
-      # lies beside it.
+      # FFmpeg on PATH (its DLLs are found beside it), naming an audio backend and voice; the licences
+      # of libopus, sonora, nnnoiseless and dav1d lie beside it.
       - name: Check the packaged sidecar (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -237,23 +245,26 @@ jobs:
           if ($hello -notmatch '"audio_backends": *\[ *"') { throw "the packaged sidecar lists no audio backend: $hello" }
           if ($hello -notmatch '"voice": *\{') { throw "the packaged sidecar has no voice: $hello" }
           if (-not (Test-Path "$dir\licenses\libopus-COPYING")) { throw "no libopus licence in $dir\licenses" }
-          foreach ($licence in 'sonora-LICENSE', 'nnnoiseless-COPYING') { if (-not (Test-Path "$dir\licenses\$licence")) { throw "no $licence in $dir\licenses" } }
+          foreach ($licence in 'sonora-LICENSE', 'nnnoiseless-COPYING', 'dav1d-COPYING') { if (-not (Test-Path "$dir\licenses\$licence")) { throw "no $licence in $dir\licenses" } }
           "hello: $hello"
 
       # The unpacked app, the AppImage and the deb each hold the sidecar, its libraries are taken
       # from its own folder ($ORIGIN) and nothing is missing, and it answers hello, naming an audio
-      # backend; libopus' licence lies beside it. The snap's listing is printed for the record.
+      # backend, voice and the software decoders of its video; the licences of libopus, sonora,
+      # nnnoiseless and dav1d lie beside it. Each also holds the frame bridge, which plain node
+      # loads. The snap's listing is printed for the record.
       - name: Check the packaged sidecar (Linux)
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           check() {
-            local dir exe links answer
+            local dir exe links answer bridge
             dir=$(realpath "$1"); exe=$dir/pylon-media-host
             echo "== $2: $dir"
             test -x "$exe" || { echo "::error::no sidecar in the $2 ($exe)"; exit 1; }
             find "$dir" -type f -printf '  %P  %s\n' | sort
             test -f "$dir/licenses/libopus-COPYING" || { echo "::error::no libopus licence in the $2 ($dir/licenses)"; exit 1; }
+            for licence in sonora-LICENSE nnnoiseless-COPYING dav1d-COPYING; do test -f "$dir/licenses/$licence" || { echo "::error::no $licence in the $2 ($dir/licenses)"; exit 1; }; done
             links=$(env -u LD_LIBRARY_PATH ldd "$exe")
             echo "$links"
             if grep -q 'not found' <<<"$links"; then echo "::error::the $2's sidecar is missing a library"; exit 1; fi
@@ -263,7 +274,12 @@ jobs:
             answer=$(printf '{"hello":{"protocol":1}}\n' | env -u LD_LIBRARY_PATH "$exe" 2>/dev/null | grep -m1 '^{"hello"' || true)
             test -n "$answer" || { echo "::error::the $2's sidecar did not answer hello"; exit 1; }
             grep -q -E '"audio_backends": *\[ *"' <<<"$answer" || { echo "::error::the $2's sidecar lists no audio backend: $answer"; exit 1; }
+            grep -q -E '"voice": *\{' <<<"$answer" || { echo "::error::the $2's sidecar has no voice: $answer"; exit 1; }
+            node native/media-engine/linux/check-hello-video.cjs <<<"$answer" || { echo "::error::the $2's sidecar says no software video decoders: $answer"; exit 1; }
             echo "hello: $answer"
+            bridge=$(dirname "$dir")/frame-bridge/frame-bridge.linux-x64-gnu.node
+            test -f "$bridge" || { echo "::error::no frame bridge in the $2 ($bridge)"; exit 1; }
+            node -e 'require(process.argv[1]); console.log("frame bridge loaded")' "$bridge" || { echo "::error::the $2's frame bridge does not load"; exit 1; }
           }
           check dist/linux-unpacked/resources/media-engine 'unpacked app'
           appimage=$(realpath dist/*.AppImage)
@@ -277,6 +293,7 @@ jobs:
             echo "unsquashfs is not on the runner: the snap is not listed"
           elif unsquashfs -l dist/*.snap | grep '/resources/media-engine'; then
             echo "the snap holds the sidecar"
+            unsquashfs -l dist/*.snap | grep '/resources/frame-bridge' || echo "the snap holds no frame bridge"
           else
             echo "the snap holds no sidecar"
           fi

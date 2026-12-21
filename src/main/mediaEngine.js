@@ -35,7 +35,8 @@ import {
   nativeVoiceOverride,
   nativeVoiceSettingApplies
 } from './nativeVoiceSetting'
-import { createVoiceHost } from './voiceHost'
+import { frameBridgePath } from './frameBridgePath'
+import { createVoiceHost, voiceVideoStatus } from './voiceHost'
 
 const PROTOCOL = 1
 // A sidecar whose stdin was closed and that hasn't exited by then is killed.
@@ -71,7 +72,7 @@ const engines = new Map()
 const isWindows = process.platform === 'win32'
 // On Windows: () => the `capture` target for this share, from main's own state (index.js).
 let windowsCaptureTarget = null
-// () => whether the "Native screen share" setting is on (index.js, app-settings.json).
+// () => whether the "Native Media (Experimental)" setting is on (index.js, app-settings.json).
 let nativeShareSetting = () => false
 // () => the "Native share bitrate limit" setting as stored, or undefined (index.js).
 let nativeShareMaxBitrateSetting = () => undefined
@@ -543,7 +544,7 @@ async function setCodec(sender, pid, codec) {
 
 // captureTarget: on Windows, () => { target } for the share being started, throwing
 // when there is nothing it may capture (main/captureTarget.js). Unused elsewhere.
-// nativeShareEnabled: () => whether the "Native screen share" setting is on.
+// nativeShareEnabled: () => whether the "Native Media (Experimental)" setting is on.
 // nativeShareMaxBitrate: () => the "Native share bitrate limit" setting as stored.
 export function setupMediaEngine({
   captureTarget,
@@ -590,13 +591,14 @@ export function setupMediaEngine({
 
 // ---- Voice -------------------------------------------------------------------------------
 // The voice processes (voiceHost.js): one per window, beside the share's sidecar, for a call's
-// voice or the settings' microphone with no call. Whether to start one is the "Native voice"
-// setting's, or PYLON_NATIVE_VOICE's (nativeVoiceSetting.js), read at each start. The renderer
-// reaches it over nativevoice:* IPC (the preload's window.api.nativeVoice) and hears every
-// message of its process, then `exit`, as 'nativevoice:event' messages { pid, name, body }.
+// voice or the settings' microphone with no call. Whether to start one is the "Native Media
+// (Experimental)" setting's, or PYLON_NATIVE_VOICE's (nativeVoiceSetting.js), read at each
+// start. The renderer reaches it over nativevoice:* IPC (the preload's window.api.nativeVoice)
+// and hears every message of its process, then `exit`, as 'nativevoice:event' messages { pid, name,
+// body }.
 // Requests carry keys: none is logged, here or in voiceHost.js.
 
-// () => whether the "Native voice" setting is on (index.js, app-settings.json).
+// () => whether the "Native Media (Experimental)" setting is on (index.js, app-settings.json).
 let nativeVoiceSetting = () => false
 let voiceUnavailableLogged = false
 let voiceQuitting = false
@@ -626,17 +628,58 @@ function voiceBinary() {
   return binary
 }
 
+// The voice processes run with the sidecar's test hooks only for the e2e harness that asks for
+// them (PYLON_TEST=1 and PYLON_NATIVE_VOICE_TEST_HOOKS=1): its synthetic picture source.
+function voiceTestHooks() {
+  return process.env.PYLON_TEST === '1' && process.env.PYLON_NATIVE_VOICE_TEST_HOOKS === '1'
+}
+
 const voices = createVoiceHost({
   binary: voiceBinary,
   exists: existsSync,
   enabled: voiceEnabled,
-  spawn
+  spawn,
+  testHooks: voiceTestHooks
 })
+
+// ---- The frame channel -------------------------------------------------------------------
+// A window's pictures go from its voice process straight to the window's renderer process,
+// where its preload holds the frame bridge and imports them (src/preload/nativeVideo.js). This
+// process only tells the preload where the bridge is (nativevideo:bridge) and tells the voice
+// process the name the window listens on (nativevideo:connect); it never sees a picture.
+
+// Why this run of the app's windows cannot show native pictures (a window's word, once its
+// pictures could not be read back), or null. Kept until the app is started again: the GPU process
+// that could not show them serves every window.
+let picturesNotShown = null
+
+// Whether Chromium composites on the GPU; any other answer (software compositing) and no window
+// can show a native picture.
+function gpuCompositing() {
+  try {
+    return app.getGPUFeatureStatus()?.gpu_compositing === 'enabled'
+  } catch {
+    return false
+  }
+}
+
+// The frame bridge's path for the preload, or null where there is none or it is not built.
+function frameBridge() {
+  const path = frameBridgePath({
+    env: process.env.PYLON_FRAME_BRIDGE,
+    platform: process.platform,
+    arch: process.arch,
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath()
+  })
+  return path && existsSync(path) ? path : null
+}
 
 // The answer to window.api.nativeVoice.status(): the setting as stored, the override as given,
 // whether native voice is on, whether a sidecar binary is there to try, whether the setting's
-// row belongs in the settings, and hello.voice of the last voice sidecar (null before the
-// first).
+// row belongs in the settings, hello.voice of the last voice sidecar (null before the first),
+// and what is known of its pictures (voiceVideoStatus).
 function voiceStatus() {
   const binary = hostBinary()
   const binaryThere = binary != null && existsSync(binary)
@@ -647,7 +690,14 @@ function voiceStatus() {
     settingShown: nativeVoiceSettingApplies({ platform: process.platform }) && binaryThere,
     setting: readNativeVoiceSetting(),
     override: nativeVoiceOverride(process.env.PYLON_NATIVE_VOICE),
-    voice: voices.lastVoice()
+    voice: voices.lastVoice(),
+    video: voiceVideoStatus({
+      video: voices.lastVideo(),
+      frameBridge: frameBridge() != null,
+      hardwareAcceleration: app.isHardwareAccelerationEnabled(),
+      gpuCompositing: gpuCompositing(),
+      notShown: picturesNotShown
+    })
   }
 }
 
@@ -693,7 +743,7 @@ function startVoice(sender) {
   })
 }
 
-// nativeVoiceEnabled: () => whether the "Native voice" setting is on.
+// nativeVoiceEnabled: () => whether the "Native Media (Experimental)" setting is on.
 export function setupNativeVoice({ nativeVoiceEnabled: setting } = {}) {
   if (setting) nativeVoiceSetting = setting
   ipcMain.handle('nativevoice:status', () => voiceStatus())
@@ -703,6 +753,24 @@ export function setupNativeVoice({ nativeVoiceEnabled: setting } = {}) {
     voices.request(event.sender.id, pid, name, body)
   )
   ipcMain.handle('nativevoice:close', (event, pid) => voices.close(event.sender.id, pid))
+  ipcMain.handle('nativevideo:bridge', () => frameBridge())
+  // Only the window's own voice process is told, so a window can bring no other process's
+  // pictures to itself; the window accepts no peer but that process.
+  ipcMain.handle('nativevideo:connect', (event, pid, name) =>
+    voices.connectFrames(event.sender.id, pid, name)
+  )
+  // A window imported pictures and could read none of them back: no window of this run of the
+  // app shows native pictures from now on (status.video.notShown).
+  ipcMain.handle('nativevideo:not-shown', (_event, reason) => {
+    if (picturesNotShown != null) return
+    picturesNotShown =
+      typeof reason === 'string' && reason
+        ? reason.slice(0, 200)
+        : 'native pictures cannot be shown'
+    console.warn(
+      `[nativeVoice] ${picturesNotShown}: native pictures are off until the app restarts`
+    )
+  })
 
   // Every voice process goes with the app, each given its time to exit. The share's sidecars
   // are closed by their own handler; the quit waits for them too, so that whichever handler

@@ -1,0 +1,23 @@
+[package]
+name = "frame-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# The Electron host's end of the media engine's frame channel (native/media-engine/PROTOCOL.md,
+# "The frame channel"): a Unix socket pair whose other end the sidecar inherits, pictures and
+# their DMA-BUF descriptors received on a thread of its own, releases sent back. Linux only.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "3", default-features = false, features = ["napi8"] }
+napi-derive = "3"
+libc = "0.2"
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+lto = true
+strip = "symbols"

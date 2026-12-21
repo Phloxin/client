@@ -1,7 +1,8 @@
 //! The voice socket's wire format, for a client of Pylon's voice node: the requests and server
 //! messages, the id rules, the matcher that pairs answers and errors with requests, the channel
 //! state kept from the server's snapshot and delta events, and the close code table. Also the
-//! event socket ops that join a voice channel and get its ticket.
+//! event socket ops that join a voice channel, get its ticket, and ask for and give back the grant
+//! to watch a stream.
 //!
 //! No I/O and nothing async: callers own the sockets and the clock, and feed frames in.
 //!

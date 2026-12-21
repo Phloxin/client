@@ -125,7 +125,7 @@ fn accept(rtc: &mut Rtc, dtls_parameters: &Value) {
 /// One stand-in transport on its socket, run a step at a time.
 struct Side {
     rtc: Rtc,
-    socket: UdpSocket,
+    socket: engine::StandInSocket,
     told: bool,
     /// The path to the session is cut: nothing gets through either way.
     cut: Arc<AtomicBool>,
@@ -133,8 +133,7 @@ struct Side {
 
 impl Side {
     fn new(rtc: Rtc, socket: UdpSocket, cut: Arc<AtomicBool>) -> Side {
-        socket.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
-        Side { rtc, socket, told: false, cut }
+        Side { rtc, socket: engine::StandInSocket::new(socket), told: false, cut }
     }
 
     /// Takes new ICE credentials, as the node does for `RestartIce`: its `IceRestarted` answer's
@@ -216,7 +215,7 @@ impl Loopback {
 
         let (consumer, recv) = if relay {
             let (mut consumer, socket, transport) = stand_in(&caps);
-            let (mut session, recv_opened, recv_events, packets) = RecvSession::open(RecvParams { router_rtp_capabilities: caps.clone(), transport, e2ee: e2ee.is_some() }).unwrap();
+            let (mut session, recv_opened, recv_events, packets) = RecvSession::open(RecvParams { router_rtp_capabilities: caps.clone(), transport, e2ee: e2ee.is_some(), video: false }).unwrap();
             accept(&mut consumer, &recv_opened.dtls_parameters);
             let sink_e2ee = e2ee.as_ref().map(|_| SinkE2ee { sender: SENDER, source: SourceBinding { tag: 1, stream_key: None } });
             session.add_audio_sink(AudioSinkParams { rtp_parameters: opus_consumer(CONSUMER.0, CONSUMER.1), e2ee: sink_e2ee }).unwrap();

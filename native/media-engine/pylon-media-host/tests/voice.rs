@@ -98,6 +98,8 @@ impl Sidecar {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pylon-media-host"))
             .args(args)
             .env("PYLON_MEDIA_LOG", log)
+            // The protocol's tests touch no GPU.
+            .env("PYLON_MEDIA_TEST_GPU", "none")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -177,7 +179,7 @@ impl Sidecar {
             match self.read(left.max(1)) {
                 Some(message) if wanted(&message) => return message,
                 Some(_) => {}
-                None => panic!("not within {ms} ms; last seen:\n{}", self.tail()),
+                None => panic!("not within {ms} ms; last seen:\n{}\n{}", self.tail(), self.silence()),
             }
         }
     }
@@ -209,6 +211,15 @@ impl Sidecar {
     fn tail(&self) -> String {
         let from = self.seen.len().saturating_sub(8);
         self.seen[from..].iter().map(Value::to_string).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Why nothing came: whether the process is still running, and the end of what it logged.
+    fn silence(&mut self) -> String {
+        let status = self.child.try_wait().ok().flatten();
+        let stderr = self.stderr.lock().unwrap();
+        let from = stderr.len().saturating_sub(3000);
+        let from = (from..stderr.len()).find(|i| stderr.is_char_boundary(*i)).unwrap_or(stderr.len());
+        format!("exit status: {status:?}; the end of stderr:\n{}", &stderr[from..])
     }
 
     /// `close`: the `closed` it said, its exit status, and how long it took to exit.
@@ -269,7 +280,8 @@ fn open_voice(send: &Value, receive: &Value, input: &str, muted: bool) -> Value 
         "settings": settings(),
         "volume": 1,
         "muted": muted,
-        "deafened": false}})
+        "deafened": false,
+        "video": false}})
 }
 
 // ─── The stand-in for the node ───────────────────────────────────
@@ -561,7 +573,7 @@ impl Call {
 }
 
 fn add_sink(sink: u32) -> Value {
-    json!({"add_sink": {"sink": sink, "client": PEER.to_string(), "rtp_parameters": consumer(CONSUMER.0, CONSUMER.1), "gain": 1, "muted": false}})
+    json!({"add_sink": {"sink": sink, "client": PEER.to_string(), "kind": "microphone", "rtp_parameters": consumer(CONSUMER.0, CONSUMER.1), "gain": 1, "muted": false}})
 }
 
 fn peer_key() -> Value {
@@ -630,7 +642,22 @@ fn the_preview_meters_the_test_tone_every_40_ms_with_stats_each_second_and_test_
     assert_eq!(sidecar.error(), ("open_voice_preview: already open".into(), false, None));
     sidecar.send(json!({"key": {"format": 1, "epoch": 1, "key": b64(&OUR_KEY)}}));
     assert_eq!(sidecar.error(), ("key before voice_opened".into(), false, None));
-    for name in ["start", "set_muted", "set_profile", "add_sink", "remove_sink", "set_stream", "set_output", "recv_key", "recv_key_remove", "restart_ice"] {
+    for name in [
+        "start",
+        "set_muted",
+        "set_profile",
+        "add_sink",
+        "add_video_sink",
+        "remove_sink",
+        "set_stream",
+        "set_sink_audio",
+        "set_stream_bus",
+        "set_output",
+        "recv_key",
+        "recv_key_remove",
+        "restart_ice",
+        "test_fail_video",
+    ] {
         sidecar.send(request(name, json!({})));
         assert_eq!(sidecar.error(), (format!("{name} before voice_opened"), false, None));
     }
@@ -958,7 +985,13 @@ fn a_call_refuses_as_the_document_words_it_and_goes_on() {
         (json!({"test_end_audio": {}}), "test_end_audio: not in a voice process", None),
         (json!({"open_voice": {}}), "open_voice: already open", None),
         (json!({"open_voice_preview": {}}), "open_voice_preview: a call is open", None),
-        (json!({"add_sink": {"sink": 7, "client": "x", "rtp_parameters": {}}}), "add_sink: client is not a client id", Some(7)),
+        (json!({"add_sink": {"sink": 7, "client": "x", "kind": "microphone", "rtp_parameters": {}}}), "add_sink: client is not a client id", Some(7)),
+        (json!({"add_sink": {"sink": 7, "client": "1", "kind": "stream_audio", "rtp_parameters": {}}}), "add_sink: stream_key is required with kind stream_audio", Some(7)),
+        (json!({"add_sink": {"sink": 7, "client": "1", "kind": "webcam", "rtp_parameters": {}}}), "add_sink: kind is neither microphone nor stream_audio", Some(7)),
+        (json!({"add_video_sink": {"sink": 57, "client": "1", "kind": "webcam", "rtp_parameters": {}}}), "add_video_sink: this call receives no video", Some(57)),
+        (json!({"set_sink_audio": {"sink": 57, "gain": 1}}), "set_sink_audio: sink 57 is not added", Some(57)),
+        (json!({"set_stream_bus": {"gain": 1.5, "ramp_ms": 10}}), "set_stream_bus: gain is not in 0 to 1", None),
+        (json!({"test_fail_video": {"sink": 57, "part": "sink"}}), "test_fail_video: sink 57 is not a video sink", Some(57)),
         (json!({"recv_key": {"sender": "1", "format": 1, "epoch": 1, "key": "AAEC"}}), "recv_key: key is 3 bytes, expected 16", None),
         (json!({"recv_key": {"sender": "-1", "format": 1, "epoch": 1, "key": b64(&PEER_KEY)}}), "recv_key: sender is not a client id", None),
         (json!({"set_stream": {"client": "1", "gain": 2.5}}), "set_stream: gain is not in 0 to 2", None),
@@ -976,8 +1009,34 @@ fn a_call_refuses_as_the_document_words_it_and_goes_on() {
     assert_eq!(call.sidecar.error(), ("add_sink: sink 41 is added already".into(), false, Some(41)));
     call.sidecar.send(add_sink(43));
     assert_eq!(call.sidecar.error(), ("add_sink: sink 41 has mid 3 or SSRC 3000000001 already".into(), false, Some(43)));
+    call.sidecar.send(json!({"set_sink_audio": {"sink": 41, "muted": true}}));
+    assert_eq!(call.sidecar.error(), ("set_sink_audio: sink 41 is a microphone".into(), false, Some(41)));
     // Still the call: its stats go on, and it closes as one.
     call.sidecar.stats_where(2_000, |s| s["receive"]["sinks"].as_array().is_some_and(|sinks| sinks.len() == 1));
+    let (closed, status, _) = call.sidecar.close();
+    assert_eq!((closed["reason"].as_str(), status.code()), (Some("close"), Some(0)));
+}
+
+#[test]
+fn a_refusal_of_any_sink_request_names_no_sink_for_a_number_no_sink_could_have() {
+    // Sinks are numbered 1 to 2^32 - 1: an `error` carries `sink` only for a number in that range.
+    let mut call = Call::open("default", false, &[]);
+    call.connected();
+    let requests = [
+        json!({"add_sink": {"sink": 0, "client": PEER.to_string(), "kind": "microphone", "rtp_parameters": {}}}),
+        json!({"add_video_sink": {"sink": 0, "client": "1", "kind": "webcam", "rtp_parameters": {}}}),
+        json!({"set_sink_audio": {"sink": 0, "gain": 1}}),
+        json!({"test_fail_video": {"sink": 0, "part": "sink"}}),
+        json!({"remove_sink": {"sink": 0}}),
+        json!({"remove_sink": {"sink": 4_294_967_296u64}}),
+    ];
+    let mut refusals = Vec::new();
+    for request in requests {
+        call.sidecar.send(request);
+        refusals.push(call.sidecar.error());
+    }
+    let naming: Vec<_> = refusals.iter().filter(|(_, _, sink)| sink.is_some()).collect();
+    assert!(naming.is_empty(), "refusals that name a sink: {naming:?}\nall: {refusals:#?}");
     let (closed, status, _) = call.sidecar.close();
     assert_eq!((closed["reason"].as_str(), status.code()), (Some("close"), Some(0)));
 }
@@ -1080,4 +1139,93 @@ fn keys_reach_neither_the_logs_at_any_level_nor_any_message() {
             }
         }
     }
+}
+
+// ─── Pictures ────────────────────────────────────────────────────
+// What the sidecar refuses of pictures, with no GPU asked: its `hello` says every codec is
+// decoded in software and surfaces are made, so a video sink is refused only for what the
+// request and the router say. A sink that passes every check opens the GPU, which the gate does
+// not touch: the pictures themselves are shown outside it.
+
+#[cfg(all(feature = "video", target_os = "linux"))]
+fn node_json(name: &str) -> Value {
+    let path = format!("{}/../pylon-media/testdata/node/{name}", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[cfg(all(feature = "video", target_os = "linux"))]
+#[test]
+fn a_call_with_pictures_refuses_each_video_sink_it_cannot_take_in_the_documents_words_and_goes_on() {
+    let mut sidecar = Sidecar::voice(&["--test-hooks"]);
+    let video = sidecar.seen[0]["hello"]["video"].clone();
+    assert_eq!(video["surfaces"], true, "{video}");
+    let (_send, _send_socket, send) = stand_in();
+    let (_receive, _receive_socket, receive) = stand_in();
+    let mut open = open_voice(&send, &receive, "default", false);
+    open["open_voice"]["router_rtp_capabilities"] = node_json("router_rtp_capabilities.json");
+    open["open_voice"]["video"] = json!(true);
+    sidecar.send(open);
+    sidecar.next("voice_opened", 5_000);
+
+    let stream = node_json("consumer_stream_h264.json");
+    let add = |sink: u32, rtp: &Value| json!({"add_video_sink": {"sink": sink, "client": PEER.to_string(), "kind": "stream", "stream_key": "s", "rtp_parameters": rtp}});
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut rtp = stream.clone();
+        change(&mut rtp);
+        rtp
+    };
+    let refusals = [
+        (changed(&|r| r["codecs"][0]["mimeType"] = json!("video/VP8")), "add_video_sink: VP8 is not received here"),
+        (changed(&|r| r["codecs"][0]["mimeType"] = json!("video/H265")), "add_video_sink: H265 is not received here"),
+        (changed(&|r| r["codecs"][0]["parameters"]["packetization-mode"] = json!(0)), "add_video_sink: H264 in packetization-mode 0 is not received here"),
+        (changed(&|r| drop(r["codecs"].as_array_mut().unwrap().pop())), "add_video_sink: consumer has no RTX"),
+        (
+            changed(&|r| {
+                r["codecs"][0]["payloadType"] = json!(96);
+                r["codecs"][1]["parameters"]["apt"] = json!(96);
+            }),
+            "add_video_sink: consumer payload type 96 is not a video codec the session took from the router",
+        ),
+    ];
+    for (rtp, message) in refusals {
+        sidecar.send(add(57, &rtp));
+        assert_eq!(sidecar.error(), (message.into(), false, Some(57)));
+    }
+    sidecar.send(json!({"add_video_sink": {"sink": 57, "client": PEER.to_string(), "kind": "stream", "rtp_parameters": stream}}));
+    assert_eq!(sidecar.error(), ("add_video_sink: stream_key is required with kind stream".into(), false, Some(57)));
+
+    // A stream's sound: its numbers are taken, by either kind of sink.
+    let sound = node_json("consumer_stream_audio_opus.json");
+    sidecar.send(json!({"add_sink": {"sink": 58, "client": PEER.to_string(), "kind": "stream_audio", "stream_key": "s", "rtp_parameters": sound, "gain": 0.8}}));
+    sidecar.send(json!({"set_sink_audio": {"sink": 58, "gain": 0.5, "muted": false}}));
+    sidecar.send(json!({"set_stream_bus": {"gain": 0.3, "ramp_ms": 150}}));
+    sidecar.send(add(58, &stream));
+    assert_eq!(sidecar.error(), ("add_video_sink: sink 58 is added already".into(), false, Some(58)));
+    sidecar.send(add(59, &changed(&|r| r["mid"] = json!("1"))));
+    assert_eq!(sidecar.error(), ("add_video_sink: sink 58 has mid 1 or SSRC 294591491 or 294591492 already".into(), false, Some(59)));
+    sidecar.send(json!({"test_fail_video": {"sink": 58, "part": "hardware"}}));
+    assert_eq!(sidecar.error(), ("test_fail_video: sink 58 is not a video sink".into(), false, Some(58)));
+    sidecar.send(json!({"remove_sink": {"sink": 58}}));
+    sidecar.send(json!({"set_sink_audio": {"sink": 58}}));
+    assert_eq!(sidecar.error(), ("set_sink_audio: sink 58 is not added".into(), false, Some(58)));
+    // Still the call.
+    let (closed, status, _) = sidecar.close();
+    assert_eq!((closed["reason"].as_str(), status.code()), (Some("close"), Some(0)));
+}
+
+#[cfg(all(feature = "video", target_os = "linux"))]
+#[test]
+fn open_voice_without_its_video_field_is_fatal() {
+    // Missing `video` in `open_voice` is fatal; the `hello`-dependent refusals when the sidecar
+    // cannot hand pictures out are covered in-process in `voice_host_tests.rs`.
+    let mut sidecar = Sidecar::voice(&["--test-hooks"]);
+    assert!(sidecar.seen[0]["hello"]["video"]["decode"].as_array().is_some_and(|d| !d.is_empty()));
+    let (_send, _send_socket, send) = stand_in();
+    let (_receive, _receive_socket, receive) = stand_in();
+    let mut open = open_voice(&send, &receive, "default", false);
+    open["open_voice"].as_object_mut().unwrap().remove("video");
+    sidecar.send(open);
+    let (message, fatal, _) = sidecar.error();
+    assert_eq!((message.as_str(), fatal), ("open_voice: missing field `video`", true));
+    assert_eq!(sidecar.next("closed", 2_000)["reason"], "error");
 }

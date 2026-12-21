@@ -7,6 +7,7 @@ import test from 'node:test'
 
 import {
   chromiumOutputForLabel,
+  busRampMs,
   createNativePlayout,
   matchChromiumOutput,
   nativeGain,
@@ -217,4 +218,121 @@ test('a name that differs is matched by containment either way, and says how it 
   // A pseudo-device's label is never taken, however it reads.
   assert.equal(matchChromiumOutput(outputs, 'Default').deviceId, 'default')
   assert.equal(matchChromiumOutput(outputs, 'Default').match, 'none')
+})
+
+// A call that also plays streams' sounds: their sinks, and set_sink_audio and set_stream_bus
+// recorded with the rest.
+function fakeStreamTarget(streamSinks = []) {
+  const target = fakeTarget()
+  target.streams = streamSinks.map(([sinkNode, clientId]) => ({ sinkNode, clientId }))
+  target.streamSinks = () => target.streams
+  target.setSinkAudio = async (params) => {
+    target.writes.push({ set_sink_audio: params })
+    return true
+  }
+  target.setStreamBus = async (params) => {
+    target.writes.push({ set_stream_bus: params })
+    return true
+  }
+  return target
+}
+
+// Timers a test moves by hand.
+function manualTimers() {
+  let now = 0
+  let next = 1
+  const pending = new Map()
+  return {
+    setTimeout: (fn, ms) => {
+      const id = next++
+      pending.set(id, { at: now + ms, fn })
+      return id
+    },
+    clearTimeout: (id) => pending.delete(id),
+    advance(ms) {
+      now += ms
+      for (const [id, timer] of [...pending]) {
+        if (timer.at > now) continue
+        pending.delete(id)
+        timer.fn()
+      }
+    },
+    get pending() {
+      return pending.size
+    }
+  }
+}
+
+test("a stream's sound gets its sharer's stream volume and mute; only changes are written", () => {
+  const playout = createNativePlayout({ log: quietLog() })
+  const target = fakeStreamTarget([[58, A]])
+  playout.attach(target)
+  const streams = { [A]: { volume: 1.5, muted: false } }
+  const sync = () =>
+    playout.sync({
+      volume: 0.8,
+      deafened: true,
+      stateOf: overrides({}),
+      streamStateOf: overrides(streams)
+    })
+  sync()
+  assert.deepEqual(
+    target.writes.filter((w) => 'set_sink_audio' in w),
+    [{ set_sink_audio: { sink: 58, gain: 1.5, muted: false } }]
+  )
+  // Deafen is the output's; it does not reach a stream's sound.
+  assert.deepEqual(target.writes.find((w) => 'set_output' in w).set_output, {
+    volume: 0.8,
+    deafened: true
+  })
+  target.writes.length = 0
+  sync()
+  assert.deepEqual(target.writes, [])
+  streams[A] = { volume: 1.5, muted: true }
+  sync()
+  assert.deepEqual(target.writes, [{ set_sink_audio: { sink: 58, gain: 1.5, muted: true } }])
+
+  // A sink added with its state (add_sink carried it) is not written again.
+  target.writes.length = 0
+  target.streams.push({ sinkNode: 61, clientId: B })
+  playout.streamSinkAdded(61, { gain: 1, muted: false })
+  sync()
+  assert.deepEqual(target.writes, [])
+})
+
+test('the stream bus: a duck at once, a release after its hold, a duck during the hold cancels it', () => {
+  const timers = manualTimers()
+  const playout = createNativePlayout({ log: quietLog(), timers })
+  const target = fakeStreamTarget()
+  playout.attach(target)
+  const bus = () => target.writes.filter((w) => 'set_stream_bus' in w).map((w) => w.set_stream_bus)
+
+  playout.setBus(1)
+  assert.deepEqual(bus(), [], 'the bus starts at 1: nothing to write')
+  playout.setBus(0.25)
+  assert.deepEqual(bus(), [{ gain: 0.25, ramp_ms: busRampMs(0.04) }])
+  assert.equal(busRampMs(0.04), 120)
+  playout.setBus(1)
+  assert.equal(bus().length, 1, 'a release waits for its hold')
+  timers.advance(799)
+  assert.equal(bus().length, 1)
+  timers.advance(1)
+  assert.deepEqual(bus()[1], { gain: 1, ramp_ms: busRampMs(0.35) })
+  assert.equal(busRampMs(0.35), 1050)
+
+  playout.setBus(0.25)
+  playout.setBus(1)
+  playout.setBus(0.25)
+  timers.advance(2000)
+  assert.deepEqual(bus().slice(2), [
+    { gain: 0.25, ramp_ms: 120 },
+    { gain: 0.25, ramp_ms: 120 }
+  ])
+  assert.equal(timers.pending, 0, 'the release that waited is gone')
+
+  // A new call starts at 1 again; a detached playout writes nothing.
+  playout.detach()
+  playout.setBus(0.25)
+  assert.equal(bus().length, 4)
+  assert.equal(playout.busTarget, 1)
 })

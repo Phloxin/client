@@ -18,11 +18,65 @@ export function decryptDropTotal(drops) {
   return total
 }
 
-// The sink's entry of `stats.receive.sinks`, or null (not added yet, or no stats yet).
+// The sink's entry of `stats.receive.sinks` (a microphone's or a stream's sound), or null (not added yet, or no stats yet).
 export function nativeSinkStats(stats, sinkNode) {
   const sinks = stats?.receive?.sinks
   if (!Array.isArray(sinks)) return null
   return sinks.find((sink) => sink?.sink === sinkNode) ?? null
+}
+
+// The sink's entry of `stats.receive.video_sinks`, or null (not added yet, or no stats yet).
+export function nativeVideoSinkStats(stats, sinkNode) {
+  const sinks = stats?.receive?.video_sinks
+  if (!Array.isArray(sinks)) return null
+  return sinks.find((sink) => sink?.sink === sinkNode) ?? null
+}
+
+const DROP_REASONS = ['incomplete', 'behind', 'decode', 'late', 'no_surface']
+const stringOrNull = (value) => (typeof value === 'string' ? value : null)
+
+// One entry of `receive.video_sinks`, every field of it and none other, under the names the app's
+// readers use (camelCase; the reasons inside `decryptDrops` and `framesDropped` as the protocol
+// names them). A number the process did not give is null, a drop counter 0. `failed` is false or
+// the reason of the sink's video_sink_failed.
+export function nativeVideoSinkRow(sink) {
+  const dropped = sink.frames_dropped ?? {}
+  return {
+    sink: finiteOrNull(sink.sink),
+    client: stringOrNull(sink.client),
+    kind: stringOrNull(sink.kind),
+    streamKey: stringOrNull(sink.stream_key),
+    codec: stringOrNull(sink.codec),
+    decoder: stringOrNull(sink.decoder),
+    hardware: typeof sink.hardware === 'boolean' ? sink.hardware : null,
+    failed: typeof sink.failed === 'string' ? sink.failed : sink.failed === false ? false : null,
+    width: finiteOrNull(sink.width),
+    height: finiteOrNull(sink.height),
+    packets: finiteOrNull(sink.packets),
+    bytes: finiteOrNull(sink.bytes),
+    bitrateBps: finiteOrNull(sink.bitrate_bps),
+    packetsLost: finiteOrNull(sink.packets_lost),
+    lossFraction: finiteOrNull(sink.loss_fraction),
+    nacks: finiteOrNull(sink.nacks),
+    plis: finiteOrNull(sink.plis),
+    keyFrames: finiteOrNull(sink.key_frames),
+    decryptDrops: { ...(sink.decrypt_drops ?? {}) },
+    framesReceived: finiteOrNull(sink.frames_received),
+    framesDecoded: finiteOrNull(sink.frames_decoded),
+    framesPresented: finiteOrNull(sink.frames_presented),
+    framesDropped: Object.fromEntries(
+      DROP_REASONS.map((reason) => [reason, Number.isFinite(dropped[reason]) ? dropped[reason] : 0])
+    ),
+    receivedFps: finiteOrNull(sink.received_fps),
+    decodedFps: finiteOrNull(sink.decoded_fps),
+    presentedFps: finiteOrNull(sink.presented_fps),
+    jitterMs: finiteOrNull(sink.jitter_ms),
+    bufferDelayMs: finiteOrNull(sink.buffer_delay_ms),
+    decodeMsMedian: finiteOrNull(sink.decode_ms_median),
+    decodeMsMax: finiteOrNull(sink.decode_ms_max),
+    syncOffsetMs: finiteOrNull(sink.sync_offset_ms),
+    surfacesHeld: finiteOrNull(sink.surfaces_held)
+  }
 }
 
 // ---- the stream debug panel ----------------------------------------------------------------
@@ -65,13 +119,68 @@ export function nativeRecvAudioMetrics(sink, atMs, previous, speakerLeadMs = nul
       fecRecovered: finiteOrNull(sink.fec_recovered),
       lossFraction: finiteOrNull(sink.loss_fraction),
       decryptDrops: decryptDropTotal(sink.decrypt_drops),
-      underruns: finiteOrNull(sink.underruns)
+      underruns: finiteOrNull(sink.underruns),
+      sinkKind: stringOrNull(sink.kind),
+      streamKey: stringOrNull(sink.stream_key),
+      syncHoldMs: finiteOrNull(sink.sync_hold_ms)
     },
     snapshot: {
       atMs: Number.isFinite(atMs) ? atMs : (previous?.atMs ?? null),
       bytes: finiteOrNull(sink.bytes),
       concealedMs: finiteOrNull(sink.concealed_ms)
     }
+  }
+}
+
+// A video sink the process decodes, in extractRecvVideoMetrics's shape where the two have the same
+// number, from its entry of `stats.receive.video_sinks`, then the process's own (decoder and
+// whether the GPU decodes, pictures received, decoded and handed out with their rates, why
+// pictures were dropped, decode times, the lead over its sound, surfaces the host holds).
+// Chromium's freezes and its frame jitter (a spread of the gaps between pictures) are null: the
+// process measures other things. It gives its rates itself, so there is no snapshot to keep.
+export function nativeRecvVideoMetrics(sink) {
+  if (!sink) return { metrics: {}, snapshot: null }
+  const row = nativeVideoSinkRow(sink)
+  const dropped = Object.values(row.framesDropped).reduce((sum, count) => sum + count, 0)
+  return {
+    metrics: {
+      native: true,
+      recvKbps: row.bitrateBps == null ? null : row.bitrateBps / 1000,
+      fps: row.presentedFps,
+      width: row.width,
+      height: row.height,
+      framesDecoded: row.framesDecoded,
+      framesDropped: dropped,
+      freezeCount: null,
+      totalFreezesDuration: null,
+      frameJitterMs: null,
+      keyFramesDecoded: row.keyFrames,
+      pliCount: row.plis,
+      nackCount: row.nacks,
+      packetsLost: row.packetsLost,
+      jitterMs: row.jitterMs,
+      jitterBufferMs: row.bufferDelayMs,
+      decoderImplementation: row.decoder,
+      codec: row.codec,
+      hardware: row.hardware,
+      failed: row.failed,
+      sinkKind: row.kind,
+      streamKey: row.streamKey,
+      packetsReceived: row.packets,
+      lossFraction: row.lossFraction,
+      decryptDrops: decryptDropTotal(row.decryptDrops),
+      framesReceived: row.framesReceived,
+      framesPresented: row.framesPresented,
+      framesDroppedByReason: row.framesDropped,
+      receivedFps: row.receivedFps,
+      decodedFps: row.decodedFps,
+      presentedFps: row.presentedFps,
+      decodeMsMedian: row.decodeMsMedian,
+      decodeMsMax: row.decodeMsMax,
+      syncOffsetMs: row.syncOffsetMs,
+      surfacesHeld: row.surfacesHeld
+    },
+    snapshot: null
   }
 }
 
@@ -132,18 +241,38 @@ export function nativeConnectionSample(stats, previous) {
 
 // ---- the e2e hooks -------------------------------------------------------------------------
 
-// A remote microphone the process plays as pylonTest.rtcStats() lists a consumer: the counts a
-// scenario reads (packets received and lost, bytes) where Chromium's inbound-rtp has them, null
-// for video's, and the process's own (decrypt drops by reason, the buffer's delay, underruns).
+// A sink of the process as pylonTest.rtcStats() lists a consumer: a remote microphone or a
+// stream's sound (`entry.kind` absent or "audio") or a video sink (`entry.kind` "video"). The
+// counts a scenario reads (packets received and lost, bytes) where Chromium's inbound-rtp has
+// them, null for the other medium's, and the process's own (decrypt drops by reason, the audio
+// buffer's delay, underruns, a video sink's decoder, pictures and their drops).
 export function nativeConsumerStats(entry, sink) {
+  const video = entry.kind === 'video'
   const base = {
     consumerId: entry.consumerId,
-    kind: 'audio',
+    kind: video ? 'video' : 'audio',
     owner: entry.clientId == null ? null : String(entry.clientId),
     native: true,
     sinkNode: entry.sinkNode
   }
   if (!sink) return { ...base, missing: 'sink stats' }
+  if (video) {
+    // The row's own fields, under the app's names where Chromium's consumers have the same number.
+    const { kind: sinkKind, ...row } = nativeVideoSinkRow(sink)
+    return {
+      ...base,
+      ...row,
+      sinkKind,
+      keyFramesDecoded: row.keyFrames,
+      pliCount: row.plis,
+      freezeCount: null,
+      frameJitterMs: null,
+      frameWidth: row.width,
+      frameHeight: row.height,
+      packetsReceived: row.packets,
+      bytesReceived: row.bytes
+    }
+  }
   return {
     ...base,
     framesDecoded: null,
@@ -159,7 +288,10 @@ export function nativeConsumerStats(entry, sink) {
     decryptDrops: { ...(sink.decrypt_drops ?? {}) },
     concealedMs: finiteOrNull(sink.concealed_ms),
     delayMs: finiteOrNull(sink.delay_ms),
-    underruns: finiteOrNull(sink.underruns)
+    underruns: finiteOrNull(sink.underruns),
+    sinkKind: stringOrNull(sink.kind),
+    streamKey: stringOrNull(sink.stream_key),
+    syncHoldMs: finiteOrNull(sink.sync_hold_ms)
   }
 }
 

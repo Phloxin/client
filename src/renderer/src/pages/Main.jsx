@@ -69,7 +69,7 @@ import {
   setTalkingWhileMutedHandler
 } from '../lib/soup'
 import { resolveStreamFocus } from '../lib/streamView'
-import { preferredTileOf } from '../lib/streamTiles'
+import { newlyFailedTileIds, preferredTileOf } from '../lib/streamTiles'
 import { JOIN_WATCH_TIMEOUT_MS, pendingWatchStep } from '../lib/clientProfile'
 import { selfScreenTileSeen, selfScreenTileWatched } from '../lib/selfPreviewPlayback'
 import { usePreviewWindow } from '../lib/useSelfPreviewWindow'
@@ -948,6 +948,8 @@ function Main() {
   // subscribe to its own (always-empty) copy.
   const streamViewersRef = useRef(new Map())
   const watchedTileIdsRef = useRef(new Set())
+  // The tile entries whose failure has had its watch dropped already.
+  const failedTilesSeenRef = useRef(new WeakSet())
 
   // #endregion
 
@@ -1525,10 +1527,18 @@ function Main() {
     // replayed video and screen audio are consumed again automatically.
     if (isReconnectRecovering()) return
     const liveTileIds = new Set(allVideoStreams.map((stream) => stream.tileId))
+    // A tile whose stream failed and was closed is no longer watched: watching it is asked
+    // again. Each failure is acted on once, so watching it again is not undone while the tile
+    // still says it failed. The failure, not the tile object, is what was seen: a tile is
+    // replaced by a copy when its sharer pauses or resumes.
+    const watchable = new Set(liveTileIds)
+    for (const tileId of newlyFailedTileIds(allVideoStreams, failedTilesSeenRef.current)) {
+      watchable.delete(tileId)
+    }
     setWatchedTileIds((prev) => {
       if (prev.size === 0) return prev
-      if ([...prev].every((id) => liveTileIds.has(id))) return prev
-      return new Set([...prev].filter((id) => liveTileIds.has(id)))
+      if ([...prev].every((id) => watchable.has(id))) return prev
+      return new Set([...prev].filter((id) => watchable.has(id)))
     })
     setSelectedTileId((current) => (current != null && !liveTileIds.has(current) ? null : current))
   }, [allVideoStreams, recoveryEpoch, isReconnectRecovering])

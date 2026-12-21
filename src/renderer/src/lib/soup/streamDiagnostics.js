@@ -8,6 +8,7 @@ import {
   extractSendAudioMetrics,
   extractTransportHealth
 } from '../streamStats'
+import { nativeStreamDebugRow } from './nativeStreamRows'
 import {
   nativeConnectionSample,
   nativeMicMetrics,
@@ -24,6 +25,10 @@ let getRemoteConsumers = () => new Map()
 // consumerId, sinkNode, clientId }] }, or null when the call's voice is Chromium's.
 let getNativeVoice = () => null
 let getVoiceUrl = () => null
+// Whether a received stream moved to Chromium after failing in the native call, by producer id,
+// and why (a short phrase, or null).
+let streamFellBack = () => false
+let streamFallbackReason = () => null
 
 export function configureStreamDiagnostics(dependencies = {}) {
   if (dependencies.getProducerTransport) getProducerTransport = dependencies.getProducerTransport
@@ -33,6 +38,10 @@ export function configureStreamDiagnostics(dependencies = {}) {
   if (dependencies.getRemoteConsumers) getRemoteConsumers = dependencies.getRemoteConsumers
   if (dependencies.getNativeVoice) getNativeVoice = dependencies.getNativeVoice
   if (dependencies.getVoiceUrl) getVoiceUrl = dependencies.getVoiceUrl
+  if (dependencies.streamFellBack) streamFellBack = dependencies.streamFellBack
+  if (dependencies.streamFallbackReason) {
+    streamFallbackReason = dependencies.streamFallbackReason
+  }
 }
 
 // The native call's microphone and the remote microphones it plays as the debug panel's rows,
@@ -216,10 +225,24 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
         )
       }
 
+      const nativeStats = getNativeVoice()?.stats ?? null
       const pushRecv = (producerId, entry) => {
         const consumer = entry.consumer
         const key = `recv:${entry.consumerId}`
         seenKeys.add(key)
+        // A picture or a stream's sound the native call receives has no getStats(): its numbers
+        // are its process's.
+        if (entry.native) {
+          const { row, snapshot } = nativeStreamDebugRow(
+            producerId,
+            entry,
+            nativeStats,
+            prevByKey.get(key)
+          )
+          if (snapshot) prevByKey.set(key, snapshot)
+          jobs.push(Promise.resolve(row))
+          return
+        }
         const base = {
           key,
           direction: 'recv',
@@ -229,6 +252,11 @@ export function startStreamDebugStats(onSample, intervalMs = 1000) {
           consumerId: entry.consumerId,
           clientId: entry.clientId,
           codec: codecLabel(consumer.rtpParameters)
+        }
+        if (streamFellBack(producerId)) {
+          base.fellBack = true
+          const why = streamFallbackReason(producerId)
+          if (typeof why === 'string') base.fellBackReason = why
         }
         // Only video entries carry server-pause / view-role bookkeeping.
         if (entry.kind === 'video') {

@@ -14,7 +14,15 @@ crypto-rust = ["str0m/rust-crypto"]
 # (shell.nix). On Windows libavcodec's Quick Sync or NVENC encoder fed D3D11 textures. Needs
 # FFmpeg 9 with nvenc-reconfig-no-idr.patch (FFMPEG_DIR, windows/ffmpeg.md) and LLVM's libclang
 # (LIBCLANG_PATH). The pipeline's portable parts build without it.
-encode = ["dep:ffmpeg-sys-next", "dep:windows"]
+encode = ["ffmpeg", "dep:windows"]
+# The video pipeline's decoder: libavcodec's own H264 and VP9 and libdav1d for AV1 in software,
+# VA-API on Linux and D3D11VA on Windows in hardware. Needs FFmpeg 9 built with those decoders
+# (nix/ffmpeg-pylon.nix, which the dev shell and the app's package link) and clang for the bindings;
+# on Linux libva too, which it asks what the driver decodes. On Windows also the D3D11 device
+# pictures are decoded on (the `windows` crate). No capture.
+decode = ["ffmpeg", "dep:windows"]
+# The raw FFmpeg bindings and the owners around them (video/ffi.rs), shared by encode and decode.
+ffmpeg = ["dep:ffmpeg-sys-next"]
 # Screen capture: on Linux through the desktop portal's ScreenCast and PipeWire, frames handed
 # to the encoder as the compositor's DMA-BUFs. Needs PipeWire's development files and libEGL
 # (shell.nix) besides what encode needs. On Windows through Windows Graphics Capture of the window
@@ -51,6 +59,8 @@ audio = ["dep:opusic-sys", "dep:rtrb"]
 [dependencies]
 str0m = { version = "=0.25.0", default-features = false }
 pylon-e2ee = { path = "../../../pylon-e2ee", default-features = false, features = ["frame"] }
+# What the presenter hands pictures to, and the sink id it names them by.
+pylon-video-output = { path = "../pylon-video-output" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
@@ -77,8 +87,8 @@ libc = "0.2"
 version = "0.61"
 features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Threading"]
 
-# Windows' D3D11 device, textures and video processor for the encoder (encode), and with
-# `capture` the features for Windows Graphics Capture.
+# Windows' D3D11 device, textures and video processor for the encoder (encode), the decoder's
+# D3D11 device (decode), and with `capture` the features for Windows Graphics Capture.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Foundation",
@@ -94,6 +104,8 @@ windows = { version = "0.62.2", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
+# An output written against the presenter's interface alone, driven by the real presenter in a test.
+pylon-video-count = { path = "../pylon-video-count" }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
 
 [[example]]
@@ -111,3 +123,7 @@ required-features = ["encode"]
 [[example]]
 name = "capture_encode_windows"
 required-features = ["capture"]
+
+[[example]]
+name = "decode_hardware"
+required-features = ["decode"]

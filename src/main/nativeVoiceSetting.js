@@ -1,6 +1,6 @@
 // Whether a call's voice goes through the native media engine's voice process, from
-// PYLON_NATIVE_VOICE and the "Native voice" setting. Kept apart from mediaEngine.js, which
-// imports Electron, so it can be tested.
+// PYLON_NATIVE_VOICE and the native media switch (nativeMediaSetting.js). Kept apart from
+// mediaEngine.js, which imports Electron, so it can be tested.
 //
 // PYLON_NATIVE_VOICE wins when it is set:
 //   on   native voice, whatever the setting says
@@ -25,7 +25,7 @@ export function nativeVoiceOverride(env) {
 
 // Whether native voice is on.
 //   env      the value of PYLON_NATIVE_VOICE (undefined when unset)
-//   setting  the stored setting (true only when on)
+//   setting  the native media switch as stored (true only when on)
 export function nativeVoiceEnabled({ env, setting }) {
   const override = nativeVoiceOverride(env)
   if (override == null) return setting === true

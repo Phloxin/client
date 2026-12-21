@@ -13,5 +13,7 @@ windows/ffmpeg.md), are in the Pylon client's repository under native/media-engi
 https://github.com/Phloxin/client
 
 Linked statically into the DLLs, with their licence texts in licenses\: Intel's libvpl
-dispatcher (MIT) and mingw-w64's winpthreads (MIT and BSD). The NVENC interface headers of
-nv-codec-headers (MIT) are compiled in.
+dispatcher (MIT), mingw-w64's winpthreads (MIT and BSD) and the dav1d AV1 decoder 1.5.3 (BSD
+2-clause), built from https://downloads.videolan.org/pub/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz
+(SHA-256 732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011) by the same recipe.
+The NVENC interface headers of nv-codec-headers (MIT) are compiled in.

@@ -1,12 +1,14 @@
-// Playback of every remote microphone through one mixer that lives on the output device's
-// real-time thread, inside its pull callback. Everything reaches the mixer through preallocated
-// wait-free rings (rtrb) that the callback drains at the start of each pull:
+// Playback of every remote microphone, and of the sound of streams (a share's), through one mixer
+// that lives on the output device's real-time thread, inside its pull callback. Everything reaches
+// the mixer through preallocated wait-free rings (rtrb) that the callback drains at the start of
+// each pull:
 //
 // - packets: each received packet copied into a fixed slot of `MAX_PACKET` bytes, what one
 //   datagram from the node can carry. A longer one, or one that finds the ring full, is dropped
 //   and counted on the network's side;
 // - commands: add a stream for a sink (made, with its decoder, off the audio thread, carrying the
-//   sink's gain and mute), remove one, set a stream's gain or mute, set the master gain;
+//   sink's gain, mute and kind), remove one, set a stream's gain or mute, set the master gain, set
+//   the stream bus's gain;
 // - the monitor: this end's own processed microphone, played as a local stream of the mixer
 //   while the monitor is on (Test Mic), under the output volume and not under deafen.
 //
@@ -16,6 +18,17 @@
 // callback nothing locks, allocates, frees, logs or makes a system call: a stream is only added
 // while the mixer has room for it without growing, and taken out only while the ring back has
 // room for it.
+//
+// A stream's sound is the stream's, not its owner's: it plays on its own playout configuration,
+// on the mixer's bus (the stream attenuation's gain, after its own and before the output volume),
+// outside deafen and outside a person's volume (`set_sender`), and no talking detector reads it.
+// It is in the mixer's output, so in the echo canceller's reference, as every stream is.
+//
+// Sync: after each pull the callback writes every present stream's played time (the sender's
+// timestamp its pull started with, and when that plays) into its slot of `PlayedClocks`, the table
+// the video presenter reads, microphones included; before each pull each stream's sound takes the
+// hold its slot was asked for, a floor under its delay so that it waits for its picture. The
+// table's slots are the callback's fixed stream table's, and writing them is atomics only.
 //
 // Talking: each stream's audio as decoded, before its gain and mute (so a person turned down or
 // muted for us is still told), goes through the Electron client's speech level reader and its
@@ -48,10 +61,12 @@
 // - A remove for a sink whose add still waits in the feeder's queue takes the add back: neither
 //   reaches the ring.
 // - At most `MAX_STREAMS` streams are out at once (waiting, in the ring, in the mixer, or on their
-//   way back), as many as the mixer and the ring back hold, so the feeder's queue is bounded
-//   (`PENDING_LIMIT`) and the ring back always has room. Sinks past that wait, live, for a stream
-//   to come back. An add the mixer refuses for want of room comes back, and is made again once
-//   a removed stream has come back.
+//   way back), of both kinds together, as many as the mixer and the ring back hold, so the
+//   feeder's queue is bounded (`PENDING_LIMIT`) and the ring back always has room. Sinks past
+//   that wait, live, for a stream to come back. An add the mixer refuses for want of room comes
+//   back, and is made again once a removed stream has come back.
+// - The stream bus's gain is kept here while the output does not run, and its latest is handed
+//   over, over 10 ms, once it runs again.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -63,7 +78,7 @@ use std::{
 };
 
 use audio_capture_core::{MAX_PULL_FRAMES, StreamEvent};
-use pylon_media::ReceivedAudio;
+use pylon_media::{Played, PlayedClocks, ReceivedAudio};
 use pylon_voice_capture::{BLOCK, SpeakingActivity, SpeechLevelReader};
 use pylon_voice_playout::{Mixer, PlayoutConfig, PlayoutStats, PlayoutStream, Received};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -82,9 +97,22 @@ const COMMAND_SLOTS: usize = 64;
 /// the most the feeder has out at once.
 pub const MAX_STREAMS: usize = 32;
 /// The most commands the feeder's queue holds: an add or a remove for each stream out, a gain and
-/// a mute for each, the master gain and a fresh start of the talking. A gain, mute, master gain or
-/// fresh start replaces one of its kind still waiting for the same thing.
-const PENDING_LIMIT: usize = 3 * MAX_STREAMS + 2;
+/// a mute for each, the master gain, the stream bus's gain and a fresh start of the talking. A
+/// gain, mute, master gain, bus gain or fresh start replaces one of its kind still waiting for the
+/// same thing.
+const PENDING_LIMIT: usize = 3 * MAX_STREAMS + 3;
+/// The shortest move of the stream bus's gain, so that it never steps.
+const MIN_BUS_RAMP: Duration = Duration::from_millis(10);
+
+/// What kind of stream a sink plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKind {
+    /// A person's voice: under deafen and the person's volume, read for talking.
+    Microphone,
+    /// A stream's sound: on the stream bus, outside deafen and the person's volume, never read for
+    /// talking, held to its picture.
+    StreamAudio,
+}
 /// The statistics go out once per this many frames of audio pulled: a second.
 const REPORT_FRAMES: u64 = 48_000;
 const REPORT_SLOTS: usize = 2 * (MAX_STREAMS + 1);
@@ -128,11 +156,17 @@ enum Command {
         stream: PlayoutStream,
         gain: f32,
         muted: bool,
+        kind: StreamKind,
     },
     Remove(u64),
     Gain(u64, f32),
     Mute(u64, bool),
     Master(f32),
+    /// The stream bus's gain, reached from where it is over the ramp.
+    Bus {
+        gain: f32,
+        ramp: Duration,
+    },
     /// The feeder told every sender silent while the output did not run: each stream's detector
     /// tells its next decision afresh, a talking one included.
     TalkAfresh,
@@ -475,6 +509,10 @@ pub struct AudioSide {
     /// same index of `talkers`.
     tokens: [Option<(u64, u64)>; MAX_STREAMS],
     talkers: Box<[TalkSlot]>,
+    /// The kind of the stream at each index of `tokens`.
+    kinds: [StreamKind; MAX_STREAMS],
+    /// Each stream's played time, and its hold, at its index of `tokens`.
+    clocks: PlayedClocks,
     monitor: MonitorPlayer,
     /// Where what the mixer made goes as the echo canceller's reference, if anywhere.
     tap: Option<ReferenceTap>,
@@ -505,6 +543,7 @@ struct LiveSink {
     sender: u64,
     gain: f32,
     muted: bool,
+    kind: StreamKind,
 }
 
 /// The network's end, on the thread that drains the receiving session.
@@ -524,16 +563,21 @@ pub struct Feeder {
     /// Whether the output was running when last looked at.
     running: bool,
     master: f32,
-    /// Every sink's stream silent, the monitor not.
+    /// Every microphone sink's stream silent, the monitor and the streams' sound not.
     deafened: bool,
+    /// The stream bus's gain, and whether it changed while the output was not running.
+    bus: f32,
+    bus_moved: bool,
     /// The sinks to play.
     live: BTreeMap<u64, LiveSink>,
     /// The sinks that have a stream, with its token: live ones, and ones that left while the
     /// output was not running, whose streams are removed once it runs again.
     placed: BTreeMap<u64, (Placed, u64)>,
     next_token: u64,
-    /// Each stream's sender, by token, until the stream is back.
-    senders: BTreeMap<u64, u64>,
+    /// Each stream's sender and kind, by token, until the stream is back.
+    senders: BTreeMap<u64, (u64, StreamKind)>,
+    /// The table of played times and holds the callback keeps.
+    clocks: PlayedClocks,
     /// The streams talking now, by sender.
     talking: BTreeMap<u64, BTreeSet<u64>>,
     /// The senders told silent when the output stopped, for the next `collect`.
@@ -591,6 +635,7 @@ fn playback_with(
     let output = OutputState::default();
     let mut mixer = Mixer::with_capacity(mixer_streams);
     mixer.set_master_gain(master);
+    let clocks = PlayedClocks::new(MAX_STREAMS);
     let feeder = Feeder {
         packets,
         commands,
@@ -604,10 +649,13 @@ fn playback_with(
         running: false,
         master,
         deafened: false,
+        bus: 1.0,
+        bus_moved: false,
         live: BTreeMap::new(),
         placed: BTreeMap::new(),
         next_token: 0,
         senders: BTreeMap::new(),
+        clocks: clocks.clone(),
         talking: BTreeMap::new(),
         silenced: Vec::new(),
         talk_afresh: false,
@@ -632,6 +680,8 @@ fn playback_with(
             frames_since_report: 0,
             tokens: [None; MAX_STREAMS],
             talkers: (0..MAX_STREAMS).map(|_| TalkSlot::new()).collect(),
+            kinds: [StreamKind::Microphone; MAX_STREAMS],
+            clocks,
             monitor: MonitorPlayer::new(),
             tap: None,
         },
@@ -639,10 +689,16 @@ fn playback_with(
 }
 
 impl Feeder {
+    /// Whether a live sink's stream is silent: muted, or a microphone while deafened.
+    fn silent(&self, state: &LiveSink) -> bool {
+        state.muted || (self.deafened && state.kind == StreamKind::Microphone)
+    }
+
     /// Follows the output. Stopped: the adds still waiting are dropped with their streams (what
-    /// else waits holds nothing and stays in order). Running again: the master gain goes out, the
-    /// streams of sinks that left meanwhile are removed, those that stayed get their gain and
-    /// mute again, and the live sinks without a stream get one.
+    /// else waits holds nothing and stays in order). Running again: the master gain goes out, and
+    /// the stream bus's gain if it changed meanwhile, the streams of sinks that left meanwhile are
+    /// removed, those that stayed get their gain and mute again, and the live sinks without a
+    /// stream get one.
     fn follow_output(&mut self) {
         let running = self.output.running();
         if running == self.running {
@@ -676,6 +732,12 @@ impl Feeder {
             self.push(Command::TalkAfresh);
         }
         self.push(Command::Master(self.master));
+        if std::mem::take(&mut self.bus_moved) {
+            self.push(Command::Bus {
+                gain: self.bus,
+                ramp: MIN_BUS_RAMP,
+            });
+        }
         let left: Vec<u64> = self
             .placed
             .keys()
@@ -694,18 +756,19 @@ impl Feeder {
             .collect();
         for (sink, state) in stayed {
             self.push(Command::Gain(sink, state.gain));
-            self.push(Command::Mute(sink, state.muted || self.deafened));
+            self.push(Command::Mute(sink, self.silent(&state)));
         }
         self.place_waiting();
     }
 
-    /// Queues `command` behind those waiting, then hands over what the ring takes. A gain, mute
-    /// or master gain replaces one of its kind still waiting for the same thing.
+    /// Queues `command` behind those waiting, then hands over what the ring takes. A gain, mute,
+    /// master gain or bus gain replaces one of its kind still waiting for the same thing.
     fn push(&mut self, command: Command) {
         let same = |waiting: &Command| match (waiting, &command) {
             (Command::Gain(a, _), Command::Gain(b, _))
             | (Command::Mute(a, _), Command::Mute(b, _)) => a == b,
             (Command::Master(_), Command::Master(_))
+            | (Command::Bus { .. }, Command::Bus { .. })
             | (Command::TalkAfresh, Command::TalkAfresh) => true,
             _ => false,
         };
@@ -740,7 +803,11 @@ impl Feeder {
         let Some(state) = self.live.get(&sink).copied() else {
             return Ok(());
         };
-        let stream = match PlayoutStream::new(self.config) {
+        let config = match state.kind {
+            StreamKind::Microphone => self.config,
+            StreamKind::StreamAudio => PlayoutConfig::stream_audio(),
+        };
+        let stream = match PlayoutStream::new(config) {
             Ok(stream) => stream,
             Err(error) => {
                 self.live.remove(&sink);
@@ -751,13 +818,14 @@ impl Feeder {
         self.next_token += 1;
         let token = self.next_token;
         self.placed.insert(sink, (Placed::Queued, token));
-        self.senders.insert(token, state.sender);
+        self.senders.insert(token, (state.sender, state.kind));
         self.push(Command::Add {
             sink,
             token,
             stream,
             gain: state.gain,
-            muted: state.muted || self.deafened,
+            muted: self.silent(&state),
+            kind: state.kind,
         });
         Ok(())
     }
@@ -801,25 +869,88 @@ impl Feeder {
         gain: f32,
         muted: bool,
     ) -> Result<(), String> {
+        self.add_kind(sink, sender, gain, muted, StreamKind::Microphone)
+    }
+
+    /// A stream's sound: played at `gain` (0 to 2) times the bus gain times the master, silent
+    /// while `muted`; deafen does not silence it; no talking detector reads it; on its own
+    /// playout configuration (`PlayoutConfig::stream_audio()`); held to its picture through the
+    /// table. Counts against `MAX_STREAMS` as any stream.
+    pub fn add_stream_audio(
+        &mut self,
+        sink: u64,
+        sender: u64,
+        gain: f32,
+        muted: bool,
+    ) -> Result<(), String> {
+        self.add_kind(sink, sender, gain, muted, StreamKind::StreamAudio)
+    }
+
+    fn add_kind(
+        &mut self,
+        sink: u64,
+        sender: u64,
+        gain: f32,
+        muted: bool,
+        kind: StreamKind,
+    ) -> Result<(), String> {
         self.follow_output();
-        self.live.insert(
-            sink,
-            LiveSink {
-                sender,
-                gain,
-                muted,
-            },
-        );
+        // A stream's kind is fixed when it is made (its configuration, its place on the bus).
+        if let Some((_, token)) = self.placed.get(&sink)
+            && self
+                .senders
+                .get(token)
+                .is_some_and(|(_, made)| *made != kind)
+        {
+            return Err(format!("sink {sink} still has a stream of another kind"));
+        }
+        let state = LiveSink {
+            sender,
+            gain,
+            muted,
+            kind,
+        };
+        self.live.insert(sink, state);
         // A sink back before its stream was taken out keeps that stream, at its new gain.
         if self.placed.contains_key(&sink) {
             self.restate(sink, Command::Gain(sink, gain));
-            self.restate(sink, Command::Mute(sink, muted || self.deafened));
+            self.restate(sink, Command::Mute(sink, self.silent(&state)));
             return Ok(());
         }
         if self.running && !self.no_room && self.out < MAX_STREAMS {
             self.make(sink)?;
         }
         Ok(())
+    }
+
+    /// The kind of a live sink.
+    pub fn kind_of(&self, sink: u64) -> Option<StreamKind> {
+        self.live.get(&sink).map(|state| state.kind)
+    }
+
+    /// The stream bus's gain (0 to 1), reached linearly from where it is over `ramp` (at least
+    /// 10 ms). Kept while no stream's sound plays; 1 at the start. Only the sound of streams
+    /// passes through it.
+    pub fn set_stream_bus(&mut self, gain: f32, ramp: Duration) {
+        self.follow_output();
+        self.bus = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if self.running {
+            self.push(Command::Bus {
+                gain: self.bus,
+                ramp: ramp.max(MIN_BUS_RAMP),
+            });
+        } else {
+            self.bus_moved = true;
+        }
+    }
+
+    /// The played-time table the callback writes, for the presenter.
+    pub fn played_clocks(&self) -> PlayedClocks {
+        self.clocks.clone()
     }
 
     /// The sink's stream fades out; packets for it after this are dropped. One whose add still
@@ -922,18 +1053,19 @@ impl Feeder {
             return;
         };
         state.muted = muted;
-        let muted = muted || self.deafened;
+        let state = *state;
+        let muted = self.silent(&state);
         self.restate(sink, Command::Mute(sink, muted));
     }
 
-    /// One person's gain and mute for us, applied to every live sink of `sender` (the fields
-    /// given; `None` leaves one as it is). Not kept for sinks added later. How many sinks it
-    /// reached.
+    /// One person's gain and mute for us, applied to every live microphone sink of `sender` (the
+    /// fields given; `None` leaves one as it is): the sound of the person's streams is not the
+    /// person's. Not kept for sinks added later. How many sinks it reached.
     pub fn set_sender(&mut self, sender: u64, gain: Option<f32>, muted: Option<bool>) -> usize {
         let sinks: Vec<u64> = self
             .live
             .iter()
-            .filter(|(_, state)| state.sender == sender)
+            .filter(|(_, state)| state.sender == sender && state.kind == StreamKind::Microphone)
             .map(|(sink, _)| *sink)
             .collect();
         for &sink in &sinks {
@@ -956,8 +1088,9 @@ impl Feeder {
         }
     }
 
-    /// Deafened: every sink's stream goes silent over 10 ms (sinks added meanwhile start silent);
-    /// the monitor still plays and the output keeps running.
+    /// Deafened: every microphone sink's stream goes silent over 10 ms (sinks added meanwhile
+    /// start silent); the sound of streams and the monitor still play and the output keeps
+    /// running.
     pub fn set_deafened(&mut self, deafened: bool) {
         self.follow_output();
         if deafened == self.deafened {
@@ -967,6 +1100,7 @@ impl Feeder {
         let sinks: Vec<(u64, bool)> = self
             .live
             .iter()
+            .filter(|(_, state)| state.kind == StreamKind::Microphone)
             .map(|(sink, state)| (*sink, state.muted || deafened))
             .collect();
         for (sink, muted) in sinks {
@@ -1030,7 +1164,7 @@ impl Feeder {
 
     /// A stream's talking changed: the report for its sender, if the sender's own value changed.
     fn talk(&mut self, token: u64, talking: bool) -> Option<Report> {
-        let sender = *self.senders.get(&token)?;
+        let (sender, _) = *self.senders.get(&token)?;
         let streams = self.talking.entry(sender).or_default();
         let before = !streams.is_empty();
         if talking {
@@ -1155,6 +1289,7 @@ impl AudioSide {
                     stream,
                     gain,
                     muted,
+                    kind,
                 } => {
                     let refused = if self.mixer.contains(sink) {
                         Some(Release::Duplicate)
@@ -1177,9 +1312,13 @@ impl AudioSide {
                     }
                     // Its id is free and the mixer has room, so it is taken; were it handed back,
                     // its box would be freed here, so it is forgotten instead. It starts at its
-                    // gain and mute, under its fade in.
-                    match self.mixer.add_at(sink, stream, gain, muted) {
-                        Ok(()) => self.note_added(sink, token),
+                    // gain and mute, under its fade in; a stream's sound on the bus.
+                    let added = match kind {
+                        StreamKind::Microphone => self.mixer.add_at(sink, stream, gain, muted),
+                        StreamKind::StreamAudio => self.mixer.add_on_bus(sink, stream, gain, muted),
+                    };
+                    match added {
+                        Ok(()) => self.note_added(sink, token, kind),
                         Err(stream) => std::mem::forget(stream),
                     }
                 }
@@ -1203,28 +1342,36 @@ impl AudioSide {
                     self.mixer.set_muted(sink, muted);
                 }
                 Command::Master(gain) => self.mixer.set_master_gain(gain),
+                Command::Bus { gain, ramp } => self.mixer.set_bus_gain(gain, ramp),
             }
         }
     }
 
     /// Records the stream added under `sink`, its talking detector started afresh in a slot no
     /// stream holds, a leaving one included.
-    fn note_added(&mut self, sink: u64, token: u64) {
+    fn note_added(&mut self, sink: u64, token: u64, kind: StreamKind) {
         let free =
             (0..MAX_STREAMS).find(|&at| self.tokens[at].is_none() && !self.talkers[at].leaving);
         if let Some(at) = free {
             self.tokens[at] = Some((sink, token));
+            self.kinds[at] = kind;
             self.talkers[at].reset(sink, token);
         }
     }
 
     /// Forgets the stream under `sink`: it is leaving. Its detector's slot keeps its token until
-    /// the stream is handed back.
+    /// the stream is handed back. Its played time goes from the table, and with it any hold.
     fn note_removed(&mut self, sink: u64) {
-        for (entry, slot) in self.tokens.iter_mut().zip(self.talkers.iter_mut()) {
+        for (at, (entry, slot)) in self
+            .tokens
+            .iter_mut()
+            .zip(self.talkers.iter_mut())
+            .enumerate()
+        {
             if matches!(entry, Some((id, _)) if *id == sink) {
                 *entry = None;
                 slot.leaving = true;
+                self.clocks.clear(at);
             }
         }
     }
@@ -1298,17 +1445,50 @@ impl AudioSide {
             tokens,
             talkers,
             talk,
+            kinds,
+            clocks,
             ..
         } = self;
+        // Each stream's sound takes the hold its picture asked for before it is pulled.
+        for (at, entry) in tokens.iter().enumerate() {
+            if let Some((sink, _)) = entry
+                && kinds[at] == StreamKind::StreamAudio
+                && let Some(stream) = mixer.stream_mut(*sink)
+            {
+                stream.set_hold(clocks.held(at));
+            }
+        }
         let local = monitor.pull(out.len() / 2, counts);
         mixer.pull_with(out, play_time, now, local, &mut |id, samples| {
+            // Only voices are read for talking: a stream's sound is not its owner talking.
             if let Some(at) = tokens
                 .iter()
                 .position(|entry| matches!(entry, Some((sink, _)) if *sink == id))
+                && kinds[at] == StreamKind::Microphone
             {
                 talkers[at].observe(samples, talk);
             }
         });
+        // What each stream plays now, for the pictures that follow it.
+        for (at, entry) in tokens.iter().enumerate() {
+            if let Some((sink, _)) = entry {
+                let played = mixer.stream(*sink).and_then(|stream| {
+                    let played = stream.played()?;
+                    let delay_ms = stream.stats().current_delay_ms;
+                    let delay = if delay_ms.is_finite() && delay_ms > 0.0 {
+                        Duration::from_micros((f64::from(delay_ms) * 1000.0).round() as u64)
+                    } else {
+                        Duration::ZERO
+                    };
+                    Some(Played {
+                        rtp_time: played.timestamp,
+                        plays_at: played.plays_at,
+                        delay,
+                    })
+                });
+                clocks.publish(at, *sink, played);
+            }
+        }
         if let Some(tap) = &mut self.tap {
             tap.take(out, play_time);
         }
@@ -1773,6 +1953,7 @@ mod tests {
                     stream,
                     gain: 1.0,
                     muted: false,
+                    kind: StreamKind::Microphone,
                 })
                 .is_ok()
         );
@@ -1815,6 +1996,7 @@ mod tests {
                 Command::Gain(..) => "gain",
                 Command::Mute(..) => "mute",
                 Command::Master(_) => "master",
+                Command::Bus { .. } => "bus",
                 Command::TalkAfresh => "talk",
             })
             .collect();
@@ -2272,6 +2454,7 @@ mod tests {
                 stream,
                 gain: 0.5,
                 muted: true,
+                kind: StreamKind::Microphone,
             };
             assert!(small.commands.push(add).is_ok());
         }
@@ -2780,5 +2963,638 @@ mod tests {
             assert!(side.mixer.contains(1));
             assert!(played.iter().all(|s| *s == 0.0), "{case}: {}", rms(&played));
         }
+    }
+
+    // ─── The sound of streams ──────────────────────────────────────
+
+    /// Plays each of `sinks` (sink, sender, kind, tone in Hz) as a steady tone of 0.1, each added
+    /// at gain 1 after `setup(feeder)` and before the first pull, for `pulls` 10 ms pulls with
+    /// `change(pull, feeder)` before each: the left channel played, and every report.
+    fn kinds_of_tones(
+        sinks: &[(u64, u64, StreamKind, f32)],
+        pulls: usize,
+        setup: impl FnOnce(&mut Feeder),
+        mut change: impl FnMut(usize, &mut Feeder),
+    ) -> (Vec<f32>, Vec<Report>) {
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        setup(&mut feeder);
+        let clock = Clock(Instant::now());
+        let frames = pulls / 2 + 1;
+        let packets: Vec<Vec<Option<Vec<u8>>>> = sinks
+            .iter()
+            .map(|(_, _, _, hz)| tone_packets(*hz, 0.1, frames, |_| false))
+            .collect();
+        for (sink, sender, kind, _) in sinks {
+            match kind {
+                StreamKind::Microphone => feeder.add_with(*sink, *sender, 1.0, false),
+                StreamKind::StreamAudio => feeder.add_stream_audio(*sink, *sender, 1.0, false),
+            }
+            .unwrap();
+        }
+        let mut out = vec![0f32; 960];
+        let (mut played, mut reports) = (Vec::new(), Vec::new());
+        for pull in 0..pulls {
+            let now = pull as f64 * 10.0;
+            if pull % 2 == 0 {
+                let frame = pull / 2;
+                for ((sink, ..), packets) in sinks.iter().zip(&packets) {
+                    if let Some(data) = &packets[frame] {
+                        feeder.packet(&received(*sink, frame, data.clone(), clock.at(now)));
+                    }
+                }
+            }
+            change(pull, &mut feeder);
+            out.fill(0.0);
+            side.pull(&mut out, clock.at(now + 20.0), clock.at(now));
+            reports.extend(feeder.collect());
+            played.extend(out.chunks(2).map(|pair| pair[0]));
+        }
+        (played, reports)
+    }
+
+    /// A voice at 300 Hz and the same person's stream's sound at 700 Hz.
+    const VOICE_AND_STREAM: [(u64, u64, StreamKind, f32); 2] = [
+        (1, 100, StreamKind::Microphone, 300.0),
+        (2, 100, StreamKind::StreamAudio, 700.0),
+    ];
+
+    /// The levels of the voice (300 Hz) and the stream's sound (700 Hz) from `from` to `to` ms.
+    fn voice_and_stream(played: &[f32], from: usize, to: usize) -> [f32; 2] {
+        let window = &played[from * 48..to * 48];
+        [300.0, 700.0].map(|hz| (tone_level(window, hz) * 100.0).round() / 100.0)
+    }
+
+    #[test]
+    fn a_streams_sound_plays_on_while_deafened_and_its_owners_voice_does_not() {
+        // Deafened at 1 s, and again from 2 s with another stream's sound added meanwhile.
+        let mut sinks = VOICE_AND_STREAM.to_vec();
+        sinks.push((3, 200, StreamKind::StreamAudio, 1100.0));
+        let (played, _) = kinds_of_tones(
+            &sinks[..2],
+            300,
+            |_| {},
+            |pull, feeder| match pull {
+                100 => feeder.set_deafened(true),
+                200 => feeder.set_deafened(false),
+                _ => {}
+            },
+        );
+        assert_eq!(voice_and_stream(&played, 700, 1000), [0.1, 0.1]);
+        assert_eq!(voice_and_stream(&played, 1050, 1950), [0.0, 0.1]);
+        assert_eq!(voice_and_stream(&played, 2050, 2950), [0.1, 0.1]);
+        let steady = largest_step(&played[700 * 48..1000 * 48]);
+        for at in [1000, 2000] {
+            let around = largest_step(&played[(at - 10) * 48..(at + 40) * 48]);
+            assert!(
+                around < steady * 1.6,
+                "at {at} ms: {around} against {steady}"
+            );
+        }
+        // A stream's sound added while deafened plays from its start; a voice added so does not.
+        let (played, _) =
+            kinds_of_tones(&sinks, 200, |feeder| feeder.set_deafened(true), |_, _| {});
+        let window = &played[500 * 48..1900 * 48];
+        assert_eq!((tone_level(window, 1100.0) * 100.0).round() / 100.0, 0.1);
+        assert_eq!(voice_and_stream(&played, 500, 1900), [0.0, 0.1]);
+    }
+
+    #[test]
+    fn a_persons_volume_and_mute_reach_their_voice_and_not_their_streams_sound() {
+        let mut reached = Vec::new();
+        let (played, _) = kinds_of_tones(
+            &VOICE_AND_STREAM,
+            300,
+            |_| {},
+            |pull, feeder| match pull {
+                100 => reached.push(feeder.set_sender(100, Some(2.0), None)),
+                200 => reached.push(feeder.set_sender(100, None, Some(true))),
+                _ => {}
+            },
+        );
+        // Only the voice's sink was reached, each time.
+        assert_eq!(reached, [1, 1]);
+        assert_eq!(voice_and_stream(&played, 700, 1000), [0.1, 0.1]);
+        assert_eq!(voice_and_stream(&played, 1050, 1950), [0.2, 0.1]);
+        assert_eq!(voice_and_stream(&played, 2050, 2950), [0.0, 0.1]);
+    }
+
+    #[test]
+    fn a_streams_sound_has_a_gain_and_a_mute_of_its_own() {
+        let (played, _) = kinds_of_tones(
+            &VOICE_AND_STREAM,
+            400,
+            |_| {},
+            |pull, feeder| match pull {
+                100 => feeder.set_gain(2, 0.5),
+                200 => feeder.set_muted(2, true),
+                300 => {
+                    feeder.set_muted(2, false);
+                    feeder.set_gain(2, 2.0);
+                }
+                _ => {}
+            },
+        );
+        assert_eq!(voice_and_stream(&played, 700, 1000), [0.1, 0.1]);
+        assert_eq!(voice_and_stream(&played, 1050, 1950), [0.1, 0.05]);
+        assert_eq!(voice_and_stream(&played, 2050, 2950), [0.1, 0.0]);
+        assert_eq!(voice_and_stream(&played, 3050, 3950), [0.1, 0.2]);
+        let steady = largest_step(&played[700 * 48..1000 * 48]);
+        for at in [1000, 2000, 3000] {
+            let around = largest_step(&played[(at - 10) * 48..(at + 40) * 48]);
+            assert!(
+                around < steady * 2.4,
+                "at {at} ms: {around} against {steady}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loud_streams_sound_never_tells_its_owner_talking_and_their_voice_still_does() {
+        // Sender 100's stream's sound, loud, on for a second and off for a second over and over;
+        // from 5 s the same sound comes through sender 100's microphone sink too.
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        let clock = Clock(Instant::now());
+        let frames = 500;
+        let loud = tone_packets(400.0, 0.5, frames, |f| (f / 50) % 2 == 1);
+        feeder.add_stream_audio(2, 100, 1.0, false).unwrap();
+        let mut out = vec![0f32; 960];
+        let mut told = Vec::new();
+        for pull in 0..2 * frames {
+            let now = pull as f64 * 10.0;
+            if pull == 500 {
+                feeder.add_with(1, 100, 1.0, false).unwrap();
+            }
+            if pull % 2 == 0 {
+                let frame = pull / 2;
+                if let Some(data) = &loud[frame] {
+                    feeder.packet(&received(2, frame, data.clone(), clock.at(now)));
+                    if pull >= 500 {
+                        feeder.packet(&received(1, frame, data.clone(), clock.at(now)));
+                    }
+                }
+            }
+            out.fill(0.0);
+            side.pull(&mut out, clock.at(now + 20.0), clock.at(now));
+            for report in feeder.collect() {
+                if let Report::Talking { sender, talking } = report {
+                    told.push((pull, sender, talking));
+                }
+            }
+        }
+        // It played, loud.
+        assert!(side.mixer.stream(2).unwrap().stats().packets_received > 200);
+        // Nothing was told before the microphone came; after it, its talk spurts were.
+        assert!(told.iter().all(|(pull, ..)| *pull >= 500), "{told:?}");
+        assert!(told.len() >= 4, "{told:?}");
+        assert!(told.iter().all(|(_, sender, _)| *sender == 100));
+    }
+
+    #[test]
+    fn the_stream_bus_turns_down_the_sound_of_streams_alone_and_keeps_its_gain_with_none_playing_or_no_output()
+     {
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        let clock = Clock(Instant::now());
+        let voice = tone_packets(300.0, 0.1, 400, |_| false);
+        let stream = tone_packets(700.0, 0.1, 400, |_| false);
+        feeder.add_with(1, 100, 1.0, false).unwrap();
+        feeder.add_stream_audio(2, 100, 1.0, false).unwrap();
+        let mut out = vec![0f32; 960];
+        let mut played = Vec::new();
+        let mut pull = |feeder: &mut Feeder, side: &mut AudioSide, at: usize, sinks: &[u64]| {
+            let now = at as f64 * 10.0;
+            if at.is_multiple_of(2) {
+                let frame = at / 2;
+                feeder.packet(&received(
+                    1,
+                    frame,
+                    voice[frame].clone().unwrap(),
+                    clock.at(now),
+                ));
+                for sink in sinks {
+                    let data = stream[frame].clone().unwrap();
+                    feeder.packet(&received(*sink, frame, data, clock.at(now)));
+                }
+            }
+            out.fill(0.0);
+            side.pull(&mut out, clock.at(now + 20.0), clock.at(now));
+            feeder.collect();
+            played.extend(out.chunks(2).map(|pair| pair[0]));
+        };
+        for at in 0..100 {
+            pull(&mut feeder, &mut side, at, &[2]);
+        }
+        // Down to a quarter over 200 ms: the stream's sound only.
+        feeder.set_stream_bus(0.25, Duration::from_millis(200));
+        for at in 100..150 {
+            pull(&mut feeder, &mut side, at, &[2]);
+        }
+        // The stream goes; with no stream's sound playing the bus is set to a half, and a stream's
+        // sound added a second later starts there.
+        feeder.remove(2);
+        feeder.set_stream_bus(0.5, Duration::from_millis(50));
+        for at in 150..250 {
+            pull(&mut feeder, &mut side, at, &[]);
+        }
+        feeder.add_stream_audio(3, 100, 1.0, false).unwrap();
+        for at in 250..300 {
+            pull(&mut feeder, &mut side, at, &[3]);
+        }
+        // The output goes; the bus is set back to 1 meanwhile, over 10 s; once the output is back
+        // the bus is there within 10 ms.
+        side.output_state().note(&StreamEvent::NoDevice);
+        feeder.collect();
+        feeder.set_stream_bus(1.0, Duration::from_secs(10));
+        side.output_state().note(&opened());
+        feeder.collect();
+        for at in 300..400 {
+            pull(&mut feeder, &mut side, at, &[3]);
+        }
+        assert_eq!(voice_and_stream(&played, 700, 1000), [0.1, 0.1]);
+        // A quarter of 0.1 after the ramp, the voice untouched.
+        assert_eq!(voice_and_stream(&played, 1250, 1500)[0], 0.1);
+        let quarter = tone_level(&played[1250 * 48..1500 * 48], 700.0);
+        assert!((quarter - 0.025).abs() < 0.003, "{quarter}");
+        assert_eq!(voice_and_stream(&played, 1550, 2500), [0.1, 0.0]);
+        // The stream's sound added at 2.5 s, from its first frame played (40 ms on, and its fade).
+        assert_eq!(voice_and_stream(&played, 2600, 3000), [0.1, 0.05]);
+        assert_eq!(voice_and_stream(&played, 3050, 4000), [0.1, 0.1]);
+        let steady = largest_step(&played[700 * 48..1000 * 48]);
+        for at in [1000, 2500, 3000] {
+            let around = largest_step(&played[(at - 10) * 48..(at + 40) * 48]);
+            assert!(
+                around < steady * 1.6,
+                "at {at} ms: {around} against {steady}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hold_written_to_the_table_lifts_a_streams_sound_and_never_a_microphone() {
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        let clocks = feeder.played_clocks();
+        let clock = Clock(Instant::now());
+        let tone = tone_packets(440.0, 0.1, 400, |_| false);
+        feeder.add_with(1, 100, 1.0, false).unwrap();
+        feeder.add_stream_audio(2, 100, 1.0, false).unwrap();
+        let mut out = vec![0f32; 960];
+        let stats = |side: &AudioSide, sink: u64| side.mixer.stream(sink).unwrap().stats();
+        for pull in 0..800 {
+            let now = pull as f64 * 10.0;
+            if pull % 2 == 0 {
+                let frame = pull / 2;
+                for sink in [1, 2] {
+                    let data = tone[frame].clone().unwrap();
+                    feeder.packet(&received(sink, frame, data, clock.at(now)));
+                }
+            }
+            match pull {
+                100 => {
+                    clocks.hold(1, Duration::from_millis(100));
+                    clocks.hold(2, Duration::from_millis(100));
+                }
+                300 => {
+                    let (voice, stream) = (stats(&side, 1), stats(&side, 2));
+                    println!("voice {voice:?}\nstream {stream:?}");
+                    assert_eq!(stream.target_delay_ms, 100.0);
+                    assert_eq!(stream.hold_ms, 60.0);
+                    assert!(stream.current_delay_ms >= 98.0, "{stream:?}");
+                    assert!(stream.periods_repeated > 0, "{stream:?}");
+                    assert_eq!(voice.hold_ms, 0.0);
+                    assert!(voice.target_delay_ms < 50.0, "{voice:?}");
+                    let played = clocks.get(2).unwrap();
+                    assert!(
+                        (played.delay.as_secs_f64() * 1000.0 - f64::from(stream.current_delay_ms))
+                            .abs()
+                            < 0.5,
+                        "published delay {:?} against {:?}",
+                        played.delay,
+                        stream.current_delay_ms
+                    );
+                    assert!(played.delay >= Duration::from_millis(98), "{played:?}");
+                    clocks.hold(2, Duration::ZERO);
+                }
+                _ => {}
+            }
+            out.fill(0.0);
+            side.pull(&mut out, clock.at(now + 20.0), clock.at(now));
+            feeder.collect();
+        }
+        let stream = stats(&side, 2);
+        let played = clocks.get(2).unwrap();
+        println!("let go: {stream:?}, {played:?}");
+        assert_eq!((stream.target_delay_ms, stream.hold_ms), (40.0, 0.0));
+        assert!(stream.current_delay_ms <= 40.0 + 15.0, "{stream:?}");
+        assert!(
+            (played.delay.as_secs_f64() * 1000.0 - f64::from(stream.current_delay_ms)).abs() < 0.5,
+            "published delay {:?} against {:?}",
+            played.delay,
+            stream.current_delay_ms
+        );
+    }
+
+    /// A 300 Hz tone of 0.05 with a 4 ms burst of 3 kHz at 0.5 every 250 ms (12 000 samples, the
+    /// first at sample 0), as 20 ms packets without DTX.
+    fn marked_packets(frames: usize) -> Vec<Vec<u8>> {
+        let mut encoder = Encoder::new(false);
+        (0..frames)
+            .map(|n| {
+                let pcm: Vec<f32> = (n * 960..(n + 1) * 960)
+                    .map(|i| {
+                        let t = i as f32 / 48_000.0;
+                        let burst = if i % 12_000 < 192 {
+                            0.5 * (std::f32::consts::TAU * 3_000.0 * t).sin()
+                        } else {
+                            0.0
+                        };
+                        0.05 * (std::f32::consts::TAU * 300.0 * t).sin() + burst
+                    })
+                    .collect();
+                encoder.encode(&pcm)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_played_time_published_for_a_pull_maps_to_the_samples_it_played_within_a_frame() {
+        // A stream's sound held by 100 ms from 2 s to 5 s, so periods are repeated and then taken
+        // out along the way. Each burst heard is placed by the played time of the pull it was heard
+        // in: its sender's sample less the pull's first, against where in the pull it came.
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        let clocks = feeder.played_clocks();
+        let clock = Clock(Instant::now());
+        let packets = marked_packets(400);
+        feeder.add_stream_audio(5, 100, 1.0, false).unwrap();
+        let mut out = vec![0f32; 960];
+        let mut played = Vec::new();
+        let mut published = Vec::new();
+        for pull in 0..790 {
+            let now = pull as f64 * 10.0;
+            if pull % 2 == 0 {
+                let frame = pull / 2;
+                feeder.packet(&received(5, frame, packets[frame].clone(), clock.at(now)));
+            }
+            match pull {
+                200 => clocks.hold(5, Duration::from_millis(100)),
+                500 => clocks.hold(5, Duration::ZERO),
+                _ => {}
+            }
+            out.fill(0.0);
+            side.pull(&mut out, clock.at(now + 20.0), clock.at(now));
+            feeder.collect();
+            played.extend(out.chunks(2).map(|pair| pair[0]));
+            let at = clocks.get(5);
+            if let Some(at) = at {
+                assert_eq!(at.plays_at, clock.at(now + 20.0));
+            }
+            published.push(at);
+        }
+        let stats = side.mixer.stream(5).unwrap().stats();
+        println!("{stats:?}");
+        assert!(
+            stats.periods_repeated > 0 && stats.periods_removed > 0,
+            "{stats:?}"
+        );
+        // Burst onsets: a millisecond whose 3 kHz is loud after two that were quiet.
+        let level: Vec<f32> = played
+            .chunks(48)
+            .map(|ms| tone_level(ms, 3_000.0))
+            .collect();
+        let mut errors = Vec::new();
+        for ms in 2..level.len() {
+            if level[ms] < 0.15 || level[ms - 1] > 0.05 || level[ms - 2] > 0.05 {
+                continue;
+            }
+            let heard = ms * 48;
+            let (pull, into) = (heard / 480, (heard % 480) as i64);
+            let Some(at) = published[pull] else {
+                continue;
+            };
+            // The nearest burst to where the played time puts this place.
+            let sample = i64::from(at.rtp_time) + into;
+            let burst = (sample as f64 / 12_000.0).round() as i64 * 12_000;
+            errors.push(sample - burst);
+        }
+        errors.sort_unstable();
+        println!("{} bursts, off by {errors:?} samples", errors.len());
+        assert!(errors.len() >= 25, "{errors:?}");
+        // Within a frame: a burst heard where the played time says its sample plays, give or take
+        // 960 samples (the codec's own delay and the millisecond the onset is found in included).
+        assert!(errors.iter().all(|e| e.abs() <= 960), "{errors:?}");
+    }
+
+    #[test]
+    fn a_microphones_played_time_is_published_while_it_talks_and_none_in_its_dtx_silence() {
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        let clocks = feeder.played_clocks();
+        let clock = Clock(Instant::now());
+        // A second of talk, a second of silence, twice. The encoder codes the first 200 ms of a
+        // silence before it falls into DTX, and sends a refresh packet every 400 ms in it: those
+        // are the sender's frames, played as such.
+        let talk = tone_packets(400.0, 0.2, 200, |f| (f / 50) % 2 == 1);
+        feeder.add(1, 100).unwrap();
+        let mut out = vec![0f32; 960];
+        let mut published = Vec::new();
+        for pull in 0..400 {
+            let now = pull as f64 * 10.0;
+            if pull % 2 == 0
+                && let Some(data) = &talk[pull / 2]
+            {
+                feeder.packet(&received(1, pull / 2, data.clone(), clock.at(now)));
+            }
+            out.fill(0.0);
+            side.pull(&mut out, clock.at(now + 20.0), clock.at(now));
+            feeder.collect();
+            published.push(clocks.get(1));
+        }
+        // In the talk (away from its edges): each pull's played time, 480 samples after the
+        // last one's; in the DTX silence before its first refresh packet: none.
+        for (from, to) in [(20, 90), (220, 290)] {
+            for pull in from..to {
+                let (a, b) = (published[pull].unwrap(), published[pull + 1].unwrap());
+                assert_eq!(b.rtp_time.wrapping_sub(a.rtp_time), 480, "pull {pull}");
+                assert_eq!(b.plays_at, clock.at((pull + 1) as f64 * 10.0 + 20.0));
+            }
+        }
+        for pull in (130..160).chain(330..358) {
+            assert_eq!(published[pull], None, "pull {pull}");
+        }
+        // Gone with its stream.
+        feeder.remove(1);
+        let mut at = 4_000.0;
+        run(&mut feeder, &mut side, &clock, &mut at, 3);
+        assert_eq!(clocks.get(1), None);
+    }
+
+    #[test]
+    fn the_stream_table_holds_at_most_max_streams_of_both_kinds_together() {
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        let clock = Clock(Instant::now());
+        let mut at = 0.0;
+        // 20 voices, then 20 streams' sound.
+        for sink in 1..=20 {
+            feeder.add(sink, sink).unwrap();
+        }
+        for sink in 21..=40 {
+            feeder
+                .add_stream_audio(sink, sink - 20, 1.0, false)
+                .unwrap();
+        }
+        run(&mut feeder, &mut side, &clock, &mut at, 2);
+        let on_bus = |side: &AudioSide| {
+            mixer_ids(side)
+                .iter()
+                .filter(|id| side.mixer.on_bus(**id) == Some(true))
+                .count()
+        };
+        assert_eq!(feeder.out, MAX_STREAMS);
+        assert_eq!(mixer_ids(&side).len(), MAX_STREAMS);
+        assert_eq!(on_bus(&side), MAX_STREAMS - 20);
+        assert_eq!(side.counts.refused, 0);
+        // Five voices go: five more streams' sound take their places once theirs are back.
+        for sink in 1..=5 {
+            feeder.remove(sink);
+        }
+        run(&mut feeder, &mut side, &clock, &mut at, 4);
+        assert_eq!(feeder.out, MAX_STREAMS);
+        assert_eq!(mixer_ids(&side).len(), MAX_STREAMS);
+        assert_eq!(on_bus(&side), MAX_STREAMS - 15);
+        assert_eq!(side.counts.refused, 0);
+    }
+
+    #[test]
+    fn a_sinks_kind_is_told_and_a_sink_with_a_stream_of_one_kind_is_not_added_as_the_other() {
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        let clock = Clock(Instant::now());
+        let mut at = 0.0;
+        feeder.add(1, 100).unwrap();
+        feeder.add_stream_audio(2, 100, 0.5, false).unwrap();
+        assert_eq!(feeder.kind_of(1), Some(StreamKind::Microphone));
+        assert_eq!(feeder.kind_of(2), Some(StreamKind::StreamAudio));
+        assert_eq!(feeder.kind_of(3), None);
+        run(&mut feeder, &mut side, &clock, &mut at, 2);
+        assert!(feeder.add_stream_audio(1, 100, 1.0, false).is_err());
+        assert!(feeder.add_with(2, 100, 1.0, false).is_err());
+        assert_eq!(feeder.kind_of(1), Some(StreamKind::Microphone));
+        assert_eq!(feeder.kind_of(2), Some(StreamKind::StreamAudio));
+        // Added again as what it is, it keeps its stream.
+        feeder.add_stream_audio(2, 100, 1.0, false).unwrap();
+        run(&mut feeder, &mut side, &clock, &mut at, 2);
+        assert_eq!(mixer_ids(&side), [1, 2]);
+        assert_eq!(feeder.out, 2);
+        // Once a sink and its stream are gone, its id may come back as the other kind.
+        feeder.remove(1);
+        run(&mut feeder, &mut side, &clock, &mut at, 4);
+        feeder.add_stream_audio(1, 100, 1.0, false).unwrap();
+        run(&mut feeder, &mut side, &clock, &mut at, 2);
+        assert_eq!(side.mixer.on_bus(1), Some(true));
+    }
+
+    #[test]
+    fn the_callback_path_with_streams_sound_the_bus_holds_and_played_times_never_allocates_or_frees()
+     {
+        // Two voices with DTX and two streams' sound for 20 s, a third stream's sound coming as
+        // one goes, while another thread reads every played time and writes holds all along (as
+        // the presenter does): holds reached and let go, the bus moved, deafen and a person's
+        // volume and mute changed, a stream's sound's own gain and mute changed, pulls of varied
+        // sizes.
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        let clocks = feeder.played_clocks();
+        let stop = Arc::new(AtomicBool::new(false));
+        let presenter = {
+            let (clocks, stop) = (clocks.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut read = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    for sink in 0..6 {
+                        // Held while the sender's 5th to 12th second plays, let go otherwise.
+                        let played = clocks.get(sink);
+                        read += u64::from(played.is_some());
+                        let second = played.map_or(0, |played| played.rtp_time / 48_000);
+                        let hold = if (5..12).contains(&second) {
+                            90 + sink * 10
+                        } else {
+                            0
+                        };
+                        clocks.hold(sink, Duration::from_millis(hold));
+                    }
+                }
+                read
+            })
+        };
+        let clock = Clock(Instant::now());
+        let frames = 1_000;
+        let voices: Vec<Vec<Option<Vec<u8>>>> = (0..2)
+            .map(|n| {
+                tone_packets(300.0 + 200.0 * n as f32, 0.2, frames, move |f| {
+                    (f / (35 + 9 * n)) % 3 == 2
+                })
+            })
+            .collect();
+        let sounds: Vec<Vec<u8>> = marked_packets(frames);
+        feeder.add(0, 100).unwrap();
+        feeder.add(1, 101).unwrap();
+        feeder.add_stream_audio(2, 100, 1.0, false).unwrap();
+        feeder.add_stream_audio(3, 101, 0.7, false).unwrap();
+        let mut out = vec![0f32; 2 * 4_096];
+        let (mut allocations, mut pulls, mut now) = (0, 0usize, 0.0);
+        let sizes = [256usize, 480, 1_024, 480];
+        let mut next_frame = 0;
+        while next_frame < frames {
+            while (next_frame as f64) * 20.0 <= now && next_frame < frames {
+                let f = next_frame;
+                for (sink, packets) in voices.iter().enumerate() {
+                    if let Some(data) = &packets[f] {
+                        feeder.packet(&received(sink as u64, f, data.clone(), clock.at(now)));
+                    }
+                }
+                for sink in [2, 3, 4] {
+                    if f % 41 != sink as usize {
+                        feeder.packet(&received(sink, f, sounds[f].clone(), clock.at(now)));
+                    }
+                }
+                match f {
+                    200 => feeder.set_stream_bus(0.3, Duration::from_millis(400)),
+                    300 => feeder.set_deafened(true),
+                    350 => {
+                        feeder.set_sender(100, Some(0.4), Some(true));
+                        feeder.set_gain(2, 1.6);
+                    }
+                    450 => {
+                        feeder.set_deafened(false);
+                        feeder.set_muted(3, true);
+                    }
+                    500 => {
+                        feeder.remove(3);
+                        feeder.add_stream_audio(4, 101, 1.0, false).unwrap();
+                    }
+                    700 => feeder.set_stream_bus(1.0, Duration::from_millis(10)),
+                    _ => {}
+                }
+                next_frame += 1;
+            }
+            let size = sizes[pulls % sizes.len()];
+            let block = &mut out[..size * 2];
+            block.fill(0.0);
+            let ((), counted) = watched(|| side.pull(block, clock.at(now + 25.0), clock.at(now)));
+            allocations += counted;
+            pulls += 1;
+            now += size as f64 / 48.0;
+            feeder.collect();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let read = presenter.join().unwrap();
+        assert_eq!(
+            allocations, 0,
+            "the callback allocated or freed {allocations} times"
+        );
+        // It went through what it was meant to: played times read, holds reached and let go.
+        let stream = side.mixer.stream(2).unwrap().stats();
+        println!("{pulls} pulls, {read} played times read; {stream:?}");
+        assert!(pulls > 1_500 && read > 1_000, "{pulls} {read}");
+        assert!(
+            stream.periods_repeated > 0 && stream.periods_removed > 0,
+            "{stream:?}"
+        );
+        assert!(!side.mixer.contains(3) && side.mixer.on_bus(4) == Some(true));
     }
 }

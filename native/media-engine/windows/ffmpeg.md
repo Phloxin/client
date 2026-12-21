@@ -7,14 +7,16 @@ a bitrate change brings no key frame). Quick Sync needs no patch.
 The build is lean: `--disable-everything` and
 only what the engine calls on Windows: libavcodec, libavutil and an empty libavfilter (the
 bindings link all three), the encoders `h264_qsv`, `h264_nvenc` and `mjpeg` (the preview), the
-D3D11VA and QSV hardware contexts. No programs, no libavformat, libswscale, libswresample or
+D3D11VA and QSV hardware contexts, and for the `decode` feature the decoders `h264`, `vp9`, `av1`
+and `libdav1d` (dav1d, built from its source as a static library) with the D3D11VA hardware
+decoding of the three. No programs, no libavformat, libswscale, libswresample or
 libavdevice. LGPL only. The script's header lists why each piece is there. Its prefix holds
 `bin` (the three DLLs), `include`, `lib` (MSVC import libraries) and `share/licenses` (FFmpeg's
 `COPYING.LGPLv2.1` and the licences of libvpl, winpthreads and nv-codec-headers).
 
 1. A portable MSYS2 with the UCRT64 packages, in
    a directory of your choice, `<msys64>` below (gcc, binutils, make, diffutils, patch, tar, xz,
-   curl, pkgconf, nasm, libvpl, ffnvcodec-headers). The GitHub workflows use the
+   curl, pkgconf, nasm, meson, ninja, libvpl, ffnvcodec-headers). The GitHub workflows use the
    `msys2/setup-msys2` action with the same packages.
 2. Copy this directory and the patch to the machine, keeping `windows/` beside the patch.
 3. Run the script in UCRT64 (a full build took about 19 minutes on a 4-core
@@ -29,7 +31,12 @@ libavdevice. LGPL only. The script's header lists why each piece is there. Its p
    <msys64>\usr\bin\bash.exe -l <path>/windows/ffmpeg-build.sh <work> <prefix>
    ```
    From ssh, start it as a scheduled task so a dropped
-   connection does not end it.
+   connection does not end it. On the test laptop (4 cores) the whole run, dav1d included, took
+   about 9 minutes; the work directory keeps the downloaded tarballs, so a second run does not
+   fetch them again. The test laptop's prefix is `C:\Users\Chris\pylon\ffmpeg-9.0.2-engine`,
+   the default of `-FfmpegDir` in `native/check.ps1`, which links and loads it for the `decode`
+   feature. A MSYS2 without meson and ninja gets them with
+   `pacman -S --needed mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja`.
 4. Build the sidecar against it, from `native/media-engine` in an MSVC developer environment:
    ```
    set FFMPEG_DIR=<the install prefix as a Windows path, for example C:\pylon\ffmpeg-9.0.2-engine>

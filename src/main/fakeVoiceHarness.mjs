@@ -20,7 +20,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createNativeVoice } from '../renderer/src/lib/soup/nativeVoice.js'
-import { createVoiceHost } from './voiceHost.js'
+import { createVoiceHost, voiceVideoStatus } from './voiceHost.js'
 
 export const FAKE_VOICE_SIDECAR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -65,6 +65,7 @@ export const callParams = (overrides = {}) => ({
   settings: testSettings(),
   muted: false,
   deafened: false,
+  video: false,
   ...overrides
 })
 
@@ -93,6 +94,7 @@ export function createVoiceRig({
   const logs = []
   const watchers = []
   const listeners = new Set()
+  let flushes = 0
   const capture =
     (level) =>
     (...parts) =>
@@ -140,7 +142,14 @@ export function createVoiceRig({
       settingShown: existsSync(binary),
       setting: rig.enabled === true,
       override: null,
-      voice: host.lastVoice()
+      voice: host.lastVoice(),
+      video: voiceVideoStatus({
+        video: host.lastVideo(),
+        frameBridge: rig.frameBridge !== false,
+        hardwareAcceleration: rig.hardwareAcceleration !== false,
+        gpuCompositing: rig.gpuCompositing !== false,
+        notShown: rig.notShown ?? null
+      })
     }),
     start: () =>
       Promise.resolve().then(() =>
@@ -227,6 +236,34 @@ export function createVoiceRig({
     control(message) {
       const child = latest()
       if (child?.connected) child.send(message)
+    },
+    // Resolves once the newest fake has handled every line written to it before (by the host or
+    // by the test) and every message it sends over IPC before that has reached the rig: what it
+    // read is in `received`, what it refused in `protocolErrors`. Rejects after `timeoutMs`.
+    // A request is written once main's request call ran: requests made through nativeVoice.js are
+    // written a turn later, so this lets the turn end first. The fake's own output (its answers
+    // and events, read by the host) is another channel, which this does not wait for.
+    async flush({ timeoutMs = 3000 } = {}) {
+      await new Promise((resolve) => setImmediate(resolve))
+      const child = latest()
+      if (!child?.stdin?.writable || child.exitedAt != null) {
+        throw new Error('no fake to flush: the newest one is gone')
+      }
+      const id = ++flushes
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.off('message', on)
+          reject(new Error('the fake did not read the lines written before the flush in time'))
+        }, timeoutMs)
+        const on = (message) => {
+          if (message?.flushed !== id) return
+          clearTimeout(timer)
+          child.off('message', on)
+          resolve()
+        }
+        child.on('message', on)
+        child.stdin.write(`${JSON.stringify({ test_flush: { id } })}\n`)
+      })
     },
     // Closes everything and kills what is left; resolves once every fake is gone.
     async cleanup() {

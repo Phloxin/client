@@ -10,6 +10,8 @@
 //   cargo run --release -p pylon-voice-playout --example measure -- --quick (30 s calls, 5 min skew)
 //   ... -- --cpu      (the CPU figures only)
 //   ... -- --only tone (only the profiles whose name holds "tone")
+//   ... -- --sender-stall (only a share's sound through sender stalls, for each candidate of
+//                          the share sound's settings; nothing else)
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -753,7 +755,10 @@ fn networks(quick: bool, only: Option<&str>) {
             jobs.push((
                 scenario.clone(),
                 "underrun raise held 2 s".to_owned(),
-                with(|c| c.underrun_hold_ms = 2_000),
+                with(|c| {
+                    c.underrun_hold_ms = 2_000;
+                    c.lone_underrun_hold_ms = 2_000;
+                }),
             ));
             jobs.push((
                 scenario.clone(),
@@ -766,6 +771,7 @@ fn networks(quick: bool, only: Option<&str>) {
                 with(|c| {
                     c.jitter_percentile = 0.95;
                     c.underrun_hold_ms = 2_000;
+                    c.lone_underrun_hold_ms = 2_000;
                 }),
             ));
             jobs.push((
@@ -817,7 +823,10 @@ fn networks(quick: bool, only: Option<&str>) {
             jobs.push((
                 scenario.clone(),
                 "underrun raise held 2 s".to_owned(),
-                with(|c| c.underrun_hold_ms = 2_000),
+                with(|c| {
+                    c.underrun_hold_ms = 2_000;
+                    c.lone_underrun_hold_ms = 2_000;
+                }),
             ));
         }
     }
@@ -1130,8 +1139,317 @@ fn decoders() {
     );
 }
 
+// ---- A share's sound after a sender's stall ---------------------------------------------------
+
+/// The share sound's settings with one change for each candidate: how long a packet the stream
+/// ran dry for keeps the target raised, and how the delay comes down after it.
+fn stall_candidates() -> Vec<(String, PlayoutConfig)> {
+    // (name, raise held ms, drop every ms, drop after ms, drop above target ms, accelerate at most)
+    // Each candidate keeps its raise as long after a lone dry spell as after one that repeats,
+    // and counts the burst that ends one in the percentile, as a share's sound did before it had
+    // rules of its own for both; the last row is the share's sound as it is now.
+    let today = PlayoutConfig {
+        min_target_ms: 40,
+        ..PlayoutConfig::default()
+    };
+    let changes: [(&str, u32, u32, u32, u32, f32); 11] = [
+        ("today: raise held 10 s", 10_000, 1_000, 2_000, 60, 1.0),
+        ("raise held 5 s", 5_000, 1_000, 2_000, 60, 1.0),
+        ("raise held 2 s", 2_000, 1_000, 2_000, 60, 1.0),
+        ("raise held 1 s", 1_000, 1_000, 2_000, 60, 1.0),
+        ("held 2 s, drop every 500 ms", 2_000, 500, 2_000, 60, 1.0),
+        ("held 2 s, drops*", 2_000, 250, 500, 20, 1.0),
+        (
+            "held 2 s, accelerate <= 15 %",
+            2_000,
+            1_000,
+            2_000,
+            60,
+            0.15,
+        ),
+        (
+            "held 2 s, drops*, accelerate <= 15 %",
+            2_000,
+            250,
+            500,
+            20,
+            0.15,
+        ),
+        (
+            "held 2 s, drops*, accelerate <= 25 %",
+            2_000,
+            250,
+            500,
+            20,
+            0.25,
+        ),
+        (
+            "held 5 s, drops*, accelerate <= 15 %",
+            5_000,
+            250,
+            500,
+            20,
+            0.15,
+        ),
+        (
+            "held 10 s, drops*, accelerate <= 15 %",
+            10_000,
+            250,
+            500,
+            20,
+            0.15,
+        ),
+    ];
+    assert_eq!(
+        (
+            today.underrun_hold_ms,
+            today.drop_interval_ms,
+            today.drop_after_ms,
+            today.drop_above_target_ms,
+            today.accelerate_max_rate
+        ),
+        (10_000, 1_000, 2_000, 60, 1.0)
+    );
+    assert_eq!(
+        (today.lone_underrun_hold_ms, today.burst_with_underrun),
+        (10_000, false)
+    );
+    let mut candidates: Vec<(String, PlayoutConfig)> = changes
+        .into_iter()
+        .map(|(name, hold, interval, after, above, rate)| {
+            (
+                name.to_owned(),
+                PlayoutConfig {
+                    underrun_hold_ms: hold,
+                    lone_underrun_hold_ms: hold,
+                    drop_interval_ms: interval,
+                    drop_after_ms: after,
+                    drop_above_target_ms: above,
+                    accelerate_max_rate: rate,
+                    ..today
+                },
+            )
+        })
+        .collect();
+    candidates.push((
+        "built: lone 2 s, repeated 10 s, burst with it, drops*, accelerate <= 15 %".to_owned(),
+        PlayoutConfig::stream_audio(),
+    ));
+    candidates
+}
+
+/// Runs `jobs` on every core, keeping their order.
+fn in_parallel<T: Send>(jobs: Vec<Box<dyn FnOnce() -> T + Send + '_>>) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let jobs = std::sync::Mutex::new(jobs.into_iter().enumerate().collect::<VecDeque<_>>());
+    let done = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let Some((index, job)) = jobs.lock().unwrap().pop_front() else {
+                        break;
+                    };
+                    let out = job();
+                    done.lock().unwrap().push((index, out));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, out)| out).collect()
+}
+
+fn seconds(ms: Option<f64>) -> String {
+    ms.map_or("not back".to_owned(), |ms| format!("{:.1}", ms / 1000.0))
+}
+
+/// A share's sound through sender stalls (packets late, none lost) for each candidate: one stall,
+/// stalls that come again and again, and ordinary jitter and loss.
+fn sender_stall() {
+    use common::stall::*;
+    let started = Instant::now();
+    let candidates = stall_candidates();
+    let quiet = Network {
+        base_ms: 20.0,
+        jitter: Jitter::HalfNormal { sigma_ms: 1.0 },
+        loss: Loss::None,
+        duplicate: 0.0,
+    };
+
+    println!(
+        "drops*: a frame dropped every 250 ms at most, once the delay has been more than 20 ms over the target for 500 ms (today: every 1 s, 60 ms, 2 s). accelerate <= x: at most that share of the output taken out (today: 15 % rising to 100 % at 500 ms over the target).\n"
+    );
+    println!("## One 300 ms sender stall at 8 s (40 s of sound)\n");
+    println!(
+        "| sound | candidate | lag before | peak | target raised (s) | back within 20 ms (s) | lag at +2/+4/+6/+8/+12 s | largest skip or repeat (ms) | largest in loud sound | most taken out in 1 s (ms) | frames dropped | period cuts |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    let sounds = [
+        ("music", stereo_music(40.0, 5)),
+        ("music 2", stereo_music(40.0, 11)),
+        ("notes", stereo_notes(40.0, 5)),
+        ("tone", stereo_tone(40.0)),
+    ];
+    let mut jobs: Vec<Box<dyn FnOnce() -> String + Send + '_>> = Vec::new();
+    for (sound_name, sound) in &sounds {
+        for (name, config) in &candidates {
+            let (sound_name, name, config) = (*sound_name, name.clone(), *config);
+            jobs.push(Box::new(move || {
+                let levels = Levels::of(sound);
+                let arrivals = arrivals(&sound.sent, &[8_000.0], 300.0, quiet, 7);
+                let run = play_share(&arrivals, 40.0, config);
+                let d = descent(&run, &levels, 8_000.0, 300.0);
+                let at = |s: usize| d.each_second[s].map_or("-".to_owned(), |l| format!("{l:.0}"));
+                let dropped = d
+                    .changes
+                    .iter()
+                    .filter(|c| c.cause == Cause::FrameDropped)
+                    .count();
+                let cuts: u64 = d
+                    .changes
+                    .iter()
+                    .filter(|c| c.cause == Cause::PeriodsOut)
+                    .map(|c| c.count)
+                    .sum();
+                format!(
+                    "| {sound_name} | {name} | {:.0} | {:.0} | {} | {} | {}/{}/{}/{}/{} | {:.1} | {:.1} | {:.0} | {dropped} | {cuts} |",
+                    d.before_ms,
+                    d.peak_ms,
+                    seconds(d.target_back_ms),
+                    seconds(d.back_ms),
+                    at(2),
+                    at(4),
+                    at(6),
+                    at(8),
+                    at(12),
+                    d.largest_ms(),
+                    d.largest_loud_ms(),
+                    d.most_taken_in_a_second_ms(),
+                )
+            }));
+        }
+    }
+    for row in in_parallel(jobs) {
+        println!("{row}");
+    }
+
+    println!(
+        "\n## 300 ms sender stalls again and again, from 5 s to 55 s (60 s of sound; counted from 4 s)\n"
+    );
+    println!(
+        "| sound | stalls every | candidate | stalls | underruns heard | concealment played while dry (ms) | mean lag (ms) | greatest lag (ms) | frames dropped |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    let music = stereo_music(60.0, 5);
+    let notes = stereo_notes(60.0, 5);
+    let mut jobs: Vec<Box<dyn FnOnce() -> String + Send + '_>> = Vec::new();
+    for (sound_name, sound) in [("music", &music), ("notes", &notes)] {
+        for every_s in [3.0, 8.0, 15.0] {
+            for (name, config) in &candidates {
+                let (name, config) = (name.clone(), *config);
+                jobs.push(Box::new(move || {
+                    let stalls = every(5_000.0, every_s * 1000.0, 55_000.0);
+                    let arrivals = arrivals(&sound.sent, &stalls, 300.0, quiet, 7);
+                    let run = play_share(&arrivals, 60.0, config);
+                    let s = summary(&run, 4_000.0);
+                    format!(
+                        "| {sound_name} | {every_s} s | {name} | {} | {} | {:.0} | {:.0} | {:.0} | {} |",
+                        stalls.len(),
+                        s.underruns,
+                        s.inserted_ms,
+                        s.mean_lag_ms,
+                        s.max_lag_ms,
+                        s.dropped
+                    )
+                }));
+            }
+        }
+    }
+    for row in in_parallel(jobs) {
+        println!("{row}");
+    }
+
+    println!("\n## Ordinary jitter and loss, no stall (60 s of music; counted from 4 s)\n");
+    println!(
+        "| path | candidate | underruns heard | concealment played while dry (ms) | lost | concealed (ms) | mean lag (ms) | greatest lag (ms) | frames dropped | taken out by periods (ms) |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|");
+    let paths = [
+        (
+            "jitter 30 ms (half-normal sigma)",
+            Network {
+                jitter: Jitter::HalfNormal { sigma_ms: 30.0 },
+                ..Network::clean()
+            },
+        ),
+        (
+            "jitter 30 ms (lognormal sd)",
+            Network {
+                jitter: Jitter::LogNormal { sd_ms: 30.0 },
+                ..Network::clean()
+            },
+        ),
+        (
+            "1 % loss",
+            Network {
+                loss: Loss::Random(0.01),
+                ..Network::clean()
+            },
+        ),
+        (
+            "3 % loss",
+            Network {
+                loss: Loss::Random(0.03),
+                ..Network::clean()
+            },
+        ),
+        (
+            "10 % loss",
+            Network {
+                loss: Loss::Random(0.10),
+                ..Network::clean()
+            },
+        ),
+    ];
+    let mut jobs: Vec<Box<dyn FnOnce() -> String + Send + '_>> = Vec::new();
+    for (path, network) in paths {
+        for (name, config) in &candidates {
+            let (name, config, music) = (name.clone(), *config, &music);
+            jobs.push(Box::new(move || {
+                let arrivals = arrivals(&music.sent, &[], 0.0, network, 13);
+                let run = play_share(&arrivals, 60.0, config);
+                let s = summary(&run, 4_000.0);
+                format!(
+                    "| {path} | {name} | {} | {:.0} | {} | {:.0} | {:.0} | {:.0} | {} | {:.0} |",
+                    s.underruns,
+                    s.inserted_ms,
+                    s.lost,
+                    s.concealed_ms,
+                    s.mean_lag_ms,
+                    s.max_lag_ms,
+                    s.dropped,
+                    s.accelerated_ms
+                )
+            }));
+        }
+    }
+    for row in in_parallel(jobs) {
+        println!("{row}");
+    }
+    println!(
+        "\n(sender stalls took {:.0} s)",
+        started.elapsed().as_secs_f64()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--sender-stall") {
+        sender_stall();
+        return;
+    }
     let quick = args.iter().any(|a| a == "--quick");
     let cpu_only = args.iter().any(|a| a == "--cpu");
     let only = args

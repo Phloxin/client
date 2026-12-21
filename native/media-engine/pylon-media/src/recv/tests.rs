@@ -1,9 +1,10 @@
 // The receiving session against a stand-in for the node on loopback: a second str0m, ICE-lite and
-// the DTLS server, that sends Opus as the node's consumers do (each consumer's SSRC and mid, the
-// router's payload type and extension ids, the sender's audio level beside them) and records the
-// feedback it gets back.
+// the DTLS server, that sends Opus and pictures as the node's consumers do (each consumer's SSRC,
+// RTX SSRC and mid, the router's payload types and extension ids, the sender's audio level beside
+// them), resends what is NACKed on the RTX stream, and records the feedback it gets back.
 
 use std::{
+    collections::HashSet,
     net::UdpSocket,
     sync::{
         Mutex,
@@ -31,18 +32,25 @@ use crate::{
 enum Do {
     /// Makes a consumer on the receive transport: its mid and SSRC.
     Consume(String, u32),
+    /// Makes a video consumer: its mid, SSRC and RTX SSRC.
+    ConsumeVideo(String, u32, u32),
     /// Sends one packet of a consumer. The sequence number is the extended one, as SRTP needs it.
     Send { ssrc: u32, seq: u64, timestamp: u32, marker: bool, payload: Vec<u8> },
+    /// Sends one packet of a video consumer on payload type `pt`, kept for resending. With `lose`
+    /// its first sending is lost on the way; what is resent on the RTX stream is not.
+    SendVideo { ssrc: u32, pt: u8, seq: u64, timestamp: u32, marker: bool, payload: Vec<u8>, lose: bool },
     /// Takes new ICE credentials, as the node does for `RestartIce`, and answers with them. Unlike
     /// the node, it no longer takes the old ones.
     RestartIce(Sender<IceCreds>),
 }
 
-/// The feedback the stand-in got: NACKs in all, and whether transport-wide feedback came.
+/// The feedback the stand-in got: NACKs in all, whether transport-wide feedback came, key frame
+/// requests in all.
 #[derive(Clone, Copy, Debug, Default)]
 struct Feedback {
     nacks: u64,
     transport_wide: bool,
+    key_frames: u64,
 }
 
 /// The audio level the stand-in sends with the packet of extended sequence number `seq`: each
@@ -62,15 +70,22 @@ fn audio_level_id(caps: &Value) -> u8 {
         .unwrap() as u8
 }
 
-/// The stand-in: the router's Opus and audio extensions, the receive transport's parameters as the
-/// node sends them, and the Opus payload type.
-fn stand_in(caps: &Value) -> (Rtc, UdpSocket, Value, u8) {
+/// The stand-in: the router's Opus and audio extensions, with `video` its video codecs (with their
+/// RTX) and video extensions too, the receive transport's parameters as the node sends them, and
+/// the Opus payload type.
+fn stand_in_of(caps: &Value, video: bool) -> (Rtc, UdpSocket, Value, u8) {
+    stand_in_stamping(caps, video, true)
+}
+
+/// `stand_in_of`, putting a transport-wide sequence number on its audio packets only with
+/// `stamp_twcc`: the node puts none on the packets of a consumer that does not take transport-cc.
+fn stand_in_stamping(caps: &Value, video: bool, stamp_twcc: bool) -> (Rtc, UdpSocket, Value, u8) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     let wire = RecvWire::from_router_capabilities(caps).unwrap();
-    let mut exts = ExtensionMap::empty();
-    exts.set(wire.mid_id.unwrap(), Extension::RtpMid);
-    exts.set(wire.twcc_id.unwrap(), Extension::TransportSequenceNumber);
+    let video = video.then(|| RecvVideoWire::from_router_capabilities(caps, &wire));
+    let stamped = RecvWire { twcc_id: wire.twcc_id.filter(|_| stamp_twcc), ..wire.clone() };
+    let mut exts = extension_map(&stamped, video.as_ref());
     exts.set(audio_level_id(caps), Extension::AudioLevel);
     let mut config = Rtc::builder()
         .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
@@ -79,7 +94,14 @@ fn stand_in(caps: &Value) -> (Rtc, UdpSocket, Value, u8) {
         .clear_codecs()
         .set_extension_map(exts)
         .set_stats_interval(Some(Duration::from_millis(200)));
+    if video.is_some() {
+        // A sender report of the voices within a second, as of the pictures.
+        config = config.set_rtcp_report_interval_audio(Duration::from_secs(1));
+    }
     add_opus(config.codec_config(), wire.pt);
+    if let Some(video) = &video {
+        add_video_codecs(config.codec_config(), video);
+    }
     let mut rtc = config.build(Instant::now());
     rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
     let (credentials, fingerprint) = {
@@ -95,6 +117,10 @@ fn stand_in(caps: &Value) -> (Rtc, UdpSocket, Value, u8) {
         "dtls_parameters": { "role": "auto", "fingerprints": [{ "algorithm": "sha-256", "value": fingerprint }] },
     });
     (rtc, socket, transport, wire.pt)
+}
+
+fn stand_in(caps: &Value) -> (Rtc, UdpSocket, Value, u8) {
+    stand_in_of(caps, false)
 }
 
 /// What the path between the session and the stand-in does to datagrams, either way.
@@ -128,8 +154,27 @@ impl PathFault {
     }
 }
 
-fn run_stand_in(mut rtc: Rtc, socket: UdpSocket, pt: u8, todo: Receiver<Do>, feedback: Arc<Mutex<Feedback>>, path: Arc<PathFault>, stop: Arc<AtomicBool>) {
-    socket.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+/// The SSRC and 16-bit sequence number of an SRTP packet, whose header stays clear; `None` for
+/// RTCP and anything else.
+fn rtp_ssrc_seq(datagram: &[u8]) -> Option<(u32, u16)> {
+    if datagram.len() < 12 || datagram[0] >> 6 != 2 || (192..=223).contains(&datagram[1]) {
+        return None;
+    }
+    Some((u32::from_be_bytes(datagram[8..12].try_into().unwrap()), u16::from_be_bytes([datagram[2], datagram[3]])))
+}
+
+/// What the stand-in shares with the test besides its feedback.
+#[derive(Default)]
+struct StandInTaps {
+    /// Packets whose first sending is lost, by SSRC and 16-bit sequence number.
+    lose: Mutex<HashSet<(u32, u16)>>,
+    /// The SSRC whose packets' sending instants are kept, and those instants by sequence number.
+    timed: Mutex<Option<(u32, HashMap<u16, Instant>)>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stand_in(mut rtc: Rtc, socket: UdpSocket, pt: u8, todo: Receiver<Do>, feedback: Arc<Mutex<Feedback>>, path: Arc<PathFault>, taps: Arc<StandInTaps>, stop: Arc<AtomicBool>) {
+    let socket = engine::StandInSocket::new(socket);
     let local = socket.local_addr().unwrap();
     let mut buffer = vec![0u8; 2000];
     let mut told = false;
@@ -143,11 +188,22 @@ fn run_stand_in(mut rtc: Rtc, socket: UdpSocket, pt: u8, todo: Receiver<Do>, fee
                     api.declare_media(mid.as_str().into(), MediaKind::Audio);
                     api.declare_stream_tx(Ssrc::from(ssrc), None, mid.as_str().into(), None);
                 }
+                Do::ConsumeVideo(mid, ssrc, rtx) => {
+                    api.declare_media(mid.as_str().into(), MediaKind::Video);
+                    api.declare_stream_tx(Ssrc::from(ssrc), Some(Ssrc::from(rtx)), mid.as_str().into(), None);
+                }
                 Do::Send { ssrc, seq, timestamp, marker, payload } => {
                     let level = level_of(seq);
                     let ext_vals = ExtensionValues { audio_level: Some(level.dbov), voice_activity: Some(level.voice), ..Default::default() };
                     let write = RtpWrite::new(pt.into(), SeqNo::from(seq), timestamp, Instant::now(), payload).marker(marker).nackable(false).ext_vals(ext_vals);
                     api.stream_tx(&Ssrc::from(ssrc)).expect("a consumer of the test").write_rtp(write);
+                }
+                Do::SendVideo { ssrc, pt, seq, timestamp, marker, payload, lose } => {
+                    if lose {
+                        taps.lose.lock().unwrap().insert((ssrc, seq as u16));
+                    }
+                    let write = RtpWrite::new(pt.into(), SeqNo::from(seq), timestamp, Instant::now(), payload).marker(marker).nackable(true);
+                    api.stream_tx(&Ssrc::from(ssrc)).expect("a video consumer of the test").write_rtp(write);
                 }
                 Do::RestartIce(answer) => {
                     let creds = IceCreds::new();
@@ -161,14 +217,22 @@ fn run_stand_in(mut rtc: Rtc, socket: UdpSocket, pt: u8, todo: Receiver<Do>, fee
                 Output::Timeout(at) => break at,
                 // What it sends crosses the path, which may lose it.
                 Output::Transmit(transmit) => {
-                    if !path.drops(&mut lottery) {
-                        let _ = socket.send_to(&transmit.contents, transmit.destination);
+                    let header = rtp_ssrc_seq(&transmit.contents);
+                    if header.is_some_and(|header| taps.lose.lock().unwrap().remove(&header)) || path.drops(&mut lottery) {
+                        continue;
+                    }
+                    let _ = socket.send_to(&transmit.contents, transmit.destination);
+                    if let (Some((ssrc, seq)), Some((timed, sent))) = (header, taps.timed.lock().unwrap().as_mut())
+                        && ssrc == *timed
+                    {
+                        sent.insert(seq, Instant::now());
                     }
                 }
                 Output::Event(RtcEvent::MediaEgressStats(stats)) => {
                     nacks.insert(stats.mid, stats.nacks);
                     feedback.lock().unwrap().nacks = nacks.values().sum();
                 }
+                Output::Event(RtcEvent::KeyframeRequest(_)) => feedback.lock().unwrap().key_frames += 1,
                 // The loss of what it sent comes from the transport-wide feedback alone.
                 Output::Event(RtcEvent::PeerStats(stats)) if stats.egress_loss_fraction.is_some() => feedback.lock().unwrap().transport_wide = true,
                 Output::Event(_) => {}
@@ -203,19 +267,31 @@ struct Loopback {
     feedback: Arc<Mutex<Feedback>>,
     /// What the path between the session and the stand-in does to what crosses it.
     path: Arc<PathFault>,
+    taps: Arc<StandInTaps>,
     stop: Arc<AtomicBool>,
     node: Option<JoinHandle<()>>,
 }
 
 impl Loopback {
     fn open(caps: Value, e2ee: bool) -> Loopback {
-        Loopback::open_on(caps, e2ee, PathFault::default())
+        Loopback::open_on(caps, e2ee, false, PathFault::default())
+    }
+
+    /// A session that receives pictures, toward a stand-in that sends them.
+    fn open_video(caps: Value, e2ee: bool) -> Loopback {
+        Loopback::open_on(caps, e2ee, true, PathFault::default())
     }
 
     /// Opened with the path as `path` has it from the session's first datagram.
-    fn open_on(caps: Value, e2ee: bool, path: PathFault) -> Loopback {
-        let (mut rtc, socket, transport, pt) = stand_in(&caps);
-        let (session, opened, events, packets) = RecvSession::open(RecvParams { router_rtp_capabilities: caps, transport, e2ee }).unwrap();
+    fn open_on(caps: Value, e2ee: bool, video: bool, path: PathFault) -> Loopback {
+        Loopback::open_stamping(caps, e2ee, video, path, true)
+    }
+
+    /// `open_on`, toward a stand-in that puts transport-wide sequence numbers on its audio packets
+    /// only with `stamp_twcc`.
+    fn open_stamping(caps: Value, e2ee: bool, video: bool, path: PathFault, stamp_twcc: bool) -> Loopback {
+        let (mut rtc, socket, transport, pt) = stand_in_stamping(&caps, video, stamp_twcc);
+        let (session, opened, events, packets) = RecvSession::open(RecvParams { router_rtp_capabilities: caps, transport, e2ee, video }).unwrap();
         assert_eq!(opened.dtls_parameters["role"], "client");
         let fingerprint = opened.dtls_parameters["fingerprints"][0]["value"].as_str().unwrap();
         let bytes = fingerprint.split(':').map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
@@ -227,12 +303,13 @@ impl Loopback {
         let (todo, jobs) = mpsc::channel();
         let feedback = Arc::new(Mutex::new(Feedback::default()));
         let path = Arc::new(path);
+        let taps = Arc::new(StandInTaps::default());
         let stop = Arc::new(AtomicBool::new(false));
         let node = {
-            let (feedback, path, stop) = (feedback.clone(), path.clone(), stop.clone());
-            std::thread::spawn(move || run_stand_in(rtc, socket, pt, jobs, feedback, path, stop))
+            let (feedback, path, taps, stop) = (feedback.clone(), path.clone(), taps.clone(), stop.clone());
+            std::thread::spawn(move || run_stand_in(rtc, socket, pt, jobs, feedback, path, taps, stop))
         };
-        Loopback { session, events, packets, todo, feedback, path, stop, node: Some(node) }
+        Loopback { session, events, packets, todo, feedback, path, taps, stop, node: Some(node) }
     }
 
     /// The next event `wanted` takes, within 5 s.
@@ -278,6 +355,24 @@ impl Loopback {
         sink
     }
 
+    /// A video consumer with these RTP parameters, on the session and on the node.
+    fn consume_video(&mut self, rtp: Value, e2ee: Option<SinkE2ee>) -> VideoSinkAdded {
+        self.consume_video_with(rtp, e2ee, None)
+    }
+
+    /// `consume_video`, with the sink's packets tapped when `tap` is given.
+    fn consume_video_with(&mut self, rtp: Value, e2ee: Option<SinkE2ee>, tap: Option<mpsc::SyncSender<TappedPacket>>) -> VideoSinkAdded {
+        let encoding = &rtp["encodings"][0];
+        let (mid, ssrc, rtx) = (rtp["mid"].as_str().unwrap().to_string(), encoding["ssrc"].as_u64().unwrap() as u32, encoding["rtx"]["ssrc"].as_u64().unwrap() as u32);
+        let params = VideoSinkParams { rtp_parameters: rtp, e2ee };
+        let sink = match tap {
+            None => self.session.add_video_sink(params),
+            Some(tap) => self.session.add_video_sink_tapped(params, tap),
+        };
+        self.todo.send(Do::ConsumeVideo(mid, ssrc, rtx)).unwrap();
+        sink.unwrap()
+    }
+
     fn send(&self, ssrc: u32, seq: u64, timestamp: u32, marker: bool, payload: Vec<u8>) {
         self.todo.send(Do::Send { ssrc, seq, timestamp, marker, payload }).unwrap();
     }
@@ -321,6 +416,7 @@ impl Loopback {
     }
 }
 
+
 /// Lets a command reach the session's thread before what depends on it is sent.
 fn settle() {
     std::thread::sleep(Duration::from_millis(50));
@@ -351,7 +447,16 @@ fn opus(tag: u8, n: u64) -> Vec<u8> {
 
 #[test]
 fn each_sinks_packets_come_out_in_arrival_order_with_their_rtp_fields() {
-    let mut lo = Loopback::open(caps_opus(), false);
+    each_sinks_packets_in_arrival_order(false);
+}
+
+#[test]
+fn in_a_call_that_receives_pictures_each_sinks_packets_come_out_in_arrival_order_with_their_rtp_fields() {
+    each_sinks_packets_in_arrival_order(true);
+}
+
+fn each_sinks_packets_in_arrival_order(video: bool) {
+    let mut lo = Loopback::open_on(caps_opus(), false, video, PathFault::default());
     // Two remote speakers. b's consumer does not list the audio level, which the node writes only
     // on a consumer that does: the stand-in writes it anyway, and the session hands out none.
     let a = lo.consume(opus_consumer("0", 1111), None);
@@ -432,8 +537,17 @@ fn engine_sealing(counter: u32, epoch: u8, key: [u8; KEY_LEN]) -> Encryption {
 
 #[test]
 fn encrypted_packets_open_with_their_senders_keys_through_a_key_change_and_the_rest_are_counted() {
+    encrypted_packets_through_a_key_change(false);
+}
+
+#[test]
+fn in_a_call_that_receives_pictures_encrypted_packets_open_through_a_key_change_and_the_rest_are_counted() {
+    encrypted_packets_through_a_key_change(true);
+}
+
+fn encrypted_packets_through_a_key_change(video: bool) {
     let v1 = pylon_e2ee::Format::from_id(1).unwrap();
-    let mut lo = Loopback::open(caps_opus(), true);
+    let mut lo = Loopback::open_on(caps_opus(), true, video, PathFault::default());
     // Sender 11's microphone, sealed by its own process (kid 0); sender 22's stream audio, sealed
     // by its native engine; sender 33's microphone, whose keys never come.
     let mic = |sender| SinkE2ee { sender, source: SourceBinding { tag: 1, stream_key: None } };
@@ -539,7 +653,9 @@ fn nacks_and_transport_wide_feedback_go_only_to_a_consumer_that_takes_them() {
             feedback.push(json!({ "type": "transport-cc", "parameter": "" }));
         }
         rtp["codecs"][0]["rtcpFeedback"] = json!(feedback);
-        let mut lo = Loopback::open(caps_opus(), false);
+        // The node puts a transport-wide sequence number only on the packets of a consumer that
+        // takes transport-cc.
+        let mut lo = Loopback::open_stamping(caps_opus(), false, false, PathFault::default(), transport_cc);
         lo.consume(rtp, None);
         lo.connected();
         settle();
@@ -559,6 +675,55 @@ fn nacks_and_transport_wide_feedback_go_only_to_a_consumer_that_takes_them() {
         assert_eq!(stats.sinks[0].nacks > 0, nack, "{stats:?}");
         lo.close();
     }
+}
+
+/// Sends 40 packets of the stand-in's consumer `ssrc`, 5 ms apart, and what the
+/// stand-in got back after they all came: whether transport-wide feedback came, and the packets
+/// handed out.
+fn send_and_look(lo: &Loopback, ssrc: u32) -> (bool, usize) {
+    for seq in 1_000..1_040u64 {
+        lo.send(ssrc, seq, 960 * seq as u32, false, opus(4, seq));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let handed_out = lo.drain().len();
+    (lo.feedback().transport_wide, handed_out)
+}
+
+#[test]
+fn a_call_with_video_acknowledges_what_reaches_its_transport_before_any_sink_is_added() {
+    // The node probes the transport's bandwidth as soon as it connects, on an SSRC no sink claims:
+    // the packets of a consumer the session has no sink for stand in for those probes here.
+    let lo = Loopback::open_video(caps_video(), false);
+    lo.connected();
+    lo.todo.send(Do::Consume("0".into(), 4444)).unwrap();
+    let (feedback, handed_out) = send_and_look(&lo, 4444);
+    println!("a call with video, no sink: transport-wide feedback came: {feedback}; packets handed out: {handed_out}");
+    assert_eq!((feedback, handed_out), (true, 0));
+    lo.close();
+}
+
+#[test]
+fn a_voice_only_call_acknowledges_only_the_packets_of_its_sinks_from_its_first_sink_as_before() {
+    let mut lo = Loopback::open(caps_opus(), false);
+    lo.connected();
+    // Before any sink: nothing.
+    lo.todo.send(Do::Consume("0".into(), 4444)).unwrap();
+    let before_sink = send_and_look(&lo, 4444);
+    // A sink that takes transport-cc, whose consumer sends nothing yet: the other consumer's
+    // packets, which no sink claims, are still not acknowledged.
+    let mut rtp = opus_consumer("1", 5555);
+    rtp["codecs"][0]["rtcpFeedback"] = json!([{ "type": "transport-cc", "parameter": "" }]);
+    lo.consume(rtp, None);
+    settle();
+    let unclaimed = send_and_look(&lo, 4444);
+    // The sink's own packets are.
+    let own = send_and_look(&lo, 5555);
+    println!("a voice-only call: no sink {before_sink:?}; a sink, packets no sink claims {unclaimed:?}; the sink's own {own:?} (feedback came, packets handed out)");
+    assert_eq!(before_sink, (false, 0));
+    assert_eq!(unclaimed, (false, 0));
+    // UDP on a loaded machine's loopback loses some too.
+    assert!(own.0 && own.1 > 30, "{own:?}");
+    lo.close();
 }
 
 #[test]
@@ -638,7 +803,7 @@ fn dropping_the_session_closes_it() {
 #[test]
 fn parameters_it_cannot_use_are_errors() {
     let (_rtc, _socket, transport, _) = stand_in(&caps_opus());
-    let open = |caps: Value, transport: Value| RecvSession::open(RecvParams { router_rtp_capabilities: caps, transport, e2ee: false }).map(|_| ());
+    let open = |caps: Value, transport: Value| RecvSession::open(RecvParams { router_rtp_capabilities: caps, transport, e2ee: false, video: false }).map(|_| ());
     // A router without Opus: the test data's video-only one.
     let video_only: Value = serde_json::from_str(include_str!("../../testdata/router_rtp_capabilities.json")).unwrap();
     assert!(matches!(open(video_only, transport.clone()), Err(Error::InvalidParameters(m)) if m.contains("Opus")));
@@ -930,11 +1095,1156 @@ fn a_restart_while_the_path_is_still_dead_keeps_checking_until_the_path_returns_
 fn a_transport_that_never_connected_is_checked_until_its_caller_gives_up() {
     let path = PathFault::default();
     path.cut.store(true, Ordering::Relaxed);
-    let lo = Loopback::open_on(caps_opus(), false, path);
+    let lo = Loopback::open_on(caps_opus(), false, false, path);
     // The voice timing gives the first pair up within some 3 s; the session checks it again.
     lo.event_within(Duration::from_secs(6), disconnected);
     std::thread::sleep(Duration::from_millis(1_500));
     lo.path.cut.store(false, Ordering::Relaxed);
     lo.event_within(Duration::from_secs(4), |e| *e == RecvEvent::Connected);
+    lo.close();
+}
+
+// Pictures: a sender of the checked-in clips, packetized by the engine's own H264 packetizer and
+// sealed as a webcam or a stream, through the stand-in to video sinks.
+
+use crate::{
+    h264::{self, PAYLOAD_LIMIT},
+    wire::tests::{caps_video, video_consumer},
+};
+use pylon_e2ee::{Codec, Encryptor};
+
+/// The clip's access units, as the sender seals them.
+fn clip(name: &str) -> Vec<Vec<u8>> {
+    let data = std::fs::read(format!("{}/testdata/video/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    h264::access_units(&data).into_iter().map(<[u8]>::to_vec).collect()
+}
+
+const BASELINE: &str = "h264-constrained-baseline-320x180.h264";
+const HIGH: &str = "h264-high-320x180.h264";
+const SIZE_CHANGE: &str = "h264-size-change-320x180-to-256x144.h264";
+
+/// The router's payload types of `caps_video`: H264 Baseline and High.
+const PT_BASELINE: u8 = 103;
+const PT_HIGH: u8 = 105;
+
+/// An access unit as `pylon_e2ee` opens it: every start code four bytes long.
+fn opened(unit: &[u8]) -> Vec<u8> {
+    h264::nal_units(unit).iter().flat_map(|nal| [0u8, 0, 0, 1].iter().chain(nal.iter()).copied()).collect()
+}
+
+/// A sender's frame key, and its sealing of `binding` from counter `counter`.
+fn video_key(sender: u64) -> [u8; KEY_LEN] {
+    [sender as u8; KEY_LEN]
+}
+
+fn sealer_of(sender: u64, counter: u32) -> Encryptor {
+    let mut sealer = Encryptor::new(0, counter);
+    sealer.set_key(pylon_e2ee::Format::from_id(1).unwrap(), 0, &video_key(sender));
+    sealer
+}
+
+fn webcam() -> SourceBinding {
+    SourceBinding { tag: 2, stream_key: None }
+}
+
+fn stream(key: &str) -> SourceBinding {
+    SourceBinding { tag: 3, stream_key: Some(key.into()) }
+}
+
+/// One video consumer's stream as the node forwards it: its SSRC and payload type, sequence
+/// numbers going on across frames, 3000 ticks a frame.
+struct VideoStream {
+    ssrc: u32,
+    pt: u8,
+    seq: u64,
+    rtp_base: u32,
+    frames: u32,
+}
+
+/// One packet: sequence number, timestamp, marker, payload.
+type VideoPacketSent = (u64, u32, bool, Vec<u8>);
+
+impl VideoStream {
+    fn new(ssrc: u32, pt: u8) -> VideoStream {
+        // Sequence numbers that wrap during a clip, a timestamp that wraps too.
+        VideoStream { ssrc, pt, seq: 65_500, rtp_base: u32::MAX - 30_000, frames: 0 }
+    }
+
+    fn rtp_time(&self, frame: u32) -> u32 {
+        self.rtp_base.wrapping_add(3000 * frame)
+    }
+
+    /// The packets of the next frame, `data` as sealed.
+    fn frame(&mut self, data: &[u8]) -> Vec<VideoPacketSent> {
+        let payloads = h264::packetize(data, PAYLOAD_LIMIT);
+        let (count, rtp_time) = (payloads.len(), self.rtp_time(self.frames));
+        self.frames += 1;
+        payloads
+            .into_iter()
+            .enumerate()
+            .map(|(n, payload)| {
+                self.seq += 1;
+                (self.seq - 1, rtp_time, n + 1 == count, payload)
+            })
+            .collect()
+    }
+}
+
+impl Loopback {
+    fn send_video(&self, stream: &VideoStream, packet: VideoPacketSent, lose: bool) {
+        let (seq, timestamp, marker, payload) = packet;
+        self.todo.send(Do::SendVideo { ssrc: stream.ssrc, pt: stream.pt, seq, timestamp, marker, payload, lose }).unwrap();
+    }
+
+    /// Seals each of `units` and sends it, `pace` apart. The packets sent.
+    fn send_units(&self, stream: &mut VideoStream, units: &[Vec<u8>], seal: &mut dyn FnMut(&[u8]) -> Vec<u8>, pace: Duration) -> u64 {
+        let mut sent = 0;
+        for unit in units {
+            for packet in stream.frame(&seal(unit)) {
+                self.send_video(stream, packet, false);
+                sent += 1;
+            }
+            std::thread::sleep(pace);
+        }
+        sent
+    }
+
+    /// The first video sink's statistics once `wanted` takes them.
+    fn video_stats(&self, wanted: impl Fn(&VideoSinkStats) -> bool) -> VideoSinkStats {
+        self.stats(|s| s.video_sinks.first().is_some_and(&wanted)).video_sinks[0].clone()
+    }
+}
+
+/// Takes a video sink's pictures on a thread of its own as they come, as a decoder would.
+struct Collector {
+    got: Arc<Mutex<Vec<ReceivedFrame>>>,
+}
+
+impl Collector {
+    fn new(frames: Receiver<ReceivedFrame>) -> Collector {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let into = got.clone();
+        // Until the sink's channel ends.
+        std::thread::spawn(move || {
+            for frame in frames.iter() {
+                into.lock().unwrap().push(frame);
+            }
+        });
+        Collector { got }
+    }
+
+    /// The pictures taken by when none came for `quiet`.
+    fn quiet(&self, quiet: Duration) -> Vec<ReceivedFrame> {
+        let mut seen = usize::MAX;
+        loop {
+            let count = self.got.lock().unwrap().len();
+            if count == seen {
+                return std::mem::take(&mut *self.got.lock().unwrap());
+            }
+            seen = count;
+            std::thread::sleep(quiet);
+        }
+    }
+
+    /// The pictures taken by when none came for 700 ms: past a repair window of a loopback
+    /// session, whose round trip str0m takes as unknown.
+    fn pictures(&self) -> Vec<ReceivedFrame> {
+        self.quiet(Duration::from_millis(700))
+    }
+}
+
+/// The indices of `units` `got` are, in order, checked as opened exactly: each picture its unit,
+/// key where the clip has its key frames (every 30th), one layer, at its own timestamp.
+fn which(got: &[ReceivedFrame], units: &[Vec<u8>], stream: &VideoStream, codec: RecvCodec) -> Vec<usize> {
+    let mut at = 0;
+    let mut indices = Vec::new();
+    for frame in got {
+        let Some(offset) = units[at..].iter().position(|unit| opened(unit) == frame.data) else {
+            panic!("{frame:?} is not a unit after {at}");
+        };
+        let n = at + offset;
+        assert_eq!((frame.codec, frame.key, frame.rtp_time), (codec, n % 30 == 0, stream.rtp_time(n as u32)), "picture {n}");
+        assert_eq!(frame.layers, vec![LayerSpan { spatial: 0, range: 0..frame.data.len() }]);
+        assert!(frame.complete >= frame.arrival);
+        indices.push(n);
+        at = n + 1;
+    }
+    indices
+}
+
+#[test]
+fn every_picture_of_a_clip_arrives_opened_in_order_as_it_was_sealed_as_a_webcam_and_as_a_stream() {
+    for (name, pt, codec, binding) in [(BASELINE, PT_BASELINE, RecvCodec::H264, webcam()), (HIGH, PT_HIGH, RecvCodec::H264High, stream("9:3:share"))] {
+        let mut lo = Loopback::open_video(caps_video(), true);
+        let sink = lo.consume_video(video_consumer(pt, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: binding.clone() }));
+        assert_eq!((sink.codec, sink.spatial_layers), (codec, 1));
+        lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+        lo.connected();
+        settle();
+        let id = sink.id;
+        let collector = Collector::new(sink.frames);
+        let (units, source) = (clip(name), binding.to_source().unwrap());
+        let mut sealer = sealer_of(21, 0);
+        let mut stream = VideoStream::new(5000, pt);
+        let sent = lo.send_units(&mut stream, &units, &mut |unit| sealer.encrypt(Codec::H264, &source, unit).unwrap(), Duration::from_millis(15));
+        let got = collector.pictures();
+        assert!(got.iter().all(|f| f.sink == id));
+        assert_eq!(which(&got, &units, &stream, codec), (0..60).collect::<Vec<_>>(), "{name}");
+        let stats = lo.video_stats(|v| v.frames_received == 60 && v.packets == sent);
+        assert_eq!(
+            (stats.sink, stats.codec, stats.key_frames, stats.packets_lost, stats.frames_dropped_incomplete, stats.frames_dropped_behind, stats.failed),
+            (id, codec, 2, 0, 0, 0, None)
+        );
+        assert_eq!(stats.decrypt_drops, DecryptDrops::default());
+        let events = lo.close();
+        assert!(!events.iter().any(|e| matches!(e, RecvEvent::Error { .. } | RecvEvent::VideoSinkFailed { .. })), "{events:?}");
+    }
+}
+
+#[test]
+fn a_size_change_in_the_middle_of_a_stream_passes_through() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(video_consumer(PT_HIGH, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: stream("s") }));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = clip(SIZE_CHANGE);
+    let mut sealer = sealer_of(21, 0);
+    let source = stream("s").to_source().unwrap();
+    let mut video = VideoStream::new(5000, PT_HIGH);
+    lo.send_units(&mut video, &units, &mut |unit| sealer.encrypt(Codec::H264, &source, unit).unwrap(), Duration::from_millis(15));
+    let got = collector.pictures();
+    assert_eq!(which(&got, &units, &video, RecvCodec::H264High), (0..60).collect::<Vec<_>>());
+    // The second half's key picture carries its own parameter sets: an SPS other than the first's.
+    let sps = |frame: &ReceivedFrame| h264::nal_units(&frame.data).into_iter().find(|nal| h264::nal_type(nal) == 7).map(<[u8]>::to_vec);
+    assert_ne!(sps(&got[0]), sps(&got[30]));
+    lo.close();
+}
+
+#[test]
+fn reordered_packets_are_put_back_in_order() {
+    let mut lo = Loopback::open_video(caps_video(), false);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), None);
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = &clip(BASELINE)[..20];
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let packets: Vec<VideoPacketSent> = units.iter().flat_map(|unit| stream.frame(unit)).collect();
+    // Every other pair swapped, and one packet in seven sent five places later: packets of a frame
+    // among each other and across frames. The first stays first: str0m takes a stream's first
+    // packet for its start and drops an older one that comes after it.
+    let mut order: Vec<usize> = (0..packets.len()).collect();
+    for pair in order.chunks_mut(4).skip(1) {
+        pair.swap(0, 1);
+    }
+    for at in (3..order.len().saturating_sub(6)).step_by(7) {
+        let moved = order.remove(at);
+        order.insert(at + 5, moved);
+    }
+    assert_ne!(order, (0..packets.len()).collect::<Vec<_>>());
+    for (n, at) in order.into_iter().enumerate() {
+        lo.send_video(&stream, packets[at].clone(), false);
+        if n % 4 == 3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let got = collector.pictures();
+    assert_eq!(which(&got, units, &stream, RecvCodec::H264), (0..20).collect::<Vec<_>>());
+    let stats = lo.video_stats(|v| v.frames_received == 20);
+    assert_eq!((stats.packets, stats.packets_lost, stats.frames_dropped_behind), (packets.len() as u64, 0, 0));
+    lo.close();
+}
+
+#[test]
+fn lost_packets_are_repaired_by_nack_and_rtx() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = clip(BASELINE);
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let mut lost = 0;
+    for (n, unit) in units.iter().enumerate() {
+        let sealed = sealer.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap();
+        for (k, packet) in stream.frame(&sealed).into_iter().enumerate() {
+            // The first packet of every seventh frame, and one in the middle of a key frame, each lost
+            // on its first way. Not in the last frame: a loss is found by the packets after it.
+            let lose = (n % 7 == 3 && k == 0 && n + 1 < units.len()) || (n == 30 && k == 2);
+            lost += u64::from(lose);
+            lo.send_video(&stream, packet, lose);
+        }
+        // Slower than a repair, so few pictures wait behind one.
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let got = collector.pictures();
+    assert_eq!(which(&got, &units, &stream, RecvCodec::H264), (0..60).collect::<Vec<_>>());
+    assert!(lost >= 9, "{lost}");
+    let stats = lo.video_stats(|v| v.frames_received == 60 && v.nacks > 0);
+    assert_eq!((stats.packets_lost, stats.frames_dropped_incomplete, stats.frames_dropped_behind, stats.plis), (0, 0, 0, 0));
+    assert!(lo.feedback().nacks > 0);
+    lo.close();
+}
+
+#[test]
+fn a_loss_not_repaired_is_given_up_asks_for_a_key_frame_and_only_a_key_picture_comes_after() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = clip(BASELINE);
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let pace = Duration::from_millis(10);
+    for (n, unit) in units[..30].iter().enumerate() {
+        let sealed = sealer.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap();
+        for (k, packet) in stream.frame(&sealed).into_iter().enumerate() {
+            // Frame 5's first packet never sent at all: the node has nothing to resend.
+            if !(n == 5 && k == 0) {
+                lo.send_video(&stream, packet, false);
+            }
+        }
+        std::thread::sleep(pace);
+    }
+    // Past the repair window: the frames after the gap are given up to before the key frame
+    // comes, so the pictures after it do not come all at once.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(lo.feedback().key_frames >= 1, "{:?}", lo.feedback());
+    lo.send_units(&mut stream, &units[30..], &mut |unit| sealer.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap(), pace);
+    let got = collector.pictures();
+    assert_eq!(which(&got, &units, &stream, RecvCodec::H264), [(0..5).collect::<Vec<_>>(), (30..60).collect()].concat());
+    let stats = lo.video_stats(|v| v.frames_received == 35 && v.plis > 0);
+    // The picture the gap was in, and the 24 that came before the key frame.
+    assert_eq!((stats.packets_lost, stats.frames_dropped_incomplete, stats.frames_dropped_behind), (1, 25, 0));
+    lo.close();
+}
+
+#[test]
+fn after_a_loss_an_idr_picture_sent_without_its_parameter_sets_opens_with_the_remembered_ones_in_front() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = clip(BASELINE);
+    // The second key picture as a sender that sends its sets only once sends it.
+    let bare: Vec<u8> = h264::nal_units(&units[30]).into_iter().filter(|nal| !matches!(h264::nal_type(nal), 7 | 8)).flat_map(|nal| [0u8, 0, 0, 1].iter().chain(nal).copied()).collect();
+    assert!(bare.len() < opened(&units[30]).len());
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    for (n, unit) in units.iter().enumerate() {
+        let sealed = sealer.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), if n == 30 { &bare } else { unit }).unwrap();
+        for (k, packet) in stream.frame(&sealed).into_iter().enumerate() {
+            // Frame 25's first packet never sent at all: the node has nothing to resend.
+            if !(n == 25 && k == 0) {
+                lo.send_video(&stream, packet, false);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Picture 30 handed out as the sender's whole access unit was, its sets in front.
+    let got = collector.pictures();
+    assert_eq!(which(&got, &units, &stream, RecvCodec::H264), [(0..25).collect::<Vec<_>>(), (30..60).collect()].concat());
+    let stats = lo.video_stats(|v| v.frames_received == 55);
+    assert_eq!((stats.packets_lost, stats.key_frames), (1, 2));
+    lo.close();
+}
+
+/// The tap's copies until none came for 700 ms: (stage, sequence number, timestamp, marker,
+/// payload).
+fn tapped(tap: &mpsc::Receiver<TappedPacket>) -> Vec<(TapStage, u64, u32, bool, Vec<u8>)> {
+    let mut got = Vec::new();
+    while let Ok(packet) = tap.recv_timeout(Duration::from_millis(700)) {
+        got.push((packet.stage, packet.seq, packet.rtp_time, packet.marker, packet.payload.to_vec()));
+    }
+    got
+}
+
+/// The router's VP9 payload type in `caps_video`.
+const PT_VP9: u8 = 107;
+
+#[test]
+fn a_tapped_vp9_sink_yields_its_packets_as_they_came_and_in_order_with_its_gaps_and_its_pictures() {
+    let mut lo = Loopback::open_video(caps_video(), false);
+    // Taken untapped as well: VP9 is received like any other codec.
+    let (tap, copies) = mpsc::sync_channel(1024);
+    let sink = lo.consume_video_with(video_consumer(PT_VP9, "4", 5000, 5001), None, Some(tap));
+    assert_eq!(sink.codec, RecvCodec::Vp9);
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let stream = VideoStream::new(5000, PT_VP9);
+    // Nine packets of three layer frames, one each of three pictures, as VP9 packets: 3 sent after
+    // 4, and 6 never sent. The first picture is a key picture, the others predicted from it.
+    let packet = |n: u64| {
+        let (b, e) = (n.is_multiple_of(3), n % 3 == 2);
+        let flags = if n < 3 { 0 } else { 0x40 } | if b { 0x08 } else { 0 } | if e { 0x04 } else { 0 };
+        (65_500 + n, 3000 * (n as u32 / 3), e, [&[flags][..], &[n as u8; 40]].concat())
+    };
+    for n in [0, 1, 2, 4, 3, 5, 7, 8] {
+        lo.send_video(&stream, packet(n), false);
+    }
+    let got = tapped(&copies);
+    let stage = |wanted: fn(&TapStage) -> bool| got.iter().filter(|p| wanted(&p.0)).map(|p| (p.1, p.2, p.3, p.4.clone())).collect::<Vec<_>>();
+    let packets = |ns: &[u64]| ns.iter().map(|&n| packet(n)).collect::<Vec<_>>();
+    assert_eq!(stage(|s| *s == TapStage::Arrived), packets(&[0, 1, 2, 4, 3, 5, 7, 8]));
+    assert_eq!(stage(|s| *s == TapStage::Ordered), packets(&[0, 1, 2, 3, 4, 5, 7, 8]));
+    // The gap in its place among the ordered copies, naming the packet missing.
+    let ordered: Vec<(TapStage, u64)> = got.iter().filter(|p| p.0 != TapStage::Arrived).map(|p| (p.0, p.1)).collect();
+    assert_eq!(ordered[6], (TapStage::Gap { lost: 1 }, 65_506));
+    assert_eq!(ordered.len(), 9);
+    // The two pictures before the gap, whole; the third has lost its start.
+    let pictures = collector.pictures();
+    assert_eq!(pictures.iter().map(|f| (f.rtp_time, f.key, f.data.len())).collect::<Vec<_>>(), vec![(0, true, 120), (3000, false, 120)]);
+    assert_eq!(pictures[0].data, [vec![0u8; 40], vec![1; 40], vec![2; 40]].concat());
+    let stats = lo.video_stats(|v| v.packets == 8 && v.packets_lost == 1);
+    assert_eq!((stats.codec, stats.frames_received, stats.failed), (RecvCodec::Vp9, 2, None));
+    lo.close();
+}
+
+#[test]
+fn a_tapped_h264_sink_yields_its_packets_and_its_pictures() {
+    let mut lo = Loopback::open_video(caps_video(), false);
+    let (tap, copies) = mpsc::sync_channel(4096);
+    let sink = lo.consume_video_with(video_consumer(PT_BASELINE, "4", 5000, 5001), None, Some(tap));
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = &clip(BASELINE)[..10];
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let sent = lo.send_units(&mut stream, units, &mut |unit| unit.to_vec(), Duration::from_millis(10));
+    assert_eq!(which(&collector.pictures(), units, &stream, RecvCodec::H264), (0..10).collect::<Vec<_>>());
+    let got = tapped(&copies);
+    for stage in [TapStage::Arrived, TapStage::Ordered] {
+        let seqs: Vec<u64> = got.iter().filter(|p| p.0 == stage).map(|p| p.1).collect();
+        assert_eq!(seqs, (65_500..65_500 + sent).collect::<Vec<_>>(), "{stage:?}");
+    }
+    lo.close();
+}
+
+#[test]
+fn the_tap_admits_no_codec_the_session_did_not_take_and_keeps_the_other_refusals() {
+    let mut lo = Loopback::open_video(caps_video(), false);
+    let (tap, _copies) = mpsc::sync_channel(16);
+    let mut h265 = video_consumer(PT_VP9, "4", 5000, 5001);
+    h265["codecs"][0]["mimeType"] = json!("video/H265");
+    let mut no_rtx = video_consumer(PT_VP9, "5", 6000, 6001);
+    no_rtx["encodings"][0].as_object_mut().unwrap().remove("rtx");
+    for (rtp, why) in [(h265, "H265"), (no_rtx, "no RTX")] {
+        let refused = lo.session.add_video_sink_tapped(VideoSinkParams { rtp_parameters: rtp, e2ee: None }, tap.clone()).unwrap_err();
+        assert!(refused.to_string().contains(why), "{refused}");
+    }
+    lo.close();
+}
+
+// Pictures of VP9 and AV1: the checked-in clips (and layered pictures made here) sealed as the
+// sender seals them, packetized by a sender's packetizer, through the stand-in to video sinks.
+
+use crate::{
+    av1,
+    recv::video::{av1::sealed_form, vp9::testing as vp9_testing},
+};
+
+const PT_AV1: u8 = 101;
+
+/// The VP9 clip's frames, and whether each is a key frame.
+fn vp9_clip() -> Vec<(Vec<u8>, bool)> {
+    vp9_testing::ivf_frames(&std::fs::read(format!("{}/testdata/video/vp9-profile0-320x180.ivf", env!("CARGO_MANIFEST_DIR"))).unwrap())
+}
+
+/// The AV1 clip's temporal units.
+fn av1_clip() -> Vec<Vec<u8>> {
+    let data = std::fs::read(format!("{}/testdata/video/av1-profile0-320x180.ivf", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    av1::ivf_frames(&data).unwrap().into_iter().map(<[u8]>::to_vec).collect()
+}
+
+/// The bytes of layer `spatial` of picture `n` of a layered stream made here.
+fn layer_bytes(n: u32, spatial: u8) -> Vec<u8> {
+    let len = 1300 + 900 * usize::from(spatial) + 7 * n as usize;
+    (0..len).map(|i| (i as u32).wrapping_mul(13).wrapping_add(n * 5 + u32::from(spatial)) as u8).collect()
+}
+
+impl VideoStream {
+    /// The packets of the next picture, from the payloads of each of its layer frames: all at one
+    /// timestamp, the marker on the last packet of the last layer.
+    fn picture(&mut self, layers: &[Vec<Vec<u8>>]) -> Vec<VideoPacketSent> {
+        let rtp_time = self.rtp_time(self.frames);
+        self.frames += 1;
+        let payloads: Vec<&Vec<u8>> = layers.iter().flatten().collect();
+        let count = payloads.len();
+        payloads
+            .into_iter()
+            .enumerate()
+            .map(|(n, payload)| {
+                self.seq += 1;
+                (self.seq - 1, rtp_time, n + 1 == count, payload.clone())
+            })
+            .collect()
+    }
+}
+
+/// A VP9 picture's packets: each of `layers` (spatial layer, sealed layer frame) packetized with
+/// the descriptors Chromium's webcam sends.
+fn vp9_picture(stream: &mut VideoStream, picture: u16, key: bool, layers: &[(u8, Vec<u8>)]) -> Vec<VideoPacketSent> {
+    let payloads: Vec<Vec<Vec<u8>>> =
+        layers.iter().map(|(spatial, sealed)| vp9_testing::packetize(sealed, &vp9_testing::Layout::chromium(picture, *spatial, 0, key, key && *spatial == 0), PAYLOAD_LIMIT)).collect();
+    stream.picture(&payloads)
+}
+
+/// The indices of `expected` the pictures in `got` are, in order: each picture exactly its
+/// entry, key as `keys` says, at its own timestamp, its layers as `spatial` says.
+fn pictures_are(got: &[ReceivedFrame], expected: &[Vec<u8>], keys: &[bool], spatial: &[u8], stream: &VideoStream, codec: RecvCodec) -> Vec<usize> {
+    let mut at = 0;
+    let mut indices = Vec::new();
+    for frame in got {
+        let Some(offset) = expected[at..].iter().position(|data| *data == frame.data) else {
+            panic!("{frame:?} is not a picture after {at}");
+        };
+        let n = at + offset;
+        assert_eq!((frame.codec, frame.key, frame.rtp_time), (codec, keys[n], stream.rtp_time(n as u32)), "picture {n}");
+        assert_eq!(frame.layers.iter().map(|l| l.spatial).collect::<Vec<_>>(), spatial);
+        assert_eq!(frame.layers.last().unwrap().range.end, frame.data.len());
+        assert!(frame.complete >= frame.arrival);
+        indices.push(n);
+        at = n + 1;
+    }
+    indices
+}
+
+#[test]
+fn every_picture_of_the_vp9_clip_arrives_opened_in_order_as_it_was_sealed_as_a_webcam() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(video_consumer(PT_VP9, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    assert_eq!((sink.codec, sink.spatial_layers), (RecvCodec::Vp9, 1));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let id = sink.id;
+    let collector = Collector::new(sink.frames);
+    let clip = vp9_clip();
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_VP9);
+    let mut sent = 0;
+    for (n, (frame, key)) in clip.iter().enumerate() {
+        let sealed = sealer.encrypt(Codec::Vp9, &pylon_e2ee::Source::webcam(), frame).unwrap();
+        for packet in vp9_picture(&mut stream, n as u16, *key, &[(0, sealed)]) {
+            lo.send_video(&stream, packet, false);
+            sent += 1;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let got = collector.pictures();
+    assert!(got.iter().all(|f| f.sink == id));
+    let frames: Vec<Vec<u8>> = clip.iter().map(|(frame, _)| frame.clone()).collect();
+    let keys: Vec<bool> = clip.iter().map(|(_, key)| *key).collect();
+    assert_eq!(keys.iter().filter(|k| **k).count(), 2);
+    assert_eq!(pictures_are(&got, &frames, &keys, &[0], &stream, RecvCodec::Vp9), (0..60).collect::<Vec<_>>());
+    let stats = lo.video_stats(|v| v.frames_received == 60 && v.packets == sent);
+    assert_eq!((stats.codec, stats.key_frames, stats.packets_lost, stats.frames_dropped_incomplete, stats.frames_dropped_behind, stats.failed), (RecvCodec::Vp9, 2, 0, 0, 0, None));
+    assert_eq!(stats.decrypt_drops, DecryptDrops::default());
+    let events = lo.close();
+    assert!(!events.iter().any(|e| matches!(e, RecvEvent::Error { .. } | RecvEvent::VideoSinkFailed { .. })), "{events:?}");
+}
+
+/// A consumer of a layered VP9 webcam, as the node describes it.
+fn layered_vp9_consumer(mid: &str, ssrc: u32) -> Value {
+    let mut rtp = video_consumer(PT_VP9, mid, ssrc, ssrc + 1);
+    rtp["encodings"][0]["scalabilityMode"] = json!("L3T3_KEY");
+    rtp
+}
+
+/// The sealed layer frames of picture `n` of a layered stream made here.
+fn sealed_layers(sealer: &mut Encryptor, n: u32, layers: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    layers.iter().map(|s| (*s, sealer.encrypt(Codec::Vp9, &pylon_e2ee::Source::webcam(), &layer_bytes(n, *s)).unwrap())).collect()
+}
+
+#[test]
+fn pictures_of_three_layers_each_sealed_on_its_own_arrive_whole_with_every_layer_opened() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(layered_vp9_consumer("4", 5000), Some(SinkE2ee { sender: 21, source: webcam() }));
+    assert_eq!((sink.codec, sink.spatial_layers), (RecvCodec::Vp9, 3));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_VP9);
+    // Key pictures at 0 and 12 with all three layers, as the node forwards one; between them the
+    // top layer alone, and for a while all three again.
+    let layers_of = |n: u32| -> Vec<u8> {
+        match n {
+            0 | 12 => vec![0, 1, 2],
+            6..=9 => vec![0, 1, 2],
+            _ => vec![2],
+        }
+    };
+    let mut expected = Vec::new();
+    for n in 0..20 {
+        let layers = sealed_layers(&mut sealer, n, &layers_of(n));
+        expected.push(layers_of(n).iter().flat_map(|s| layer_bytes(n, *s)).collect::<Vec<u8>>());
+        for packet in vp9_picture(&mut stream, n as u16, n == 0 || n == 12, &layers) {
+            lo.send_video(&stream, packet, false);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let got = collector.pictures();
+    assert_eq!(got.len(), 20);
+    for (n, frame) in got.iter().enumerate() {
+        assert_eq!((frame.key, frame.rtp_time, &frame.data), (n == 0 || n == 12, stream.rtp_time(n as u32), &expected[n]), "picture {n}");
+        // The layers in order, each its own span of the opened bytes.
+        let spans: Vec<(u8, usize)> = frame.layers.iter().map(|l| (l.spatial, l.range.len())).collect();
+        let wanted: Vec<(u8, usize)> = layers_of(n as u32).iter().map(|s| (*s, layer_bytes(n as u32, *s).len())).collect();
+        assert_eq!(spans, wanted, "picture {n}");
+    }
+    let stats = lo.video_stats(|v| v.frames_received == 20);
+    assert_eq!((stats.key_frames, stats.packets_lost, stats.frames_dropped_incomplete, stats.failed), (2, 0, 0, None));
+    assert_eq!(stats.decrypt_drops, DecryptDrops::default());
+    lo.close();
+}
+
+#[test]
+fn a_vp9_loss_in_the_middle_of_a_layer_frame_drops_that_picture_and_the_next_key_picture_is_the_next_delivered() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(layered_vp9_consumer("4", 5000), Some(SinkE2ee { sender: 21, source: webcam() }));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_VP9);
+    let pace = Duration::from_millis(10);
+    let mut send = |lo: &Loopback, stream: &mut VideoStream, n: u32, lose: Option<(usize, usize)>| {
+        let key = n.is_multiple_of(10);
+        let layers = sealed_layers(&mut sealer, n, if key { &[0, 1, 2] } else { &[2] });
+        let payloads: Vec<Vec<Vec<u8>>> =
+            layers.iter().map(|(s, sealed)| vp9_testing::packetize(sealed, &vp9_testing::Layout::chromium(n as u16, *s, 0, key, key && *s == 0), PAYLOAD_LIMIT)).collect();
+        let packets = stream.picture(&payloads);
+        // `lose` is the layer frame and the packet in it that never reach the session.
+        let at = lose.map(|(layer, packet)| payloads[..layer].iter().map(Vec::len).sum::<usize>() + packet);
+        assert!(lose.is_none_or(|(layer, packet)| payloads[layer].len() > packet + 1), "a packet in the middle of the layer frame");
+        for (k, packet) in packets.into_iter().enumerate() {
+            if Some(k) != at {
+                lo.send_video(stream, packet, false);
+            }
+        }
+        std::thread::sleep(pace);
+    };
+    // Picture 5 loses a packet in the middle of its only layer frame, picture 10 (a key picture)
+    // loses one in the middle of its second layer frame; neither is ever sent.
+    for n in 0..10 {
+        send(&lo, &mut stream, n, (n == 5).then_some((0, 1)));
+    }
+    // Past the repair window: the pictures after the gap are given up to before the next key
+    // picture comes, as the session asks for one.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(lo.feedback().key_frames >= 1, "{:?}", lo.feedback());
+    for n in 10..20 {
+        send(&lo, &mut stream, n, (n == 10).then_some((1, 1)));
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    for n in 20..30 {
+        send(&lo, &mut stream, n, None);
+    }
+    let got = collector.pictures();
+    // Before the first loss, then nothing until the key picture at 20 (picture 10 lost a layer
+    // frame's packet: its other layer frames came and opened but must not pass for a key
+    // picture), and everything from it.
+    let rtp_times: Vec<u32> = got.iter().map(|f| f.rtp_time).collect();
+    let expected: Vec<u32> = (0..5).chain(20..30).map(|n| stream.rtp_time(n)).collect();
+    assert_eq!(rtp_times, expected);
+    assert_eq!(got.iter().filter(|f| f.key).map(|f| f.layers.len()).collect::<Vec<_>>(), vec![3, 3]);
+    let stats = lo.video_stats(|v| v.frames_received == 15);
+    assert_eq!((stats.packets_lost, stats.key_frames, stats.failed), (2, 2, None));
+    assert_eq!(stats.decrypt_drops, DecryptDrops::default());
+    lo.close();
+}
+
+#[test]
+fn every_picture_of_the_av1_clip_arrives_opened_in_order_as_it_was_sealed_as_a_stream() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let binding = stream("9:3:share");
+    let sink = lo.consume_video(video_consumer(PT_AV1, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: binding.clone() }));
+    assert_eq!((sink.codec, sink.spatial_layers), (RecvCodec::Av1, 1));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let id = sink.id;
+    let collector = Collector::new(sink.frames);
+    let (units, source) = (av1_clip(), binding.to_source().unwrap());
+    let mut sealer = sealer_of(21, 0);
+    let mut video = VideoStream::new(5000, PT_AV1);
+    let mut sent = 0;
+    for unit in &units {
+        // As the engine does it: the unit sealed, then packetized with N on a new sequence.
+        let sealed = sealer.encrypt(Codec::Av1, &source, unit).unwrap();
+        for packet in video.picture(&[av1::packetize(&sealed, av1::has_sequence_header(unit), PAYLOAD_LIMIT).unwrap()]) {
+            lo.send_video(&video, packet, false);
+            sent += 1;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let got = collector.pictures();
+    assert!(got.iter().all(|f| f.sink == id));
+    let opened: Vec<Vec<u8>> = units.iter().map(|unit| sealed_form(unit)).collect();
+    let keys: Vec<bool> = (0..60).map(|n| n % 30 == 0).collect();
+    assert_eq!(pictures_are(&got, &opened, &keys, &[0], &video, RecvCodec::Av1), (0..60).collect::<Vec<_>>());
+    let stats = lo.video_stats(|v| v.frames_received == 60 && v.packets == sent);
+    assert_eq!((stats.codec, stats.key_frames, stats.packets_lost, stats.frames_dropped_incomplete, stats.failed), (RecvCodec::Av1, 2, 0, 0, None));
+    assert_eq!(stats.decrypt_drops, DecryptDrops::default());
+    let events = lo.close();
+    assert!(!events.iter().any(|e| matches!(e, RecvEvent::Error { .. } | RecvEvent::VideoSinkFailed { .. })), "{events:?}");
+}
+
+#[test]
+fn an_av1_loss_in_the_middle_of_a_unit_drops_that_picture_and_the_next_key_picture_is_the_next_delivered() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(video_consumer(PT_AV1, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = av1_clip();
+    let mut sealer = sealer_of(21, 0);
+    let mut video = VideoStream::new(5000, PT_AV1);
+    let pace = Duration::from_millis(10);
+    // Packets small enough for a unit to take several; one before the next key picture loses its
+    // middle packet, which never comes.
+    let sealed: Vec<Vec<u8>> = units.iter().map(|unit| sealer.encrypt(Codec::Av1, &pylon_e2ee::Source::webcam(), unit).unwrap()).collect();
+    let packets: Vec<Vec<Vec<u8>>> = sealed.iter().zip(&units).map(|(s, unit)| av1::packetize(s, av1::has_sequence_header(unit), 120).unwrap()).collect();
+    let lost_unit = (1..30).find(|n| packets[*n].len() >= 3).expect("a unit of three packets or more before the key picture at 30");
+    for (n, payloads) in packets[..30].iter().enumerate() {
+        for (k, packet) in video.picture(std::slice::from_ref(payloads)).into_iter().enumerate() {
+            if !(n == lost_unit && k == 1) {
+                lo.send_video(&video, packet, false);
+            }
+        }
+        std::thread::sleep(pace);
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(lo.feedback().key_frames >= 1, "{:?}", lo.feedback());
+    for payloads in &packets[30..] {
+        for packet in video.picture(std::slice::from_ref(payloads)) {
+            lo.send_video(&video, packet, false);
+        }
+        std::thread::sleep(pace);
+    }
+    let got = collector.pictures();
+    let opened: Vec<Vec<u8>> = units.iter().map(|unit| sealed_form(unit)).collect();
+    let keys: Vec<bool> = (0..60).map(|n| n % 30 == 0).collect();
+    assert_eq!(pictures_are(&got, &opened, &keys, &[0], &video, RecvCodec::Av1), [(0..lost_unit).collect::<Vec<_>>(), (30..60).collect()].concat());
+    let stats = lo.video_stats(|v| v.frames_received == (lost_unit + 30) as u64);
+    assert_eq!((stats.packets_lost, stats.key_frames, stats.failed), (1, 2, None));
+    assert_eq!(stats.decrypt_drops, DecryptDrops::default());
+    lo.close();
+}
+
+#[test]
+fn pictures_sealed_with_another_key_open_nothing_in_vp9_or_av1() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let vp9 = lo.consume_video(video_consumer(PT_VP9, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    let av1_sink = lo.consume_video(video_consumer(PT_AV1, "5", 6000, 6001), Some(SinkE2ee { sender: 22, source: webcam() }));
+    lo.session.set_key(21, 1, 0, [99; KEY_LEN]).unwrap();
+    lo.session.set_key(22, 1, 0, [98; KEY_LEN]).unwrap();
+    lo.connected();
+    settle();
+    let (first, second) = (Collector::new(vp9.frames), Collector::new(av1_sink.frames));
+    let (mut sealer_21, mut sealer_22) = (sealer_of(21, 0), sealer_of(22, 0));
+    let (mut vp9_stream, mut av1_stream) = (VideoStream::new(5000, PT_VP9), VideoStream::new(6000, PT_AV1));
+    let (vp9_frames, av1_units) = (vp9_clip(), av1_clip());
+    for n in 0..10 {
+        let (frame, key) = &vp9_frames[n];
+        let sealed = sealer_21.encrypt(Codec::Vp9, &pylon_e2ee::Source::webcam(), frame).unwrap();
+        for packet in vp9_picture(&mut vp9_stream, n as u16, *key, &[(0, sealed)]) {
+            lo.send_video(&vp9_stream, packet, false);
+        }
+        let unit = &av1_units[n];
+        let sealed = sealer_22.encrypt(Codec::Av1, &pylon_e2ee::Source::webcam(), unit).unwrap();
+        for packet in av1_stream.picture(&[av1::packetize(&sealed, av1::has_sequence_header(unit), PAYLOAD_LIMIT).unwrap()]) {
+            lo.send_video(&av1_stream, packet, false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(first.pictures().is_empty() && second.pictures().is_empty());
+    let stats = lo.stats(|s| s.video_sinks.len() == 2 && s.video_sinks.iter().all(|v| v.decrypt_drops.auth == 10)).video_sinks;
+    assert_eq!(stats.iter().map(|v| (v.codec, v.frames_received, v.key_frames)).collect::<Vec<_>>(), vec![(RecvCodec::Vp9, 0, 0), (RecvCodec::Av1, 0, 0)]);
+    lo.close();
+}
+
+#[test]
+fn pictures_that_do_not_open_are_counted_and_none_is_handed_out() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    // Sender 21's key is not the one its frames are sealed with; sender 22's webcam sink takes its
+    // stream's frames.
+    let wrong_key = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    let wrong_binding = lo.consume_video(video_consumer(PT_BASELINE, "5", 6000, 6001), Some(SinkE2ee { sender: 22, source: webcam() }));
+    lo.session.set_key(21, 1, 0, [99; KEY_LEN]).unwrap();
+    lo.session.set_key(22, 1, 0, video_key(22)).unwrap();
+    lo.connected();
+    settle();
+    let (first, second) = (Collector::new(wrong_key.frames), Collector::new(wrong_binding.frames));
+    let units = &clip(BASELINE)[..10];
+    let (mut sealer_21, mut sealer_22) = (sealer_of(21, 0), sealer_of(22, 0));
+    let (mut stream_21, mut stream_22) = (VideoStream::new(5000, PT_BASELINE), VideoStream::new(6000, PT_BASELINE));
+    let share = stream("22:1:share").to_source().unwrap();
+    for unit in units {
+        for packet in stream_21.frame(&sealer_21.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap()) {
+            lo.send_video(&stream_21, packet, false);
+        }
+        for packet in stream_22.frame(&sealer_22.encrypt(Codec::H264, &share, unit).unwrap()) {
+            lo.send_video(&stream_22, packet, false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(first.pictures().is_empty() && second.pictures().is_empty());
+    let stats = lo.stats(|s| s.video_sinks.iter().all(|v| v.decrypt_drops.auth == 10));
+    for v in &stats.video_sinks {
+        assert_eq!((v.decrypt_drops, v.frames_received, v.key_frames), (DecryptDrops { auth: 10, ..Default::default() }, 0, 0));
+    }
+    lo.close();
+}
+
+#[test]
+fn pictures_that_open_again_after_failures_ask_for_a_key_frame() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = clip(BASELINE);
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let mut seal = |unit: &[u8]| sealer.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap();
+    let pace = Duration::from_millis(10);
+    // The sender's key comes late: its first pictures do not open.
+    lo.send_units(&mut stream, &units[..10], &mut seal, pace);
+    settle();
+    assert_eq!(lo.feedback().key_frames, 0, "no key frame asked for while nothing opens");
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    settle();
+    lo.send_units(&mut stream, &units[10..20], &mut seal, pace);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(lo.feedback().key_frames >= 1);
+    lo.send_units(&mut stream, &units[20..], &mut seal, pace);
+    let got = collector.pictures();
+    assert_eq!(which(&got, &units, &stream, RecvCodec::H264), (30..60).collect::<Vec<_>>());
+    let stats = lo.video_stats(|v| v.frames_received == 30 && v.plis > 0);
+    assert_eq!((stats.decrypt_drops, stats.frames_dropped_incomplete), (DecryptDrops { no_key: 10, ..Default::default() }, 20));
+    lo.close();
+}
+
+#[test]
+fn a_consumer_that_takes_nothing_fills_its_queue_and_backlog_then_a_picture_is_dropped_and_a_key_frame_asked_for() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let units = clip(BASELINE);
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let mut seal = |unit: &[u8]| sealer.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap();
+    // The backlog takes what can come while a missing packet is waited for, at most the longest
+    // repair wait.
+    let kept = VIDEO_FRAME_QUEUE + video::backlog_limits(video::buffer::repair_wait(None).longest).0;
+    assert!(kept < 30);
+    // Nobody takes the pictures yet.
+    lo.send_units(&mut stream, &units[..30], &mut seal, Duration::from_millis(5));
+    let stats = lo.video_stats(|v| v.frames_dropped_behind + v.frames_dropped_incomplete == (30 - kept) as u64);
+    // The queue's pictures handed on, the backlog's waiting, the next dropped as behind, and the
+    // rest while waiting for a key picture.
+    assert_eq!((stats.frames_received, stats.frames_dropped_behind, stats.frames_dropped_incomplete), (VIDEO_FRAME_QUEUE as u64, 1, (29 - kept) as u64));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(lo.feedback().key_frames >= 1);
+    let collector = Collector::new(sink.frames);
+    lo.send_units(&mut stream, &units[30..], &mut seal, Duration::from_millis(15));
+    assert_eq!(which(&collector.pictures(), &units, &stream, RecvCodec::H264), [(0..kept).collect::<Vec<_>>(), (30..60).collect()].concat());
+    lo.close();
+}
+
+#[test]
+fn an_audio_sink_and_a_video_sink_of_one_sender_share_one_replay_window() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let mic = lo.consume(opus_consumer("3", 1111), Some(SinkE2ee { sender: 21, source: SourceBinding { tag: 1, stream_key: None } }));
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = &clip(BASELINE)[..5];
+    // The sender's pictures take counters 0 to 4. A second sealer of the sender's, with the same
+    // kid from the same counter, seals ten Opus packets: the first five are replays of the
+    // pictures' counters.
+    let mut pictures = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    lo.send_units(&mut stream, units, &mut |unit| pictures.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap(), Duration::from_millis(10));
+    assert_eq!(collector.pictures().len(), 5);
+    let mut voice = sealer_of(21, 0);
+    for n in 0..10u64 {
+        lo.send(1111, n, 960 * n as u32, false, voice.encrypt(Codec::Opus, &pylon_e2ee::Source::mic(), &opus(1, n)).unwrap());
+    }
+    let got = lo.drain();
+    assert_eq!(got.iter().map(|p| p.data.clone()).collect::<Vec<_>>(), (5..10).map(|n| opus(1, n)).collect::<Vec<_>>());
+    let stats = lo.stats(|s| s.sinks.first().is_some_and(|a| a.packets == 10));
+    assert_eq!(stats.sinks[0].sink, mic);
+    assert_eq!(stats.sinks[0].decrypt_drops, DecryptDrops { replay: 5, ..Default::default() });
+    lo.close();
+}
+
+#[test]
+fn removing_a_video_sink_ends_its_pictures_and_frees_its_numbers() {
+    let mut lo = Loopback::open_video(caps_video(), false);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), None);
+    lo.connected();
+    settle();
+    let units = clip(BASELINE);
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    lo.send_units(&mut stream, &units[..3], &mut |unit| unit.to_vec(), Duration::from_millis(10));
+    std::thread::sleep(Duration::from_millis(200));
+    lo.session.remove_sink(sink.id).unwrap();
+    // What it sends after the removal is no sink's.
+    lo.send_units(&mut stream, &units[3..10], &mut |unit| unit.to_vec(), Duration::from_millis(10));
+    let mut got = Vec::new();
+    loop {
+        match sink.frames.recv_timeout(Duration::from_secs(2)) {
+            Ok(frame) => got.push(frame.rtp_time),
+            Err(error) => {
+                assert_eq!(error, mpsc::RecvTimeoutError::Disconnected);
+                break;
+            }
+        }
+    }
+    assert_eq!(got, (0..3).map(|n| stream.rtp_time(n)).collect::<Vec<_>>());
+    assert!(lo.stats(|_| true).video_sinks.is_empty());
+    assert_eq!(lo.session.remove_sink(sink.id), Err(Error::InvalidState("no such sink")));
+    assert_eq!(lo.session.request_key_frame(sink.id), Err(Error::InvalidState("no such sink")));
+    // Its mid, SSRC and RTX SSRC are free again.
+    let again = lo.session.add_video_sink(VideoSinkParams { rtp_parameters: video_consumer(PT_BASELINE, "4", 5000, 5001), e2ee: None }).unwrap();
+    assert_ne!(again.id, sink.id);
+    lo.close();
+}
+
+#[test]
+fn every_refusal_of_a_video_sink_the_session_can_tell() {
+    // Opened without video: refused, and the audio sinks are as they were.
+    let mut lo = Loopback::open(caps_video(), true);
+    let mic = SinkE2ee { sender: 21, source: SourceBinding { tag: 1, stream_key: None } };
+    let cam = SinkE2ee { sender: 21, source: webcam() };
+    let refused = lo.session.add_video_sink(VideoSinkParams { rtp_parameters: video_consumer(PT_BASELINE, "4", 5000, 5001), e2ee: Some(cam.clone()) });
+    assert_eq!(refused.map(|_| ()), Err(Error::InvalidState("this call receives no video")));
+    lo.consume(opus_consumer("3", 1111), Some(mic.clone()));
+    lo.close();
+
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let audio = lo.consume(opus_consumer("3", 1111), Some(mic.clone()));
+    let video = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), Some(cam.clone()));
+    let add = |lo: &mut Loopback, rtp: Value, e2ee: Option<SinkE2ee>| lo.session.add_video_sink(VideoSinkParams { rtp_parameters: rtp, e2ee }).map(|_| ()).unwrap_err().to_string();
+    let says = |error: String, what: &str| assert!(error.contains(what), "{what}: {error}");
+    // Bindings that do not send pictures, a sink without its sender, a codec not received.
+    for tag in [1, 4] {
+        let e2ee = SinkE2ee { sender: 21, source: SourceBinding { tag, stream_key: (tag == 4).then(|| "s".into()) } };
+        says(add(&mut lo, video_consumer(PT_BASELINE, "6", 6000, 6001), Some(e2ee)), &format!("source tag {tag} does not send pictures"));
+    }
+    says(add(&mut lo, video_consumer(PT_BASELINE, "6", 6000, 6001), None), "no sender and source");
+    says(add(&mut lo, video_consumer(109, "6", 6000, 6001), Some(cam.clone())), "VP8 is not received here");
+    let mut layered = video_consumer(101, "6", 6000, 6001);
+    layered["encodings"][0]["scalabilityMode"] = json!("L3T3_KEY");
+    says(add(&mut lo, layered, Some(cam.clone())), "AV1 with spatial layers is not received here");
+    // The mid, the SSRC or the RTX SSRC of another sink, audio or video, either way round.
+    says(add(&mut lo, video_consumer(PT_BASELINE, "3", 6000, 6001), Some(cam.clone())), "has mid 3");
+    says(add(&mut lo, video_consumer(PT_BASELINE, "6", 1111, 6001), Some(cam.clone())), "already");
+    says(add(&mut lo, video_consumer(PT_BASELINE, "6", 6000, 5001), Some(cam.clone())), "already");
+    says(add(&mut lo, video_consumer(PT_BASELINE, "6", 5001, 6001), Some(cam.clone())), "already");
+    let audio_on_rtx = lo.session.add_audio_sink(AudioSinkParams { rtp_parameters: opus_consumer("7", 5001), e2ee: Some(mic) });
+    assert!(audio_on_rtx.unwrap_err().to_string().contains("already"));
+    // A key frame for an audio sink, or a sink that is not there.
+    assert_eq!(lo.session.request_key_frame(audio), Err(Error::InvalidState("not a video sink")));
+    assert_eq!(lo.session.request_key_frame(SinkId(99)), Err(Error::InvalidState("no such sink")));
+    assert_eq!(lo.session.request_key_frame(video.id), Ok(()));
+    lo.close();
+
+    // In the clear a sink has no keys to open with.
+    let mut lo = Loopback::open_video(caps_video(), false);
+    let refused = lo.session.add_video_sink(VideoSinkParams { rtp_parameters: video_consumer(PT_BASELINE, "4", 5000, 5001), e2ee: Some(cam) });
+    assert!(matches!(refused, Err(Error::InvalidState(_))));
+    lo.close();
+}
+
+#[test]
+fn a_router_whose_audio_and_video_ids_clash_opens_and_refuses_every_video_sink() {
+    let mut caps = caps_video();
+    for e in caps["headerExtensions"].as_array_mut().unwrap() {
+        if e["uri"] == "urn:ietf:params:rtp-hdrext:sdes:mid" && e["kind"] == "video" {
+            e["preferredId"] = json!(3);
+        }
+    }
+    let mut lo = Loopback::open_on(caps, false, true, PathFault::default());
+    let refused = lo.session.add_video_sink(VideoSinkParams { rtp_parameters: video_consumer(PT_BASELINE, "4", 5000, 5001), e2ee: None });
+    assert!(refused.unwrap_err().to_string().contains("video extension ids do not fit"));
+    // Its audio goes on as before.
+    lo.consume(opus_consumer("3", 1111), None);
+    lo.connected();
+    settle();
+    for n in 0..10 {
+        lo.send(1111, n, 960 * n as u32, false, opus(1, n));
+    }
+    assert!(lo.drain().len() >= 8);
+    lo.close();
+}
+
+#[test]
+fn pictures_and_voice_carry_their_senders_clock_once_it_reports() {
+    let mut lo = Loopback::open_video(caps_video(), false);
+    let mic = lo.consume(opus_consumer("3", 1111), None);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), None);
+    lo.connected();
+    settle();
+    let reports = lo.session.sender_reports();
+    let collector = Collector::new(sink.frames);
+    let units = clip(BASELINE);
+    let stream = VideoStream::new(5000, PT_BASELINE);
+    // Two seconds of pictures and voice, stamped from the clock as a sender stamps its captures:
+    // the stand-in's sender reports come within them.
+    let start = Instant::now();
+    let mut sent_at = HashMap::new();
+    let mut seq = 100;
+    for (n, unit) in units.iter().enumerate() {
+        let rtp_time = 1_000u32.wrapping_add((start.elapsed().as_micros() * 9 / 100) as u32);
+        sent_at.insert(rtp_time, SystemTime::now());
+        let payloads = h264::packetize(unit, PAYLOAD_LIMIT);
+        let count = payloads.len();
+        for (k, payload) in payloads.into_iter().enumerate() {
+            lo.send_video(&stream, (seq, rtp_time, k + 1 == count, payload), false);
+            seq += 1;
+        }
+        for k in 0..2u64 {
+            let seq = 2 * n as u64 + k;
+            lo.send(1111, seq, 960 * seq as u32, false, opus(1, seq));
+        }
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    let got = collector.pictures();
+    assert_eq!(got.len(), 60);
+    let video = reports.get(sink.id).expect("a sender report of the pictures");
+    assert_eq!(video.clock_rate, 90_000);
+    assert_eq!(reports.get(mic).map(|r| r.clock_rate), Some(48_000));
+    // The last picture's capture time is the last report's mapping of its timestamp: no packet
+    // came after it to bring another report.
+    let last = got.last().unwrap();
+    assert_eq!(last.capture_time, Some(video.capture_time(last.rtp_time)));
+    // Each picture assembled after the first report has a capture time on the sender's clock,
+    // near when the stand-in sent it (as near as the stand-in's reports map its timestamps: its
+    // first was seen 37 ms off).
+    let timed: Vec<(u32, SystemTime)> = got.iter().filter_map(|f| f.capture_time.map(|t| (f.rtp_time, t))).collect();
+    assert!(timed.len() >= 20, "{} of 60 have a capture time", timed.len());
+    for (rtp_time, capture) in timed {
+        let sent = sent_at[&rtp_time];
+        let off = capture.duration_since(sent).or_else(|e| Ok::<_, ()>(e.duration())).unwrap();
+        assert!(off < Duration::from_millis(100), "picture at {rtp_time}: capture time {off:?} off its sending");
+    }
+    lo.close();
+    assert_eq!(reports.get(sink.id).map(|r| r.clock_rate), Some(90_000), "kept by whoever holds them");
+}
+
+/// The 95th percentile and the largest of `delays`, in microseconds.
+fn p95_and_max(mut delays: Vec<Duration>) -> (u128, u128) {
+    delays.sort();
+    let p95 = delays[delays.len() * 95 / 100].as_micros();
+    (p95, delays.last().unwrap().as_micros())
+}
+
+#[test]
+fn the_voices_arrival_stamps_keep_their_time_while_20_mbps_of_pictures_come() {
+    let mut lo = Loopback::open_video(caps_video(), false);
+    let mic = lo.consume(opus_consumer("3", 1111), None);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), None);
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    *lo.taps.timed.lock().unwrap() = Some((1111, HashMap::new()));
+    // A key picture of 83 kB with its parameter sets (SPS 0, PPS 0, an I slice naming PPS 0), 30 a
+    // second: 20 Mbps in 76 packets a picture, in the clear.
+    let picture = [&[0u8, 0, 0, 1, 0x67, 0x42, 0xc0, 0x34, 0x80, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x80][..], &vec![0x5a; 83_000]].concat();
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let run = |lo: &Loopback, stream: &mut VideoStream, first_seq: u64, with_video: bool| {
+        let start = Instant::now();
+        for n in 0..150u64 {
+            let due = start + Duration::from_millis(20 * n);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let seq = first_seq + n;
+            lo.send(1111, seq, 960 * seq as u32, false, opus(1, seq));
+            // A picture every 33 ms, its packets spread over the next 20 ms as a paced sender's.
+            if with_video && n % 5 != 4 {
+                for packet in stream.frame(&picture) {
+                    lo.send_video(stream, packet, false);
+                }
+            }
+        }
+    };
+    let delays = |lo: &Loopback, got: &[ReceivedAudio]| -> Vec<Duration> {
+        let sent = lo.taps.timed.lock().unwrap();
+        let sent = &sent.as_ref().unwrap().1;
+        got.iter().filter(|p| p.sink == mic).filter_map(|p| sent.get(&p.seq).map(|at| p.arrival.saturating_duration_since(*at))).collect()
+    };
+    run(&lo, &mut stream, 0, false);
+    let quiet = delays(&lo, &lo.drain());
+    run(&lo, &mut stream, 150, true);
+    let busy = delays(&lo, &lo.drain());
+    let pictures = collector.quiet(Duration::from_millis(500)).len();
+    let stats = lo.stats(|s| s.video_sinks.first().is_some_and(|v| v.packets >= 120 * 76 * 9 / 10));
+    let video = &stats.video_sinks[0];
+    let (quiet, busy) = (p95_and_max(quiet), p95_and_max(busy));
+    eprintln!(
+        "voice delay from the stand-in's send to the arrival stamp, p95 and max in µs: alone {quiet:?}, beside 20 Mbps of pictures {busy:?}; pictures {pictures} of 120, packets {} lost {}",
+        video.packets, video.packets_lost
+    );
+    // The pictures did come at that rate, through to the sink's consumer.
+    assert!(video.packets >= 120 * 76 * 9 / 10, "{video:?}");
+    assert!(pictures >= 108, "{pictures} pictures of 120");
+    // The voices' stamps are taken within a millisecond or two of their sending either way: no
+    // voice packet waits behind a stream's worth of pictures.
+    assert!(busy.0 <= quiet.0 + 2_000, "p95 {} µs beside pictures against {} µs alone", busy.0, quiet.0);
+    assert!(busy.1 <= 20_000, "the latest voice packet's stamp came {} µs after it was sent", busy.1);
+    lo.close();
+}
+
+#[test]
+fn video_sink_stats_reads_live_counters_before_a_stats_tick() {
+    let mut lo = Loopback::open_video(caps_video(), false);
+    let mic = lo.consume(opus_consumer("0", 1111), None);
+    lo.connected();
+    // Wait for a stats tick so the video sink's pictures all land before the next one.
+    let _ = lo.stats(|_| true);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "1", 5000, 5001), None);
+    let units = &clip(BASELINE)[..5];
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let sent = lo.send_units(&mut stream, units, &mut |u| u.to_vec(), Duration::from_millis(10));
+    for _ in 0..units.len() {
+        sink.frames.recv_timeout(Duration::from_millis(500)).expect("each picture arrives");
+    }
+    let mut saw_stats = false;
+    while let Ok(event) = lo.events.try_recv() {
+        if matches!(event, RecvEvent::Stats(_)) {
+            saw_stats = true;
+        }
+    }
+    assert!(!saw_stats, "the pictures should finish before the next 1 s stats tick");
+
+    let live = lo.session.video_sink_stats(sink.id).expect("live counters for the video sink");
+    assert_eq!(live.sink, sink.id);
+    assert_eq!(live.frames_received, units.len() as u64);
+    assert!(live.packets >= sent, "packets {} < sent {sent}", live.packets);
+    assert!(live.bytes > 0, "bytes should be above zero: {live:?}");
+    assert!(lo.session.video_sink_stats(mic).is_none(), "audio sink has no video counters");
+    assert!(lo.session.video_sink_stats(SinkId(9999)).is_none(), "unknown sink has no counters");
+
+    lo.session.remove_sink(sink.id).unwrap();
+    assert!(lo.session.video_sink_stats(sink.id).is_none(), "removed sink has no counters");
     lo.close();
 }

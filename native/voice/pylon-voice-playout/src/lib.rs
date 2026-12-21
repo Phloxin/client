@@ -23,7 +23,10 @@ pub use {
     mixer::Mixer,
     opus::{OpusDecoder, OpusError},
     received::{AudioLevel, Received},
-    stream::{FrameEvent, FrameKind, Insert, Packet, PlayoutConfig, PlayoutStats, PlayoutStream},
+    stream::{
+        FrameEvent, FrameKind, Insert, Packet, PlayedSample, PlayoutConfig, PlayoutStats,
+        PlayoutStream,
+    },
 };
 
 /// The output's sample rate, and the RTP clock of Opus.

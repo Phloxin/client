@@ -3,8 +3,9 @@
 #
 #   native/check-windows.sh [quick|full]      (default quick: skips the slow tests)
 #
-# Packs the native sources the laptop builds (the three workspaces, the pylon-e2ee submodule,
-# the TTS sound pack the voice playout tests read) from this working tree, uncommitted work
+# Packs the native sources the laptop builds (the three workspaces, the encoded test clips the
+# decode tests read among them in native/media-engine/pylon-media/testdata/video, the pylon-e2ee
+# submodule, the TTS sound pack the voice playout tests read) from this working tree, uncommitted work
 # included, into one archive; copies it, check.ps1 and the two list files the gate reads to the
 # laptop's scratch folder; check.ps1 then replaces the laptop's old copy of those folders with
 # the archive's content (so a file deleted here does not linger there; the target folder is

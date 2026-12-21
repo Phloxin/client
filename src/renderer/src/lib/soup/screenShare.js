@@ -34,6 +34,7 @@ import {
   videoCodecOfRtpParameters
 } from './protocol'
 import { SHARE_RATE_INTERVAL_MS, chromiumRateSample, createShareRateLog } from './shareRate'
+import { cameraFallbackDue, screenDowngradeTrigger } from './senderCodecDowngrade'
 import { releaseShareStream, setShareStreamKey } from './shareStream'
 import { stopStreamTracks } from './streamTracks'
 
@@ -981,31 +982,23 @@ async function downgradeScreenCodec(ctx, { softwareEncoder, reason }) {
 
 async function maybeDowngradeScreenCodec(ctx, stats) {
   // A paused share encodes a disabled track, so its stats say nothing about
-  // the encoder.
-  if (
-    !isActiveShare(ctx) ||
-    !ctx.producer ||
-    ctx.paused ||
-    ctx.screenTransition ||
-    screenFallbackIsCoolingDown(ctx)
-  )
-    return
-
-  if (screenShareCodecName(ctx) === 'H264') return // already on the lightest codec
-
-  const softwareEncoder = stats.hardware === false
-  if (softwareEncoder) {
-    // A measured software encoder may be caused by the SVC rung itself. Lower
-    // that rung before abandoning AV1/VP9 for H.264.
-    ctx.cpuStrikes = CPU_STRIKES_TO_DOWNGRADE
-  } else {
-    // Hardware (or not-yet-known) encoder: only step down under sustained cpu
-    // limitation. Decay rather than reset so cpu/bandwidth oscillation cannot
-    // avoid a needed fallback forever.
-    ctx.cpuStrikes =
-      stats.qualityLimitationReason === 'cpu' ? ctx.cpuStrikes + 1 : Math.max(0, ctx.cpuStrikes - 1)
-  }
-  if (ctx.cpuStrikes < CPU_STRIKES_TO_DOWNGRADE) return
+  // the encoder. A software encoder may be caused by the SVC rung itself: the
+  // rung is lowered before AV1/VP9 is abandoned for H.264. A hardware (or
+  // not-yet-known) encoder only steps down under sustained cpu limitation.
+  const trigger = screenDowngradeTrigger({
+    active: isActiveShare(ctx),
+    hasProducer: Boolean(ctx.producer),
+    paused: ctx.paused,
+    transition: Boolean(ctx.screenTransition),
+    coolingDown: screenFallbackIsCoolingDown(ctx),
+    codec: screenShareCodecName(ctx),
+    cpuStrikes: ctx.cpuStrikes,
+    stats,
+    strikesNeeded: CPU_STRIKES_TO_DOWNGRADE
+  })
+  ctx.cpuStrikes = trigger.cpuStrikes
+  if (!trigger.due) return
+  const { softwareEncoder } = trigger
 
   // A preferred codec steps down as any other: only its place in the order
   // differs (screenCodecCandidates).
@@ -1919,6 +1912,8 @@ function nativeShareAudioEnded(ctx, message) {
   if (isActiveShare(ctx) && ctx.producer) getCallbacks().onScreenAudioError?.(message)
 }
 
+/*
+// Only used by the disabled mid-share Chromium fallback in fallBackFromNativeShare below.
 // A native share's sound goes with its sidecar's transport. Its source leaves the node before
 // that transport does, so the transport's close is not taken for the server ending the share.
 function dropNativeShareAudio(ctx) {
@@ -1928,6 +1923,7 @@ function dropNativeShareAudio(ctx) {
   closeLocalProducer(audioProducer)
   void closeServerProducer(audioProducer.id)
 }
+*/
 
 // The live native share failed: the share carries on through Chromium. A new
 // capture, got the way recovery gets one, is produced with today's code, which
@@ -1939,6 +1935,18 @@ async function fallBackFromNativeShare(ctx, reason) {
   const native = ctx.producer
   if (!isActiveShare(ctx) || !native?.native || ctx.nativeFallback) return
   ctx.nativeFallback = true
+
+  // Mid-share Chromium fallback is intentionally disabled: silently migrating a live native
+  // share to Chromium leaves clients with a significantly degraded experience (e.g. libwebrtc
+  // scaling resolution down as low as 320x180) for the remainder of the share. Ending the share
+  // cleanly so the user can restart on the native encoder is preferred.
+  console.warn(
+    `[Soup] Native screen share failed (${reason}); ending share (mid-share Chromium fallback disabled)`
+  )
+  // The sidecar's own reasons are for the log; the caller only tells these two apart.
+  await finalStopShare(ctx, reason === 'codec-not-allowed' ? reason : 'native-failed')
+
+  /*
   console.warn(`[Soup] Native screen share failed (${reason}); carrying on through Chromium`)
 
   const transition = (async () => {
@@ -2012,6 +2020,7 @@ async function fallBackFromNativeShare(ctx, reason) {
     if (ctx.screenTransition === transition) ctx.screenTransition = null
   }
   applyChannelCodecsTo(ctx)
+  */
 }
 
 // ─── Camera codec probing and fallback ───────────────────────────
@@ -2149,19 +2158,18 @@ async function downgradeCameraToH264(ctx) {
 function cameraStatsHandler(ctx, stats) {
   if (!isActiveShare(ctx)) return
   ctx.onEncoderStats?.(stats)
-  if (
-    ctx.cameraTransition ||
-    ctx.cameraFallbackAttempted ||
-    ctx.paused ||
-    !ctx.producer ||
-    !/^video\/vp9$/i.test(ctx.cameraCodec?.mimeType ?? '')
-  )
-    return
-
   // A measured libvpx/software VP9 result is the camera probe's negative
   // verdict. Unknown implementations are intentionally left alone, and the
   // verdict is only written after H.264 replacement succeeds.
-  if (stats.hardware !== false) return
+  const due = cameraFallbackDue({
+    transition: Boolean(ctx.cameraTransition),
+    attempted: ctx.cameraFallbackAttempted,
+    paused: ctx.paused,
+    hasProducer: Boolean(ctx.producer),
+    mimeType: ctx.cameraCodec?.mimeType,
+    hardware: stats.hardware
+  })
+  if (!due) return
   ctx.cameraFallbackAttempted = true
   const transition = downgradeCameraToH264(ctx).catch((error) => {
     if (!isShareSupersededError(error)) {

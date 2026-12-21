@@ -13,6 +13,12 @@
 #                 pylon-e2ee and src/renderer/src/assets/soundpacks/tts. Those folders are
 #                 removed from the root first so files deleted in the sender do not linger, then
 #                 the archive is unpacked over it. The target folders are kept.
+#   -FfmpegDir    the install prefix of native/media-engine/windows/ffmpeg-build.sh (FFmpeg with the
+#                 decoders: pylon-media's `decode` feature links it and its tests load its DLLs, in
+#                 native/media-engine and in native/voice, whose pylon-voice-cli decodes the video it
+#                 watches), default C:\Users\Chris\pylon\ffmpeg-9.0.2-engine. Its bin folder goes on
+#                 PATH for every step. LIBCLANG_PATH (the bindings) defaults to C:\Program Files\LLVM\bin
+#                 when unset.
 #
 # The js step does not exist here (the copy holds no renderer sources) and says so. Clippy runs
 # only when the toolchain has it and is judged like on Linux: any warning not listed in
@@ -26,7 +32,8 @@
 param(
   [ValidateSet('quick', 'full')][string]$Mode = 'quick',
   [string]$Root = 'C:\Users\Chris\pylon\client-native-voice',
-  [string]$Archive = ''
+  [string]$Archive = '',
+  [string]$FfmpegDir = 'C:\Users\Chris\pylon\ffmpeg-9.0.2-engine'
 )
 $ErrorActionPreference = 'Continue'
 $native = Join-Path $Root 'native'
@@ -87,6 +94,13 @@ function Step([string]$Name, [scriptblock]$Body) {
 function Logfile([string]$Name) { Join-Path $logs (($Name -replace '[: ]', '_') + '.log') }
 
 $env:CARGO_TARGET_DIR = Join-Path $Root 'target'
+
+# pylon-media's `decode` feature, in both workspaces that build it (native/media-engine and
+# native/voice): ffmpeg-sys-next takes the headers and import libraries from FFMPEG_DIR, bindgen
+# needs libclang, and the test programs load FFmpeg's DLLs from PATH. Set once for every step.
+$env:FFMPEG_DIR = $FfmpegDir
+if (-not $env:LIBCLANG_PATH) { $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin' }
+$env:PATH = (Join-Path $FfmpegDir 'bin') + ';' + $env:PATH
 
 # ---- fmt -------------------------------------------------------------------------------
 
@@ -161,7 +175,7 @@ function Clippy([string]$Name, [string]$Ws, [string]$CargoArgs) {
 }
 
 Clippy 'clippy:voice' 'voice' '--workspace'
-Clippy 'clippy:media-engine' 'media-engine' '-p pylon-media --features audio -p pylon-media-host --features pylon-media-host/voice'
+Clippy 'clippy:media-engine' 'media-engine' '-p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count'
 Clippy 'clippy:audio-capture-core' 'audio-capture-core' ''
 
 # ---- tests -----------------------------------------------------------------------------
@@ -184,7 +198,7 @@ function Tests([string]$Name, [string]$Ws, [string]$CargoArgs) {
 }
 
 Tests 'test:voice' 'voice' ''
-Tests 'test:media-engine' 'media-engine' '-p pylon-media --features audio -p pylon-media-host --features pylon-media-host/voice'
+Tests 'test:media-engine' 'media-engine' '-p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count'
 Tests 'test:audio-capture-core' 'audio-capture-core' ''
 
 # ---- js --------------------------------------------------------------------------------

@@ -59,6 +59,12 @@ function shareEndedMessage(reason) {
     // The backend ended the stream, or the voice server lost its link to it.
     case 'server-closed':
       return 'Stream ended by the server'
+    // The native engine failed while the share was live.
+    case 'native-failed':
+      return 'Stream ended because screen sharing failed. Share again to restart it'
+    // The channel's codecs changed and the share could not move to one of them.
+    case 'codec-not-allowed':
+      return 'Stream ended because it could not switch to a codec this channel allows'
     default:
       return 'Stream ended because the shared window closed'
   }
@@ -537,7 +543,8 @@ export function useVoiceSessionOwner({
     clientId,
     producedType,
     codec,
-    paused
+    paused,
+    failed
   }) => {
     // One tile per source: a codec replacement, a consume or a stop watching
     // swaps the entry with the same tile id, and a client's other source keeps
@@ -561,6 +568,11 @@ export function useVoiceSessionOwner({
         tileId,
         codec,
         paused: paused === true,
+        // Its native picture or sound failed and the stream was closed (watching tries again).
+        failed: failed === true,
+        // This failure's own identity: a copy of the tile (a pause or resume) carries it, a new
+        // failure of the same stream gets another, so the page acts on each failure once.
+        failure: failed === true ? {} : null,
         channelId: tileChannelId(),
         channelName: tileChannelName(),
         fallbackLabel: `${tileChannelName()} ${kind === 'video' ? 'Stream' : 'Feed'}`

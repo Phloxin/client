@@ -25,6 +25,7 @@ mod recv;
 mod restart;
 pub mod priority;
 mod source;
+mod sync;
 pub mod video;
 mod wait;
 mod wire;
@@ -35,8 +36,9 @@ pub use mic::{MicEvent, MicOpened, MicOpus, MicParams, MicSession, MicStats};
 pub use params::{AudioParams, Degrade, E2eeParams, KEY_LEN, OpenParams, Opened, SourceBinding, VideoCodec, VideoParams};
 pub use link::RouteLost;
 pub use restart::{ICE_RESTART_LIMIT, IceRestartOutcome};
-pub use recv::{AudioLevel, AudioSinkParams, DecryptDrops, ReceivedAudio, RecvEvent, RecvOpened, RecvParams, RecvSession, RecvStats, SinkE2ee, SinkId, SinkStats};
+pub use recv::{AudioLevel, AudioSinkParams, DecryptDrops, LayerSpan, ReceivedAudio, ReceivedFrame, RecvCodec, RecvEvent, RecvOpened, RecvParams, RecvSession, RecvStats, SenderReport, SenderReports, SinkE2ee, SinkId, SinkStats, TapStage, TappedPacket, VIDEO_FRAME_QUEUE, VideoSinkAdded, VideoSinkFailure, VideoSinkParams, VideoSinkStats};
 pub use source::{CaptureReport, EncodedFrame, FileSource, FrameSink, PushError, Source, SourceControl, SourceReport, SyntheticSource};
+pub use sync::{Played, PlayedClocks};
 
 /// The crypto backend this build of str0m uses.
 pub const CRYPTO_BACKEND: &str = if cfg!(feature = "crypto-rust") { "rust" } else { "aws-lc" };

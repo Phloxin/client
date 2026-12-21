@@ -1,6 +1,8 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, sharedTexture } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
+import { createRequire } from 'node:module'
 import { showMinMaxButtons } from '../main/desktopSession'
+import { createNativeVideoBridge } from './nativeVideo'
 
 // Subscribes `handler` to main's messages on `channel`; returns the unsubscribe.
 function listen(channel, handler) {
@@ -138,11 +140,14 @@ const api = {
   // (PYLON_NATIVE_VOICE, else the "Native voice" setting) is main's call. Requests carry keys
   // and are never logged.
   nativeVoice: {
-    // { enabled, available, settingShown, setting, override, voice }: whether native voice is
-    // on, and a sidecar is there to try; whether the setting's row belongs in the settings; the
-    // setting as stored (true only when on); PYLON_NATIVE_VOICE as given ('on', 'off',
-    // 'invalid' or null); hello.voice of the last voice sidecar ({ opus, noise_suppression,
-    // echo_reference }) or null before the first.
+    // { enabled, available, settingShown, setting, override, voice, video }: whether native
+    // voice is on, and a sidecar is there to try; whether the setting's row belongs in the
+    // settings; the setting as stored (true only when on); PYLON_NATIVE_VOICE as given ('on',
+    // 'off', 'invalid' or null); hello.voice of the last voice sidecar ({ opus,
+    // noise_suppression, echo_reference }) or null before the first; what is known of its
+    // pictures ({ said, decode, surfaces, frameBridge, hardwareAcceleration }: whether its hello
+    // had video, the decoders and surfaces it named, whether the frame bridge is there, whether
+    // the app's hardware acceleration is on).
     status: () => ipcRenderer.invoke('nativevoice:status'),
     // Starts this window's voice process and says hello: resolves with { pid, hello: {
     // protocol, engine, voice } }, rejects (the process gone) when native voice is off, there
@@ -157,6 +162,30 @@ const api = {
     // { pid, name: 'exit', body: { code, signal } } once one is gone. Returns the unsubscribe.
     onEvent: (cb) => listen('nativevoice:event', (_e, event) => cb(event))
   },
+  // The frame channel of this window's voice process (nativeVideo.js here): its pictures,
+  // imported in this renderer process, as VideoFrames. open(pid, onPicture, onClosed,
+  // onSinkFailed) resolves once the process connected; onPicture(frame, { sink, frame, width,
+  // height, timestamp_us, test? }) for each picture, a VideoFrame the page must close (writing it to a
+  // MediaStreamTrackGenerator does); onClosed(reason) once the channel ends; onSinkFailed(sink,
+  // reason, windowReason) once per sink whose pictures cannot be shown, windowReason when that
+  // says the window cannot show native pictures at all. close() ends it; stats() counts what
+  // came and what the window still holds.
+  nativeVideo: (() => {
+    const bridge = createNativeVideoBridge({
+      invoke: (channel, ...args) => ipcRenderer.invoke(channel, ...args),
+      sharedTexture,
+      load: (path) => createRequire(import.meta.url)(path)
+    })
+    // A preload's Node hears 'exit' as the window's context is released (a reload, the window
+    // closing), before Node and the frame bridge's native side are torn down.
+    process.once('exit', () => bridge.contextGone())
+    return {
+      open: (pid, onPicture, onClosed, onSinkFailed) =>
+        bridge.open(pid, onPicture, onClosed, onSinkFailed),
+      close: () => bridge.close(),
+      stats: () => bridge.stats()
+    }
+  })(),
   screenAudio: {
     getCapabilities: () => ipcRenderer.invoke('audiocapture:get-capabilities'),
     listApps: () => ipcRenderer.invoke('audiocapture:list-apps'),

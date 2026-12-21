@@ -1,0 +1,12 @@
+[package]
+name = "pylon-video-output"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# What the video presenter hands a decoded picture to, as types and traits only: an output can be
+# written against this crate without the media engine, its GPU code or FFmpeg. Builds the same on
+# every system.
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

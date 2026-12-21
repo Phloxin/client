@@ -4,6 +4,7 @@ import 'uplot/dist/uPlot.min.css'
 import { startStreamDebugStats } from '../lib/soup'
 import { e2eeListeners, getE2eeStatus, subscribeE2ee } from '../lib/e2ee'
 import { pingLabel, useVoiceConnection } from '../lib/useVoiceConnection'
+import { DROP_CAUSE_LABELS } from '../lib/streamDebugInfo'
 import './StreamDebugPanel.css'
 
 // ── Tunables ────────────────────────────────────────────────────────────────
@@ -420,6 +421,11 @@ function RecvCard({ buf, theme, clients }) {
   const isVideo = meta.kind === 'video'
   const name = clientLabel(clients, meta.clientId)
   const warns = activeWarnings(meta)
+  // A picture or a stream's sound received by the native call's voice process: it has no freezes
+  // or frame jitter to report, and says what Chromium does not (why pictures were dropped, how a
+  // picture is held to its sound). The call's own remote microphones keep their card.
+  const native = m.native === true && m.sinkKind !== 'microphone'
+  const hasSync = buf.samples.some((x) => x.syncOffsetMs != null || x.syncHoldMs != null)
 
   return (
     <div className={`sdp-card${warns.length ? ' sdp-card-warn' : ''}`}>
@@ -427,6 +433,14 @@ function RecvCard({ buf, theme, clients }) {
         <span className="sdp-card-title">{name}</span>
         <span className="sdp-card-sub">{typeLabel(meta.producedType)}</span>
         {meta.codec ? <Badge tone="codec">{String(meta.codec).toUpperCase()}</Badge> : null}
+        {native ? <Badge>native</Badge> : null}
+        {meta.fellBack ? <Badge tone="warn">fell back to Chromium</Badge> : null}
+        {isVideo && native && typeof m.hardware === 'boolean' ? (
+          <Badge tone={m.hardware ? 'ok' : 'warn'}>{m.hardware ? 'HW' : 'SW'}</Badge>
+        ) : null}
+        {native && typeof m.failed === 'string' ? (
+          <Badge tone="danger">failed: {m.failed}</Badge>
+        ) : null}
         {isVideo && meta.paused === true ? <Badge tone="warn">paused</Badge> : null}
         {isVideo && meta.viewRole ? <Badge>{meta.viewRole}</Badge> : null}
         {warns.map((w) => (
@@ -463,31 +477,66 @@ function RecvCard({ buf, theme, clients }) {
             ]}
             data={buildData(buf, [(x) => num(x.jitterBufferMs), (x) => num(x.jitterMs)])}
           />
-          <UplotChart
-            title="Freezes"
-            unit=""
-            theme={theme}
-            series={[{ label: 'freezes', color: theme.red }]}
-            data={buildData(buf, [(x) => num(x.freezeCount)])}
-          />
-          {/* How unevenly the frames come: the spread of the time between them. */}
-          <UplotChart
-            title="Frame jitter"
-            unit="ms"
-            theme={theme}
-            series={[{ label: 'stddev', color: theme.amber }]}
-            data={buildData(buf, [(x) => num(x.frameJitterMs)])}
-          />
+          {native ? null : (
+            <>
+              <UplotChart
+                title="Freezes"
+                unit=""
+                theme={theme}
+                series={[{ label: 'freezes', color: theme.red }]}
+                data={buildData(buf, [(x) => num(x.freezeCount)])}
+              />
+              {/* How unevenly the frames come: the spread of the time between them. */}
+              <UplotChart
+                title="Frame jitter"
+                unit="ms"
+                theme={theme}
+                series={[{ label: 'stddev', color: theme.amber }]}
+                data={buildData(buf, [(x) => num(x.frameJitterMs)])}
+              />
+            </>
+          )}
+          {/* A share's picture against its sound: how much later it is handed out than the
+              sound of the same instant plays, and how much of the sound's delay holds it. */}
+          {native && hasSync ? (
+            <UplotChart
+              title="Sync with sound"
+              unit="ms"
+              theme={theme}
+              series={[
+                { label: 'offset', color: theme.green },
+                { label: 'hold', color: theme.blue }
+              ]}
+              data={buildData(buf, [(x) => num(x.syncOffsetMs), (x) => num(x.syncHoldMs)])}
+            />
+          ) : null}
           <StatRow
-            items={[
-              { label: 'decoded', value: fmtInt(m.framesDecoded) },
-              { label: 'dropped', value: fmtInt(m.framesDropped) },
-              { label: 'keyframes', value: fmtInt(m.keyFramesDecoded) },
-              { label: 'pli', value: fmtInt(m.pliCount) },
-              { label: 'nack', value: fmtInt(m.nackCount) },
-              { label: 'lost', value: fmtInt(m.packetsLost) },
-              { label: 'decoder', value: m.decoderImplementation || '—' }
-            ]}
+            items={
+              native
+                ? [
+                    { label: 'decoded', value: fmtInt(m.framesDecoded) },
+                    { label: 'presented', value: fmtInt(m.framesPresented) },
+                    { label: 'dropped', value: fmtInt(m.framesDropped) },
+                    ...Object.entries(DROP_CAUSE_LABELS).map(([cause, label]) => ({
+                      label: `dropped ${label}`,
+                      value: fmtInt(num(m.framesDroppedByReason?.[cause]))
+                    })),
+                    { label: 'keyframes', value: fmtInt(m.keyFramesDecoded) },
+                    { label: 'pli', value: fmtInt(m.pliCount) },
+                    { label: 'nack', value: fmtInt(m.nackCount) },
+                    { label: 'lost', value: fmtInt(m.packetsLost) },
+                    { label: 'decoder', value: m.decoderImplementation || '—' }
+                  ]
+                : [
+                    { label: 'decoded', value: fmtInt(m.framesDecoded) },
+                    { label: 'dropped', value: fmtInt(m.framesDropped) },
+                    { label: 'keyframes', value: fmtInt(m.keyFramesDecoded) },
+                    { label: 'pli', value: fmtInt(m.pliCount) },
+                    { label: 'nack', value: fmtInt(m.nackCount) },
+                    { label: 'lost', value: fmtInt(m.packetsLost) },
+                    { label: 'decoder', value: m.decoderImplementation || '—' }
+                  ]
+            }
           />
         </>
       ) : (
@@ -515,30 +564,42 @@ function RecvCard({ buf, theme, clients }) {
             data={buildData(buf, [(x) => num(x.concealedSamplesDelta)])}
           />
           {/* NetEq time-scaling. 'accel' spiking is the sped-up catch-up
-              playback; 'decel' is the stretch that precedes it. */}
-          <UplotChart
-            title="Time stretch"
-            unit="samples"
-            theme={theme}
-            threshold={{ value: LIMITS.acceleratedPerTick }}
-            series={[
-              { label: 'accel', color: theme.amber },
-              { label: 'decel', color: theme.blue }
-            ]}
-            data={buildData(buf, [
-              (x) => num(x.acceleratedSamplesDelta),
-              (x) => num(x.deceleratedSamplesDelta)
-            ])}
-          />
+              playback; 'decel' is the stretch that precedes it. The native call's
+              process does not time-scale. */}
+          {native ? null : (
+            <UplotChart
+              title="Time stretch"
+              unit="samples"
+              theme={theme}
+              threshold={{ value: LIMITS.acceleratedPerTick }}
+              series={[
+                { label: 'accel', color: theme.amber },
+                { label: 'decel', color: theme.blue }
+              ]}
+              data={buildData(buf, [
+                (x) => num(x.acceleratedSamplesDelta),
+                (x) => num(x.deceleratedSamplesDelta)
+              ])}
+            />
+          )}
           <StatRow
-            items={[
-              { label: 'recv', value: fmtInt(m.packetsReceived) },
-              { label: 'lost', value: fmtInt(m.packetsLost) },
-              { label: 'discard', value: fmtInt(m.packetsDiscardedDelta) },
-              { label: 'jitter', value: fmtFixed(num(m.jitterMs)) },
-              { label: 'conceal ev', value: fmtInt(m.concealmentEvents) },
-              { label: 'level', value: fmtFixed(num(m.audioLevel), 2) }
-            ]}
+            items={
+              native
+                ? [
+                    { label: 'recv', value: fmtInt(m.packetsReceived) },
+                    { label: 'lost', value: fmtInt(m.packetsLost) },
+                    { label: 'jitter', value: fmtFixed(num(m.jitterMs)) },
+                    { label: 'hold', value: fmtFixed(num(m.syncHoldMs)) }
+                  ]
+                : [
+                    { label: 'recv', value: fmtInt(m.packetsReceived) },
+                    { label: 'lost', value: fmtInt(m.packetsLost) },
+                    { label: 'discard', value: fmtInt(m.packetsDiscardedDelta) },
+                    { label: 'jitter', value: fmtFixed(num(m.jitterMs)) },
+                    { label: 'conceal ev', value: fmtInt(m.concealmentEvents) },
+                    { label: 'level', value: fmtFixed(num(m.audioLevel), 2) }
+                  ]
+            }
           />
         </>
       )}

@@ -42,6 +42,8 @@ export const NATIVE_VOICE_EVENTS = Object.freeze([
   'mic_device',
   'speaker_device',
   'remote_talking',
+  'video_sink_opened',
+  'video_sink_failed',
   'profile_set',
   'ice_restart',
   'ice_state',
@@ -66,6 +68,10 @@ const MIC_SOURCE_TAG = 1
 const MAX_CLIENT_ID = 2n ** 64n - 1n
 const MAX_SINK = 2 ** 32 - 1
 const BASE64_16_BYTES = /^[A-Za-z0-9+/]{22}==$/
+// The kinds of source an audio sink and a video sink receive, the plain one first and the one
+// that has a stream key second (PROTOCOL.md, `add_sink` and `add_video_sink`).
+const AUDIO_SINK_KINDS = Object.freeze(['microphone', 'stream_audio'])
+const VIDEO_SINK_KINDS = Object.freeze(['webcam', 'stream'])
 
 // ---- request bodies ------------------------------------------------------------------------
 // Each takes the request's fields as PROTOCOL.md names them and returns the body written: only
@@ -197,6 +203,8 @@ function micE2ee(request, field, value) {
 //   settings  every field of the chain's settings
 //   volume    optional, 0 to 2
 //   muted, deafened  required
+//   video     required: whether this call receives pictures here (openCall's `video` option
+//             may decide it from the sidecar's hello instead)
 export function openVoiceBody(params) {
   const request = 'open_voice'
   objectField(request, 'the request', params)
@@ -219,7 +227,8 @@ export function openVoiceBody(params) {
     output: deviceField(request, 'output', params.output),
     settings: settingsFields(request, 'settings.', params.settings, { all: true }),
     muted: boolField(request, 'muted', params.muted),
-    deafened: boolField(request, 'deafened', params.deafened)
+    deafened: boolField(request, 'deafened', params.deafened),
+    video: boolField(request, 'video', params.video)
   }
   if (params.volume !== undefined) body.volume = numberField(request, 'volume', params.volume, 0, 2)
   return body
@@ -285,18 +294,71 @@ export function setDevicesBody(params) {
   return body
 }
 
-// { sink, client, rtp_parameters (the Sink answer's, untouched), gain?, muted? }
+// A sink's stream key: required with the kind that has one (the second of `kinds`), absent or
+// null with the other, and then left out of the body.
+function streamKeyFor(request, kinds, kind, value) {
+  if (kind === kinds[1]) return { stream_key: stringField(request, 'stream_key', value) }
+  if (value != null) refuse(request, `stream_key is only for kind ${kinds[1]}`)
+  return {}
+}
+
+function sinkKindField(request, kinds, value) {
+  if (!kinds.includes(value)) refuse(request, `kind is not ${kinds.join(' or ')}`)
+  return value
+}
+
+// { sink, client, kind, stream_key?, rtp_parameters (the Sink answer's, untouched), gain?,
+//   muted? }: one remote source's Opus, a microphone ('microphone') or a stream's sound
+// ('stream_audio', with its stream_key).
 export function addSinkBody(params) {
   const request = 'add_sink'
   objectField(request, 'the request', params)
+  const kind = sinkKindField(request, AUDIO_SINK_KINDS, params.kind)
   const body = {
     sink: integerField(request, 'sink', params.sink, 1, MAX_SINK),
     client: clientField(request, 'client', params.client),
+    kind,
+    ...streamKeyFor(request, AUDIO_SINK_KINDS, kind, params.stream_key),
     rtp_parameters: objectField(request, 'rtp_parameters', params.rtp_parameters)
   }
   if (params.gain !== undefined) body.gain = numberField(request, 'gain', params.gain, 0, 2)
   if (params.muted !== undefined) body.muted = boolField(request, 'muted', params.muted)
   return body
+}
+
+// { sink, client, kind, stream_key?, rtp_parameters (the Sink answer's, untouched) }: one remote
+// picture, a webcam ('webcam') or a stream ('stream', with its stream_key).
+export function addVideoSinkBody(params) {
+  const request = 'add_video_sink'
+  objectField(request, 'the request', params)
+  const kind = sinkKindField(request, VIDEO_SINK_KINDS, params.kind)
+  return {
+    sink: integerField(request, 'sink', params.sink, 1, MAX_SINK),
+    client: clientField(request, 'client', params.client),
+    kind,
+    ...streamKeyFor(request, VIDEO_SINK_KINDS, kind, params.stream_key),
+    rtp_parameters: objectField(request, 'rtp_parameters', params.rtp_parameters)
+  }
+}
+
+// { sink (a stream's sound), gain?, muted? }
+export function setSinkAudioBody(params) {
+  const request = 'set_sink_audio'
+  objectField(request, 'the request', params)
+  const body = { sink: integerField(request, 'sink', params.sink, 1, MAX_SINK) }
+  if (params.gain !== undefined) body.gain = numberField(request, 'gain', params.gain, 0, 2)
+  if (params.muted !== undefined) body.muted = boolField(request, 'muted', params.muted)
+  return body
+}
+
+// { gain (the stream bus's gain to reach, 0 to 1), ramp_ms (0 to 10000) }: both required.
+export function setStreamBusBody(params) {
+  const request = 'set_stream_bus'
+  objectField(request, 'the request', params)
+  return {
+    gain: numberField(request, 'gain', params.gain, 0, 1),
+    ramp_ms: numberField(request, 'ramp_ms', params.ramp_ms, 0, 10_000)
+  }
 }
 
 export function removeSinkBody(sink) {
@@ -375,7 +437,9 @@ export function refusalOf(message, request) {
 
 // The values of a body the sidecar's hello lists must have: what it cannot take is refused
 // here, so that the call uses the app's own path rather than a value close to it.
-function unlisted(voice, { opus, settings }) {
+function unlisted(hello, { opus, settings, video }) {
+  const voice = hello.voice
+  if (video === true && hello.video?.surfaces !== true) return 'video'
   if (opus !== undefined && !voice.opus.includes(opus)) return `opus ${opus}`
   if (settings?.noise_suppression !== undefined) {
     if (!voice.noise_suppression.includes(settings.noise_suppression)) {
@@ -669,7 +733,7 @@ export function createNativeVoice({
       return write(name, body)
     }
     const listed = (name, values) => {
-      const missing = hello ? unlisted(hello.voice, values) : null
+      const missing = hello ? unlisted(hello, values) : null
       return missing ? new Error(`${name}: this sidecar does not take ${missing}`) : null
     }
 
@@ -680,7 +744,8 @@ export function createNativeVoice({
       },
       // 'call' or 'preview'.
       kind,
-      // hello's { protocol, engine, voice: { opus, noise_suppression, echo_reference } }.
+      // hello's { protocol, engine, voice: { opus, noise_suppression, echo_reference }, video },
+      // video being null or { decode: [{ codec, hardware, software }], surfaces }.
       get hello() {
         return hello
       },
@@ -758,9 +823,16 @@ export function createNativeVoice({
         return ask('devices', {}, devicesTimeoutMs)
       },
       setDevices: (params) => request('set_devices', setDevicesBody, params),
+      // A microphone or a stream's sound (addSinkBody).
       addSink: (params) => request('add_sink', addSinkBody, params),
+      // A webcam's or a stream's picture (addVideoSinkBody): its pictures come on the frame
+      // channel, video_sink_opened and video_sink_failed as events.
+      addVideoSink: (params) => request('add_video_sink', addVideoSinkBody, params),
+      // A sink of either kind.
       removeSink: (sink) => request('remove_sink', removeSinkBody, sink),
       setStream: (params) => request('set_stream', setStreamBody, params),
+      setSinkAudio: (params) => request('set_sink_audio', setSinkAudioBody, params),
+      setStreamBus: (params) => request('set_stream_bus', setStreamBusBody, params),
       setOutput: (params) => request('set_output', setOutputBody, params),
       recvKey: (params) => request('recv_key', recvKeyBody, params),
       recvKeyRemove: (params) => request('recv_key_remove', recvKeyRemoveBody, params),
@@ -808,10 +880,13 @@ export function createNativeVoice({
     return session
   }
 
-  async function openSession(kind, params, { onSession, signal } = {}) {
+  async function openSession(kind, params, { onSession, signal, video } = {}) {
     const request = kind === 'call' ? 'open_voice' : 'open_voice_preview'
     // Checked before anything is started.
     const body = kind === 'call' ? openVoiceBody(params) : openVoicePreviewBody(params)
+    if (video !== undefined && (kind !== 'call' || typeof video !== 'function')) {
+      throw new Error('native voice: the video option is a function of the hello, for a call')
+    }
     if (signal?.aborted) throw new Error('native voice did not open (it was given up)')
     if (slot?.kind === 'call') {
       throw new Error(
@@ -827,13 +902,13 @@ export function createNativeVoice({
     const giveUp = () => void session.close()
     signal?.addEventListener('abort', giveUp, { once: true })
     try {
-      return await openStarted(kind, request, body, session, previous, onSession)
+      return await openStarted(kind, request, body, session, previous, onSession, video)
     } finally {
       signal?.removeEventListener('abort', giveUp)
     }
   }
 
-  async function openStarted(kind, request, body, session, previous, onSession) {
+  async function openStarted(kind, request, body, session, previous, onSession, videoFor) {
     // A call takes the window's one voice process: the preview's goes first, and any other of
     // the window's that is still going.
     if (previous) await previous.close()
@@ -858,9 +933,19 @@ export function createNativeVoice({
     }
     session.started(started.pid, started.hello)
     if (session.state !== 'starting') return failOpen('it was closed')
+    if (videoFor) {
+      let video
+      try {
+        video = videoFor(started.hello) === true
+      } catch (err) {
+        return failOpen(err?.message ?? String(err))
+      }
+      body = { ...body, video }
+    }
     const missing = session.listed(request, {
       opus: kind === 'call' ? body.send.opus : body.opus,
-      settings: body.settings
+      settings: body.settings,
+      video: kind === 'call' ? body.video : undefined
     })
     if (missing) return failOpen(missing.message)
     session.state = 'opening'
@@ -886,7 +971,7 @@ export function createNativeVoice({
 
   return {
     // Main's word on native voice (preload's nativeVoice.status): { enabled, available,
-    // settingShown, setting, override, voice }. All off when it cannot be asked.
+    // settingShown, setting, override, voice, video }. All off when it cannot be asked.
     async status() {
       try {
         const status = await bridge()?.status?.()
@@ -896,7 +981,8 @@ export function createNativeVoice({
           settingShown: status?.settingShown === true,
           setting: status?.setting === true,
           override: ['on', 'off', 'invalid'].includes(status?.override) ? status.override : null,
-          voice: isObject(status?.voice) ? status.voice : null
+          voice: isObject(status?.voice) ? status.voice : null,
+          video: isObject(status?.video) ? status.video : null
         }
       } catch {
         return {
@@ -905,7 +991,8 @@ export function createNativeVoice({
           settingShown: false,
           setting: false,
           override: null,
-          voice: null
+          voice: null,
+          video: null
         }
       }
     },
@@ -915,7 +1002,9 @@ export function createNativeVoice({
     // it from opening. `onSession(session)` is called once open_voice is written: requests
     // made on the session from then on are written after it, in order, before its answer.
     // `signal` (an AbortSignal) gives the open up at any step: it rejects, nothing more is
-    // written, and the window's slot is free at once.
+    // written, and the window's slot is free at once. `video(hello)`, when given, decides
+    // open_voice's `video` once the sidecar said hello, in place of params.video: a call that
+    // takes pictures only where the sidecar can hand them out keeps its voice where it cannot.
     openCall: (params, options = {}) => openSession('call', params, options),
     // Opens the microphone with no call: open_voice_preview with openVoicePreviewBody(params).
     // As openCall; rejects while a call or another preview is open.

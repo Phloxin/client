@@ -16,7 +16,7 @@
     # native/media-engine/vendor/str0m submodule (flakes don't carry git submodules,
     # as above). Bump the rev whenever the submodule moves.
     str0m = {
-      url = "github:Phloxin/str0m/cfb77a1cdb7279008c3b3c3a047b03e502dc6a57";
+      url = "github:Phloxin/str0m/44a6720e8d25b6374af08222e3bba2fcb4e210a8";
       flake = false;
     };
   };
@@ -85,6 +85,11 @@
             rm "$out/electron"
             ln -s ${electron}/bin/electron "$out/electron"
           '';
+
+          # The FFmpeg the app links (software decoders: its own h264 and vp9, libdav1d for
+          # AV1), so native/media-engine's `decode` feature builds and its tests run in this
+          # shell. ffmpeg-sys-next finds it through pkg-config (the .dev output).
+          ffmpeg = import ./nix/ffmpeg-pylon.nix { inherit (pkgs) ffmpeg-headless; };
         in
         {
           default = pkgs.mkShell {
@@ -106,6 +111,9 @@
 
             buildInputs = with pkgs; [
               pipewire # libpipewire-0.3 + libspa headers for native/audio-capture
+              ffmpeg # libavcodec for native/media-engine's `decode` feature
+              ffmpeg.dev
+              libva # native/media-engine's `decode` asks the VA driver which codecs it decodes
               libx11 # uiohook-napi links -lX11 -lXtst -lXrandr -lXt
               libxtst
               libxrandr

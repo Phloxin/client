@@ -6,7 +6,11 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde_json::{Value, json};
 
-use crate::{Error, VideoCodec, av1::DEPENDENCY_DESCRIPTOR_URI};
+use crate::{
+    Error, VideoCodec,
+    av1::DEPENDENCY_DESCRIPTOR_URI,
+    recv::RecvCodec,
+};
 
 /// The mid of the first stream. The stream after each codec change takes the next number.
 pub(crate) const MID: &str = "0";
@@ -411,6 +415,318 @@ impl RecvWire {
     }
 }
 
+/// The codec parameters str0m is given for a video entry of the router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecvFormat {
+    H264 { profile_level_id: u32 },
+    Vp9,
+    Av1 { profile: u8, level_idx: u8, tier: u8 },
+}
+
+/// One of the router's video entries a receiving session takes, with its RTX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RouterVideoCodec {
+    pub codec: RecvCodec,
+    pub pt: u8,
+    pub rtx_pt: u8,
+    pub format: RecvFormat,
+}
+
+/// The router's video ids of the extensions a receiving session reads on pictures (`None` for one
+/// the router does not list for video): the mid, the transport-wide sequence number, the absolute
+/// send time, and the Dependency Descriptor, which is held so that no other extension is read
+/// under its id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VideoExtensionIds {
+    pub mid_id: Option<u8>,
+    pub twcc_id: Option<u8>,
+    pub abs_send_time_id: Option<u8>,
+    pub dependency_descriptor_id: Option<u8>,
+}
+
+/// What a receiving session that receives pictures and its video consumers must agree on.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RecvVideoWire {
+    /// The router's H264 (Baseline and High, packetization mode 1), VP9 (profile 0) and AV1
+    /// (profile 0) entries that have their RTX. VP8 is not received.
+    pub codecs: Vec<RouterVideoCodec>,
+    /// `Err` when the router numbers an extension for video apart from audio, or gives one id to two
+    /// of them: str0m has one extension map for every media, so the audio's are kept and every
+    /// video sink is refused.
+    pub extensions: Result<VideoExtensionIds, String>,
+}
+
+/// The id the router gives `uri` for video, if it lists it with a one-byte id.
+fn video_ext_id(extensions: &[Value], uri: &str) -> Option<u8> {
+    extensions
+        .iter()
+        .find(|e| e["uri"] == uri && e["kind"] == "video")
+        .and_then(|e| e["preferredId"].as_u64())
+        .filter(|id| (1..=14).contains(id))
+        .map(|id| id as u8)
+}
+
+/// A codec parameter that is a number, or a numeric string; `absent` when the entry has none.
+fn numeric_parameter(parameters: &Value, name: &str, absent: u64) -> Option<u64> {
+    let value = &parameters[name];
+    if value.is_null() {
+        return Some(absent);
+    }
+    value.as_u64().or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// What a video codec entry is as far as receiving goes: the codec, or why it is not received.
+fn received_codec(entry: &Value) -> Result<RecvCodec, String> {
+    let mime = entry["mimeType"].as_str().unwrap_or_default();
+    let parameters = &entry["parameters"];
+    if mime.eq_ignore_ascii_case("video/H264") {
+        match numeric_parameter(parameters, "packetization-mode", 0) {
+            Some(1) => Ok(if is_h264_high(entry) { RecvCodec::H264High } else { RecvCodec::H264 }),
+            mode => Err(format!("H264 in packetization-mode {} is not received here", mode.map_or_else(|| parameters["packetization-mode"].to_string(), |m| m.to_string()))),
+        }
+    } else if mime.eq_ignore_ascii_case("video/VP9") {
+        match numeric_parameter(parameters, "profile-id", 0) {
+            Some(0) => Ok(RecvCodec::Vp9),
+            _ => Err(format!("VP9 profile {} is not received here", parameters["profile-id"])),
+        }
+    } else if mime.eq_ignore_ascii_case("video/AV1") {
+        match numeric_parameter(parameters, "profile", 0) {
+            Some(0) => Ok(RecvCodec::Av1),
+            _ => Err(format!("AV1 profile {} is not received here", parameters["profile"])),
+        }
+    } else if mime.eq_ignore_ascii_case("video/VP8") {
+        Err("VP8 is not received here".into())
+    } else if mime.eq_ignore_ascii_case("video/H265") {
+        Err("H265 is not received here".into())
+    } else {
+        Err(format!("{mime:?} is not received here"))
+    }
+}
+
+impl RecvVideoWire {
+    /// The router's video entries and extension ids, beside `audio`'s. Never an error: a router
+    /// with none of them takes no video codec, and every video sink is refused.
+    pub fn from_router_capabilities(caps: &Value, audio: &RecvWire) -> Self {
+        let empty = Vec::new();
+        let codecs = caps["codecs"].as_array().unwrap_or(&empty);
+        let mut taken = Vec::new();
+        for entry in codecs.iter().filter(|c| c["kind"] == "video" || c["mimeType"].as_str().is_some_and(|m| m.starts_with("video/"))) {
+            let Ok(codec) = received_codec(entry) else {
+                continue;
+            };
+            let Ok(pt) = payload_type(entry, codec.name()) else {
+                continue;
+            };
+            let Some(rtx_pt) = codecs
+                .iter()
+                .find(|c| is_mime(c, "video/rtx") && c["parameters"]["apt"].as_u64() == Some(u64::from(pt)))
+                .and_then(|rtx| payload_type(rtx, "RTX").ok())
+            else {
+                continue;
+            };
+            let parameters = &entry["parameters"];
+            let format = match codec {
+                RecvCodec::H264 | RecvCodec::H264High => match profile_level_id(entry) {
+                    Some(profile_level_id) => RecvFormat::H264 { profile_level_id },
+                    None => continue,
+                },
+                RecvCodec::Vp9 => RecvFormat::Vp9,
+                RecvCodec::Av1 => match (av1_parameter(parameters, "profile", 0), av1_parameter(parameters, "level-idx", 5), av1_parameter(parameters, "tier", 0)) {
+                    (Ok(profile), Ok(level_idx), Ok(tier)) => RecvFormat::Av1 { profile, level_idx, tier },
+                    _ => continue,
+                },
+                RecvCodec::H265 => continue,
+            };
+            taken.push(RouterVideoCodec { codec, pt, rtx_pt, format });
+        }
+
+        let extensions = caps["headerExtensions"].as_array().unwrap_or(&empty);
+        let ids = VideoExtensionIds {
+            mid_id: video_ext_id(extensions, URI_MID),
+            twcc_id: video_ext_id(extensions, URI_TWCC),
+            abs_send_time_id: video_ext_id(extensions, URI_ABS_SEND_TIME),
+            dependency_descriptor_id: video_ext_id(extensions, DEPENDENCY_DESCRIPTOR_URI),
+        };
+        RecvVideoWire { codecs: taken, extensions: ids.fit(audio).map(|()| ids) }
+    }
+
+    /// The taken entry on payload type `pt`.
+    pub fn codec(&self, pt: u8) -> Option<&RouterVideoCodec> {
+        self.codecs.iter().find(|c| c.pt == pt)
+    }
+}
+
+impl VideoExtensionIds {
+    /// The extensions a session that receives pictures reads, by URI, with the ids of both kinds.
+    fn read(&self) -> [(&'static str, Option<u8>); 4] {
+        [(URI_MID, self.mid_id), (URI_TWCC, self.twcc_id), (URI_ABS_SEND_TIME, self.abs_send_time_id), (DEPENDENCY_DESCRIPTOR_URI, self.dependency_descriptor_id)]
+    }
+
+    /// Whether one extension map holds these beside `audio`'s: no URI under two ids, no id for
+    /// two URIs.
+    fn fit(&self, audio: &RecvWire) -> Result<(), String> {
+        let all: Vec<(&str, u8)> = [(URI_MID, audio.mid_id), (URI_TWCC, audio.twcc_id), (URI_AUDIO_LEVEL, audio.audio_level_id)]
+            .into_iter()
+            .chain(self.read())
+            .filter_map(|(uri, id)| Some((uri, id?)))
+            .collect();
+        for (n, (uri, id)) in all.iter().enumerate() {
+            for (other_uri, other_id) in &all[n + 1..] {
+                if uri == other_uri && id != other_id {
+                    return Err(format!("the router numbers {uri} {id} for audio and {other_id} for video"));
+                }
+                if uri != other_uri && id == other_id {
+                    return Err(format!("the router gives id {id} to {uri} and to {other_uri}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The URIs str0m reads and their ids, audio's and video's, in one list.
+    pub fn with_audio(&self, audio: &RecvWire) -> Vec<(&'static str, Option<u8>)> {
+        let mut read = self.read().to_vec();
+        read.push((URI_AUDIO_LEVEL, audio.audio_level_id));
+        read
+    }
+}
+
+/// How a consumer's `scalabilityMode` reads: `L<spatial>T<temporal>` (SVC: spatial layers within
+/// each picture) or `S<streams>T<temporal>` (simulcast, which a consumer of the node receives one
+/// stream of at a time), with any suffix after.
+fn scalability_mode(mode: &str) -> Option<(char, u8, u8)> {
+    let mut chars = mode.chars();
+    let kind = chars.next().filter(|c| matches!(c, 'L' | 'S'))?;
+    let rest = chars.as_str();
+    let (spatial, rest) = rest.split_once('T')?;
+    let temporal: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let (spatial, temporal) = (spatial.parse::<u8>().ok().filter(|n| *n >= 1)?, temporal.parse::<u8>().ok().filter(|n| *n >= 1)?);
+    Some((kind, spatial, temporal))
+}
+
+/// The mid of a consumer: str0m keeps at most 16 characters of a mid and turns all but letters and
+/// digits into `_`, so two other mids could become one. The node's are numbers.
+fn consumer_mid(rtp: &Value) -> Result<String, Error> {
+    rtp["mid"]
+        .as_str()
+        .filter(|mid| (1..=16).contains(&mid.len()) && mid.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_string)
+        .ok_or_else(|| Error::invalid(format!("consumer has no usable mid: {}", rtp["mid"])))
+}
+
+/// One video consumer of the node as a `Sink`'s `rtp_parameters` describe it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VideoConsumer {
+    pub mid: String,
+    pub codec: RecvCodec,
+    pub ssrc: u32,
+    pub rtx_ssrc: u32,
+    /// Spatial layers within each picture: the `L` of an SVC `scalabilityMode`, 1 without one and
+    /// for simulcast (`S`), whose streams reach a consumer one at a time.
+    pub spatial_layers: u8,
+    /// The consumer's feedback has a plain `nack`: the node resends what is reported lost.
+    pub nack: bool,
+    /// The node takes key frame requests as PLI (`nack pli`); without it, as FIR (`ccm fir`) when
+    /// the consumer lists that.
+    pub pli: bool,
+    pub fir: bool,
+    /// `transport-cc`, with the extension listed: the node estimates its sending rate from the
+    /// feedback.
+    pub transport_cc: bool,
+}
+
+impl VideoConsumer {
+    /// The consumer in `rtp`: a codec the session took from the router, on its payload type, with
+    /// its RTX, and every extension str0m reads at the id the session was built with.
+    pub fn from_rtp_parameters(rtp: &Value, audio: &RecvWire, video: &RecvVideoWire) -> Result<Self, Error> {
+        let mid = consumer_mid(rtp)?;
+        // A consumer forwards one codec, the first, and its RTX after it.
+        let codecs = rtp["codecs"].as_array().filter(|c| !c.is_empty()).ok_or_else(|| Error::invalid("consumer has no codecs"))?;
+        let entry = &codecs[0];
+        let named = received_codec(entry).map_err(Error::InvalidParameters)?;
+        let pt = entry["payloadType"]
+            .as_u64()
+            .filter(|pt| *pt < 128)
+            .ok_or_else(|| Error::invalid("consumer has no usable payloadType"))? as u8;
+        let taken = video.codec(pt).ok_or_else(|| Error::invalid(format!("consumer payload type {pt} is not a video codec the session took from the router")))?;
+        // H264's profile is the router entry's, on its payload type: the consumer carries the
+        // producer's own profile-level-id (a webcam's 42001f on the router's 420034 entry).
+        let codec = match (named, taken.codec) {
+            (RecvCodec::H264 | RecvCodec::H264High, RecvCodec::H264 | RecvCodec::H264High) => taken.codec,
+            _ => named,
+        };
+        if taken.codec != codec {
+            return Err(Error::invalid(format!("consumer payload type {pt} is {} at the router, not {}", taken.codec.name(), codec.name())));
+        }
+        let rtx = codecs
+            .iter()
+            .find(|c| is_mime(c, "video/rtx") && c["parameters"]["apt"].as_u64() == Some(u64::from(pt)))
+            .ok_or_else(|| Error::invalid("consumer has no RTX"))?;
+        if rtx["payloadType"].as_u64() != Some(u64::from(taken.rtx_pt)) {
+            return Err(Error::invalid(format!("consumer RTX payload type {} is not the router's {}", rtx["payloadType"], taken.rtx_pt)));
+        }
+        let encoding = &rtp["encodings"][0];
+        let ssrc_of = |value: &Value| value.as_u64().and_then(|ssrc| u32::try_from(ssrc).ok()).filter(|ssrc| *ssrc != 0);
+        let ssrc = ssrc_of(&encoding["ssrc"]).ok_or_else(|| Error::invalid("consumer has no usable encodings[0].ssrc"))?;
+        if encoding["rtx"].is_null() {
+            return Err(Error::invalid("consumer has no RTX"));
+        }
+        let rtx_ssrc = ssrc_of(&encoding["rtx"]["ssrc"])
+            .filter(|rtx| *rtx != ssrc)
+            .ok_or_else(|| Error::invalid("consumer has no usable encodings[0].rtx.ssrc"))?;
+
+        let spatial_layers = match encoding["scalabilityMode"].as_str() {
+            None => 1,
+            Some(mode) => match (scalability_mode(mode), codec) {
+                (None, _) => return Err(Error::invalid(format!("consumer's scalabilityMode {mode:?} cannot be read"))),
+                (Some((_, spatial, _)), RecvCodec::Av1) if spatial > 1 => return Err(Error::invalid("AV1 with spatial layers is not received here")),
+                // An H26x consumer's L counts the sender's simulcast encodings (a webcam's L2T3), of
+                // which the node forwards one at a time on the one SSRC: one layer in each picture.
+                (Some(_), codec) if codec.is_h26x() => 1,
+                (Some(('L', spatial, _)), _) => spatial,
+                (Some(_), _) => 1,
+            },
+        };
+
+        let ids = video.extensions.as_ref().map_err(|why| Error::invalid(format!("the router's video extension ids do not fit the session's: {why}")))?;
+        let read = ids.with_audio(audio);
+        let extensions = rtp["headerExtensions"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("consumer has no headerExtensions"))?;
+        let mut twcc_listed = false;
+        for extension in extensions {
+            let uri = extension["uri"].as_str().unwrap_or_default();
+            let id = extension["id"].as_u64().ok_or_else(|| Error::invalid(format!("consumer extension {uri} has no usable id")))?;
+            match read.iter().find(|(read_uri, _)| *read_uri == uri) {
+                Some((_, session)) if session.map(u64::from) != Some(id) => {
+                    return Err(Error::invalid(format!("consumer numbers {uri} {id}, the router {session:?}")));
+                }
+                Some(_) => twcc_listed |= uri == URI_TWCC,
+                // An extension str0m does not read is skipped, unless it sits on the id of one it
+                // reads: str0m would read it as that one.
+                None if read.iter().any(|(_, session)| session.map(u64::from) == Some(id)) => {
+                    return Err(Error::invalid(format!("consumer numbers {uri} {id}, an id the session reads as another extension")));
+                }
+                None => {}
+            }
+        }
+
+        let feedback = entry["rtcpFeedback"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let has = |kind: &str, parameter: &str| feedback.iter().any(|f| f["type"] == kind && f["parameter"].as_str().unwrap_or_default() == parameter);
+        Ok(VideoConsumer {
+            mid,
+            codec,
+            ssrc,
+            rtx_ssrc,
+            spatial_layers,
+            nack: has("nack", ""),
+            pli: has("nack", "pli"),
+            fir: has("ccm", "fir"),
+            transport_cc: has("transport-cc", "") && twcc_listed,
+        })
+    }
+}
+
 /// One Opus consumer of the node as a `Sink`'s `rtp_parameters` describe it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AudioConsumer {
@@ -429,13 +745,7 @@ impl AudioConsumer {
     /// The consumer in `rtp`, which must be Opus on the router's payload type with every
     /// extension str0m reads at the id the session was built with.
     pub fn from_rtp_parameters(rtp: &Value, wire: &RecvWire) -> Result<Self, Error> {
-        // str0m keeps at most 16 characters of a mid and turns all but letters and digits into
-        // `_`, so two other mids could become one. The node's are numbers.
-        let mid = rtp["mid"]
-            .as_str()
-            .filter(|mid| (1..=16).contains(&mid.len()) && mid.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .ok_or_else(|| Error::invalid(format!("consumer has no usable mid: {}", rtp["mid"])))?
-            .to_string();
+        let mid = consumer_mid(rtp)?;
         // A consumer forwards one codec, the first; Opus has no RTX after it.
         let codec = rtp["codecs"].get(0).ok_or_else(|| Error::invalid("consumer has no codecs"))?;
         if !(is_mime(codec, "audio/opus") && codec["clockRate"].as_u64() == Some(48_000) && codec["channels"].as_u64() == Some(2)) {
@@ -1003,5 +1313,246 @@ pub(crate) mod tests {
         assert!(AudioConsumer::from_rtp_parameters(&json!(null), &wire).is_err());
         // A router without Opus has nothing to receive.
         assert!(RecvWire::from_router_capabilities(&caps()).is_err());
+    }
+
+    /// A router entry of mediasoup's shape, with its feedback.
+    fn video_entry(mime: &str, pt: u8, parameters: Value) -> Value {
+        json!({
+            "kind": "video", "mimeType": mime, "preferredPayloadType": pt, "clockRate": 90000, "parameters": parameters,
+            "rtcpFeedback": [
+                { "type": "nack", "parameter": "" }, { "type": "nack", "parameter": "pli" }, { "type": "ccm", "parameter": "fir" },
+                { "type": "goog-remb", "parameter": "" }, { "type": "transport-cc", "parameter": "" },
+            ],
+        })
+    }
+
+    fn rtx_entry(pt: u8, apt: u8) -> Value {
+        json!({ "kind": "video", "mimeType": "video/rtx", "preferredPayloadType": pt, "clockRate": 90000, "parameters": { "apt": apt }, "rtcpFeedback": [] })
+    }
+
+    /// The probe node's router (Opus 100, AV1 101, H264 Baseline 103) with the node's other video
+    /// entries after it, each with its RTX at the next payload type: H264 High at 105, VP9 at 107,
+    /// VP8 at 109.
+    pub(crate) fn caps_video() -> Value {
+        let mut caps = caps_opus();
+        let codecs = caps["codecs"].as_array_mut().unwrap();
+        codecs.extend([
+            video_entry("video/H264", 105, json!({ "level-asymmetry-allowed": 1, "packetization-mode": 1, "profile-level-id": "640034" })),
+            rtx_entry(106, 105),
+            video_entry("video/VP9", 107, json!({ "profile-id": 0 })),
+            rtx_entry(108, 107),
+            video_entry("video/VP8", 109, json!({})),
+            rtx_entry(110, 109),
+        ]);
+        caps
+    }
+
+    /// A consumer of the router of `caps_video` as mediasoup describes one in the node's `Sink`:
+    /// the codec on payload type `pt` (its parameters as the router has them) and its RTX, `mid`,
+    /// `ssrc` and `rtx_ssrc`, the router's video extensions.
+    pub(crate) fn video_consumer(pt: u8, mid: &str, ssrc: u32, rtx_ssrc: u32) -> Value {
+        let caps = caps_video();
+        let codecs = caps["codecs"].as_array().unwrap();
+        let entry = codecs.iter().find(|c| c["preferredPayloadType"] == pt).unwrap();
+        let rtx = codecs.iter().find(|c| c["mimeType"] == "video/rtx" && c["parameters"]["apt"] == pt).unwrap();
+        let codec = |c: &Value| json!({ "mimeType": c["mimeType"], "payloadType": c["preferredPayloadType"], "clockRate": 90000, "parameters": c["parameters"], "rtcpFeedback": c["rtcpFeedback"] });
+        let ext = |uri: &str, id: u8| json!({ "uri": uri, "id": id, "encrypt": false, "parameters": {} });
+        json!({
+            "mid": mid,
+            "codecs": [codec(entry), codec(rtx)],
+            "headerExtensions": [
+                ext(URI_MID, 1), ext(URI_ABS_SEND_TIME, 4), ext(URI_TWCC, 5), ext("urn:3gpp:video-orientation", 8),
+                ext("http://www.webrtc.org/experiments/rtp-hdrext/playout-delay", 10),
+            ],
+            "encodings": [{ "ssrc": ssrc, "rtx": { "ssrc": rtx_ssrc } }],
+            "rtcp": { "cname": "bRgasPfV4GdznpoytT0z", "reducedSize": true, "mux": true },
+        })
+    }
+
+    fn video_wire(caps: &Value) -> (RecvWire, RecvVideoWire) {
+        let audio = RecvWire::from_router_capabilities(caps).unwrap();
+        let video = RecvVideoWire::from_router_capabilities(caps, &audio);
+        (audio, video)
+    }
+
+    #[test]
+    fn the_routers_video_entries_with_their_rtx_are_taken() {
+        let (_, video) = video_wire(&caps_video());
+        let taken: Vec<(RecvCodec, u8, u8)> = video.codecs.iter().map(|c| (c.codec, c.pt, c.rtx_pt)).collect();
+        // VP8 is not received.
+        assert_eq!(taken, vec![(RecvCodec::Av1, 101, 102), (RecvCodec::H264, 103, 104), (RecvCodec::H264High, 105, 106), (RecvCodec::Vp9, 107, 108)]);
+        assert_eq!(video.codec(101).unwrap().format, RecvFormat::Av1 { profile: 0, level_idx: 13, tier: 0 });
+        assert_eq!(video.codec(105).unwrap().format, RecvFormat::H264 { profile_level_id: 0x640034 });
+        assert_eq!(video.codec(107).unwrap().format, RecvFormat::Vp9);
+        assert_eq!(video.extensions, Ok(VideoExtensionIds { mid_id: Some(1), twcc_id: Some(5), abs_send_time_id: Some(4), dependency_descriptor_id: Some(7) }));
+
+        // An entry without its RTX, one in packetization mode 0, a VP9 of profile 2: not taken.
+        let mut caps = caps_video();
+        let codecs = caps["codecs"].as_array_mut().unwrap();
+        codecs.retain(|c| c["parameters"]["apt"] != 105);
+        codecs.iter_mut().find(|c| c["preferredPayloadType"] == 103).unwrap()["parameters"]["packetization-mode"] = json!(0);
+        codecs.iter_mut().find(|c| c["preferredPayloadType"] == 107).unwrap()["parameters"]["profile-id"] = json!("2");
+        let (_, video) = video_wire(&caps);
+        assert_eq!(video.codecs.iter().map(|c| c.codec).collect::<Vec<_>>(), vec![RecvCodec::Av1]);
+        // A router without video takes none, and that is no error.
+        let (_, video) = video_wire(&caps_opus_only());
+        assert!(video.codecs.is_empty());
+    }
+
+    fn caps_opus_only() -> Value {
+        let mut caps = caps_opus();
+        caps["codecs"].as_array_mut().unwrap().retain(|c| c["kind"] == "audio");
+        caps
+    }
+
+    #[test]
+    fn a_router_whose_audio_and_video_ids_clash_takes_no_video_extensions() {
+        let renumber = |uri: &str, kind: &str, id: u8| {
+            let mut caps = caps_video();
+            for e in caps["headerExtensions"].as_array_mut().unwrap() {
+                if e["uri"] == uri && e["kind"] == kind {
+                    e["preferredId"] = json!(id);
+                }
+            }
+            video_wire(&caps).1.extensions
+        };
+        // The mid numbered apart for video.
+        assert!(renumber(URI_MID, "video", 3).unwrap_err().contains(URI_MID));
+        // abs-send-time on the audio level's id, the Dependency Descriptor on the audio mid's.
+        let error = renumber(URI_ABS_SEND_TIME, "video", 6).unwrap_err();
+        assert!(error.contains("id 6") && error.contains(URI_AUDIO_LEVEL), "{error}");
+        assert!(renumber(DEPENDENCY_DESCRIPTOR_URI, "video", 1).is_err());
+        // Video-only extensions on ids audio does not read fit.
+        assert!(renumber(URI_ABS_SEND_TIME, "video", 12).is_ok());
+    }
+
+    #[test]
+    fn a_video_consumer_as_the_node_describes_it() {
+        let (audio, video) = video_wire(&caps_video());
+        let consumer = VideoConsumer::from_rtp_parameters(&video_consumer(103, "4", 2_000_000_001, 2_000_000_002), &audio, &video).unwrap();
+        assert_eq!(
+            consumer,
+            VideoConsumer { mid: "4".into(), codec: RecvCodec::H264, ssrc: 2_000_000_001, rtx_ssrc: 2_000_000_002, spatial_layers: 1, nack: true, pli: true, fir: true, transport_cc: true }
+        );
+        let high = VideoConsumer::from_rtp_parameters(&video_consumer(105, "5", 7, 8), &audio, &video).unwrap();
+        assert_eq!(high.codec, RecvCodec::H264High);
+        // A webcam's simulcast reaches the consumer one stream at a time, whichever way its mode
+        // counts the encodings.
+        for mode in ["S2T1", "L2T3", "L3T3_KEY"] {
+            let mut simulcast = video_consumer(103, "4", 7, 8);
+            simulcast["encodings"][0]["scalabilityMode"] = json!(mode);
+            assert_eq!(VideoConsumer::from_rtp_parameters(&simulcast, &audio, &video).unwrap().spatial_layers, 1, "{mode}");
+        }
+        // The H264 profile is the router entry's on the payload type, not the producer's.
+        let mut producers = video_consumer(105, "5", 7, 8);
+        producers["codecs"][0]["parameters"]["profile-level-id"] = json!("42001f");
+        assert_eq!(VideoConsumer::from_rtp_parameters(&producers, &audio, &video).unwrap().codec, RecvCodec::H264High);
+        // Feedback: only FIR, no NACK, no transport-cc extension.
+        let mut sparse = video_consumer(103, "4", 7, 8);
+        sparse["codecs"][0]["rtcpFeedback"] = json!([{ "type": "ccm", "parameter": "fir" }, { "type": "transport-cc", "parameter": "" }]);
+        sparse["headerExtensions"].as_array_mut().unwrap().retain(|e| e["uri"] != URI_TWCC);
+        let sparse = VideoConsumer::from_rtp_parameters(&sparse, &audio, &video).unwrap();
+        assert_eq!((sparse.nack, sparse.pli, sparse.fir, sparse.transport_cc), (false, false, true, false));
+    }
+
+    #[test]
+    fn scalability_modes_read_as_svc_or_simulcast() {
+        assert_eq!(scalability_mode("L1T3"), Some(('L', 1, 3)));
+        assert_eq!(scalability_mode("L3T3_KEY"), Some(('L', 3, 3)));
+        assert_eq!(scalability_mode("L2T2h"), Some(('L', 2, 2)));
+        assert_eq!(scalability_mode("S2T1"), Some(('S', 2, 1)));
+        for unreadable in ["", "L", "T3", "X1T1", "L0T1", "L1T0", "LxT1", "L1"] {
+            assert_eq!(scalability_mode(unreadable), None, "{unreadable}");
+        }
+    }
+
+    #[test]
+    fn video_consumers_the_session_cannot_receive_are_refused() {
+        let (audio, video) = video_wire(&caps_video());
+        let refused = |pt: u8, change: &dyn Fn(&mut Value), why: &str| {
+            let mut rtp = video_consumer(pt, "4", 7, 8);
+            change(&mut rtp);
+            let error = VideoConsumer::from_rtp_parameters(&rtp, &audio, &video).unwrap_err().to_string();
+            assert!(error.contains(why), "{why}: {error}");
+        };
+        let none = |_: &mut Value| {};
+        refused(103, &|rtp| rtp["mid"] = json!("a-b"), "mid");
+        refused(103, &|rtp| rtp["codecs"] = json!([]), "no codecs");
+        refused(109, &none, "VP8 is not received here");
+        refused(103, &|rtp| rtp["codecs"][0]["mimeType"] = json!("video/H265"), "H265 is not received here");
+        refused(103, &|rtp| rtp["codecs"][0]["mimeType"] = json!("video/theora"), "\"video/theora\" is not received here");
+        refused(103, &|rtp| rtp["codecs"][0]["mimeType"] = json!("audio/opus"), "is not received here");
+        refused(103, &|rtp| rtp["codecs"][0]["parameters"]["packetization-mode"] = json!(0), "packetization-mode 0 is not received here");
+        refused(107, &|rtp| rtp["codecs"][0]["parameters"]["profile-id"] = json!(2), "VP9 profile 2 is not received here");
+        refused(101, &|rtp| rtp["codecs"][0]["parameters"]["profile"] = json!(1), "AV1 profile 1 is not received here");
+        // A payload type the session did not take, or that is another codec at the router.
+        refused(103, &|rtp| rtp["codecs"][0]["payloadType"] = json!(99), "payload type 99 is not a video codec the session took");
+        refused(103, &|rtp| rtp["codecs"][0]["payloadType"] = json!(107), "is VP9 at the router, not H264");
+        refused(103, &|rtp| rtp["codecs"][0]["payloadType"] = json!(300), "payloadType");
+        // No RTX, or another RTX.
+        refused(103, &|rtp| rtp["codecs"].as_array_mut().unwrap().truncate(1), "no RTX");
+        refused(103, &|rtp| rtp["encodings"][0].as_object_mut().unwrap().remove("rtx").map(drop).unwrap_or(()), "no RTX");
+        refused(103, &|rtp| rtp["codecs"][1]["payloadType"] = json!(106), "RTX payload type 106 is not the router's 104");
+        refused(103, &|rtp| rtp["encodings"][0]["rtx"]["ssrc"] = json!(7), "rtx.ssrc");
+        refused(103, &|rtp| rtp["encodings"][0]["rtx"]["ssrc"] = json!(0), "rtx.ssrc");
+        refused(103, &|rtp| rtp["encodings"][0]["ssrc"] = json!(0), "encodings[0].ssrc");
+        // Spatial layers where none are received.
+        refused(101, &|rtp| rtp["encodings"][0]["scalabilityMode"] = json!("L3T3_KEY"), "AV1 with spatial layers is not received here");
+        refused(101, &|rtp| rtp["encodings"][0]["scalabilityMode"] = json!("S2T1"), "AV1 with spatial layers is not received here");
+        refused(103, &|rtp| rtp["encodings"][0]["scalabilityMode"] = json!("Q1"), "scalabilityMode");
+        // Extensions: one str0m reads at another id, another on an id it reads, none listed.
+        let renumber = |uri: &'static str, id: u64| {
+            move |rtp: &mut Value| {
+                for e in rtp["headerExtensions"].as_array_mut().unwrap() {
+                    if e["uri"] == uri {
+                        e["id"] = json!(id);
+                    }
+                }
+            }
+        };
+        refused(103, &renumber(URI_ABS_SEND_TIME, 12), URI_ABS_SEND_TIME);
+        refused(103, &renumber("urn:3gpp:video-orientation", 6), "reads as another extension");
+        refused(103, &|rtp| rtp["headerExtensions"] = Value::Null, "headerExtensions");
+        // A router whose ids clash: every video sink.
+        let mut clash = caps_video();
+        for e in clash["headerExtensions"].as_array_mut().unwrap() {
+            if e["uri"] == URI_MID && e["kind"] == "video" {
+                e["preferredId"] = json!(3);
+            }
+        }
+        let (audio, video) = video_wire(&clash);
+        let error = VideoConsumer::from_rtp_parameters(&video_consumer(103, "4", 7, 8), &audio, &video).unwrap_err().to_string();
+        assert!(error.contains("video extension ids do not fit"), "{error}");
+    }
+
+    fn node_fixture(name: &str) -> Value {
+        let path = format!("{}/testdata/node/{name}", env!("CARGO_MANIFEST_DIR"));
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_dev_nodes_router_and_sinks_as_it_sends_them() {
+        // Captured from the dev node: its router, and the `Sink` answers of a Chromium sender's VP9
+        // webcam (L3T3_KEY), H264 simulcast webcam (L2T3), H264 share and the share's sound.
+        let caps = node_fixture("router_rtp_capabilities.json");
+        let (audio, video) = video_wire(&caps);
+        assert_eq!(audio, RecvWire { pt: 100, mid_id: Some(1), twcc_id: Some(5), audio_level_id: Some(6) });
+        let taken: Vec<(RecvCodec, u8, u8)> = video.codecs.iter().map(|c| (c.codec, c.pt, c.rtx_pt)).collect();
+        assert_eq!(taken, vec![(RecvCodec::Av1, 101, 102), (RecvCodec::Vp9, 103, 104), (RecvCodec::H264, 105, 106), (RecvCodec::H264High, 107, 108)]);
+        assert_eq!(video.extensions, Ok(VideoExtensionIds { mid_id: Some(1), twcc_id: Some(5), abs_send_time_id: Some(4), dependency_descriptor_id: Some(7) }));
+
+        let parsed = |name: &str| VideoConsumer::from_rtp_parameters(&node_fixture(name), &audio, &video).unwrap();
+        let webcam = parsed("consumer_webcam_h264_simulcast.json");
+        assert_eq!((webcam.codec, webcam.spatial_layers, webcam.ssrc, webcam.rtx_ssrc), (RecvCodec::H264, 1, 622_920_568, 622_920_569));
+        assert!(webcam.nack && webcam.pli && webcam.fir && webcam.transport_cc);
+        let share = parsed("consumer_stream_h264.json");
+        assert_eq!((share.codec, share.spatial_layers, share.mid.as_str()), (RecvCodec::H264, 1, "0"));
+        let vp9 = parsed("consumer_webcam_vp9.json");
+        assert_eq!((vp9.codec, vp9.spatial_layers), (RecvCodec::Vp9, 3));
+        for name in ["consumer_webcam_h264_simulcast.json", "consumer_stream_h264.json"] {
+            assert_eq!(VideoConsumer::from_rtp_parameters(&node_fixture(name), &audio, &video).map(|c| c.codec), Ok(RecvCodec::H264), "{name}");
+        }
+        let sound = AudioConsumer::from_rtp_parameters(&node_fixture("consumer_stream_audio_opus.json"), &audio).unwrap();
+        assert!(sound.transport_cc && sound.audio_level && !sound.nack, "{sound:?}");
     }
 }

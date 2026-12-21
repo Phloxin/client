@@ -4,6 +4,11 @@
 // Audio of this end (the monitor) may be summed in before the overall gain, and each stream's
 // audio as decoded can be observed before its gain (`pull_with`).
 //
+// Streams added on the bus (`add_on_bus`: the sound of streams, not voices) are summed apart,
+// after their own gain and fade, and pass through the bus's one gain before they join the rest
+// under the overall gain. The bus's gain moves in a straight line over a ramp its caller chooses
+// (10 ms at least), and moves on with time whether or not a stream is on the bus.
+//
 // Nothing in `pull` allocates: a removed stream stays in its slot, silent, until
 // `take_removed` hands it back to be dropped outside the audio thread.
 
@@ -39,12 +44,29 @@ impl Ramp {
     }
 
     fn set(&mut self, target: f32) {
+        self.set_over(target, RAMP);
+    }
+
+    /// To `target` in a straight line from where it is, over `samples`.
+    fn set_over(&mut self, target: f32, samples: usize) {
         self.target = target;
-        self.step = (target - self.current).abs() / RAMP as f32;
+        self.step = (target - self.current).abs() / samples.max(1) as f32;
     }
 
     fn settled(&self) -> bool {
         self.current == self.target
+    }
+
+    /// Where it is `samples` on, without the samples between.
+    fn advance(&mut self, samples: usize) {
+        let moved = self.step * samples as f32;
+        if (self.target - self.current).abs() <= moved {
+            self.current = self.target;
+        } else if self.target > self.current {
+            self.current += moved;
+        } else {
+            self.current -= moved;
+        }
     }
 
     fn next(&mut self) -> f32 {
@@ -79,11 +101,46 @@ struct Entry {
     /// The fade in after adding and out after removing.
     fade: Ramp,
     presence: Presence,
+    /// Summed through the bus's gain.
+    bus: bool,
 }
 
 impl Entry {
     fn level_target(&self) -> f32 {
         if self.muted { 0.0 } else { self.gain }
+    }
+
+    /// Adds the stream's samples in `scratch` at its gain and fade into `into` (or writes them,
+    /// when `first`, as the first sum there).
+    fn sum_into(&mut self, scratch: &[f32], into: &mut [f32], first: bool) {
+        if self.level.settled() && self.fade.settled() {
+            let gain = self.level.current * self.fade.current;
+            if first {
+                into.iter_mut()
+                    .zip(scratch.iter())
+                    .for_each(|(o, s)| *o = s * gain);
+            } else {
+                into.iter_mut()
+                    .zip(scratch.iter())
+                    .for_each(|(o, s)| *o += s * gain);
+            }
+        } else {
+            for (o, s) in into
+                .as_chunks_mut::<CHANNELS>()
+                .0
+                .iter_mut()
+                .zip(scratch.as_chunks::<CHANNELS>().0)
+            {
+                let gain = self.level.next() * self.fade.next();
+                for c in 0..CHANNELS {
+                    if first {
+                        o[c] = s[c] * gain;
+                    } else {
+                        o[c] += s[c] * gain;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -137,6 +194,9 @@ impl Limiter {
 pub struct Mixer {
     entries: Vec<Entry>,
     scratch: Box<[f32]>,
+    /// The sum of the streams on the bus, before its gain.
+    bus_sum: Box<[f32]>,
+    bus: Ramp,
     master: Ramp,
     limiter: Limiter,
 }
@@ -157,6 +217,8 @@ impl Mixer {
         Mixer {
             entries: Vec::with_capacity(streams),
             scratch: vec![0.0; CHUNK * CHANNELS].into_boxed_slice(),
+            bus_sum: vec![0.0; CHUNK * CHANNELS].into_boxed_slice(),
+            bus: Ramp::at(1.0),
             master: Ramp::at(1.0),
             limiter: Limiter::new(),
         }
@@ -188,6 +250,28 @@ impl Mixer {
         gain: f32,
         muted: bool,
     ) -> Result<(), Box<PlayoutStream>> {
+        self.insert_entry(id, stream, gain, muted, false)
+    }
+
+    /// As `add_at`, on the bus: its sound passes through the bus's gain after its own.
+    pub fn add_on_bus(
+        &mut self,
+        id: u64,
+        stream: PlayoutStream,
+        gain: f32,
+        muted: bool,
+    ) -> Result<(), Box<PlayoutStream>> {
+        self.insert_entry(id, stream, gain, muted, true)
+    }
+
+    fn insert_entry(
+        &mut self,
+        id: u64,
+        stream: PlayoutStream,
+        gain: f32,
+        muted: bool,
+        bus: bool,
+    ) -> Result<(), Box<PlayoutStream>> {
         if self.entry(id).is_some() {
             return Err(Box::new(stream));
         }
@@ -201,10 +285,16 @@ impl Mixer {
             level: Ramp::at(1.0),
             fade,
             presence: Presence::Present,
+            bus,
         };
         entry.level = Ramp::at(entry.level_target());
         self.entries.push(entry);
         Ok(())
+    }
+
+    /// Whether the stream under `id` is on the bus.
+    pub fn on_bus(&self, id: u64) -> Option<bool> {
+        self.entry(id).map(|entry| entry.bus)
     }
 
     /// Fades the stream out. Once silent it waits for `take_removed`.
@@ -280,6 +370,24 @@ impl Mixer {
         self.master.set(clamp_gain(gain));
     }
 
+    /// The bus's gain, 0 to 1 (clamped; 1 for one that is not a number), reached in a straight
+    /// line from where it is now over `ramp` (10 ms at the least). It starts at 1.
+    pub fn set_bus_gain(&mut self, gain: f32, ramp: Duration) {
+        let gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let samples = ramp.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000;
+        let samples = usize::try_from(samples).unwrap_or(usize::MAX).max(RAMP);
+        self.bus.set_over(gain, samples);
+    }
+
+    /// The bus's gain now.
+    pub fn bus_gain(&self) -> f32 {
+        self.bus.current
+    }
+
     /// Fills `out` (interleaved stereo, 48 kHz) with the sum of the streams, `play` being when its
     /// first sample plays and `now` when the pull happens on the clock the packets' arrival times
     /// were read from. Every stream is pulled, muted ones too, so their delay keeps up.
@@ -322,7 +430,9 @@ impl Mixer {
         observe: &mut F,
     ) {
         let scratch = &mut self.scratch[..out.len()];
+        let bus_sum = &mut self.bus_sum[..out.len()];
         let mut first = true;
+        let mut bus_first = true;
         for entry in &mut self.entries {
             if entry.presence == Presence::Gone {
                 continue;
@@ -331,38 +441,49 @@ impl Mixer {
             if entry.presence == Presence::Present {
                 observe(entry.id, scratch);
             }
-            if entry.level.settled() && entry.fade.settled() {
-                let gain = entry.level.current * entry.fade.current;
-                if first {
-                    out.iter_mut()
-                        .zip(scratch.iter())
-                        .for_each(|(o, s)| *o = s * gain);
-                } else {
-                    out.iter_mut()
-                        .zip(scratch.iter())
-                        .for_each(|(o, s)| *o += s * gain);
-                }
+            if entry.bus {
+                entry.sum_into(scratch, bus_sum, bus_first);
+                bus_first = false;
             } else {
-                for (o, s) in out
-                    .as_chunks_mut::<CHANNELS>()
-                    .0
-                    .iter_mut()
-                    .zip(scratch.as_chunks::<CHANNELS>().0)
-                {
-                    let gain = entry.level.next() * entry.fade.next();
-                    for c in 0..CHANNELS {
-                        if first {
-                            o[c] = s[c] * gain;
-                        } else {
-                            o[c] += s[c] * gain;
-                        }
+                entry.sum_into(scratch, out, first);
+                first = false;
+            }
+            if entry.presence == Presence::Leaving && entry.fade.current == 0.0 {
+                entry.presence = Presence::Gone;
+            }
+        }
+        if bus_first {
+            // Nothing on the bus: its gain moves on all the same.
+            self.bus.advance(out.len() / CHANNELS);
+        } else if self.bus.settled() {
+            let gain = self.bus.current;
+            if first {
+                out.iter_mut()
+                    .zip(bus_sum.iter())
+                    .for_each(|(o, s)| *o = s * gain);
+            } else {
+                out.iter_mut()
+                    .zip(bus_sum.iter())
+                    .for_each(|(o, s)| *o += s * gain);
+            }
+            first = false;
+        } else {
+            for (o, s) in out
+                .as_chunks_mut::<CHANNELS>()
+                .0
+                .iter_mut()
+                .zip(bus_sum.as_chunks::<CHANNELS>().0)
+            {
+                let gain = self.bus.next();
+                for c in 0..CHANNELS {
+                    if first {
+                        o[c] = s[c] * gain;
+                    } else {
+                        o[c] += s[c] * gain;
                     }
                 }
             }
             first = false;
-            if entry.presence == Presence::Leaving && entry.fade.current == 0.0 {
-                entry.presence = Presence::Gone;
-            }
         }
         if local.len() == out.len() {
             if first {

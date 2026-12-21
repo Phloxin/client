@@ -2283,7 +2283,11 @@ mod test_device_tests {
             ..mic(true)
         };
         let (mut audio, mut feeder, events) = VoiceAudio::open_with(config, Devices::Test).unwrap();
-        assert!(soon(|| lock(&audio.inner).output_state.running()));
+        // Wait for both streams' initial open events before draining the channel.
+        assert!(soon(|| {
+            let inner = lock(&audio.inner);
+            inner.output_state.running() && inner.capture.as_ref().unwrap().side.in_use.is_some()
+        }));
         let generation = lock(&audio.inner).speaker.as_ref().unwrap().side.generation;
         while events.try_recv().is_ok() {}
         audio.set_output_device(Device::Id("hdmi".into()));
@@ -2318,6 +2322,7 @@ mod test_device_tests {
                 matches!(
                     e,
                     AudioEvent::Device {
+                        way: Way::Output,
                         state: DeviceState::Open,
                         ..
                     }

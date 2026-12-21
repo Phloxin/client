@@ -21,10 +21,20 @@
 // the packet that just came. A stall of the receiver itself (a pull far later than the one before)
 // says nothing about the network: what came across it stays out of the window.
 //
+// A hold (`set_hold`) is a floor under the target that the jitter does not ask for: a stream's
+// sound waiting for its picture. The delay must reach it even with packets buffered: while a hold
+// keeps the target over the delay, the stream adds silence where the sound is silent, and in sound
+// plays a period twice whenever it may, at `hold_expand_rate`; sound with few clean periods (much
+// music) has its best period repeated anyway once none was found for `hold_unclean_after_ms`. A
+// hold let go leaves the delay over the target, which comes down as any excess does.
+//
+// Each pull notes the sender's timestamp of the first sample it hands out (`played`), from the
+// frames the output buffer was made of: what a picture is synced to.
+//
 // Nothing in `pull` allocates, locks, logs or calls the system: the packets wait in fixed slots,
 // the samples are made in a fixed buffer, and libopus decodes on the stack.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{
     CHANNELS, SAMPLE_RATE,
@@ -78,6 +88,13 @@ const EXPAND_UNDER_US: i64 = 500;
 /// accelerate threshold over the target, start the window afresh with the newest packet's base.
 const REBASE_UNDERRUNS: usize = 3;
 const REBASE_WITHIN_US: i64 = 1_000_000;
+/// The longest hold: a picture more than a second behind its sound is a fault of the picture's
+/// path, not something to wait for. A second is well inside the packet buffer (2.5 s of 10 ms
+/// packets).
+const MAX_HOLD_US: i64 = 1_000_000;
+/// Stretches of the output buffer kept for the timestamp a pull starts with: one production makes
+/// six frames at most.
+const SEGMENTS: usize = 8;
 
 /// The delay rules' numbers. The defaults are the ones the stream is meant to run with; the
 /// others exist to measure the rules against each other.
@@ -92,9 +109,20 @@ pub struct PlayoutConfig {
     /// The share of the window's packets the target delay is late enough for.
     pub jitter_percentile: f64,
     /// Whether a packet the stream ran dry for during speech lifts the target to its lateness
-    /// for `underrun_hold_ms` (while it is in the window), beyond the percentile.
+    /// for `underrun_hold_ms` (while it is in the window), beyond the percentile; for
+    /// `lone_underrun_hold_ms` when it is the only one in a while.
     pub raise_target_on_underrun: bool,
     pub underrun_hold_ms: u32,
+    /// How long the raise is kept instead when no other packet the stream ran dry for came in
+    /// the `lone_underrun_within_ms` before it.
+    pub lone_underrun_hold_ms: u32,
+    pub lone_underrun_within_ms: u32,
+    /// Whether the packets that come in the burst that ends a dry spell (those sent while the
+    /// stream waited) count with the packet it waited for: they raise the target as long as it
+    /// does, and neither counts in the percentile. Otherwise they count in it, and once they are
+    /// more of the window than the percentile leaves out they keep their lateness in the target
+    /// for the whole window.
+    pub burst_with_underrun: bool,
     /// The least target while a frame was lost within the jitter window: the packet after a lost
     /// one is then usually here in time for its FEC. At or below `min_target_ms` it does nothing.
     pub min_target_with_loss_ms: u32,
@@ -140,6 +168,44 @@ pub struct PlayoutConfig {
     /// `accelerate_above_target_ms` over the target, start the jitter window afresh from the
     /// newest packet: the path's latency stepped up and the window's base is stale.
     pub rebase_on_underruns: bool,
+    /// While a hold keeps the delay under the target in sound: the share of the output that
+    /// expand may add to reach it (with packets buffered or not), and how long no clean period
+    /// may be found before the best one there is is repeated anyway.
+    pub hold_expand_rate: f32,
+    pub hold_unclean_after_ms: u32,
+}
+
+impl PlayoutConfig {
+    /// A stream's sound (a share's), not a voice. Everything as a voice's but the floor, 40 ms
+    /// where a voice has 20: the app's own path gives a share's sound a jitter buffer target of
+    /// 40 ms (a floor under the estimate, as this is), and the sound of a share is mostly music,
+    /// whose concealment is heard far more than speech's, with no conversation that a shorter
+    /// delay would help. Its picture takes longer than its sound anyway, so the floor costs
+    /// nothing in sync. With the floor at 40 ms the floor after a loss (40 ms) adds nothing.
+    ///
+    /// After its sender stalls, a share's sound (and its picture, held to it) would otherwise stay
+    /// as late as the stall for ten seconds, and longer still on music with no clean period: so a
+    /// lone stall's raise is kept 2 s, and 10 s as a voice's only when another came in the 20 s
+    /// before it (a path that stalls again and again would otherwise run dry at every stall). The
+    /// packets sent during the stall count with it, or a stall longer than about a third of a
+    /// second keeps its excess in the percentile for the whole window anyway. The way back down
+    /// is gentle, the picture following it: at most 15 % faster where the sound has clean
+    /// periods, and where it has none one frame dropped, in the quietest place of the next
+    /// 120 ms, every 250 ms at most once the delay has been 20 ms over the target for half a
+    /// second.
+    pub fn stream_audio() -> Self {
+        PlayoutConfig {
+            min_target_ms: 40,
+            lone_underrun_hold_ms: 2_000,
+            lone_underrun_within_ms: 20_000,
+            burst_with_underrun: true,
+            accelerate_max_rate: 0.15,
+            drop_interval_ms: 250,
+            drop_after_ms: 500,
+            drop_above_target_ms: 20,
+            ..PlayoutConfig::default()
+        }
+    }
 }
 
 impl Default for PlayoutConfig {
@@ -152,6 +218,9 @@ impl Default for PlayoutConfig {
             jitter_percentile: 0.97,
             raise_target_on_underrun: true,
             underrun_hold_ms: 10_000,
+            lone_underrun_hold_ms: 10_000,
+            lone_underrun_within_ms: 20_000,
+            burst_with_underrun: false,
             min_target_with_loss_ms: 40,
             drop_above_target_ms: 60,
             drop_after_ms: 2_000,
@@ -172,8 +241,18 @@ impl Default for PlayoutConfig {
             conceal_fade_after_ms: 100,
             restart_jump_ms: 3_000,
             rebase_on_underruns: true,
+            hold_expand_rate: 0.25,
+            hold_unclean_after_ms: 200,
         }
     }
+}
+
+/// The first sample a pull handed out: its RTP timestamp as on the wire and when it plays (the
+/// pull's play time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayedSample {
+    pub timestamp: u32,
+    pub plays_at: Instant,
 }
 
 /// One Opus RTP packet of the stream.
@@ -301,6 +380,8 @@ pub struct PlayoutStats {
     /// Times the window started afresh because underruns came while the delay read far over
     /// the target (`PlayoutConfig::rebase_on_underruns`).
     pub rebases: u64,
+    /// How much of `target_delay_ms` is there only for the hold (`set_hold`).
+    pub hold_ms: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +430,19 @@ struct Decoded {
     ts: i64,
     delay_us: i64,
     energy: f32,
+}
+
+/// A stretch of the output buffer as it was made, for the sender's timestamp at a place in it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Segment {
+    offset: usize,
+    len: usize,
+    /// The sender's samples it plays: more than `len` with periods taken out, fewer with one
+    /// played twice.
+    input: usize,
+    /// The unwrapped RTP timestamp of its first sample; `None` for what is not on the sender's
+    /// timeline (silence, comfort noise, concealment while waiting or past its fade).
+    ts: Option<i64>,
 }
 
 #[derive(Default)]
@@ -416,6 +510,11 @@ pub struct PlayoutStream {
     silence_played: u64,
 
     target_us: i64,
+    /// The target without the hold, and the hold.
+    natural_target_us: i64,
+    hold_us: i64,
+    /// Since when (on the arrival clock) a hold has found no clean period to repeat.
+    hold_refused_since_us: Option<i64>,
     delay_us: i64,
     over_since_us: Option<i64>,
     last_drop_us: i64,
@@ -441,6 +540,10 @@ pub struct PlayoutStream {
     /// How far the current pull's play time is ahead of the pull on the arrival clock: the
     /// output's latency. A play time less this is the same moment on the arrival clock.
     pull_lead_us: i64,
+    /// Duration of the current output pull: a frame starting near the end of a pull is checked
+    /// up to this long before its play time, so the target delay reserves room for it above the
+    /// jitter estimate.
+    pull_us: i64,
     /// Until when (on the arrival clock) a gap in the pulls has just ended: the lost frames found
     /// at the play position until then whose play time passed meanwhile are skipped at once, not
     /// concealed one by one. What was buffered before the gap still plays first.
@@ -459,6 +562,10 @@ pub struct PlayoutStream {
     output_pos: usize,
     output_len: usize,
     produced: u64,
+    /// What the output buffer was made of, and the first sample the last pull handed out.
+    segments: [Segment; SEGMENTS],
+    segment_count: usize,
+    played: Option<PlayedSample>,
 
     events: Box<[FrameEvent]>,
     events_head: usize,
@@ -524,7 +631,12 @@ impl PlayoutStream {
                 ms_us(config.jitter_window_ms),
                 ms_us(config.underrun_hold_ms),
                 config.jitter_percentile,
-            ),
+            )
+            .with_lone_underrun_hold(
+                ms_us(config.lone_underrun_hold_ms),
+                ms_us(config.lone_underrun_within_ms),
+            )
+            .with_burst_counted_with_underrun(config.burst_with_underrun),
             epoch: None,
             started: false,
             timeline: false,
@@ -546,6 +658,9 @@ impl PlayoutStream {
             silence_from: None,
             silence_played: 0,
             target_us: ms_us(config.initial_target_ms),
+            natural_target_us: ms_us(config.initial_target_ms),
+            hold_us: 0,
+            hold_refused_since_us: None,
             delay_us: 0,
             over_since_us: None,
             last_drop_us: i64::MIN / 2,
@@ -563,6 +678,7 @@ impl PlayoutStream {
             gap_ended_us: None,
             pull_now_us: 0,
             pull_lead_us: 0,
+            pull_us: 0,
             after_gap_until: None,
             stale_underruns: [None; REBASE_UNDERRUNS - 1],
             rebased: false,
@@ -570,6 +686,9 @@ impl PlayoutStream {
             output_pos: 0,
             output_len: 0,
             produced: 0,
+            segments: [Segment::default(); SEGMENTS],
+            segment_count: 0,
+            played: None,
             events: vec![
                 FrameEvent {
                     position: 0,
@@ -643,7 +762,45 @@ impl PlayoutStream {
             pull_gaps: c.pull_gaps,
             gap_packets: c.gap_packets,
             rebases: c.rebases,
+            hold_ms: (self.target_us - self.natural_target_us).max(0) as f32 / 1000.0,
         }
+    }
+
+    /// A floor under the target delay that the jitter does not ask for: a stream's sound held to
+    /// its picture. The delay is lifted to it by time-scaling and silence, never by a gap, and
+    /// comes back down by the same once it is let go (`Duration::ZERO`). At most a second. Takes
+    /// effect from the next frame made.
+    pub fn set_hold(&mut self, at_least: Duration) {
+        let hold = i64::try_from(at_least.as_micros())
+            .unwrap_or(i64::MAX)
+            .min(MAX_HOLD_US);
+        if hold != self.hold_us {
+            self.hold_us = hold;
+            self.target_us = self.natural_target_us.max(hold);
+        }
+    }
+
+    /// The first sample the last pull handed out, when it was on the sender's timeline: `None`
+    /// for silence and comfort noise, concealment while waiting for a late packet, concealment
+    /// past its fade, and before the first pull.
+    pub fn played(&self) -> Option<PlayedSample> {
+        self.played
+    }
+
+    /// The unwrapped RTP timestamp of the output buffer's sample at `position`.
+    fn timeline_at(&self, position: usize) -> Option<i64> {
+        let segment = self.segments[..self.segment_count]
+            .iter()
+            .find(|s| position >= s.offset && position < s.offset + s.len)?;
+        let into = (position - segment.offset) * segment.input / segment.len;
+        Some(segment.ts? + into as i64)
+    }
+
+    /// The last stretch recorded in the output buffer.
+    fn last_segment(&mut self) -> Option<&mut Segment> {
+        self.segment_count
+            .checked_sub(1)
+            .map(|last| &mut self.segments[last])
     }
 
     /// The oldest frame event not read yet. The stream keeps the last 128.
@@ -877,14 +1034,22 @@ impl PlayoutStream {
         if self.config.raise_target_on_underrun {
             estimate = estimate.max(self.jitter.underrun_lateness_us());
         }
+        estimate += self.pull_us;
         if self.jitter.span_us() < WARMUP_US && !self.rebased {
             estimate = estimate.max(ms_us(self.config.initial_target_ms));
         }
-        self.target_us = self.target_of(estimate, now);
+        self.natural_target_us = self.natural_target_of(estimate, now);
+        self.target_us = self.natural_target_us.max(self.hold_us);
     }
 
-    /// The target an estimate makes, with the floor that holds at `now` (on the arrival clock).
+    /// The target an estimate makes, with the floors that hold at `now` (on the arrival clock),
+    /// the hold's included.
     fn target_of(&self, estimate: i64, now: i64) -> i64 {
+        self.natural_target_of(estimate, now).max(self.hold_us)
+    }
+
+    /// The target an estimate makes without the hold, with the floor that holds at `now`.
+    fn natural_target_of(&self, estimate: i64, now: i64) -> i64 {
         let mut floor = ms_us(self.config.min_target_ms);
         if self
             .last_loss_us
@@ -928,6 +1093,7 @@ impl PlayoutStream {
         self.pull_now_us = play_us;
         self.pull_lead_us = play_us - now_us;
         let frames = out.len() / CHANNELS;
+        self.pull_us = samples_us(frames);
         let mut done = 0;
         while done < frames {
             if self.output_pos == self.output_len {
@@ -936,6 +1102,12 @@ impl PlayoutStream {
                 self.output_pos = 0;
                 self.output_len = 0;
                 self.produce(play_us + samples_us(done));
+            }
+            if done == 0 {
+                self.played = self.timeline_at(self.output_pos).map(|ts| PlayedSample {
+                    timestamp: ts as u32,
+                    plays_at: play,
+                });
             }
             let n = (frames - done).min(self.output_len - self.output_pos);
             out[done * CHANNELS..(done + n) * CHANNELS].copy_from_slice(
@@ -968,6 +1140,7 @@ impl PlayoutStream {
     /// Makes the next stretch of output into the empty output buffer, at least one sample. `at`
     /// is when its first sample plays.
     fn produce(&mut self, at: i64) {
+        self.segment_count = 0;
         // A floor held up by a loss falls back once the loss leaves the window.
         self.refresh_target(self.arrival_clock(at));
         if self.fade_out_pending {
@@ -1300,7 +1473,8 @@ impl PlayoutStream {
     /// `len` samples of concealment at the start of the output buffer, faded to silence once
     /// concealment has gone on long enough, and silence after that (the decoder rests).
     fn conceal_step(&mut self, len: usize, kind: FrameKind, ts: Option<i64>, delay: Option<i64>) {
-        if self.faded {
+        let silent = self.faded;
+        if silent {
             self.output[..len * CHANNELS].fill(0.0);
         } else {
             self.conceal_into(0, len);
@@ -1314,6 +1488,10 @@ impl PlayoutStream {
         self.conceal_run += len;
         self.counters.concealed += len as u64;
         self.commit(len, kind, ts, delay, 0);
+        if silent && let Some(segment) = self.last_segment() {
+            // Silence in place of lost frames plays nothing of the sender's.
+            segment.ts = None;
+        }
     }
 
     /// The decoder's concealment for `len` samples into the output buffer from `offset` (both
@@ -1396,14 +1574,20 @@ impl PlayoutStream {
                 } else {
                     (excess, excess < -ms_us(self.config.expand_below_target_ms))
                 };
+                // A hold above what the jitter asks for is a delay to reach, packets buffered or
+                // not.
+                let lifting = self.hold_us > self.natural_target_us
+                    && excess < -ms_us(self.config.expand_below_target_ms);
+                if !lifting {
+                    self.hold_refused_since_us = None;
+                }
                 if self.wants_accelerate(at, margin) {
                     if self.accelerate(at, &mut frames, &mut count, margin) {
                         return;
                     }
-                } else if short
+                } else if (lifting || (short && self.buffer.first_from(self.next_seq).is_none()))
                     && self.produced >= self.expand_from
-                    && self.buffer.first_from(self.next_seq).is_none()
-                    && self.expand(first)
+                    && self.expand(at, first, lifting)
                 {
                     return;
                 }
@@ -1599,6 +1783,9 @@ impl PlayoutStream {
                 FrameKind::Decoded
             };
             self.commit_at(start, end - start, kind, Some(frame.ts), Some(delay), 0);
+            if let Some(segment) = self.last_segment() {
+                segment.input = frame.samples;
+            }
         }
         self.output_len = input - removed;
         self.counters.periods_removed += cut_count as u64;
@@ -1607,10 +1794,11 @@ impl PlayoutStream {
         true
     }
 
-    /// Plays one pitch period of the frame at the start of the output twice, the delay being
-    /// under the target and nothing buffered after the frame. False when the audio has no clean
-    /// period there.
-    fn expand(&mut self, first: Decoded) -> bool {
+    /// Plays one pitch period of the frame at the start of the output twice: the delay being
+    /// under the target and nothing buffered after the frame, or `lifting`, the delay under a
+    /// hold's floor. False when the audio has no clean period there, unless a hold has found none
+    /// for `hold_unclean_after_ms`: then the best period there is, crossfaded as a clean one is.
+    fn expand(&mut self, at: i64, first: Decoded, lifting: bool) -> bool {
         let block = first.samples.min(MAX_BLOCK);
         let max_lag = self.history_len.min(block).min(MAX_LAG);
         if max_lag < MIN_LAG || first.samples + max_lag > OUTPUT_CAPACITY {
@@ -1623,11 +1811,17 @@ impl PlayoutStream {
         // A period longer than the deficit is fine: a delay a little over the target costs
         // little, and the next underrun is further off.
         let period = match self.find_period(self.history_len, Shape::Around, max_lag, max_lag) {
-            Found::Clean(period) => period,
+            Found::Clean(period) => {
+                self.hold_refused_since_us = None;
+                period
+            }
             Found::TooLong => return false,
             Found::Unclean => {
                 self.counters.stretch_refused += 1;
-                return false;
+                match self.unclean_period(at, lifting, max_lag) {
+                    Some(period) => period,
+                    None => return false,
+                }
             }
         };
         let lag = period.lag;
@@ -1645,11 +1839,39 @@ impl PlayoutStream {
             Some(first.delay_us),
             0,
         );
+        if let Some(segment) = self.last_segment() {
+            segment.input = first.samples;
+        }
         self.output_len = first.samples + lag;
         self.counters.periods_repeated += 1;
         self.counters.expanded += lag as u64;
-        self.expand_from = self.produced + (lag as f32 / self.config.expand_rate.max(0.01)) as u64;
+        let rate = if lifting {
+            self.config.hold_expand_rate
+        } else {
+            self.config.expand_rate
+        };
+        self.expand_from = self.produced + (lag as f32 / rate.max(0.01)) as u64;
         true
+    }
+
+    /// The best period at the seam whatever it correlates, while a hold has found no clean one
+    /// for `hold_unclean_after_ms` (since `at` first found none): sound with few clean periods,
+    /// much music, would reach its hold late, or never, otherwise.
+    fn unclean_period(
+        &mut self,
+        at: i64,
+        lifting: bool,
+        max_lag: usize,
+    ) -> Option<stretch::Period> {
+        if !lifting {
+            return None;
+        }
+        let since = *self.hold_refused_since_us.get_or_insert(at);
+        if at - since < ms_us(self.config.hold_unclean_after_ms) {
+            return None;
+        }
+        self.analysis
+            .period(self.history_len, Shape::Around, max_lag)
     }
 
     /// The delay is far beyond the target: jumps over the buffered audio to the last packet that
@@ -1904,6 +2126,15 @@ impl PlayoutStream {
             delay_ms: delay.map(|us| us as f32 / 1000.0),
             spliced,
         });
+        if len > 0 && self.segment_count < SEGMENTS {
+            self.segments[self.segment_count] = Segment {
+                offset,
+                len,
+                input: len,
+                ts,
+            };
+            self.segment_count += 1;
+        }
     }
 }
 

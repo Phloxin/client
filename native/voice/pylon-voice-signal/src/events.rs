@@ -1,8 +1,9 @@
 // The backend's event socket (/ws), as far as voice needs it: identify, heartbeat, the Ready
 // fields that say who is in voice where, joining and leaving a voice channel (op 5), and the
-// voice ticket (op 7, asked for again with op 14). Server: src/events/socket.rs and
-// src/events/socket/{ops,identify,voice,message}.rs. The screen stream ops (8 to 13) are not
-// here.
+// voice ticket (op 7, asked for again with op 14), and watching another member's stream: the watch
+// grant (op 9, answered by op 13) and its giving back (op 10). Server: src/events/socket.rs and
+// src/events/socket/{ops,identify,voice,message}.rs. Starting and ending a stream of our own (ops
+// 8, 11 and 12) is not here.
 //
 // Every frame is `{ "op": n, "data": ..., "nonce"?: "..." }`. A dispatch (op 3) adds `seq` and
 // `event`. A refused request is op 0, `{ op, code, message }`, echoing the request's nonce.
@@ -10,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::ids::Snowflake;
+use crate::ids::{Snowflake, StreamKey};
 
 /// The event socket's protocol version (`/ws?v=`). The server closes any other, or a missing
 /// one, with 4000.
@@ -47,6 +48,14 @@ pub mod op {
     /// A voice ticket (server to client): after an op 5 that moved us from no channel into one,
     /// or in answer to op 14.
     pub const VOICE_TICKET: u32 = 7;
+    /// WatchStream: asks for the grant to receive a stream, by its key. May go as soon as the
+    /// stream's source is in the channel. Answered by op 13, refused by op 0.
+    pub const WATCH_STREAM: u32 = 9;
+    /// StopWatchingStream: gives a stream's grant back. Nothing answers it.
+    pub const STOP_WATCHING_STREAM: u32 = 10;
+    /// StreamWatching (server to client): the grant is ours, so the node takes sinks on the
+    /// stream's sources.
+    pub const STREAM_WATCHING: u32 = 13;
     /// Asks for a new voice ticket while in a voice channel.
     pub const REQUEST_VOICE_TICKET: u32 = 14;
     /// Identify's answer (server to client).
@@ -129,6 +138,22 @@ pub fn leave_voice(nonce: &str) -> String {
 /// Op 14.
 pub fn request_voice_ticket(nonce: &str) -> String {
     json!({ "op": op::REQUEST_VOICE_TICKET, "data": null, "nonce": nonce }).to_string()
+}
+
+/// Op 9 for the stream `key`.
+pub fn watch_stream(key: &StreamKey, nonce: &str) -> String {
+    json!({ "op": op::WATCH_STREAM, "data": { "stream_key": key }, "nonce": nonce }).to_string()
+}
+
+/// Op 10 for the stream `key`, without a nonce, as the Electron client sends it: nothing answers it.
+pub fn stop_watching_stream(key: &StreamKey) -> String {
+    json!({ "op": op::STOP_WATCHING_STREAM, "data": { "stream_key": key } }).to_string()
+}
+
+/// Op 13's data: the stream whose grant is ours.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StreamWatching {
+    pub stream_key: StreamKey,
 }
 
 /// Op 15's data.

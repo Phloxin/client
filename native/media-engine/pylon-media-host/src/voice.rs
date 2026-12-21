@@ -30,8 +30,8 @@ use std::{
 };
 
 use pylon_media::{
-    AudioSinkParams, CloseReason, ICE_RESTART_LIMIT, IceRestartOutcome, MicEvent, MicOpus, MicParams, MicSession, MicStats, ReceivedAudio, RecvEvent,
-    RecvParams, RecvSession, RecvStats, SinkE2ee, SinkId, SourceBinding,
+    AudioSinkParams, CloseReason, Error, ICE_RESTART_LIMIT, IceRestartOutcome, MicEvent, MicOpus, MicParams, MicSession, MicStats, PlayedClocks, ReceivedAudio,
+    RecvEvent, RecvParams, RecvSession, RecvStats, SenderReports, SinkE2ee, SinkId, SourceBinding,
 };
 use pylon_voice_audio::{
     AudioConfig, AudioEvent, Device, DeviceEntry, DeviceLists, DeviceState, DeviceWatch, Devices, EchoReference, Feeder, MicConfig, PlayoutConfig,
@@ -39,10 +39,14 @@ use pylon_voice_audio::{
 };
 use serde_json::Value;
 
+#[cfg(not(feature = "video"))]
+use self::no_video::{AudioView, CallVideo, Pictures, VideoInput};
+#[cfg(feature = "video")]
+use crate::video::{AudioView, CallVideo, Pictures, VideoInput};
 use crate::{
     Flags, Input,
     voice_protocol::{
-        self as vp, CaptureStats, ChainSettings, ChainStats, DeviceName, DeviceOut, Message, MicOut, Opus, ReceiveOpened, ReceiveOut, SendOpened,
+        self as vp, AudioKind, CaptureStats, ChainSettings, ChainStats, DeviceName, DeviceOut, Message, MicOut, Opus, ReceiveOpened, ReceiveOut, SendOpened,
         SinkOut, SpeakerOut, Transport, VoiceStats,
     },
 };
@@ -78,6 +82,25 @@ fn say(message: Message) -> Vec<Step> {
     vec![Step::Say(Box::new(message))]
 }
 
+/// A refusal about sink `sink`.
+fn refuse_sink(message: impl Into<String>, sink: Option<u32>) -> Vec<Step> {
+    vec![Step::Refuse { message: message.into(), sink }]
+}
+
+/// The text of a refusal by the media engine: the reason itself, without `Display`'s heading for
+/// parameters that do not fit.
+pub fn refusal(error: &Error) -> String {
+    match error {
+        Error::InvalidParameters(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The sink a request names, when it names one a sink could have: what its refusal is about.
+fn named_sink(body: &Value) -> Option<u32> {
+    body.get("sink").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n != 0)
+}
+
 /// What the voice's threads tell the main loop.
 pub enum VoiceInput {
     Audio(AudioEvent),
@@ -98,6 +121,84 @@ pub enum VoiceInput {
     Watch(Result<DeviceWatch, String>),
     /// The `devices` requests read by then are due.
     DevicesDue(Instant),
+    /// What a video sink's decoding told.
+    #[cfg_attr(not(feature = "video"), allow(dead_code))]
+    Video(VideoInput),
+}
+
+/// Whether a sidecar's pictures can be handed out on this machine.
+#[cfg(feature = "video")]
+fn pictures_out(pictures: &Pictures) -> bool {
+    pictures.hello.surfaces
+}
+
+#[cfg(not(feature = "video"))]
+fn pictures_out(_pictures: &Pictures) -> bool {
+    false
+}
+
+#[cfg(feature = "video")]
+fn new_call_video(pictures: Pictures, played: PlayedClocks, reports: SenderReports, main: Sender<Input>) -> CallVideo {
+    CallVideo::new(pictures, played, reports, main)
+}
+
+#[cfg(not(feature = "video"))]
+fn new_call_video(_pictures: Pictures, _played: PlayedClocks, _reports: SenderReports, _main: Sender<Input>) -> CallVideo {
+    CallVideo
+}
+
+/// A build without received pictures: `hello` says no `video`, so no call has any and none of
+/// this is ever made; it has the pictures' names so that the voice reads the same either way.
+#[cfg(not(feature = "video"))]
+#[allow(dead_code)]
+mod no_video {
+    use pylon_media::{RecvSession, RecvStats, SinkId, VideoSinkFailure};
+
+    use crate::voice_protocol::{AddVideoSink, AudioKind, FailPart, Message, VideoSinkOut};
+
+    #[derive(Clone)]
+    pub struct Pictures;
+    pub struct VideoInput;
+    pub struct CallVideo;
+
+    pub struct AudioView<'a> {
+        pub id: SinkId,
+        pub client: u64,
+        pub kind: AudioKind,
+        pub stream_key: Option<&'a str>,
+    }
+
+    const NONE: &str = "this call receives no video";
+
+    impl CallVideo {
+        pub fn has(&self, _sink: u32) -> bool {
+            false
+        }
+        pub fn holds(&self, _id: SinkId) -> bool {
+            false
+        }
+        pub fn add(&mut self, _recv: &mut RecvSession, _add: AddVideoSink, _encrypted: bool, _audio: &[AudioView<'_>]) -> Result<(), String> {
+            Err(NONE.into())
+        }
+        pub fn remove(&mut self, _recv: &mut RecvSession, _sink: u32) -> bool {
+            false
+        }
+        pub fn input(&mut self, _recv: &mut RecvSession, _received: Option<&RecvStats>, _input: VideoInput) -> Option<Message> {
+            None
+        }
+        pub fn receive_failed(&mut self, _recv: &mut RecvSession, _received: Option<&RecvStats>, _id: SinkId, _reason: VideoSinkFailure, _message: String) -> Option<Message> {
+            None
+        }
+        pub fn refollow(&mut self, _audio: &[AudioView<'_>]) {}
+        pub fn test_fail(&self, sink: u64, _part: FailPart) -> Result<(), String> {
+            Err(format!("sink {sink} is not a video sink"))
+        }
+        pub fn received(&mut self, _stats: &RecvStats) {}
+        pub fn rows(&mut self, _received: Option<&RecvStats>) -> Vec<VideoSinkOut> {
+            Vec::new()
+        }
+        pub fn close(&mut self, _recv: &mut RecvSession) {}
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,9 +211,12 @@ enum Stage {
 /// What goes to the playout's thread.
 enum PlayoutInput {
     Packet(ReceivedAudio),
-    Add { sink: u64, sender: u64, gain: f32, muted: bool },
+    Add { sink: u64, sender: u64, kind: AudioKind, gain: f32, muted: bool },
     Remove(u64),
     Sender { sender: u64, gain: Option<f32>, muted: Option<bool> },
+    /// One stream's sound's own volume and mute.
+    SinkAudio { sink: u64, gain: Option<f32>, muted: Option<bool> },
+    Bus { gain: f32, ramp: Duration },
     Output { volume: f32, deafened: bool },
     Stop,
 }
@@ -194,12 +298,25 @@ fn run_playout(mut feeder: Feeder, input: &Receiver<PlayoutInput>, figures: &Mut
                     feeder.packet(&packet);
                 }
             }
-            Ok(PlayoutInput::Add { sink, sender, gain, muted }) => {
+            Ok(PlayoutInput::Add { sink, sender, kind, gain, muted }) => {
                 live.insert(sink);
-                if let Err(error) = feeder.add_with(sink, sender, gain, muted) {
+                let added = match kind {
+                    AudioKind::Microphone => feeder.add_with(sink, sender, gain, muted),
+                    AudioKind::StreamAudio => feeder.add_stream_audio(sink, sender, gain, muted),
+                };
+                if let Err(error) = added {
                     tracing::warn!(sink, "the sink is not played: {error}");
                 }
             }
+            Ok(PlayoutInput::SinkAudio { sink, gain, muted }) => {
+                if let Some(gain) = gain {
+                    feeder.set_gain(sink, gain);
+                }
+                if let Some(muted) = muted {
+                    feeder.set_muted(sink, muted);
+                }
+            }
+            Ok(PlayoutInput::Bus { gain, ramp }) => feeder.set_stream_bus(gain, ramp),
             Ok(PlayoutInput::Remove(sink)) => {
                 live.remove(&sink);
                 feeder.remove(sink);
@@ -279,6 +396,8 @@ impl Drop for Ticker {
 struct Sound {
     audio: VoiceAudio,
     playout: Playout,
+    /// What each stream plays now, written by the output's callback, and the holds of streams' sound.
+    clocks: PlayedClocks,
     settings: Settings,
     reference: EchoReference,
     /// The devices as the host chose them, `"default"` or an id.
@@ -322,13 +441,39 @@ impl MicSlot {
     }
 }
 
-/// One remote microphone.
+/// One remote microphone or stream's sound.
 struct SinkEntry {
     sink: u32,
     id: SinkId,
     client: u64,
+    kind: AudioKind,
+    stream_key: Option<String>,
+}
+
+/// The numbers a sink of either kind holds of the receive transport, which no other sink may have.
+struct Claim {
+    sink: u32,
     mid: Option<String>,
-    ssrc: Option<u64>,
+    ssrcs: Vec<u64>,
+}
+
+impl Claim {
+    /// What a consumer's RTP parameters hold: its mid, its SSRC and its RTX SSRC, as far as they say them.
+    fn of(sink: u32, rtp_parameters: &Value) -> Claim {
+        let encoding = &rtp_parameters["encodings"][0];
+        Claim { sink, mid: rtp_parameters["mid"].as_str().map(str::to_owned), ssrcs: [encoding["ssrc"].as_u64(), encoding["rtx"]["ssrc"].as_u64()].into_iter().flatten().collect() }
+    }
+
+    fn clashes(&self, other: &Claim) -> bool {
+        (self.mid.is_some() && self.mid == other.mid) || self.ssrcs.iter().any(|ssrc| other.ssrcs.contains(ssrc))
+    }
+
+    /// The refusal of `name` for a clash with `other`.
+    fn refusal(&self, name: &str, other: &Claim) -> String {
+        let ssrcs: Vec<String> = self.ssrcs.iter().map(u64::to_string).collect();
+        let ssrcs = if ssrcs.is_empty() { "-".to_string() } else { ssrcs.join(" or ") };
+        format!("{name}: sink {} has mid {} or SSRC {ssrcs} already", other.sink, self.mid.as_deref().unwrap_or("-"))
+    }
 }
 
 /// The call's sessions.
@@ -347,11 +492,34 @@ struct Call {
     recv_connected: bool,
     recv_stats: Option<RecvStats>,
     sinks: Vec<SinkEntry>,
+    /// The call's pictures, in a call opened with `"video": true`.
+    video: Option<CallVideo>,
+    /// The capture times the receive session's sinks' sender reports give.
+    reports: SenderReports,
     /// The keys held, by sender and epoch, for `recv_key_remove`. Never the keys themselves.
     keys: BTreeSet<(u64, u8)>,
+    /// What each sink added and not removed holds of the transport.
+    claims: Vec<Claim>,
     muted: bool,
     volume: f32,
     deafened: bool,
+}
+
+impl Call {
+    /// Whether sink `sink` is added and not removed, as an audio or a video sink.
+    fn has(&self, sink: u32) -> bool {
+        self.sinks.iter().any(|entry| entry.sink == sink) || self.video.as_ref().is_some_and(|video| video.has(sink))
+    }
+
+    /// Tells the pictures what they follow, from the audio sinks now.
+    fn refollow(&mut self) {
+        let Some(video) = self.video.as_mut() else {
+            return;
+        };
+        let audio: Vec<AudioView<'_>> =
+            self.sinks.iter().map(|entry| AudioView { id: entry.id, client: entry.client, kind: entry.kind, stream_key: entry.stream_key.as_deref() }).collect();
+        video.refollow(&audio);
+    }
 }
 
 /// The OS's device lists for `devices`.
@@ -376,6 +544,11 @@ pub struct Voice {
     next_generation: u64,
     ticks: u64,
     closing: bool,
+    /// Where a call's pictures go, in a sidecar that hands them out here (`hello.video`).
+    pictures: Option<Pictures>,
+    /// Test-only opener for the call's GPU device.
+    #[cfg(all(test, feature = "video"))]
+    pub open_device: Option<crate::video::DeviceOpener>,
 }
 
 fn mic_opus(opus: Opus) -> MicOpus {
@@ -511,7 +684,16 @@ impl Voice {
             next_generation: 0,
             ticks: 0,
             closing: false,
+            pictures: None,
+            #[cfg(all(test, feature = "video"))]
+            open_device: None,
         }
+    }
+
+    /// What `hello` said of pictures: from then on a call may receive them.
+    #[cfg_attr(not(feature = "video"), allow(dead_code))]
+    pub fn set_pictures(&mut self, pictures: Option<Pictures>) {
+        self.pictures = pictures;
     }
 
     /// Whether `open_voice` or `open_voice_preview` made this a voice process.
@@ -521,6 +703,9 @@ impl Voice {
 
     /// A voice request, its kind already allowed in this process.
     pub fn request(&mut self, name: &str, body: Value) -> Vec<Step> {
+        if name == "test_fail_video" && !self.flags.test_hooks {
+            return refuse("test_fail_video is refused without --test-hooks");
+        }
         match (name, self.stage) {
             ("open_voice", Stage::Call) => return refuse("open_voice: already open"),
             ("open_voice", _) => return self.open_voice(body),
@@ -539,8 +724,12 @@ impl Voice {
             "set_muted" => self.set_muted(body),
             "set_profile" => self.set_profile(body),
             "add_sink" => self.add_sink(body),
+            "add_video_sink" => self.add_video_sink(body),
             "remove_sink" => self.remove_sink(body),
             "set_stream" => self.set_stream(body),
+            "set_sink_audio" => self.set_sink_audio(body),
+            "set_stream_bus" => self.set_stream_bus(body),
+            "test_fail_video" => self.test_fail_video(body),
             "set_output" => self.set_output(body),
             "recv_key" => self.recv_key(body),
             "recv_key_remove" => self.recv_key_remove(body),
@@ -612,11 +801,13 @@ impl Voice {
     /// `chosen`: the input and output as the host chose them.
     fn sound(&self, (audio, feeder, events): (VoiceAudio, Feeder, Receiver<AudioEvent>), settings: Settings, reference: EchoReference, chosen: (String, String)) -> Result<Sound, String> {
         let (input, output) = chosen;
+        let clocks = feeder.played_clocks();
         let playout = Playout::start(feeder, self.main.clone())?;
         forward_audio(events, self.main.clone());
         Ok(Sound {
             audio,
             playout,
+            clocks,
             settings,
             reference,
             input,
@@ -701,6 +892,13 @@ impl Voice {
         if open.e2ee.is_none() && !self.flags.insecure_plain {
             return fatal("e2ee null is refused without --insecure-plain".into());
         }
+        // Pictures only from a sidecar that hands them out here, on a machine where it can.
+        let pictures = match (open.video, &self.pictures) {
+            (false, _) => None,
+            (true, None) => return fatal("this sidecar receives no video".into()),
+            (true, Some(pictures)) if !pictures_out(pictures) => return fatal("no picture can be handed out on this machine".into()),
+            (true, Some(pictures)) => Some(pictures.clone()),
+        };
         let encrypted = open.e2ee.is_some();
         let (mic, mic_opened, mic_events) = match MicSession::open(MicParams {
             router_rtp_capabilities: open.router_rtp_capabilities.clone(),
@@ -715,6 +913,7 @@ impl Voice {
             router_rtp_capabilities: open.router_rtp_capabilities.clone(),
             transport: open.receive_transport,
             e2ee: encrypted,
+            video: open.video,
         }) {
             Ok(opened) => opened,
             Err(error) => return fatal(format!("receive: {error}")),
@@ -784,6 +983,21 @@ impl Voice {
         if let Some(sound) = self.sound.as_mut() {
             sound.announced = [input.as_ref().map(|d| d.id.clone()), output.as_ref().map(|d| d.id.clone())];
         }
+        let reports = recv.sender_reports();
+        #[cfg(all(test, feature = "video"))]
+        let mut video = match (pictures, self.sound.as_ref()) {
+            (Some(pictures), Some(sound)) => Some(new_call_video(pictures, sound.clocks.clone(), reports.clone(), self.main.clone())),
+            _ => None,
+        };
+        #[cfg(not(all(test, feature = "video")))]
+        let video = match (pictures, self.sound.as_ref()) {
+            (Some(pictures), Some(sound)) => Some(new_call_video(pictures, sound.clocks.clone(), reports.clone(), self.main.clone())),
+            _ => None,
+        };
+        #[cfg(all(test, feature = "video"))]
+        if let (Some(video), Some(open)) = (video.as_mut(), self.open_device.clone()) {
+            video.set_device_opener(open);
+        }
         self.call = Some(Call {
             router_rtp_capabilities: open.router_rtp_capabilities,
             encrypted,
@@ -796,13 +1010,16 @@ impl Voice {
             recv_connected: false,
             recv_stats: None,
             sinks: Vec::new(),
+            video,
+            reports,
             keys: BTreeSet::new(),
+            claims: Vec::new(),
             muted: open.muted,
             volume: open.volume,
             deafened: open.deafened,
         });
         self.stage = Stage::Call;
-        tracing::info!(opus = open.opus.name(), encrypted, took_over, muted = open.muted, deafened = open.deafened, "voice open");
+        tracing::info!(opus = open.opus.name(), encrypted, took_over, muted = open.muted, deafened = open.deafened, video = open.video, "voice open");
         say(Message::VoiceOpened {
             send: SendOpened { dtls_parameters: mic_opened.dtls_parameters, rtp_parameters: mic_opened.rtp_parameters },
             receive: ReceiveOpened { dtls_parameters: recv_opened.dtls_parameters },
@@ -973,39 +1190,76 @@ impl Voice {
     }
 
     fn add_sink(&mut self, body: Value) -> Vec<Step> {
-        // The sink the error is about, when the request names one that could be.
-        let named = body.get("sink").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n != 0);
-        let refused = |message: String, sink: Option<u32>| vec![Step::Refuse { message, sink }];
+        let named = named_sink(&body);
         let add = match vp::add_sink(body) {
             Ok(add) => add,
-            Err(error) => return refused(format!("add_sink: {error}"), named),
+            Err(error) => return refuse_sink(format!("add_sink: {error}"), named),
         };
         let (Some(call), Some(sound)) = (self.call.as_mut(), self.sound.as_ref()) else {
-            return refused("add_sink before voice_opened".into(), Some(add.sink));
+            return refuse_sink("add_sink before voice_opened", Some(add.sink));
         };
-        if call.sinks.iter().any(|entry| entry.sink == add.sink) {
-            return refused(format!("add_sink: sink {} is added already", add.sink), Some(add.sink));
+        if call.has(add.sink) {
+            return refuse_sink(format!("add_sink: sink {} is added already", add.sink), Some(add.sink));
         }
-        let (mid, ssrc) = add.mid_and_ssrc();
-        if let Some(other) = call.sinks.iter().find(|entry| (mid.is_some() && entry.mid.as_deref() == mid) || (ssrc.is_some() && entry.ssrc == ssrc)) {
-            return refused(
-                format!("add_sink: sink {} has mid {} or SSRC {} already", other.sink, mid.unwrap_or("-"), ssrc.map_or_else(|| "-".into(), |s| s.to_string())),
-                Some(add.sink),
-            );
+        let claim = Claim::of(add.sink, &add.rtp_parameters);
+        if let Some(other) = call.claims.iter().find(|other| claim.clashes(other)) {
+            return refuse_sink(claim.refusal("add_sink", other), Some(add.sink));
         }
-        let (mid, ssrc) = (mid.map(str::to_owned), ssrc);
-        let e2ee = call.encrypted.then_some(SinkE2ee { sender: add.client, source: SourceBinding { tag: 1, stream_key: None } });
+        // A microphone's frames are bound as the microphone, a stream's sound as the stream's
+        // audio with its key.
+        let source = match add.kind {
+            AudioKind::Microphone => SourceBinding { tag: 1, stream_key: None },
+            AudioKind::StreamAudio => SourceBinding { tag: 4, stream_key: add.stream_key.clone() },
+        };
+        let e2ee = call.encrypted.then_some(SinkE2ee { sender: add.client, source });
         let id = match call.recv.add_audio_sink(AudioSinkParams { rtp_parameters: add.rtp_parameters, e2ee }) {
             Ok(id) => id,
-            Err(error) => return refused(format!("add_sink: {error}"), Some(add.sink)),
+            Err(error) => return refuse_sink(format!("add_sink: {}", refusal(&error)), Some(add.sink)),
         };
-        sound.playout.send(PlayoutInput::Add { sink: id.0, sender: add.client, gain: add.gain, muted: add.muted });
-        call.sinks.push(SinkEntry { sink: add.sink, id, client: add.client, mid, ssrc });
-        tracing::info!(sink = add.sink, client = add.client, "sink added");
+        sound.playout.send(PlayoutInput::Add { sink: id.0, sender: add.client, kind: add.kind, gain: add.gain, muted: add.muted });
+        call.sinks.push(SinkEntry { sink: add.sink, id, client: add.client, kind: add.kind, stream_key: add.stream_key });
+        call.claims.push(claim);
+        call.refollow();
+        tracing::info!(sink = add.sink, client = add.client, kind = add.kind.name(), "sink added");
         Vec::new()
     }
 
+    fn add_video_sink(&mut self, body: Value) -> Vec<Step> {
+        let named = named_sink(&body);
+        let add = match vp::add_video_sink(body) {
+            Ok(add) => add,
+            Err(error) => return refuse_sink(format!("add_video_sink: {error}"), named),
+        };
+        let sink = add.sink;
+        let Some(call) = self.call.as_mut() else {
+            return refuse_sink("add_video_sink before voice_opened", Some(sink));
+        };
+        if call.video.is_none() {
+            return refuse_sink("add_video_sink: this call receives no video", Some(sink));
+        }
+        if call.has(sink) {
+            return refuse_sink(format!("add_video_sink: sink {sink} is added already"), Some(sink));
+        }
+        let claim = Claim::of(sink, &add.rtp_parameters);
+        if let Some(other) = call.claims.iter().find(|other| claim.clashes(other)) {
+            return refuse_sink(claim.refusal("add_video_sink", other), Some(sink));
+        }
+        let audio: Vec<AudioView<'_>> =
+            call.sinks.iter().map(|entry| AudioView { id: entry.id, client: entry.client, kind: entry.kind, stream_key: entry.stream_key.as_deref() }).collect();
+        let Some(video) = call.video.as_mut() else {
+            return refuse_sink("add_video_sink: this call receives no video", Some(sink));
+        };
+        match video.add(&mut call.recv, add, call.encrypted, &audio) {
+            Ok(()) => {
+                call.claims.push(claim);
+                Vec::new()
+            }
+            Err(message) => refuse_sink(format!("add_video_sink: {message}"), Some(sink)),
+        }
+    }
+
     fn remove_sink(&mut self, body: Value) -> Vec<Step> {
+        let named = named_sink(&body);
         let sink = match vp::remove_sink(body) {
             Ok(sink) => sink,
             Err(error) => return refuse(format!("remove_sink: {error}")),
@@ -1013,16 +1267,76 @@ impl Voice {
         let (Some(call), Some(sound)) = (self.call.as_mut(), self.sound.as_ref()) else {
             return refuse("remove_sink before voice_opened");
         };
-        let Some(at) = call.sinks.iter().position(|entry| u64::from(entry.sink) == sink) else {
-            return vec![Step::Refuse { message: format!("remove_sink: sink {sink} is not added"), sink: u32::try_from(sink).ok() }];
+        let not_added = || refuse_sink(format!("remove_sink: sink {sink} is not added"), named);
+        let Ok(number) = u32::try_from(sink) else {
+            return not_added();
         };
-        let entry = call.sinks.remove(at);
-        if let Err(error) = call.recv.remove_sink(entry.id) {
-            tracing::warn!(sink = entry.sink, %error, "remove_sink");
+        if let Some(at) = call.sinks.iter().position(|entry| entry.sink == number) {
+            let entry = call.sinks.remove(at);
+            if let Err(error) = call.recv.remove_sink(entry.id) {
+                tracing::warn!(sink = entry.sink, %error, "remove_sink");
+            }
+            sound.playout.send(PlayoutInput::Remove(entry.id.0));
+            call.refollow();
+            tracing::info!(sink = entry.sink, "sink removed");
+        } else if !call.video.as_mut().is_some_and(|video| video.remove(&mut call.recv, number)) {
+            return not_added();
         }
-        sound.playout.send(PlayoutInput::Remove(entry.id.0));
-        tracing::info!(sink = entry.sink, "sink removed");
+        call.claims.retain(|claim| claim.sink != number);
         Vec::new()
+    }
+
+    fn set_sink_audio(&mut self, body: Value) -> Vec<Step> {
+        let named = named_sink(&body);
+        let change = match vp::set_sink_audio(body) {
+            Ok(change) => change,
+            Err(error) => return refuse_sink(format!("set_sink_audio: {error}"), named),
+        };
+        let (Some(call), Some(sound)) = (self.call.as_ref(), self.sound.as_ref()) else {
+            return refuse_sink("set_sink_audio before voice_opened", named);
+        };
+        let sink = change.sink;
+        let entry = u32::try_from(sink).ok().and_then(|number| call.sinks.iter().find(|entry| entry.sink == number));
+        match entry {
+            Some(entry) if entry.kind == AudioKind::StreamAudio => {
+                sound.playout.send(PlayoutInput::SinkAudio { sink: entry.id.0, gain: change.gain, muted: change.muted });
+                Vec::new()
+            }
+            Some(_) => refuse_sink(format!("set_sink_audio: sink {sink} is a microphone"), named),
+            None if named.is_some_and(|number| call.has(number)) => refuse_sink(format!("set_sink_audio: sink {sink} is a video sink"), named),
+            None => refuse_sink(format!("set_sink_audio: sink {sink} is not added"), named),
+        }
+    }
+
+    fn set_stream_bus(&mut self, body: Value) -> Vec<Step> {
+        let bus = match vp::set_stream_bus(body) {
+            Ok(bus) => bus,
+            Err(error) => return refuse(format!("set_stream_bus: {error}")),
+        };
+        if let Some(sound) = &self.sound {
+            sound.playout.send(PlayoutInput::Bus { gain: bus.gain, ramp: Duration::from_secs_f64(bus.ramp_ms / 1000.0) });
+        }
+        Vec::new()
+    }
+
+    /// Under the test hooks: makes a video sink's hardware decoder, or the sink, fail.
+    fn test_fail_video(&mut self, body: Value) -> Vec<Step> {
+        let named = named_sink(&body);
+        let fail = match vp::test_fail_video(body) {
+            Ok(fail) => fail,
+            Err(error) => return refuse_sink(format!("test_fail_video: {error}"), named),
+        };
+        let Some(call) = self.call.as_ref() else {
+            return refuse_sink("test_fail_video before voice_opened", named);
+        };
+        let tried = match &call.video {
+            Some(video) => video.test_fail(fail.sink, fail.part),
+            None => Err(format!("sink {} is not a video sink", fail.sink)),
+        };
+        match tried {
+            Ok(()) => Vec::new(),
+            Err(message) => refuse_sink(format!("test_fail_video: {message}"), named),
+        }
     }
 
     fn set_stream(&mut self, body: Value) -> Vec<Step> {
@@ -1131,6 +1445,13 @@ impl Voice {
             VoiceInput::DeviceLists(lists) => self.device_lists(lists),
             VoiceInput::Watch(result) => self.watch_started(result),
             VoiceInput::DevicesDue(asked) => self.devices_due(asked),
+            VoiceInput::Video(input) => {
+                let told = self.call.as_mut().and_then(|call| {
+                    let received = call.recv_stats.as_ref();
+                    call.video.as_mut().and_then(|video| video.input(&mut call.recv, received, input))
+                });
+                told.map(say).unwrap_or_default()
+            }
         }
     }
 
@@ -1245,8 +1566,16 @@ impl Voice {
             }
             RecvEvent::IceRestart(outcome) => say(ice_restart("receive", outcome)),
             RecvEvent::Stats(stats) => {
+                if let Some(video) = call.video.as_mut() {
+                    video.received(&stats);
+                }
                 call.recv_stats = Some(stats);
                 Vec::new()
+            }
+            RecvEvent::VideoSinkFailed { sink, reason, message } => {
+                let received = call.recv_stats.as_ref();
+                let told = call.video.as_mut().and_then(|video| video.receive_failed(&mut call.recv, received, sink, reason, message));
+                told.map(say).unwrap_or_default()
             }
             RecvEvent::Error { message, fatal } => say(Message::Error { message: format!("receive: {message}"), fatal, sink: None }),
             RecvEvent::Closed(reason) => closed(reason),
@@ -1299,6 +1628,15 @@ impl Voice {
     }
 
     fn stats(&mut self) -> Vec<Step> {
+        if self.sound.is_none() {
+            return Vec::new();
+        }
+        // The video rows first: they ask the decoders and the presenter, which take no lock of
+        // the playout's.
+        let video_rows = self.call.as_mut().filter(|call| call.recv_connected).map(|call| {
+            let received = call.recv_stats.as_ref();
+            call.video.as_mut().map(|video| video.rows(received)).unwrap_or_default()
+        });
         let Some(sound) = self.sound.as_ref() else {
             return Vec::new();
         };
@@ -1316,7 +1654,7 @@ impl Voice {
                 .sinks
                 .iter()
                 .map(|entry| {
-                    let mut out = SinkOut { sink: entry.sink, client: entry.client.to_string(), ..SinkOut::default() };
+                    let mut out = SinkOut::new(entry.sink, entry.client, entry.kind, entry.stream_key.clone());
                     if let Some(got) = stats.and_then(|stats| stats.sinks.iter().find(|s| s.sink == entry.id)) {
                         out.packets = got.packets;
                         out.bytes = got.bytes;
@@ -1332,6 +1670,11 @@ impl Voice {
                         out.target_delay_ms = played.target_delay_ms;
                         out.jitter_ms = played.jitter_ms;
                         out.underruns = played.underruns;
+                        // A stream's sound held to its picture, once it has capture times.
+                        let grouped = entry.kind == AudioKind::StreamAudio && call.video.as_ref().is_some_and(|video| video.holds(entry.id));
+                        if grouped && call.reports.get(entry.id).is_some() {
+                            out.sync_hold_ms = Some(played.hold_ms);
+                        }
                     }
                     out
                 })
@@ -1340,6 +1683,7 @@ impl Voice {
                 ms_since_open: stats.map_or_else(|| call.recv_opened_at.elapsed().as_millis() as u64, |stats| stats.ms_since_open),
                 dtls_version: stats.and_then(|stats| stats.dtls_version.clone()),
                 sinks,
+                video_sinks: video_rows.clone().unwrap_or_default(),
             }
         });
         // An output on the default with no device of the OS's has a stream and no device.
@@ -1367,6 +1711,9 @@ impl Voice {
                 waiting.session.close();
             }
             call.mic.session.close();
+            if let Some(mut video) = call.video.take() {
+                video.close(&mut call.recv);
+            }
             call.recv.close();
         }
         if let Some(mut sound) = self.sound.take() {

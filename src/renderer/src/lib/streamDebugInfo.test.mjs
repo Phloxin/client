@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { debugInfoRows, decoderIsHardware, formatBitrate } from './streamDebugInfo.js'
+import { debugInfoRows, decoderIsHardware, dropCauses, formatBitrate } from './streamDebugInfo.js'
 import { extractNativeSendMetrics } from './streamStats.js'
 
 const byLabel = (lines) => Object.fromEntries(lines.map((line) => [line.label, line]))
@@ -157,4 +157,34 @@ test('extractNativeSendMetrics takes the frame rate from the engine clock', () =
 test('extractNativeSendMetrics with no stats yet keeps the previous snapshot', () => {
   const previous = { frames: 5, ms: 100 }
   assert.deepEqual(extractNativeSendMetrics(null, previous), { metrics: {}, snapshot: previous })
+})
+
+test('dropCauses lists only the causes that dropped pictures, in a fixed order', () => {
+  assert.deepEqual(
+    dropCauses({ incomplete: 0, behind: 2, decode: 0, late: 4, no_surface: 1 }).map(
+      (c) => `${c.label} ${c.count}`
+    ),
+    ['behind 2', 'late 4', 'no surface 1']
+  )
+  assert.deepEqual(dropCauses({ late: 0 }), [])
+  assert.deepEqual(dropCauses(null), [])
+  assert.deepEqual(dropCauses({ late: Number.NaN, other: 3 }), [])
+})
+
+test('a received stream that fell back from native says why', () => {
+  const lines = debugInfoRows(
+    { isSelf: false },
+    {
+      direction: 'recv',
+      codec: 'AV1',
+      fellBack: true,
+      fellBackReason: 'its pictures could not be imported',
+      metrics: {}
+    }
+  )
+  assert.equal(byLabel(lines).Path?.value, 'Chromium (fell back from native)')
+  assert.ok(
+    lines.some((line) => String(line.value).includes('its pictures could not be imported')),
+    `no line says why: ${JSON.stringify(lines)}`
+  )
 })

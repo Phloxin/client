@@ -46,6 +46,8 @@ pub struct SinkInfo {
     pub source: NodeId,
     pub sender: Snowflake,
     pub name: Option<String>,
+    /// For a stream's sound, the key of the stream it belongs to; none for a microphone.
+    pub stream_key: Option<String>,
 }
 
 /// What the reporter is told besides the packets.
@@ -529,7 +531,13 @@ fn control(controls: &Receiver<Control>, tallies: &mut Vec<Tally>, feeder: &mut 
             Ok(Control::Add(info)) => {
                 if let Some(feeder) = feeder {
                     let sender = info.sender.as_u64().unwrap_or_default();
-                    if let Err(error) = feeder.add(info.sink.0, sender) {
+                    // A stream's sound is played as the sidecar plays it: on the playout's
+                    // settings for a stream's sound, at full gain, unmuted.
+                    let added = match info.stream_key {
+                        Some(_) => feeder.add_stream_audio(info.sink.0, sender, 1.0, false),
+                        None => feeder.add(info.sink.0, sender),
+                    };
+                    if let Err(error) = added {
                         warn!(sink = info.sink.0, "the sink is not played: {error}");
                     }
                 }
@@ -557,6 +565,8 @@ fn control(controls: &Receiver<Control>, tallies: &mut Vec<Tally>, feeder: &mut 
 
 #[cfg(test)]
 mod tests {
+    use pylon_voice_audio::StreamKind;
+
     use super::*;
 
     fn info() -> SinkInfo {
@@ -566,7 +576,33 @@ mod tests {
             source: serde_json::from_value(json!("77:2")).unwrap(),
             sender: Snowflake::parse("383686472366030848").unwrap(),
             name: Some("e2e-2".into()),
+            stream_key: None,
         }
+    }
+
+    #[test]
+    fn a_streams_sound_joins_the_playback_as_a_streams_sound_and_a_microphone_as_a_microphone() {
+        let (feeder, _side) = pylon_voice_audio::playback(
+            pylon_voice_audio::PlayoutConfig::default(),
+            1.0,
+            HashMap::new(),
+        );
+        let mut feeder = Some(feeder);
+        let mut tallies = Vec::new();
+        let (control_tx, controls) = mpsc::channel();
+        let sound = SinkInfo {
+            sink: SinkId(4),
+            stream_key: Some("383686472366030848:3:screen".into()),
+            ..info()
+        };
+        control_tx.send(Control::Add(info())).unwrap();
+        control_tx.send(Control::Add(sound)).unwrap();
+        control(&controls, &mut tallies, &mut feeder);
+        let feeder = feeder.unwrap();
+        assert_eq!(feeder.kind_of(3), Some(StreamKind::Microphone));
+        assert_eq!(feeder.kind_of(4), Some(StreamKind::StreamAudio));
+        // Both are counted as any sink is.
+        assert_eq!(tallies.len(), 2);
     }
 
     fn level(dbov: i8) -> Option<AudioLevel> {

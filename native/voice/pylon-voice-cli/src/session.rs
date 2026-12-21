@@ -27,16 +27,22 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
-use pylon_media::{MicEvent, RecvEvent};
+use pylon_media::{
+    MicEvent,
+    video::{
+        decode::DecodeProbe,
+        watch::{GPU_DEADLINE, open_error_within},
+    },
+};
 use pylon_voice_audio::{AudioEvent, EchoReference, VoiceAudio};
 use pylon_voice_signal::{
     Attempt, ChannelSnapshot, ErrorObject, Handled, LocalId, Loss, Next, Outcome, Plan, Recovery,
-    Request, RequestMatcher, Resumable, ServerMessage, Snowflake, Socket, Ticket, Verdict,
-    VoiceChannelState, classify_close, decode_frame,
+    Request, RequestMatcher, Resumable, ServerMessage, Snowflake, Socket, StreamKey, Ticket,
+    Verdict, VoiceChannelState, classify_close, decode_frame,
     events::{
-        self, Channel, ErrorData, EventFrame, Identified, Ready, VoiceState, VoiceTicket,
-        VoiceTicketError, find_voice_channel, is_ticket_request_op, op, voice_socket_url,
-        voice_ticket_error,
+        self, Channel, ErrorData, EventFrame, Identified, Ready, StreamWatching, VoiceState,
+        VoiceTicket, VoiceTicketError, find_voice_channel, is_ticket_request_op, op,
+        voice_socket_url, voice_ticket_error,
     },
     life::{self, ESTABLISH_TIMEOUT, RESUME_TIMEOUT},
     matcher::MatcherError,
@@ -50,17 +56,18 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    args::Join,
+    args::{Join, WatchVideo},
     audio::{self, MicSetup, event_line},
     dial,
     e2ee::{Call, Effect},
     emit,
     events::{EventSocket, Received},
-    media::Media,
+    media::{Media, MediaInput, WatchRequest},
     mic::{Mic, MicInput, SharedSource},
     net::{self, CLIENT_NAME, Heard, Incoming, Ws},
     path::{Flow, PathWatch},
     timers::{Pending, Phase, Timer, Timers},
+    video_caps,
 };
 
 /// The E2EE frame formats this client names in SetCapabilities: the ones the Electron client's
@@ -155,8 +162,8 @@ enum Input {
     Stop(Stop),
     /// The caller's own deadline passed.
     Deadline,
-    /// An event of the receiving session.
-    Media(RecvEvent),
+    /// An event of the receiving session, or a notice of a watched sink's decoder.
+    Media(MediaInput),
     /// An event of the microphone's session.
     Mic(MicEvent),
     /// Something happened to a device stream.
@@ -187,7 +194,7 @@ struct Link {
     voice: Option<Ws>,
     /// When the voice socket last brought anything, and how many of the node's pings.
     voice_heard: Heard,
-    media: Option<UnboundedReceiver<RecvEvent>>,
+    media: Option<UnboundedReceiver<MediaInput>>,
     mic: Option<UnboundedReceiver<MicEvent>>,
     device: Option<UnboundedReceiver<AudioEvent>>,
     /// A wake-up for each change of the microphone chain's speaking decision.
@@ -305,6 +312,17 @@ async fn in_channel(
     )?;
     let (audio, feeder) = (opened.audio, opened.feeder);
     link.device = Some(opened.notes);
+    let decodes = (!args.watch.kinds.is_empty())
+        .then(|| probe(&args.watch))
+        .flatten();
+    let watch = video_caps::watched(args.watch.clone(), decodes.as_ref());
+    if watch.kinds.is_empty() && !args.watch.kinds.is_empty() {
+        warn!("nothing is decoded here and nothing is captured: no video is received");
+        emit(json!({
+            "event": "video_not_decoded",
+            "error": "nothing is decoded here: no video is received",
+        }));
+    }
     let captured = opened.mic.map(|(source, speaking, changes)| {
         link.speaking = Some(changes);
         (source, speaking)
@@ -384,7 +402,10 @@ async fn in_channel(
         ready_at: None,
         became_ready: None,
         call: Call::new(client_id),
-        media: Media::new(me.clone(), dump.clone(), feeder).with_media_via(args.media_via),
+        media: Media::new(me.clone(), dump.clone(), feeder)
+            .with_media_via(args.media_via)
+            .with_watch(watch.clone())
+            .with_decoding(decodes.clone()),
         mic: None,
         microphone,
         audio,
@@ -393,6 +414,9 @@ async fn in_channel(
         tls: tls.clone(),
         via: args.voice_via.clone(),
         media_via: args.media_via,
+        watch,
+        decodes,
+        watch_nonces: HashMap::new(),
         url: None,
         live: false,
         next: None,
@@ -416,6 +440,50 @@ async fn in_channel(
     };
     voice.shutdown(link).await;
     outcome
+}
+
+/// What this machine decodes on the GPU `watch` names, asked once before joining and waited for
+/// within the GPU's deadline, said as a line; `None` when it did not answer in time, and then
+/// nothing is decoded and no video codec is stated.
+fn probe(watch: &WatchVideo) -> Option<DecodeProbe> {
+    let adapter = watch.decode_adapter.clone().map_or(
+        pylon_media::video::decode::DecodeAdapter::System,
+        pylon_media::video::decode::DecodeAdapter::Named,
+    );
+    let answer =
+        pylon_media::video::watch::probe_within(crate::watch::LAYOUT, &adapter, GPU_DEADLINE);
+    let decode: Vec<Value> = answer
+        .iter()
+        .flat_map(|probe| &probe.decode)
+        .map(|support| {
+            json!({
+                "codec": support.codec.name(),
+                "hardware": support.hardware,
+                "software": support.software,
+            })
+        })
+        .collect();
+    if answer.is_none() {
+        warn!(
+            ms = GPU_DEADLINE.as_millis() as u64,
+            "the decode probe did not answer in time: no watched video is decoded"
+        );
+    }
+    // A probe that found no surface says why only in the log; the device's own refusal names what
+    // is wrong with the adapter (a path or name that is none, the adapters DXGI lists).
+    let error = answer
+        .as_ref()
+        .filter(|probe| !probe.surfaces)
+        .and_then(|_| open_error_within(crate::watch::LAYOUT, &adapter, GPU_DEADLINE));
+    emit(json!({
+        "event": "video_decode_probe",
+        "adapter": watch.decode_adapter,
+        "answered": answer.is_some(),
+        "decode": decode,
+        "surfaces": answer.as_ref().map(|probe| probe.surfaces),
+        "error": error,
+    }));
+    answer
 }
 
 /// An event socket frame while the voice session runs.
@@ -555,6 +623,13 @@ struct VoiceSession {
     via: Option<String>,
     /// Diagnostic: where the media transports send instead of the node (`--media-via`).
     media_via: Option<SocketAddr>,
+    /// Other members' video received (`--watch`).
+    watch: WatchVideo,
+    /// What this machine decodes, asked once before joining when watching.
+    decodes: Option<DecodeProbe>,
+    /// The op 9s of this session waiting for their answer, by nonce: the stream each asked to
+    /// watch.
+    watch_nonces: HashMap<String, StreamKey>,
     /// The voice socket's URL, from the current session's ticket: a Resume goes back to it.
     url: Option<String>,
     /// The session has media built for it that a new session would have to tear down.
@@ -610,10 +685,14 @@ impl VoiceSession {
                 }
                 Input::Deadline => self.on_deadline(link).await,
                 // A path that died is restarted from `flush`; one lost for good ends the session.
-                Input::Media(event) => match self.media.event(event) {
+                Input::Media(MediaInput::Received(event)) => match self.media.event(event) {
                     Ok(()) => self.paths_changed(link).await,
                     Err(lost) => Err(broken(lost)),
                 },
+                Input::Media(MediaInput::Video(notice)) => {
+                    self.media.video_notice(notice);
+                    Ok(())
+                }
                 Input::Mic(event) => match self.mic.as_mut().map(|mic| mic.event(event)) {
                     Some(Err(lost)) => Err(broken(lost)),
                     _ => self.paths_changed(link).await,
@@ -982,8 +1061,13 @@ impl VoiceSession {
         self.capabilities = None;
         self.ready_at = None;
         self.became_ready = None;
-        self.media =
-            Media::new(self.me.clone(), self.dump.clone(), feeder).with_media_via(self.media_via);
+        self.media = Media::new(self.me.clone(), self.dump.clone(), feeder)
+            .with_media_via(self.media_via)
+            .with_watch(self.watch.clone())
+            .with_decoding(self.decodes.clone());
+        // The new session asks for its watches again. A grant still on its way for the old one
+        // is taken as one nothing waits for; a refusal of then is not the new session's.
+        self.watch_nonces.clear();
         for key in self.call.receive_keys() {
             self.media.key(key);
         }
@@ -1075,8 +1159,12 @@ impl VoiceSession {
         }
     }
 
-    /// An event socket frame: a new session's ticket, or the backend's word on our voice state.
+    /// An event socket frame: a stream's watch granted or refused, a new session's ticket, or the
+    /// backend's word on our voice state.
     async fn on_event(&mut self, link: &mut Link, frame: &EventFrame) -> Result<(), Fault> {
+        if self.watch_answer(frame) {
+            return self.flush(link).await;
+        }
         if let Some((nonce, _)) = &self.ticket_wait {
             let wait = TicketWait {
                 join_nonce: nonce,
@@ -1264,6 +1352,8 @@ impl VoiceSession {
     }
 
     async fn flush_with(&mut self, link: &mut Link, interruptible: bool) -> Result<(), Fault> {
+        // The event socket carries these whatever the voice socket is doing.
+        self.send_watch_requests(link).await?;
         if link.voice.is_none() || self.matcher.is_detached() {
             return Ok(());
         }
@@ -1292,6 +1382,72 @@ impl VoiceSession {
             emit(line);
         }
         Ok(())
+    }
+
+    /// Sends on the event socket what the sinks ask of the backend, as the Electron client sends
+    /// it: the grant to watch a stream (op 9, with a nonce its answer echoes), or its giving back
+    /// (op 10, which nothing answers).
+    async fn send_watch_requests(&mut self, link: &mut Link) -> Result<(), Fault> {
+        for request in self.media.take_watch_requests() {
+            match request {
+                WatchRequest::Watch(key) => {
+                    let nonce = link.nonce();
+                    link.send_events(events::watch_stream(&key, &nonce))
+                        .await
+                        .map_err(Fault::Fatal)?;
+                    info!(stream_key = %key, %nonce, "asking to watch the stream (op 9)");
+                    emit(json!({ "event": "stream_watch_asked", "stream_key": key }));
+                    self.watch_nonces.insert(nonce, key);
+                }
+                WatchRequest::StopWatching(key) => {
+                    link.send_events(events::stop_watching_stream(&key))
+                        .await
+                        .map_err(Fault::Fatal)?;
+                    info!(stream_key = %key, "giving the stream's watch back (op 10)");
+                    emit(json!({ "event": "stream_watch_given_back", "stream_key": key }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An answer to an op 9: the grant (op 13), or its refusal (op 0 with an op 9's nonce of this
+    /// session), handed to the sinks. An op 13 no op 9 of this session waits for is handed on
+    /// too, as the Electron client takes one: kept if its stream is wanted, given back if not.
+    /// False for any other frame.
+    fn watch_answer(&mut self, frame: &EventFrame) -> bool {
+        let asked = frame
+            .nonce
+            .as_ref()
+            .and_then(|nonce| self.watch_nonces.remove(nonce));
+        match (frame.op, asked) {
+            (op::STREAM_WATCHING, _) => {
+                match serde_json::from_value::<StreamWatching>(frame.data.clone()) {
+                    Ok(watching) => self
+                        .media
+                        .watch_granted(&watching.stream_key, &mut self.matcher),
+                    Err(error) => warn!(data = %frame.data, "op 13 does not read: {error}"),
+                }
+                true
+            }
+            (op::ERROR, Some(key)) => {
+                let (code, message) = serde_json::from_value::<ErrorData>(frame.data.clone())
+                    .map_or_else(
+                        |_| ("unreadable".to_string(), frame.data.to_string()),
+                        |error| (error.code, error.message),
+                    );
+                self.media.watch_refused(&key, &code, &message);
+                true
+            }
+            (_, Some(key)) => {
+                // Not an answer after all: the op 9 still waits for one.
+                if let Some(nonce) = frame.nonce.clone() {
+                    self.watch_nonces.insert(nonce, key);
+                }
+                false
+            }
+            (_, None) => false,
+        }
     }
 
     fn take_ready(&mut self) -> Option<Instant> {
@@ -1444,8 +1600,14 @@ impl VoiceSession {
                 "Identify ended without RoutingParams: {outcome:?}"
             )));
         };
-        let capabilities = opus_receive_capabilities(&router_capabilities)
+        let mut capabilities = opus_receive_capabilities(&router_capabilities)
             .map_err(|error| Fault::Fatal(error.to_string()))?;
+        let video = !self.watch.kinds.is_empty();
+        let set = video
+            .then(|| video_caps::stated_set(self.watch.capture.is_some(), self.decodes.as_ref()));
+        if let Some(set) = &set {
+            capabilities = video_caps::with_video_set(capabilities, &router_capabilities, set);
+        }
         if let Some(mic) = &mut self.mic {
             mic.set_router_capabilities(router_capabilities.clone());
         }
@@ -1454,7 +1616,8 @@ impl VoiceSession {
             codecs = capabilities["codecs"].as_array().map_or(0, Vec::len),
             header_extensions = capabilities["headerExtensions"].as_array().map_or(0, Vec::len),
             e2ee_formats = ?E2EE_FORMATS,
-            "sending SetCapabilities (Opus only)"
+            video = ?set,
+            "sending SetCapabilities"
         );
         debug!(%capabilities, "SetCapabilities capabilities");
         self.capabilities = Some(
@@ -1581,6 +1744,13 @@ impl VoiceSession {
                 self.media.closed(nodes, &mut self.matcher);
             }
             ServerMessage::Error(error) => return unclaimed(error),
+            // Which layers the node forwards on a sink: said for the watched video sinks.
+            ServerMessage::SinkLayers { node, layers } => emit(json!({
+                "event": "sink_layers",
+                "node": node,
+                "spatial": layers.map(|l| l.spatial),
+                "temporal": layers.and_then(|l| l.temporal),
+            })),
             other => warn!(message = other.name(), "voice message not handled"),
         }
         Ok(())
@@ -1769,7 +1939,7 @@ impl Link {
             Silent,
             Events(Received),
             Voice(Result<Incoming, String>),
-            Media(Option<RecvEvent>),
+            Media(Option<MediaInput>),
             Mic(Option<MicEvent>),
             Device(Option<AudioEvent>),
             Speaking(Option<bool>),
@@ -2284,6 +2454,9 @@ mod tests {
             tls: net::tls_config(),
             via: None,
             media_via: None,
+            watch: WatchVideo::default(),
+            decodes: None,
+            watch_nonces: HashMap::new(),
             url: None,
             live: false,
             next: None,
@@ -2295,6 +2468,57 @@ mod tests {
             timers: Timers::default(),
             acted: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_watch_refusal_is_taken_by_its_nonce_and_not_asked_again_and_a_grant_nothing_asked_for_is_given_back()
+     {
+        use pylon_voice_signal::{Source, SourceType};
+        let mut voice = session();
+        voice.media = Media::new(voice.me.clone(), None, None).with_watch(WatchVideo {
+            kinds: vec![SourceType::Stream],
+            ..WatchVideo::default()
+        });
+        let key = |text: &str| -> StreamKey { serde_json::from_value(json!(text)).unwrap() };
+        let share = Source {
+            node: serde_json::from_value(json!("a:3")).unwrap(),
+            owner: Snowflake::parse("200").unwrap(),
+            kind: SourceType::Stream,
+            codec: None,
+            stream_key: Some(key("200:3:screen")),
+            paused: false,
+        };
+        voice.media.sources_added(&[share], &mut voice.matcher);
+        assert_eq!(
+            voice.media.take_watch_requests(),
+            vec![WatchRequest::Watch(key("200:3:screen"))]
+        );
+        voice.watch_nonces.insert("c-7".into(), key("200:3:screen"));
+        // Another request's refusal is not the watch's.
+        let ticket_refused = frame(json!({
+            "op": op::ERROR,
+            "data": { "op": op::REQUEST_VOICE_TICKET, "code": "voice_unavailable", "message": "no" },
+            "nonce": "c-6",
+        }));
+        assert!(!voice.watch_answer(&ticket_refused));
+        assert_eq!(voice.watch_nonces.len(), 1);
+        let refused = frame(json!({
+            "op": op::ERROR,
+            "data": { "op": op::WATCH_STREAM, "code": "not_in_voice", "message": "not in its channel" },
+            "nonce": "c-7",
+        }));
+        assert!(voice.watch_answer(&refused));
+        assert!(voice.watch_nonces.is_empty());
+        voice.media.ensure(&mut voice.matcher);
+        assert_eq!(voice.media.take_watch_requests(), vec![], "not asked again");
+        // A grant no op 9 waits for, of a stream nothing here wants, is given back.
+        let unasked =
+            frame(json!({ "op": op::STREAM_WATCHING, "data": { "stream_key": "300:1:screen" } }));
+        assert!(voice.watch_answer(&unasked));
+        assert_eq!(
+            voice.media.take_watch_requests(),
+            vec![WatchRequest::StopWatching(key("300:1:screen"))]
+        );
     }
 
     #[test]

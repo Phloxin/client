@@ -13,5 +13,8 @@ release tarball https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
 applied. The patch, and the recipe that configures and builds it (linux/ffmpeg-build.sh), are in
 the Pylon client's repository under native/media-engine/: https://github.com/Phloxin/client
 
+Linked statically into libavcodec: the dav1d AV1 decoder 1.5.3 (BSD 2-clause, dav1d-COPYING in
+licenses/), built from https://downloads.videolan.org/pub/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz
+(SHA-256 732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011) by the same recipe.
 Nothing else is linked into the libraries. libva, libdrm and the C library they use are the
 system's own.

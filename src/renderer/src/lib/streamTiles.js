@@ -43,3 +43,20 @@ export function sortTiles(streams) {
       rank(a) - rank(b)
   )
 }
+
+// The tiles whose stream failure is new: a tile that says its stream failed with a failure
+// `seen` has not held yet. Each such failure is added to `seen`, so it is acted on once. What is
+// remembered is the failure (the tile's `failure` token), not the tile object: a tile is replaced
+// by a copy when its sharer pauses or resumes, and the copy is the same failure. A failed tile
+// without a token counts as its own failure. `seen` is a WeakSet, as the page keeps it.
+export function newlyFailedTileIds(streams, seen) {
+  const ids = new Set()
+  for (const stream of streams) {
+    if (!stream.failed) continue
+    const failure = stream.failure ?? stream
+    if (seen.has(failure)) continue
+    seen.add(failure)
+    ids.add(stream.tileId)
+  }
+  return ids
+}

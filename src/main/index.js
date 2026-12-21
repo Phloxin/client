@@ -26,6 +26,7 @@ import { appRoot, pickFollowTarget } from './windowFollow'
 import { setupAudioCapture, stopAudioCaptureHost } from './audioCapture'
 import { setupMediaEngine, setupNativeVoice } from './mediaEngine'
 import { captureTarget } from './captureTarget'
+import { carryOverNativeMedia, nativeMediaOn } from './nativeMediaSetting'
 import { setupUpdater } from './updater'
 import { setupTray, setTrayUnread, setTrayVoiceState, destroyTray } from './tray'
 import { createAttention } from './attention'
@@ -149,11 +150,13 @@ const DEFAULT_APP_SETTINGS = {
   // Silent update check on launch; the popup lets the user opt out ("don't show
   // me again"), which flips this off.
   checkUpdatesOnLaunch: true
-  // nativeScreenShare (absent means off): screen shares through the native media engine
-  // where it can run (main/mediaEngine.js). Read at each share, not only at startup.
-  // nativeVoice (absent means off): a call's voice, and the settings' microphone, through the
-  // native media engine's voice process (main/voiceHost.js); PYLON_NATIVE_VOICE=on|off wins
-  // over it (main/nativeVoiceSetting.js). Read at each start of a voice process.
+  // nativeMedia (absent means off): the one switch for all native media: a call's voice and
+  // the settings' microphone (main/voiceHost.js), received video, share sound, and screen
+  // shares through the native media engine where it can run (main/mediaEngine.js). It only
+  // says to try native: each part still checks the platform and what the sidecar says, and
+  // PYLON_NATIVE_VOICE and PYLON_NATIVE_SHARE win over it for their own part
+  // (main/nativeVoiceSetting.js, main/nativeShareSource.js). Read at each share and at each
+  // start of a voice process, not only at startup.
   // nativeShareMaxBitrateMbps (absent means the default): the most a native share may send,
   // in Mbps, one of the slider's stops. Passed on as stored; the stops and the default live
   // in the renderer's lib/nativeShareBitrate.js. Read at each share.
@@ -183,6 +186,20 @@ function writeAppSettings(changes) {
     console.error('Failed to persist app settings:', err)
   }
 }
+
+// The two older native switches (nativeVoice, nativeScreenShare) become nativeMedia once,
+// before anything reads the settings.
+function carryOverNativeSettings() {
+  try {
+    const carried = carryOverNativeMedia(JSON.parse(readFileSync(appSettingsFilePath(), 'utf-8')))
+    if (carried) writeFileSync(appSettingsFilePath(), JSON.stringify(carried))
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      console.warn('[settings] Failed to carry the native media setting over:', err)
+    }
+  }
+}
+carryOverNativeSettings()
 
 const appSettings = readAppSettings()
 
@@ -1202,11 +1219,11 @@ app.whenReady().then(() => {
   setupAudioCapture()
 
   // The native media engine's sidecar (mediaengine:* IPC), with PYLON_NATIVE_SHARE as the
-  // override of the setting (nativeShareSource.js). Both settings are read at each share, so
-  // a change needs no relaunch. On Windows it captures the source the picker chose, as this
-  // process holds it.
+  // override of the native media switch (nativeShareSource.js). The switch and the bitrate
+  // limit are read at each share, so a change needs no relaunch. On Windows it captures the
+  // source the picker chose, as this process holds it.
   setupMediaEngine({
-    nativeShareEnabled: () => readAppSettings().nativeScreenShare === true,
+    nativeShareEnabled: () => nativeMediaOn(readAppSettings()),
     nativeShareMaxBitrate: () => readAppSettings().nativeShareMaxBitrateMbps,
     captureTarget: () =>
       captureTarget({
@@ -1222,7 +1239,7 @@ app.whenReady().then(() => {
   // The native media engine's voice processes (nativevoice:* IPC), with PYLON_NATIVE_VOICE as
   // the override of the setting (nativeVoiceSetting.js), read at each start.
   setupNativeVoice({
-    nativeVoiceEnabled: () => readAppSettings().nativeVoice === true
+    nativeVoiceEnabled: () => nativeMediaOn(readAppSettings())
   })
 
   app.on('activate', function () {

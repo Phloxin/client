@@ -1,4 +1,4 @@
-// The "Native voice" setting and PYLON_NATIVE_VOICE (nativeVoiceSetting.js).
+// The native media switch and PYLON_NATIVE_VOICE (nativeVoiceSetting.js).
 //   node --test src/main/nativeVoiceSetting.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'

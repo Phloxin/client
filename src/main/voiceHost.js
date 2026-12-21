@@ -34,14 +34,30 @@ export const VOICE_REQUESTS = new Set([
   'devices',
   'set_devices',
   'add_sink',
+  'add_video_sink',
   'remove_sink',
   'set_stream',
+  'set_sink_audio',
+  'set_stream_bus',
   'set_output',
   'recv_key',
   'recv_key_remove',
   'restart_ice',
   'set_monitor'
 ])
+
+// The requests of the sidecar's test hooks the renderer may also write to a process started with
+// them (`testHooks`): the synthetic picture source, and the forced failure of a video sink.
+export const TEST_HOOK_REQUESTS = new Set([
+  'test_video_source',
+  'test_video_source_stop',
+  'test_video_source_stats',
+  'test_fail_video'
+])
+
+// The name of a window's frame channel, as its frame bridge makes them (native/frame-bridge): an
+// abstract socket name the voice process connects to (PROTOCOL.md, "The frame channel").
+export const FRAME_CHANNEL_NAME = /^pylon-frames-[0-9a-f]{32}$/
 
 const isStringList = (value) =>
   Array.isArray(value) && value.every((entry) => typeof entry === 'string')
@@ -60,6 +76,62 @@ export function helloVoice(hello) {
   }
 }
 
+// hello.video as the sidecar says it (PROTOCOL.md, "Finding video"), or null when it receives no
+// pictures here (absent, or not the shape the protocol names): { decode: [{ codec, hardware,
+// software }], surfaces }.
+export function helloVideo(hello) {
+  const video = hello?.video
+  if (video == null || typeof video !== 'object' || typeof video.surfaces !== 'boolean') return null
+  if (!Array.isArray(video.decode)) return null
+  const decode = []
+  for (const entry of video.decode) {
+    const fits =
+      entry != null &&
+      typeof entry === 'object' &&
+      typeof entry.codec === 'string' &&
+      typeof entry.hardware === 'boolean' &&
+      typeof entry.software === 'boolean'
+    if (!fits) return null
+    decode.push({ codec: entry.codec, hardware: entry.hardware, software: entry.software })
+  }
+  return { decode, surfaces: video.surfaces }
+}
+
+// What the app knows of the voice sidecar's pictures, for status (the settings and the Debug
+// Information overlay) and for the renderer's choice of path:
+//   said                   the last voice sidecar's hello had `video` (false before the first
+//                          hello, and from a sidecar built without it or on a system where it
+//                          hands no picture out)
+//   decode, surfaces       that hello's (empty and false without it)
+//   frameBridge            the frame bridge addon is there for the windows
+//   hardwareAcceleration   the app's hardware acceleration is on (without it no window can
+//                          import a picture: every picture stays with Chromium)
+//   gpuCompositing         Chromium composites on the GPU (with software compositing a window
+//                          imports a picture and cannot read or show it: the same)
+//   notShown               why the app's windows cannot show native pictures, as a window found
+//                          for this run of the app (its pictures imported, none could be read
+//                          back), or null: the same
+export function voiceVideoStatus({
+  video,
+  frameBridge,
+  hardwareAcceleration,
+  gpuCompositing,
+  notShown = null
+}) {
+  return {
+    said: video != null,
+    decode: video ? video.decode.map((entry) => ({ ...entry })) : [],
+    surfaces: video?.surfaces === true,
+    frameBridge: frameBridge === true,
+    hardwareAcceleration: hardwareAcceleration === true,
+    gpuCompositing: gpuCompositing === true,
+    notShown: typeof notShown === 'string' && notShown ? notShown : null
+  }
+}
+
+const cloneVideo = (video) =>
+  video ? { decode: video.decode.map((entry) => ({ ...entry })), surfaces: video.surfaces } : null
+
 function lineReader(onEach) {
   let buffer = ''
   return (chunk) => {
@@ -75,22 +147,29 @@ function lineReader(onEach) {
 
 // binary()      where the sidecar is (mediaEngineHost.js), or null
 // exists(path)  whether a file is there
-// enabled()     whether native voice is on (nativeVoiceSetting.js): off, no process is started
+// enabled()     whether native media is on (the Native Media setting, nativeMediaSetting.js, and
+//               the platform and PYLON_NATIVE_VOICE rules of nativeVoiceSetting.js): off, no process
+//               is started
 // spawn         child_process.spawn, or a stand-in with its signature
 // log           { log, warn }
+// testHooks()   whether a process is started with the sidecar's test hooks (the e2e harness
+//               only), which lets the renderer write TEST_HOOK_REQUESTS to it
 export function createVoiceHost({
   binary,
   exists,
   enabled,
   spawn,
   log = console,
+  testHooks = () => false,
   killAfterMs = KILL_AFTER_MS,
   helloTimeoutMs = HELLO_TIMEOUT_MS
 }) {
   // owner key (a window's webContents id) -> its voice process
   const processes = new Map()
-  // hello.voice of the last voice sidecar that said hello, or null before the first.
+  // hello.voice and hello.video of the last voice sidecar that said hello, or null before the
+  // first (video also when that sidecar had none).
   let lastVoice = null
+  let lastVideo = null
 
   function write(voice, message) {
     if (voice.gone || !voice.child.stdin?.writable) return false
@@ -141,11 +220,15 @@ export function createVoiceHost({
 
   // `unwatch`: undoes the owner's watch once the process is gone.
   function spawnVoice(key, path, deliver, unwatch) {
-    const child = spawn(path, [], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const withTestHooks = testHooks() === true
+    const child = spawn(path, withTestHooks ? ['--test-hooks'] : [], {
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
     const voice = {
       key,
       child,
       pid: child.pid ?? null,
+      testHooks: withTestHooks,
       deliver: (event) => {
         try {
           deliver(event)
@@ -240,11 +323,14 @@ export function createVoiceHost({
       }
       const voiceLists = helloVoice(hello)
       if (!voiceLists) throw new Error('this sidecar has no voice')
+      const video = helloVideo(hello)
       lastVoice = voiceLists
+      lastVideo = video
       return {
         protocol: hello.protocol,
         engine: typeof hello.engine === 'string' ? hello.engine : null,
-        voice: voiceLists
+        voice: voiceLists,
+        video
       }
     } finally {
       clearTimeout(timer)
@@ -263,7 +349,7 @@ export function createVoiceHost({
   }
 
   // Starts the window's voice process and says hello. Resolves with { pid, hello: { protocol,
-  // engine, voice } } once the sidecar said it carries voice; rejects otherwise (native voice
+  // engine, voice, video } } (video: what the sidecar decodes, or null) once the sidecar said it carries voice; rejects otherwise (native voice
   // off, no binary, a process that would not start, a hello that is not protocol 1 or has no
   // voice, no hello in time, a voice process already open for the window), the process gone
   // before the rejection.
@@ -319,17 +405,27 @@ export function createVoiceHost({
   }
 
   // Writes one request to the window's process `pid`. True once written; false for a process
-  // that is not that window's, or gone or closing, a name that is not a voice request, or a body
-  // that is not an object.
+  // that is not that window's, or gone or closing, a name that is not a voice request (nor a
+  // test hook's, to a process started with them), or a body that is not an object.
   function request(key, pid, name, body) {
     const voice = processOf(key, pid)
     if (!voice) return false
-    if (!VOICE_REQUESTS.has(name)) {
+    if (!VOICE_REQUESTS.has(name) && !(voice.testHooks && TEST_HOOK_REQUESTS.has(name))) {
       log.warn(`[nativeVoice ${voice.pid}] Refused a request the voice protocol does not have`)
       return false
     }
     if (body == null || typeof body !== 'object' || Array.isArray(body)) return false
     return write(voice, { [name]: body })
+  }
+
+  // Tells the window's process `pid` to connect to the window's frame channel `name` (this side's
+  // own request: the renderer names the socket, it does not write the request). True once
+  // written; false for a process that is not that window's, or gone or closing, or a name that
+  // is not a frame channel's.
+  function connectFrames(key, pid, name) {
+    const voice = processOf(key, pid)
+    if (!voice || typeof name !== 'string' || !FRAME_CHANNEL_NAME.test(name)) return false
+    return write(voice, { frame_channel: { name } })
   }
 
   // Closes the window's process `pid`. Resolves once it is gone (at once for any other).
@@ -358,10 +454,12 @@ export function createVoiceHost({
   return {
     start,
     request,
+    connectFrames,
     close,
     closeOwner,
     closeAll,
     live,
+    lastVideo: () => cloneVideo(lastVideo),
     lastVoice: () =>
       lastVoice
         ? {

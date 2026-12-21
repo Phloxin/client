@@ -13,7 +13,10 @@ import {
   nativeMicMetrics,
   nativeProducerStats,
   nativeRecvAudioMetrics,
-  nativeSinkStats
+  nativeRecvVideoMetrics,
+  nativeSinkStats,
+  nativeVideoSinkRow,
+  nativeVideoSinkStats
 } from './nativeVoiceStats.js'
 
 const PEER = '1204998712233918464'
@@ -167,6 +170,211 @@ test("the e2e hooks' consumer and producer of the native call", () => {
   assert.equal(producer.framesEncoded, 597)
   assert.equal(nativeProducerStats('100', { ...MIC, muted: true }).paused, true)
   assert.equal(nativeProducerStats('100', null).missing, 'mic stats')
+})
+
+// A video sink's row as PROTOCOL.md's example gives it.
+const videoRow = (overrides = {}) => ({
+  sink: 57,
+  client: PEER,
+  kind: 'stream',
+  stream_key: 'key-1',
+  codec: 'AV1',
+  decoder: 'av1 (vaapi)',
+  hardware: true,
+  failed: false,
+  width: 1920,
+  height: 1080,
+  packets: 52811,
+  bytes: 61022310,
+  bitrate_bps: 5120334,
+  packets_lost: 4,
+  loss_fraction: 0.01,
+  nacks: 2,
+  plis: 1,
+  key_frames: 1,
+  decrypt_drops: { ...NO_DROPS, auth: 3 },
+  frames_received: 598,
+  frames_decoded: 597,
+  frames_presented: 596,
+  frames_dropped: { incomplete: 1, behind: 2, decode: 3, late: 4, no_surface: 5 },
+  received_fps: 60,
+  decoded_fps: 59.5,
+  presented_fps: 59,
+  jitter_ms: 4.2,
+  buffer_delay_ms: 21.7,
+  decode_ms_median: 2.1,
+  decode_ms_max: 3.8,
+  sync_offset_ms: 3,
+  surfaces_held: 2,
+  ...overrides
+})
+
+test("a video sink's row is found by its node, and every field of it is read", () => {
+  const stats = {
+    ...statsWith([]),
+    receive: {
+      ms_since_open: 1,
+      dtls_version: 'DTLS1_2',
+      sinks: [],
+      video_sinks: [videoRow(), videoRow({ sink: 61 })]
+    }
+  }
+  assert.equal(nativeVideoSinkStats(stats, 61).sink, 61)
+  assert.equal(nativeVideoSinkStats(stats, 99), null)
+  assert.equal(nativeVideoSinkStats(statsWith([]), 57), null, 'a process with no video_sinks')
+  assert.equal(nativeVideoSinkStats({ receive: null }, 57), null)
+  assert.deepEqual(nativeVideoSinkRow(nativeVideoSinkStats(stats, 57)), {
+    sink: 57,
+    client: PEER,
+    kind: 'stream',
+    streamKey: 'key-1',
+    codec: 'AV1',
+    decoder: 'av1 (vaapi)',
+    hardware: true,
+    failed: false,
+    width: 1920,
+    height: 1080,
+    packets: 52811,
+    bytes: 61022310,
+    bitrateBps: 5120334,
+    packetsLost: 4,
+    lossFraction: 0.01,
+    nacks: 2,
+    plis: 1,
+    keyFrames: 1,
+    decryptDrops: { ...NO_DROPS, auth: 3 },
+    framesReceived: 598,
+    framesDecoded: 597,
+    framesPresented: 596,
+    framesDropped: { incomplete: 1, behind: 2, decode: 3, late: 4, no_surface: 5 },
+    receivedFps: 60,
+    decodedFps: 59.5,
+    presentedFps: 59,
+    jitterMs: 4.2,
+    bufferDelayMs: 21.7,
+    decodeMsMedian: 2.1,
+    decodeMsMax: 3.8,
+    syncOffsetMs: 3,
+    surfacesHeld: 2
+  })
+})
+
+test('a video sink before its first picture and one that failed are read as they come', () => {
+  const before = nativeVideoSinkRow(
+    videoRow({
+      decoder: null,
+      hardware: null,
+      width: null,
+      height: null,
+      loss_fraction: null,
+      buffer_delay_ms: null,
+      decode_ms_median: null,
+      decode_ms_max: null,
+      sync_offset_ms: null,
+      stream_key: null,
+      kind: 'webcam'
+    })
+  )
+  assert.equal(before.decoder, null)
+  assert.equal(before.hardware, null)
+  assert.equal(before.width, null)
+  assert.equal(before.lossFraction, null)
+  assert.equal(before.bufferDelayMs, null)
+  assert.equal(before.decodeMsMax, null)
+  assert.equal(before.syncOffsetMs, null)
+  assert.equal(before.streamKey, null)
+  assert.equal(nativeVideoSinkRow(videoRow({ failed: 'decoder' })).failed, 'decoder')
+  // A row with fields missing gives nulls, and 0 for a drop counter, not an exception.
+  const bare = nativeVideoSinkRow({ sink: 1 })
+  assert.equal(bare.packets, null)
+  assert.deepEqual(bare.framesDropped, {
+    incomplete: 0,
+    behind: 0,
+    decode: 0,
+    late: 0,
+    no_surface: 0
+  })
+  assert.deepEqual(bare.decryptDrops, {})
+  assert.equal(bare.failed, null)
+})
+
+test("a video sink's numbers in the debug panel's receive shape", () => {
+  const { metrics, snapshot } = nativeRecvVideoMetrics(videoRow())
+  assert.equal(snapshot, null)
+  assert.equal(metrics.native, true)
+  assert.equal(metrics.recvKbps, 5120.334)
+  assert.equal(metrics.fps, 59)
+  assert.equal(metrics.width, 1920)
+  assert.equal(metrics.height, 1080)
+  assert.equal(metrics.framesDecoded, 597)
+  assert.equal(metrics.framesDropped, 15, 'every reason summed')
+  assert.equal(metrics.keyFramesDecoded, 1)
+  assert.equal(metrics.pliCount, 1)
+  assert.equal(metrics.nackCount, 2)
+  assert.equal(metrics.packetsLost, 4)
+  assert.equal(metrics.jitterMs, 4.2)
+  assert.equal(metrics.jitterBufferMs, 21.7)
+  assert.equal(metrics.decoderImplementation, 'av1 (vaapi)')
+  assert.equal(metrics.hardware, true)
+  assert.equal(metrics.decryptDrops, 3)
+  assert.equal(metrics.freezeCount, null)
+  assert.equal(metrics.frameJitterMs, null)
+  assert.equal(metrics.syncOffsetMs, 3)
+  assert.equal(metrics.surfacesHeld, 2)
+  assert.deepEqual(metrics.framesDroppedByReason, {
+    incomplete: 1,
+    behind: 2,
+    decode: 3,
+    late: 4,
+    no_surface: 5
+  })
+  assert.deepEqual(nativeRecvVideoMetrics(null), { metrics: {}, snapshot: null })
+})
+
+test("a stream's sound is read as a microphone is, with its key, kind and the hold for its picture", () => {
+  const sound = sinkStats({
+    sink: 58,
+    kind: 'stream_audio',
+    stream_key: 'key-1',
+    sync_hold_ms: 85.5
+  })
+  const { metrics } = nativeRecvAudioMetrics(sound, 1000, undefined, 10.7)
+  assert.equal(metrics.sinkKind, 'stream_audio')
+  assert.equal(metrics.streamKey, 'key-1')
+  assert.equal(metrics.syncHoldMs, 85.5)
+  assert.equal(metrics.jitterBufferMs, 42)
+  const mic = nativeRecvAudioMetrics(
+    sinkStats({ kind: 'microphone', stream_key: null, sync_hold_ms: null }),
+    1000
+  )
+  assert.equal(mic.metrics.syncHoldMs, null)
+  assert.equal(mic.metrics.streamKey, null)
+  const consumer = nativeConsumerStats({ consumerId: '58', clientId: PEER, sinkNode: 58 }, sound)
+  assert.equal(consumer.sinkKind, 'stream_audio')
+  assert.equal(consumer.streamKey, 'key-1')
+  assert.equal(consumer.syncHoldMs, 85.5)
+  assert.equal(consumer.kind, 'audio')
+})
+
+test("the e2e hooks' consumer of a video sink", () => {
+  const entry = { consumerId: '57', clientId: PEER, sinkNode: 57, kind: 'video' }
+  const consumer = nativeConsumerStats(entry, videoRow())
+  assert.equal(consumer.kind, 'video')
+  assert.equal(consumer.sinkKind, 'stream')
+  assert.equal(consumer.owner, PEER)
+  assert.equal(consumer.native, true)
+  assert.equal(consumer.framesDecoded, 597)
+  assert.equal(consumer.keyFramesDecoded, 1)
+  assert.equal(consumer.pliCount, 1)
+  assert.equal(consumer.frameWidth, 1920)
+  assert.equal(consumer.frameHeight, 1080)
+  assert.equal(consumer.packetsReceived, 52811)
+  assert.equal(consumer.bytesReceived, 61022310)
+  assert.equal(consumer.packetsLost, 4)
+  assert.equal(consumer.decryptDrops.auth, 3)
+  assert.equal(consumer.framesPresented, 596)
+  assert.equal(consumer.surfacesHeld, 2)
+  assert.equal(nativeConsumerStats(entry, null).missing, 'sink stats')
 })
 
 // One window's sample of a sink.

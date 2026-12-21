@@ -110,6 +110,14 @@ impl Bench {
         let stream = self.waiting[id].take().unwrap();
         self.mixer.add(id as u64, stream).ok().unwrap();
     }
+
+    fn add_on_bus(&mut self, id: usize) {
+        let stream = self.waiting[id].take().unwrap();
+        self.mixer
+            .add_on_bus(id as u64, stream, 1.0, false)
+            .ok()
+            .unwrap();
+    }
 }
 
 fn peak(x: &[f32]) -> f32 {
@@ -267,4 +275,77 @@ fn an_id_in_use_is_refused() {
             .is_err()
     );
     assert_eq!(mixer.ids().collect::<Vec<_>>(), vec![1]);
+}
+
+#[test]
+fn the_bus_gain_moves_in_a_straight_line_over_its_ramp_on_the_bus_streams_alone() {
+    // A voice off the bus and one on it, quiet enough together to stay under the limiter's knee.
+    let mut bench = Bench::new(vec![voice(4.0, 0.3), voice(4.0, 0.25)], &[true, false]);
+    bench.add_on_bus(1);
+    for _ in 0..50 {
+        bench.pull();
+    }
+    assert_eq!(bench.mixer.on_bus(0), Some(false));
+    assert_eq!(bench.mixer.on_bus(1), Some(true));
+    // From 1 to 0.2 over 100 ms (4800 samples): the bus stream's sound at each sample's place on
+    // that line, the other's untouched.
+    bench.mixer.set_bus_gain(0.2, Duration::from_millis(100));
+    for pull in 0..12 {
+        let (mixed, alone) = bench.pull();
+        for i in 0..PULL {
+            let n = pull * PULL + i + 1;
+            let gain = (1.0 - 0.8 * n as f32 / 4800.0).max(0.2);
+            for c in 0..2 {
+                let (off, on) = (alone[0][i * 2 + c], alone[1][i * 2 + c]);
+                let want = off + on * gain;
+                assert!(
+                    (mixed[i * 2 + c] - want).abs() <= 1e-6 + 1e-3 * on.abs(),
+                    "pull {pull} sample {i}: {} against {want}",
+                    mixed[i * 2 + c]
+                );
+            }
+        }
+    }
+    assert_eq!(bench.mixer.bus_gain(), 0.2);
+    // Settled, it holds.
+    let (mixed, alone) = bench.pull();
+    for i in 0..PULL * 2 {
+        assert!((mixed[i] - (alone[0][i] + alone[1][i] * 0.2)).abs() <= 1e-6);
+    }
+}
+
+#[test]
+fn the_bus_gain_moves_on_with_nothing_on_the_bus_and_a_stream_added_starts_at_it() {
+    let mut bench = Bench::new(vec![voice(4.0, 0.5)], &[false]);
+    // Down to 0.2 over a second with nothing on the bus: halfway after half a second.
+    bench.mixer.set_bus_gain(0.2, Duration::from_secs(1));
+    for _ in 0..50 {
+        bench.pull();
+    }
+    let halfway = bench.mixer.bus_gain();
+    assert!((halfway - 0.6).abs() < 1e-3, "{halfway}");
+    for _ in 0..51 {
+        bench.pull();
+    }
+    assert_eq!(bench.mixer.bus_gain(), 0.2);
+    // A stream added now fades in to the bus's gain.
+    bench.add_on_bus(0);
+    let (mixed, alone) = bench.pull();
+    for i in 0..PULL {
+        let gain = ((i + 1) as f32 / RAMP as f32).min(1.0) * 0.2;
+        assert!((mixed[i * 2] - alone[0][i * 2] * gain).abs() < 1e-5, "{i}");
+    }
+    // A ramp asked shorter than 10 ms takes 10 ms: halfway after 5 ms.
+    let mut mixer = Mixer::new();
+    mixer.set_bus_gain(0.0, Duration::from_millis(1));
+    let now = Instant::now();
+    let mut out = vec![0f32; 240 * 2];
+    mixer.pull(&mut out, now, now);
+    assert!(
+        (mixer.bus_gain() - 0.5).abs() < 1e-3,
+        "{}",
+        mixer.bus_gain()
+    );
+    mixer.pull(&mut out, now, now);
+    assert_eq!(mixer.bus_gain(), 0.0);
 }

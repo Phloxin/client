@@ -155,8 +155,21 @@ impl Link {
         Ok(())
     }
 
+    /// Blocks in `wait` until a datagram is waiting, `wait` is woken, or `deadline`.
+    pub fn wait(&self, wait: &RecvWait, deadline: Instant) {
+        wait.wait(&self.socket, deadline);
+    }
+
+    /// Asks the OS for a receive buffer of `bytes` on the socket, so that a burst of a picture's
+    /// packets waits there while the loop is busy instead of being dropped. The OS may give less
+    /// (Linux caps it at `net.core.rmem_max`). The size it has after, as the OS reports it.
+    pub fn enlarge_receive_buffer(&self, bytes: usize) -> std::io::Result<usize> {
+        socket_buffer::set_receive(&self.socket, bytes)?;
+        socket_buffer::receive(&self.socket)
+    }
+
     /// Hands the packet waiting on the socket to `rtc`. `false` when none is waiting.
-    fn read(&self, rtc: &mut Rtc, buffer: &mut [u8]) -> Result<bool, String> {
+    pub fn read(&self, rtc: &mut Rtc, buffer: &mut [u8]) -> Result<bool, String> {
         match self.socket.recv_from(buffer) {
             Ok((len, source)) => {
                 // Something that is not STUN, DTLS, RTP or RTCP is not worth stopping for.
@@ -195,6 +208,57 @@ pub(crate) fn connect(api: &mut DirectApi<'_>, remote: &RemoteTransport) -> Resu
     api.start_dtls(true).map_err(|e| Error::invalid(format!("start DTLS: {e}")))?;
     let fingerprint = api.local_dtls_fingerprint();
     Ok(wire::dtls_parameters(&fingerprint.hash_func, &fingerprint.bytes))
+}
+
+/// The socket's receive buffer (`SO_RCVBUF`), which the standard library does not reach.
+#[cfg(unix)]
+mod socket_buffer {
+    use std::{io, net::UdpSocket, os::fd::AsRawFd};
+
+    pub fn set_receive(socket: &UdpSocket, bytes: usize) -> io::Result<()> {
+        let value = libc::c_int::try_from(bytes).unwrap_or(libc::c_int::MAX);
+        // SAFETY: an int option of the socket's own descriptor, from a value that outlives the call.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&value as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    pub fn receive(socket: &UdpSocket) -> io::Result<usize> {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: an int option of the socket's own descriptor, into a value and length it owns.
+        let result = unsafe { libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, (&mut value as *mut libc::c_int).cast(), &mut len) };
+        if result == 0 { Ok(value.max(0) as usize) } else { Err(io::Error::last_os_error()) }
+    }
+}
+
+#[cfg(windows)]
+mod socket_buffer {
+    use std::{io, net::UdpSocket, os::windows::io::AsRawSocket};
+
+    use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SOCKET, SOL_SOCKET, getsockopt, setsockopt};
+
+    pub fn set_receive(socket: &UdpSocket, bytes: usize) -> io::Result<()> {
+        let value = i32::try_from(bytes).unwrap_or(i32::MAX);
+        // SAFETY: an int option of the socket's own handle, from a value that outlives the call.
+        let result = unsafe { setsockopt(socket.as_raw_socket() as SOCKET, SOL_SOCKET, SO_RCVBUF, (&value as *const i32).cast(), std::mem::size_of::<i32>() as i32) };
+        if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    pub fn receive(socket: &UdpSocket) -> io::Result<usize> {
+        let mut value: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as i32;
+        // SAFETY: an int option of the socket's own handle, into a value and length it owns.
+        let result = unsafe { getsockopt(socket.as_raw_socket() as SOCKET, SOL_SOCKET, SO_RCVBUF, (&mut value as *mut i32).cast(), &mut len) };
+        if result == 0 { Ok(value.max(0) as usize) } else { Err(io::Error::last_os_error()) }
+    }
 }
 
 pub(crate) fn ice_state(state: IceConnectionState) -> IceState {

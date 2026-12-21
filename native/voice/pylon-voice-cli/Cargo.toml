@@ -10,13 +10,18 @@ publish = false
 # through the playout's jitter buffers and mixer on an output device. It sends a test tone
 # (`--tone`) or a microphone captured from an input device (`--mic`), processed by
 # pylon-voice-capture (echo cancellation, noise suppression, gain control, the gate), through
-# pylon-media's microphone session (the `audio` feature: libopus, built with cmake). TLS is rustls with the
+# pylon-media's microphone session (the `audio` feature: libopus, built with cmake). With `--watch`
+# it receives other members' webcams or shares, decodes them and presents them to an output that
+# only counts (pylon-video-count), through pylon-media's `decode` feature: FFmpeg 9 with its
+# decoders and libva on Linux (the dev shell has both), FFmpeg from FFMPEG_DIR and LLVM's libclang
+# on Windows, with FFmpeg's DLLs on PATH to run (check.ps1 sets all three). TLS is rustls with the
 # aws-lc-rs provider and the webpki roots, for REST and both sockets alike; no native-tls or
 # OpenSSL.
 [dependencies]
 pylon-voice-signal = { path = "../pylon-voice-signal" }
 pylon-voice-e2ee = { path = "../pylon-voice-e2ee" }
-pylon-media = { path = "../../media-engine/pylon-media", features = ["audio"] }
+pylon-media = { path = "../../media-engine/pylon-media", features = ["audio", "decode"] }
+pylon-video-count = { path = "../../media-engine/pylon-video-count" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "signal", "sync"] }

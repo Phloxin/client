@@ -1,8 +1,9 @@
 #!/bin/bash
 # Builds the Linux sidecar against our FFmpeg (ffmpeg-build.sh beside this script) and stages what
 # the AppImage and deb ship with it into native/media-engine/dist: pylon-media-host, FFmpeg's
-# libraries beside it (each under its soname, as a plain file), and the licence texts (FFmpeg's,
-# and those of libopus, sonora and nnnoiseless, which are linked into the sidecar statically).
+# libraries beside it (each under its soname, as a plain file), and the licence texts
+# (FFmpeg's, dav1d's, which is linked into libavcodec, and those of libopus, sonora and nnnoiseless,
+# which are linked into the sidecar statically).
 # electron-builder.yml copies that folder to <resources>/media-engine, where a packaged app looks
 # for the sidecar (src/main/mediaEngineHost.js). The Linux twin of windows/stage-sidecar.ps1. Run
 # by `npm run build:media-engine:linux`; arguments after `--` reach this script:
@@ -18,7 +19,8 @@
 # driver are the user's system's. The folder is emptied first, except its tracked .gitkeep. After
 # staging, `ldd` must find every FFmpeg library in that folder, nothing missing and no shared
 # libopus, and the sidecar must answer `hello` with LD_LIBRARY_PATH unset, an audio backend
-# listed and the `voice` object a sidecar built with the `voice` feature has, or the script fails.
+# listed, the `voice` object a sidecar built with the `voice` feature has, and the `video` object
+# of one built with `video` (check-hello-video.cjs), or the script fails.
 #
 # Needs, besides ffmpeg-build.sh's: cargo, clang's libclang (the bindings), cmake (the libopus
 # that the opusic-sys crate carries is built with it), PipeWire's and libEGL's development files,
@@ -47,11 +49,12 @@ compgen -G "$ffmpeg/lib/libavcodec.so.*" >/dev/null || { echo "no FFmpeg librari
   echo "no $ffmpeg/share/licenses/COPYING.LGPLv2.1 (a prefix from the current ffmpeg-build.sh has it)" >&2; exit 1; }
 
 if [ "$build" = 1 ]; then
-  # ffmpeg-sys-next takes the headers and libraries from FFMPEG_DIR; the feature is the Nix
-  # package's (nix/media-engine.nix), as `voice` is: the call's microphone and playout.
+  # ffmpeg-sys-next takes the headers and libraries from FFMPEG_DIR; the features are the Nix
+  # package's (nix/media-engine.nix): `voice` is the call's microphone and playout, `video` the
+  # received pictures decoded and handed out on the frame channel.
   (cd "$engine" && FFMPEG_DIR=$ffmpeg CARGO_TARGET_DIR=$target \
     PKG_CONFIG_PATH=$ffmpeg/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH} \
-    cargo build --release --locked --features pylon-media-host/capture,pylon-media-host/voice)
+    cargo build --release --locked --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video)
 fi
 exe=$target/release/pylon-media-host
 [ -x "$exe" ] || { echo "no sidecar at $exe" >&2; exit 1; }
@@ -61,7 +64,7 @@ exe=$target/release/pylon-media-host
 # was built with: cargo says where that crate's source is. The ${...} below is JavaScript's.
 # shellcheck disable=SC2016
 licences=$(cd "$engine" && cargo metadata --format-version 1 --locked \
-  --features pylon-media-host/capture,pylon-media-host/voice \
+  --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video \
   --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" |
   node -e '
     const path = require("path");
@@ -121,6 +124,8 @@ grep -q -E '"audio_backends": *\[ *"' <<<"$hello" || {
 # A sidecar built with `voice` carries a `voice` object (the app uses native voice only then).
 grep -q -E '"voice": *\{' <<<"$hello" || {
   echo "the staged sidecar has no voice (built without the voice feature?): $hello" >&2; exit 1; }
+# A sidecar built with `video` says which codecs it decodes in software.
+node "$here/check-hello-video.cjs" <<<"$hello" || { echo "the staged sidecar's hello: $hello" >&2; exit 1; }
 
 echo "staged in $dist:"
 (cd "$dist" && find . -type f ! -name .gitkeep -printf '  %P  %s\n' | sort)

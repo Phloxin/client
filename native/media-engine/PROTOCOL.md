@@ -2,9 +2,9 @@
 
 `pylon-media-host` is the sidecar around the `pylon-media` engine. A host program (the probe
 or the Electron main process) starts it and drives one session with JSON lines: a share (a
-screen or a test source, with its audio), or the voice of a call (see "Voice" at the end, an
-addition). One process carries one session; everything before "Voice" is the share's, except
-where it says otherwise.
+screen or a test source, with its audio), or the voice of a call with the pictures and the
+sound it watches (see "Voice" at the end, an addition). One process carries one session;
+everything before "Voice" is the share's, except where it says otherwise.
 
 ```
 pylon-media-host [--insecure-plain] [--test-hooks]
@@ -12,9 +12,10 @@ pylon-media-host [--insecure-plain] [--test-hooks]
 
 - `--insecure-plain`: allows `open` with `"e2ee": null` (media in the clear). Without it such an
   `open` is a fatal error.
-- `--test-hooks`: allows the `synthetic` source, `test_drop_media`, `test_end_audio` and the `tone`
-  audio. Without it they are refused. In a voice process it also puts made-up devices in place of
-  the OS's (see "Test devices" under "Voice").
+- `--test-hooks`: allows the `synthetic` source, `test_drop_media`, `test_end_audio`, the `tone`
+  audio and the synthetic picture source (see "The frame channel"). Without it they are refused.
+  In a voice process it also puts made-up devices in place of the OS's (see "Test devices" under
+  "Voice").
 - Any other argument: a usage line on stderr and exit status 2.
 - `PYLON_MEDIA_LOG`: the log filter for stderr, in `tracing` env-filter syntax (`info`,
   `debug`, `info,pylon_media=debug`). Default `info`. Key bytes are never logged.
@@ -55,7 +56,8 @@ pylon-media-host [--insecure-plain] [--test-hooks]
 - Every message is externally tagged with a snake_case name: `{"name": {fields}}`. The object
   has exactly one key.
 - stdin carries requests from the host. stdout carries messages from the sidecar and nothing
-  else. Logs go to stderr.
+  else. Logs go to stderr. Pictures never travel on stdin or stdout: a voice process hands them
+  out on the frame channel (see "The frame channel" at the end).
 - Every message from the sidecar carries `t_ms`: milliseconds since the sidecar started, a
   number with up to three decimals.
 - Unknown fields in a request are ignored.
@@ -241,10 +243,13 @@ at the share's own maximum, then 1280x720, then 960x540, fitted under the cap ke
 a cap that would not make the picture smaller is skipped. A size needs `width * height * fps`
 times 0.030 bits per second in H264, 0.020 in AV1. One step down when the target has been under
 what the current size needs for 2 s, or when the encoder cannot get down to the target (its
-output over 1.15 times the target for 1 s at the lowest bitrate it is asked for). One step up
-when the target has been at least 1.25 times what the size above needs, or the share's maximum
-bitrate (`max_bitrate`, or the last `set_max_bitrate`) if that is less, for 5 s at the full frame
-rate. A size that needs more than the maximum is never stepped up to. At most one step every 5 s. A new size is taken up as a resized window's is (300 ms, then
+output over 1.15 times the target for 1 s at the lowest bitrate it is asked for). Stepping up
+moves directly to the highest size above the current one whose threshold (1.25 times what that
+size needs, or the share's maximum bitrate — `max_bitrate`, or the last `set_max_bitrate` — if
+that is less) the target has met for 5 s at the full frame rate. A size that needs more than the
+maximum is never stepped up to, and at most one step is taken every 5 s. On a still screen (no
+frame encoded for 3 s), the frame rate divisor relaxes directly to 1 and the ladder continues to
+step up once room holds for 5 s, without stepping down on idle dips. A new size is taken up as a resized window's is (300 ms, then
 the encoder opens again with a key frame), and the encoder's output is measured afresh from it.
 The frame rate gives way only at the smallest size there is for the content. The `file` and
 `synthetic` sources ignore it. Anything other than `"rate"` or `"size"` is a fatal error.
@@ -576,6 +581,7 @@ Accepted at any time.
 | `sources` | the sources `open` accepts: `["file"]`, `"pattern"` in a sidecar built with the `encode` feature, `"screen"` (and with it `capture`) in one built with the `capture` feature, both on Linux and Windows only, `"synthetic"` under `--test-hooks` |
 | `audio_backends` | the OS audio capture `open.audio` can use (an addition): `["pipewire"]` on Linux and `["wasapi-process-loopback"]` on Windows in a sidecar built with the `capture` feature, `[]` otherwise. By the build, nothing is probed: a capture may still fail when it starts (`audio_error`). The `tone` is not listed |
 | `voice` | an addition, only in a sidecar that carries voice: what its voice session takes, see "Finding voice" under "Voice". Absent otherwise |
+| `video` | an addition, only in a sidecar that carries voice and decodes pictures: what its voice session decodes and whether it can hand out surfaces, see "Finding video" under "Voice". Absent otherwise |
 
 ```json
 {"hello": {"protocol": 1, "engine": "0.1.0", "codecs": ["H264"], "sources": ["file"], "audio_backends": [], "t_ms": 0.05}}
@@ -832,7 +838,7 @@ Only to the host, never logged: it is the sharer's screen in the clear.
 |---|---|
 | `message` | what went wrong |
 | `fatal` | `true`: the session is over, `closed` follows and the sidecar exits with status 1. `false`: the request was ignored and everything else carries on |
-| `sink` | an addition, only on an error about one remote microphone of a voice process (`add_sink`, `remove_sink`): that sink's id. Absent otherwise |
+| `sink` | an addition, only on an error about one sink of a voice process (`add_sink`, `add_video_sink`, `remove_sink`, `set_sink_audio`): that sink's id. Absent otherwise |
 
 The errors of a voice process are listed under "`error` and `closed` in a voice process".
 
@@ -889,8 +895,9 @@ is waited for. The audio's capture is stopped first thing when the engine stops,
 waited for: one stuck in the OS (a WASAPI activation waits up to 3 s) holds up nothing. A release
 build aborts on a panic in any thread.
 
-In a voice process the same holds: the microphone, the output and both transports are stopped
-on the way out, the output fading out, and the process is gone within 2 s.
+In a voice process the same holds: the microphone, the output, the video sinks and both
+transports are stopped on the way out, the output fading out, and the process is gone within
+2 s, a decoder that hangs in its driver included.
 
 ## Voice
 
@@ -899,13 +906,20 @@ call. It captures the microphone, runs it through the processing chain (echo can
 noise suppression, gain control, the gate), encodes it as Opus, seals it and sends it on a send
 transport of its own. It receives the others' microphones on a receive transport of its own,
 opens them with their senders' keys, decodes them, buffers them against jitter, mixes them and
-plays them on the output device; what it plays is the echo canceller's reference. The host
-keeps all signalling: it creates both transports at the node, connects them, creates the
-Microphone source and one sink per remote microphone, and passes on what the node and the
-encryption group tell it. Out of a call the same process runs the microphone alone, for the
-settings' meter and Test Mic (the preview).
+plays them on the output device; what it plays is the echo canceller's reference. On the same
+receive transport it also receives what the person watches, when the host hands it over: a
+webcam's or a stream's picture (a video sink), opened, decoded into GPU surfaces and handed to
+the host on the frame channel at the moment each is to be shown; and a stream's sound (an audio
+sink of its own kind), played through the same mixer and held to its picture. The host keeps
+all signalling: it creates both transports at the node, connects them, creates the Microphone
+source and one sink per remote microphone, webcam, stream and stream sound received here, sets
+the node's pause, layers and priority of each, and passes on what the node and the encryption
+group tell it. Out of a call the same process runs the microphone alone, for the settings' meter
+and Test Mic (the preview).
 
-Video, a stream's audio and every other sound stay with the host.
+What stays with the host: every picture and stream sound it does not hand to the sidecar (by
+codec, when the call carries no video, after a failure), sending a webcam or a share, and every
+other sound.
 
 ### Voice processes and share processes
 
@@ -926,12 +940,22 @@ In a voice process:
   `encoder_failed`, `audio_error`, `key_frame_request`, `preview`, `preview_frame`.
 
 In a share process every voice request (`open_voice`, `open_voice_preview`, `devices`,
-`set_devices`, `set_mic`, `set_monitor`, `set_muted`, `set_profile`, `add_sink`, `remove_sink`,
-`set_stream`, `set_output`, `recv_key`, `recv_key_remove`, `restart_ice`) is refused, an error
-that is not fatal (`<name>: not in a share process`), and the share goes on.
+`set_devices`, `set_mic`, `set_monitor`, `set_muted`, `set_profile`, `add_sink`,
+`add_video_sink`, `remove_sink`, `set_stream`, `set_sink_audio`, `set_stream_bus`,
+`set_output`, `recv_key`, `recv_key_remove`, `restart_ice`, and the test hook
+`test_fail_video`) is refused, an error that is not fatal (`<name>: not in a share process`),
+and the share goes on.
 
 Why two processes and not one: the voice of a call must not end with a share, nor fail with
 it, and the share's path stays as it was.
+
+Why the pictures and the sound received are in the voice process and not in one of their own:
+one receive transport and one clock carry the voices, the pictures and the stream sound, so a
+picture can be held to its sound and a webcam to its owner's voice, and a stream's sound is part
+of what the echo canceller hears as played. The call needs no more transports at the node than
+voice alone. The price: a decoder that brings the process down takes the call's voice with it,
+and the host carries the whole call on in its own path (see "What the host can rely on for
+fallback").
 
 A window has at most one voice process. It may run the preview, and `open_voice` turns that
 same process into the call (see "The preview"). A call ends with `close`, and the process with
@@ -947,6 +971,13 @@ name:
   their transport, `error` may name a sink, `start` and `key` are the microphone's.
 - `stats`: the same meaning (the process's counters, once a second), with the fields of its
   kind: a voice process sends those of "`stats` in a voice process", never a share's.
+- `key_frame_request` (the node asking a share for a key frame) is not used by voice: a voice
+  process asks for the key frames it needs itself, and tells none.
+- Codec names (`"H264"`, `"H264High"`, `"AV1"`) mean the same codec in a share's `hello.codecs`,
+  `open`, `set_codec` and `stats` as in a voice process's `hello.video`, `video_sink_opened` and
+  `stats`; a voice process adds `"VP9"`, and `"H265"` is kept for H265.
+- A sink's `kind` (`"microphone"`, `"stream_audio"`, `"webcam"`, `"stream"`) is the source's
+  kind at the node, and the frame binding its frames open with (tags 1, 4, 2 and 3 of `e2ee.source`).
 - `preview` (a share's picture, request and message) is not used by voice: the microphone with
   no call is `open_voice_preview`, answered `voice_preview_opened`, and Test Mic is
   `set_monitor`.
@@ -987,6 +1018,59 @@ A sidecar without voice refuses `open_voice` and `open_voice_preview` as fatal e
 (`open_voice: this sidecar has no voice`) and every other voice request as an error that is not
 fatal (`<name>: this sidecar has no voice`).
 
+### Finding video
+
+A sidecar that can receive pictures in its voice process says what it decodes in `hello`, beside
+`voice`:
+
+| field | type | |
+|---|---|---|
+| `video.decode` | array of objects | one per codec this sidecar decodes here, in the order `"H264"`, `"H264High"`, `"VP9"`, `"AV1"`: `{"codec": string, "hardware": boolean, "software": boolean}`. A codec neither can decode is not listed |
+| `video.surfaces` | boolean | whether this sidecar can make GPU surfaces on this machine and hand them out on the frame channel. Every picture goes out as one, a software-decoded one too, so with `false` no picture can be handed out |
+
+- `hardware`: the GPU's driver has a decoder for the codec here (on Linux a VA-API decode
+  entrypoint for the profile: Constrained Baseline for `"H264"`, High for `"H264High"`, VP9
+  Profile 0, AV1 Profile 0; on Windows a D3D11 video decoder profile for it). Asked once per
+  process, when `hello` is answered, without opening a decoder.
+- `software`: this build has the codec's software decoder (FFmpeg's own H264 and VP9, libdav1d
+  for AV1). By the build.
+- `"H265"` is never listed: no H265 stream is received yet (see `add_video_sink`).
+
+```json
+{"hello": {"protocol": 1, "engine": "0.1.0", "codecs": ["H264", "H264High", "AV1"], "sources": ["file", "pattern", "screen"],
+  "audio_backends": ["pipewire"],
+  "voice": {"opus": ["speech", "hifi"], "noise_suppression": ["off", "rnnoise", "standard"], "echo_reference": ["own", "loopback"]},
+  "video": {"decode": [{"codec": "H264", "hardware": true, "software": true}, {"codec": "H264High", "hardware": true, "software": true},
+                       {"codec": "VP9", "hardware": true, "software": true}, {"codec": "AV1", "hardware": true, "software": true}],
+            "surfaces": true},
+  "t_ms": 0.09}}
+```
+
+`video` is there in a sidecar that carries voice, is built with the `video` feature and hands
+pictures out on this system: on Linux. A Windows sidecar has no `video` key until its frame
+channel's transport is built and shown to work (see "Windows"), whatever its build. Without it
+`hello` has no `video` key at all, and the host keeps every picture on its own path.
+
+The GPU is asked for `hello` once, on one thread: the encoder's checks (`codecs`) first, then the
+decode probe, each answer taken as it comes, both waited for at most 2 s in all: a driver that
+hangs while it is opened must not hold `hello`. What has come by then is said; what has not is
+said as a machine without a GPU says it, and the questions' thread is left behind. So a decode
+probe that hangs leaves `codecs` as the encoder's checks found them, with `video` as below; an
+encoder check that hangs leaves both so, the probe being asked after it:
+
+```json
+{"hello": {..., "codecs": ["H264"], ...,
+  "video": {"decode": [{"codec": "H264", "hardware": false, "software": true}], "surfaces": false}, ...}}
+```
+
+How the host chooses a stream's path from it, before it makes the sink at the node: a picture
+goes to the sidecar only when `video.surfaces` is `true`, the call's `open_voice` said
+`"video": true`, and its codec is listed with a decoder for it: either kind for a stream (a
+share) and for an H264 webcam; `software` for a VP9 webcam, whose spatial layers are decoded in
+software; an AV1 webcam with spatial layers, and VP8, never (see `add_video_sink`). Every other
+picture, and the sound of every stream whose picture is not here, stays on the host's own path.
+A stream's sound goes where its picture goes, so the two can be held together.
+
 ### Order, answers and errors
 
 Requests are handled in the order they come, each before the next line is read; only the
@@ -1012,9 +1096,13 @@ start`, `set_muted before voice_opened`), and nothing it asked for is done. So a
 for an answer fails that wait on an error that starts with the request's name. A message never
 repeats what the host sent, as for every request (see `error`).
 
+A refusal's text is fixed only where this document quotes it. Everything after the request's name
+is for the log: a host acts on the request's name and `sink`, never on the rest.
+
 A request that belongs to a call (`start`, `key`, `set_muted`, `set_profile`, `add_sink`,
-`remove_sink`, `set_stream`, `set_output`, `recv_key`, `recv_key_remove`, `restart_ice`) before
-`voice_opened`, in a preview included, is refused as `<name> before voice_opened`.
+`add_video_sink`, `remove_sink`, `set_stream`, `set_sink_audio`, `set_stream_bus`,
+`set_output`, `recv_key`, `recv_key_remove`, `restart_ice`) before `voice_opened`, in a preview
+included, is refused as `<name> before voice_opened`.
 
 | request | no session | preview | call |
 |---|---|---|---|
@@ -1022,7 +1110,7 @@ A request that belongs to a call (`start`, `key`, `set_muted`, `set_profile`, `a
 | `open_voice_preview` | yes | refused (`open_voice_preview: already open`) | refused (`open_voice_preview: a call is open`) |
 | `open_voice` | yes | yes: the preview becomes the call | refused (`open_voice: already open`) |
 | `set_mic`, `set_devices`, `set_monitor` | refused (`<name> before voice_opened`) | yes | yes |
-| `start`, `key`, `set_muted`, `set_profile`, `add_sink`, `remove_sink`, `set_stream`, `set_output`, `recv_key`, `recv_key_remove`, `restart_ice` | refused | refused | yes |
+| `start`, `key`, `set_muted`, `set_profile`, `add_sink`, `add_video_sink`, `remove_sink`, `set_stream`, `set_sink_audio`, `set_stream_bus`, `set_output`, `recv_key`, `recv_key_remove`, `restart_ice`, `test_fail_video` | refused | refused | yes |
 
 With no session yet, `start` and `key` are refused as a share's are, `start before opened` and
 `key before opened` (the process's kind is not decided yet), not `<name> before voice_opened`;
@@ -1037,7 +1125,13 @@ the message still starts with the request's name.
   not fit.
 - **Sinks** (`sink`): the LocalId the host named in `CreateSink`'s `new_node` for that sink, an
   integer 1 to 2^32 - 1: the id the node's `Closed {nodes}` names. Never reused by the host on
-  one voice socket, and a sink id is never taken twice in one process.
+  one voice socket, and a sink id is never taken twice in one process, whatever the sink's kind:
+  audio sinks and video sinks share the one set of ids.
+- **Stream keys** (`stream_key`): the stream's key as the node names the stream, the string its
+  frames are bound with (`e2ee.source.stream_key`). Two sinks of one `client` with the same
+  `stream_key` are one stream's picture and its sound.
+- **Codecs** (`codec`): `"H264"` (Constrained Baseline), `"H264High"`, `"VP9"` (Profile 0),
+  `"AV1"` (Profile 0), and `"H265"`, kept for H265 and refused today.
 - **Devices** (`device`, `id`): `"default"`, the OS's default device of that direction, whichever
   it is at the moment; or a device id from `devices`: PipeWire's `node.name` on Linux, the
   WASAPI endpoint id on Windows. They survive restarts of the app and are unrelated to
@@ -1056,8 +1150,20 @@ What the sidecar keeps to, from when it reads the request:
 | `set_muted` to `true` | nothing more is encoded; at most two packets (40 ms of audio) already encoded leave after it |
 | `set_muted` to `false` | sending from the next 20 ms packet, within 40 ms |
 | `set_mic` | from the next 10 ms block, without a gap: echo cancellation, noise suppression and gain control switched on warm up for 20 ms, then cross-fade over 20 ms; switched off, they cross-fade out over 20 ms; the gate switched on decides at once, switched off releases over 30 ms; the threshold from the next 40 ms tick |
-| `set_stream`, `set_output`, deafen | a 10 ms linear ramp to the new gain |
+| `set_stream`, `set_sink_audio`, `set_output`, deafen | a 10 ms linear ramp to the new gain |
+| `set_stream_bus` | a linear ramp from the bus's gain at that moment to the new one over `ramp_ms` (at least 10 ms) |
 | `add_sink`, `remove_sink` | the stream fades in or out over 10 ms |
+| a video sink's first picture | the first key frame that opens is decoded as soon as its last packet is in and handed out at once; in a share with its sound playing, at the moment the sound plays its capture instant. Nothing else is waited for |
+| a video sink with packets and no key frame yet | a key frame asked for (PLI) at its first packet, and again every 250 ms until one opens |
+| a picture that opens after pictures that did not | a key frame asked for at once |
+| a picture handed out | within 2 ms of its presentation time, on the frame channel |
+| pictures of a sink that are late together (held behind a repaired packet, a blackout's repaired burst) | handed out no closer together than 12 ms, or 0.7 of the stream's picture interval above 60 fps; one superseded meanwhile by a newer due picture is dropped as `late` (an output timed by the display would show only the newest of them in a refresh anyway) |
+| after 250 ms or more without a picture arriving | the pictures that then catch up (later than the delay covers, each come faster than its RTP step) do not raise the sink's own delay: the picture is current again when they have come, its sound in step |
+| `remove_sink` of a video sink | no picture of it handed out after the request is read |
+| a hardware decoder that fails | the stream decoded in software from the next key frame, which is asked for at once: pictures again within 1 s of the failure |
+| `video_sink_failed` | within 1 s of the failure, a decode that has not returned after 1 s included |
+| a stream's picture and its sound | within ±30 ms of each other from 2 s after the first picture, as far as the senders' reports tell their capture times (see "Sync") |
+| a webcam's picture and its owner's voice | handed out so its estimated screen time (33 ms after hand-out, an estimate for a 60 Hz display) is the later of the voice's moment and the picture's own smoothed moment (at most 60 ms after the voice), never before the picture is ready; the voice never waits |
 | `mic_speaking` | decided every 40 ms, sent when it changes |
 | `remote_talking` | decided every 40 ms per stream, sent when it changes |
 | `stats` | once a second, from `voice_opened` or `voice_preview_opened` on |
@@ -1122,6 +1228,25 @@ A member leaves, or replaces its source (Hi-Fi on or off):
 {"recv_key_remove": {"sender": "1204998712233918464"}} ->   once the encryption group no longer has it
 ```
 
+The person watches someone's share, with its sound (a call opened with `"video": true`; the
+share's codec listed in `hello.video`):
+
+```
+  host: CreateSink {new_node: 57, transport: <the sidecar's receive transport>, source: <the Stream>} -> Sink {node: 57, rtp_parameters}
+{"add_video_sink": {"sink": 57, "client": "1204998712233918464", "kind": "stream", "stream_key": "...", "rtp_parameters": {...}}} ->
+  host: CreateSink {new_node: 58, ..., source: <the StreamAudio>} -> Sink {node: 58, rtp_parameters}
+{"add_sink": {"sink": 58, "client": "1204998712233918464", "kind": "stream_audio", "stream_key": "...", "rtp_parameters": {...}, "gain": 1, "muted": false}} ->
+  host: ConfigureSink {node: 57, layers, priority, paused: false} (from the tile's role), ConfigureSink {node: 58, paused: false}
+                                         <-   {"video_sink_opened": {"sink": 57, "codec": "AV1", "decoder": "av1 (vaapi)", "hardware": true, ...}}
+                                              the pictures on the frame channel, the sound in the mixer, held together
+  the tile is hidden:  host: ConfigureSink {node: 57, paused: true}; nothing comes, nothing is asked for
+  the tile is shown:   host: ConfigureSink {node: 57, paused: false}; the next key frame shows
+  the decoder fails:                     <-   {"video_sink_failed": {"sink": 57, "reason": "decoder", ...}}
+                       host: receives that stream's picture and sound through its own path,
+                             remove_sink 57 and 58, closes both sinks at the node
+  stops watching:      host: closes both sinks at the node, {"remove_sink": {"sink": 57}}, {"remove_sink": {"sink": 58}}
+```
+
 The person mutes, deafens, turns someone down, changes a setting:
 
 ```
@@ -1176,7 +1301,8 @@ Leave, a channel move's leave included, or a fresh voice session:
 
 A dropped voice socket that resumes needs nothing here: the transports and the sidecar keep
 running, as a share's do. A fresh voice session is a new process with `open_voice` on the new
-session's transports.
+session's transports. A receive transport's ICE restart keeps every sink, video sinks included:
+pictures come again from the next key frame, asked for by the rules of "Key frames, pause, layers and priority".
 
 ### The preview
 
@@ -1222,8 +1348,72 @@ What the host can watch, to move the call's voice to its own path:
   seconds means the sidecar is stuck;
 - per transport, `ice_state` `disconnected`, and an `ice_restart` that `failed`.
 
+Every one of these moves the whole call, the pictures and stream sound received here included.
+One stream on its own moves to the host's path on:
+
+- a refused `add_video_sink`, or a refused `add_sink` of a stream's sound: that sink is not
+  received here;
+- `video_sink_failed`: that picture is not received here any more. Its sound, if the sidecar
+  plays it, plays on until the host removes it; the host moves the two together.
+
+Neither closes the process nor touches the voices or the other sinks.
+
 Devices that come and go are never fatal and never close the process: they are `mic_device`
 and `speaker_device`.
+
+### Sync
+
+A stream's picture and sound, and a webcam's picture and its owner's voice, are held together
+by rules the host relies on and does not drive: there is no request or field for it.
+
+What is compared is capture time: the instant the sender captured a picture or a stretch of
+sound, as the sender reports (RTCP) the node forwards tell it for each sink. A sink without a
+sender report yet has no capture times, and is shown or played by its own timing until it has
+one.
+
+- **A stream** (a share): its video sink and its stream-audio sink (same `client`, same
+  `stream_key`) are one group, from when both are added, in either order, until either is
+  removed. The picture and the sound play each capture instant at the same moment; whichever
+  of the two comes later sets the delay: the sound is held back, or the pictures wait. The
+  group is locked from the first picture both have capture times for: that picture is already
+  shown at its sound, and no later correction is needed for the lock (only for the network's
+  changes, which move the two together). A stream's sound held for its picture is outside the
+  voices' playout: the voices are never held for it.
+- **A webcam** follows its owner's voice: the microphone sinks of its `client`. While the voice
+  plays, a picture is due on screen at the later of the moment the voice plays its capture instant
+  and its own smoothed moment, the latter at most 60 ms after the voice, with the screen taken to
+  be 33 ms after hand-out (an estimate for a 60 Hz display). Its hand-out is therefore due 33 ms
+  before the voice plays that instant, and never before the picture is ready; a picture decoded
+  after its target goes out at once. The voice is never held for a picture, so a webcam's lips may
+  trail its voice by the picture's own delay. While the owner has no microphone sink here, or the
+  voice plays nothing of the sender's (silent, or nothing coming), the pictures keep the delay they
+  last had, or their own timing if they never had one. (A stream's picture is unchanged: it is
+  handed out at the moment its sound plays, without the 33 ms display allowance.)
+- **Their own timing**: each picture at its capture time plus the delay the stream's own jitter
+  calls for, so that a picture late by the network's usual jitter is still on time.
+
+A sender whose share's picture and sound leave through two transports with two clocks (a native
+share whose client sends its sound through its own browser path, as clients before native share
+sound do) is held together as well as the node's sender reports of the two allow.
+
+`stats` tells how well it holds: `sync_offset_ms` of a video sink, `sync_hold_ms` of a
+stream-audio sink.
+
+### Key frames, pause, layers and priority
+
+The sidecar asks for the key frames its video sinks need itself, as RTCP PLI on the receive
+transport, at most one every 250 ms per sink: while a sink has packets and no key frame yet;
+at the first picture that opens after pictures that did not (a new epoch's key that came late,
+for example), as the host's own receive path does; when a gap is not repaired within its repair
+window; when a picture is dropped because the decoder was behind; and when a decoder asks for
+one (after an error, or when software takes over from hardware). The host sends no `RequestKeyFrame` for a video sink of the sidecar, and is told
+of none (`stats` counts them as `plis`).
+
+Pause, spatial and temporal layers and priority stay the node's `ConfigureSink`, sent by the host
+from the tile's role as for its own consumers, before and after `add_video_sink`. A sink nobody
+shows is paused at the node and receives nothing; while nothing comes, nothing is asked for.
+Packets of a layer the host left out never come; a change of layer reaches the sidecar as a
+picture of another size, which it decodes as it comes.
 
 ### Test devices
 
@@ -1243,6 +1433,12 @@ a device of the OS's is (`mic_device`, `speaker_device`). `devices` is answered 
 at once, and `devices_changed` never comes. Any other device id is one that is not there: the
 default stands in for it. There is nothing to record for the `"loopback"` echo reference, which
 stays on what the sidecar plays. Without the flag these ids are device ids like any other.
+
+The GPU too can be kept out of a test: under `--test-hooks`, with `PYLON_MEDIA_TEST_GPU=none` in
+its environment, `hello` asks the GPU nothing and says every codec is decoded in software and
+surfaces are made, and `codecs` is `["H264"]`. So a test of the protocol can
+open a call with `"video": true` and have video sinks refused for what the request and the router
+say; a video sink that passes every check opens the GPU all the same.
 
 ## Voice: host to sidecar
 
@@ -1264,9 +1460,25 @@ error that is not fatal.
 | `volume` | number 0 to 2 | optional, 1 when absent: the output volume, see `set_output` |
 | `muted` | boolean | required: nothing is sent while `true`, see `set_muted` |
 | `deafened` | boolean | required: the others' voices are silent while `true`, see `set_output` |
+| `video` | boolean | required: whether this call receives pictures here (`add_video_sink`). `false` when the host keeps every picture on its own path, as it does while the app's hardware acceleration is off. `true` only from a sidecar whose `hello.video.surfaces` is `true` |
 
 `muted` and `deafened` are required so that a host can never send a microphone the person had
-muted by leaving a field out.
+muted by leaving a field out. `video` is required so that whether the GPU is used is always the
+host's saying.
+
+With `"video": true` the receive transport also takes the router's video codecs, from
+`router_rtp_capabilities`: each `video/H264`, `video/VP9` and `video/AV1` entry with the RTX
+entry whose `apt` is its payload type, and the header extension ids the router gives for video:
+`mid`, `transport-wide-cc`, `abs-send-time` and the Dependency Descriptor. The ids read are those
+of audio's `mid`, `transport-wide-cc` and `ssrc-audio-level` and of those four for video; any
+other extension of the router is not read. A router that gives one of these extensions one id for
+audio and another for video, or one id to two of them, opens all the same: the call carries voice,
+and every `add_video_sink` is refused (`add_video_sink: the router's video extension ids do not fit
+the session's: the router numbers ...`), so its pictures stay with the host. Nothing of the GPU
+is opened by `open_voice`: the call's GPU device opens with its first video sink (and again with
+the next one after the device was lost, see `video_sink_failed`), a sink's decoder with the sink.
+With `"video": false` the receive transport takes Opus alone, as before, and `add_video_sink` is
+refused.
 
 `send`:
 
@@ -1288,7 +1500,7 @@ The profiles, as the app's two microphone profiles:
 | field | type | |
 |---|---|---|
 | `echo_cancellation` | boolean | |
-| `echo_reference` | string | what the echo canceller takes as the sound to remove, a value `hello.voice.echo_reference` lists. `"own"`: what this sidecar plays (its mixer's output), which is what the call's voices are. `"loopback"`: everything the output device plays, as the OS captures it (PipeWire's monitor of the sink, WASAPI loopback of the endpoint), which also has the sounds the host plays itself; it follows the output device |
+| `echo_reference` | string | what the echo canceller takes as the sound to remove, a value `hello.voice.echo_reference` lists. `"own"`: what this sidecar plays (its mixer's output): the call's voices, and the sound of the streams it plays. `"loopback"`: everything the output device plays, as the OS captures it (PipeWire's monitor of the sink, WASAPI loopback of the endpoint), which also has the sounds the host plays itself; it follows the output device |
 | `noise_suppression` | string | `"off"`, `"rnnoise"` (the app's AI noise suppression) or `"standard"` (WebRTC's noise suppressor), a value `hello.voice.noise_suppression` lists |
 | `gain_control` | boolean | |
 | `gate` | boolean | |
@@ -1317,8 +1529,11 @@ and no RTX are sent for it.
 An `open_voice` that fails is a fatal error: fields that do not parse or are missing, a value a
 `hello.voice` list does not have, a number out of its range, a refused `null`, an `e2ee` with
 another tag or a stream key, a key that is not 16 bytes of base64, a router without 48 kHz
-stereo Opus, a transport without a UDP candidate or that cannot be used, a sidecar without voice.
-A device that cannot be opened is not.
+stereo Opus, a transport without a UDP candidate or that cannot be used, a sidecar without voice,
+`"video": true` from a sidecar without `hello.video` (`open_voice: this sidecar receives no
+video`) or whose `hello.video.surfaces` is `false` (`open_voice: no picture can be handed out on
+this machine`). A device that cannot be opened is not, nor a router whose video cannot be
+received (above).
 
 ```json
 {"open_voice": {
@@ -1334,7 +1549,8 @@ A device that cannot be opened is not.
                "gain_control": false, "gate": false, "gate_threshold": 15},
   "volume": 1,
   "muted": false,
-  "deafened": false}}
+  "deafened": false,
+  "video": true}}
 ```
 
 ### `start` in a voice process
@@ -1470,47 +1686,171 @@ that is not fatal. No answer.
 
 ### `add_sink`
 
-Receives one remote microphone: the node's sink of it, on the sidecar's receive transport.
-Call only.
+Receives one remote source's Opus: the node's sink of it, on the sidecar's receive transport. A
+microphone, or a stream's sound. Call only.
 
 | field | type | |
 |---|---|---|
 | `sink` | integer 1 to 2^32 - 1 | required: the sink's LocalId, `CreateSink.new_node` |
 | `client` | string | required: the client id of the source's owner. Its keys open the frames |
+| `kind` | string | required: `"microphone"` or `"stream_audio"`, the source's kind at the node |
+| `stream_key` | string | required with `"stream_audio"`: the stream's key. Absent or `null` with `"microphone"` |
 | `rtp_parameters` | object | required: the `Sink` answer's `rtp_parameters`, untouched: Opus 48000/2 on the router's payload type, a mid, one encoding with its SSRC, header extension ids equal to the router's |
-| `gain` | number 0 to 2 | optional, 1 when absent: this person's volume, see `set_stream` |
-| `muted` | boolean | optional, `false` when absent: this person muted for us |
+| `gain` | number 0 to 2 | optional, 1 when absent: a microphone's, this person's volume (see `set_stream`); a stream's sound's, its own volume (see `set_sink_audio`) |
+| `muted` | boolean | optional, `false` when absent: muted for us, as `gain` |
 
-The source is a Microphone: its frames are opened bound as tag 1, with `client`'s key of the
+A microphone (`"microphone"`): its frames are opened bound as tag 1, with `client`'s key of the
 frame's epoch (any kid of that sender opens). The stream joins the mixer, fading in over 10 ms,
-at `gain` times the output volume, silent while `muted` or while deafened. Packets that come
-before the sidecar has read `add_sink` are dropped, so the host writes it before
-`ConfigureSink` resumes the sink.
+at `gain` times the output volume, silent while `muted` or while deafened; its talking is told
+by `remote_talking`.
+
+A stream's sound (`"stream_audio"`): its frames are opened bound as tag 4 with `stream_key`, with
+`client`'s keys as a microphone's. The stream joins the mixer, fading in over 10 ms, at `gain`
+times the stream bus's gain (`set_stream_bus`) times the output volume, silent while `muted`. It
+is the stream's, not the person's: deafen does not silence it, `set_stream` does not reach it,
+its talking is never decided and never raises `remote_talking`. Its jitter buffer is its own,
+set for a stream's sound and not a voice's, and it is held to the stream's picture when the
+sidecar receives that too (see "Sync").
+
+Packets that come before the sidecar has read `add_sink` are dropped, so the host writes it
+before `ConfigureSink` resumes the sink. `kind` does not depend on `open_voice.video`: whether a
+stream's sound is received here is the host's choice, which follows its picture.
 
 Refused, an error that is not fatal, nothing added: before `voice_opened`
 (`add_sink before voice_opened`, without `sink`); and with `sink` set: a `sink` already added and
-not removed, a mid or SSRC another sink has, RTP parameters the session cannot use, a `client`
-that is not a client id, a `gain` out of range. The host then
-closes the sink at the node and may try again with a new sink, as it does for its own failures.
+not removed (as an audio or a video sink), a mid or SSRC another sink has, RTP parameters the
+session cannot use, a `client` that is not a client id, a `kind` other than the two, a missing
+`stream_key` with `"stream_audio"` or one with `"microphone"`, a `gain` out of range. The host
+then closes the sink at the node and may try again with a new sink, as it does for its own
+failures; a stream's sound refused is received through the host's own path, with its picture.
 No answer.
 
 ```json
-{"add_sink": {"sink": 41, "client": "1204998712233918464",
+{"add_sink": {"sink": 41, "client": "1204998712233918464", "kind": "microphone",
   "rtp_parameters": {"mid": "3", "codecs": [{"mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000, "channels": 2, ...}],
                      "headerExtensions": [...], "encodings": [{"ssrc": 30419112}], "rtcp": {...}},
   "gain": 1, "muted": false}}
+{"add_sink": {"sink": 58, "client": "1204998712233918464", "kind": "stream_audio", "stream_key": "...",
+  "rtp_parameters": {"mid": "7", "codecs": [{"mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000, "channels": 2, ...}],
+                     "headerExtensions": [...], "encodings": [{"ssrc": 1180227315}], "rtcp": {...}},
+  "gain": 0.8, "muted": false}}
+```
+
+### `add_video_sink`
+
+Receives one remote picture: a webcam or a stream (a share), the node's sink of it, on the
+sidecar's receive transport. Its pictures are opened, decoded into GPU surfaces and handed out
+on the frame channel. Call only, in a call opened with `"video": true`.
+
+| field | type | |
+|---|---|---|
+| `sink` | integer 1 to 2^32 - 1 | required: the sink's LocalId, `CreateSink.new_node` |
+| `client` | string | required: the client id of the source's owner. Its keys open the frames |
+| `kind` | string | required: `"webcam"` or `"stream"`, the source's kind at the node |
+| `stream_key` | string | required with `"stream"`: the stream's key. Absent or `null` with `"webcam"` |
+| `rtp_parameters` | object | required: the `Sink` answer's `rtp_parameters`, untouched: the codec and its RTX on the router's payload types, a mid, one encoding with its SSRC, RTX SSRC and `scalabilityMode` where the node gives one, header extension ids equal to the router's |
+
+What is received:
+
+| codec (`mimeType`, parameters) | taken | |
+|---|---|---|
+| `video/H264`, `packetization-mode` 1, not High | yes, as `"H264"` | single NAL units, STAP-A and FU-A. A webcam's simulcast reaches the sidecar as one stream whose size changes at a key frame when the node switches layers |
+| `video/H264`, `packetization-mode` 1, High (`profile-level-id` `64....`) | yes, as `"H264High"` | as `"H264"` |
+| `video/VP9`, `profile-id` 0 or absent | yes, as `"VP9"` | spatial layers (a webcam's `L3T3_KEY`) and temporal layers; each spatial layer's frame opened on its own, the picture decoded from the layers that came. A stream with more than one spatial layer is decoded in software |
+| `video/AV1`, `profile` 0 or absent, one spatial layer (`scalabilityMode` absent or `L1T*`) | yes, as `"AV1"` | temporal layers |
+| `video/AV1` with more than one spatial layer (`L2*`, `L3*`, `S*`) | refused | |
+| `video/VP8` | refused | |
+| `video/H265` | refused | the name `"H265"` is kept for it |
+| anything else | refused | |
+
+A codec is also refused when `hello.video` does not list it, or lists it with no decoder this
+stream can use (a VP9 stream with spatial layers needs `software`): `add_video_sink: VP9 is not
+decoded here`.
+
+The frames are opened with `client`'s key of the frame's epoch (any kid of that sender opens),
+bound as tag 2 for a webcam, tag 3 with `stream_key` for a stream, with the codec's E2EE rules
+(H264 and H264High as H264). A picture any part of which does not open is dropped and counted,
+and never reaches a decoder. The sidecar keeps its own packet buffer for the sink: packets in
+order of their sequence numbers, NACKs for the missing ones (the node resends them on the RTX
+stream), a picture handed to the decoder once its packets are in and every picture before it
+was; a picture whose gap is not repaired within its repair window is given up, and pictures
+after it wait for a key frame (one is asked for). A missing packet is asked for once its gap has
+been open 20 ms (a packet only late by less is never asked for), and asked again, at most four
+times, after the round trip and 5 ms but at least 15 ms, each later retry waiting twice the one
+before. The round trip is measured from the node's DLRR answer to the sidecar's RRTR (the node
+names its own stream's SSRC in it), 100 ms until one came; the sink's first sender report is
+answered with a receiver report at once, so the node learns the round trip too. The repair
+window, from when later packets came: 20 ms, the first two retry waits, the round trip and 20 ms,
+plus 5 ms for each missing packet up to this one (the node resends two every 10 ms), at least 80
+and at most 400 ms; an outage whose repair would take longer is given up there and a key frame
+asked for. Transport-wide feedback and receiver reports go to the node for the sink as for a
+microphone, so the node can choose its layers; in a call opened with video the feedback covers
+every packet of the transport that authenticates and carries a transport-wide sequence number,
+from the transport's opening, the node's bandwidth probes (on an SSRC of their own) included.
+
+A decoder opens with the first key frame, hardware first: the GPU's decoder when `hello.video`
+lists `hardware` for the codec, the stream has one spatial layer, and hardware decoding has not
+been disabled for this call, else software. A hardware decoder that fails to open, refuses the
+stream, or exports a picture in the wrong surface layout is replaced by software without waiting
+for three failures: on a key picture software takes that same picture, and on a non-key picture
+the sink asks for a key frame and waits for it (the wrong layout is also remembered on the call's
+GPU device, so later sinks of that call start in software); one that fails on three pictures in a
+row or takes more than 250 ms over one picture is replaced by software for this sink from the next
+key frame (asked for at once), and `video_sink_opened` tells it. A software decoder that fails, or a sink that cannot go on
+for any other reason, ends the sink's receiving: `video_sink_failed`. A change of size, from
+a layer switch, a resized share or a new key frame of another size, is decoded as it comes,
+with no message.
+
+Packets that come before the sidecar has read `add_video_sink` are dropped, so the host writes
+it before `ConfigureSink` resumes the sink.
+
+Refused, an error that is not fatal, nothing added, starting with `add_video_sink`: before
+`voice_opened` (`add_video_sink before voice_opened`, without `sink`); and with `sink` set: a call
+opened with `"video": false` (`add_video_sink: this call receives no video`), a `sink` already
+added and not removed (as an audio or a video sink: `add_video_sink: sink 57 is added already`),
+a mid, SSRC or RTX SSRC another sink has, a codec refused
+above (`add_video_sink: VP8 is not received here`, `add_video_sink: AV1 with spatial layers is not
+received here`, `add_video_sink: H265 is not received here`, `add_video_sink: H264 in
+packetization-mode 0 is not received here`), a codec `hello.video` has no decoder for
+(`add_video_sink: VP9 is not decoded here`), a codec the session did not take from the router
+(`add_video_sink: consumer payload type 96 is not a video codec the session took from the
+router`), a consumer without RTX (`add_video_sink: consumer has no RTX`), RTP parameters the
+session cannot use, a router whose video extension ids do not fit the session's, no GPU device
+that opens within 2 s (once an open times out, the call remembers it and refuses later sinks at
+once with the same text; a new call tries afresh), a `client` that is not a client id, a `kind` other than the two, a missing
+`stream_key` with `"stream"` or one with `"webcam"`. A refusal says only that this sink is not
+received here: the host closes the sink at the node and receives that stream, and its sound,
+through its own path. No answer.
+
+```json
+{"add_video_sink": {"sink": 57, "client": "1204998712233918464", "kind": "stream", "stream_key": "...",
+  "rtp_parameters": {"mid": "6",
+                     "codecs": [{"mimeType": "video/AV1", "payloadType": 100, "clockRate": 90000, "parameters": {"profile": 0, "level-idx": 13, "tier": 0},
+                                 "rtcpFeedback": [{"type": "nack", "parameter": ""}, {"type": "nack", "parameter": "pli"}, {"type": "ccm", "parameter": "fir"},
+                                                  {"type": "transport-cc", "parameter": ""}]},
+                                {"mimeType": "video/rtx", "payloadType": 101, "clockRate": 90000, "parameters": {"apt": 100}}],
+                     "headerExtensions": [...],
+                     "encodings": [{"ssrc": 2204811763, "rtx": {"ssrc": 3119920471}, "scalabilityMode": "L1T3"}],
+                     "rtcp": {...}}}}
+{"add_video_sink": {"sink": 61, "client": "1204998712233918464", "kind": "webcam",
+  "rtp_parameters": {"mid": "8", "codecs": [{"mimeType": "video/VP9", "payloadType": 102, ...}, {"mimeType": "video/rtx", "payloadType": 103, ...}],
+                     "encodings": [{"ssrc": 991204427, "rtx": {"ssrc": 1550029913}, "scalabilityMode": "L3T3_KEY"}], ...}}}
 ```
 
 ### `remove_sink`
 
 | field | type | |
 |---|---|---|
-| `sink` | integer | required |
+| `sink` | integer 1 to 2^32 - 1 | required; a number outside it is a sink not added |
 
-Stops receiving the sink: its stream fades out over 10 ms, its counters go, and its packets
-are dropped from now. The host sends it when the node closed the sink (`Closed`), when the
-source went or was replaced, or when it lets the sink go. A sink not added (or removed already)
-is an error that is not fatal with `sink` set. Call only. No answer.
+Stops receiving the sink, of any kind: its counters go and its packets are dropped from now.
+An audio sink's stream fades out over 10 ms. A video sink hands out no picture after the request
+is read, and its decoder and its surfaces go; a surface the host still holds stays valid for it
+until it lets the surface go, and a release for it is no longer needed (see "The frame
+channel"). A stream's picture or sound removed undoes their sync group: the other plays on by
+its own timing. The host sends it when the node closed the sink (`Closed`), when the source went
+or was replaced, after `video_sink_failed`, or when it lets the sink go. A sink not added (or
+removed already) is an error that is not fatal with `sink` set. Call only. No answer.
 
 ```json
 {"remove_sink": {"sink": 41}}
@@ -1518,8 +1858,9 @@ is an error that is not fatal with `sink` set. Call only. No answer.
 
 ### `set_stream`
 
-One person's volume and mute for us, applied to every sink of `client` there is now, with a
-10 ms linear ramp. Call only.
+One person's volume and mute for us, applied to every microphone sink of `client` there is now,
+with a 10 ms linear ramp. A stream's sound of that client is not touched: its volume is
+`set_sink_audio`'s. Call only.
 
 | field | type | |
 |---|---|---|
@@ -1537,6 +1878,52 @@ turned down or muted is still told. No answer.
 {"set_stream": {"client": "1204998712233918464", "gain": 1.5, "muted": false}}
 ```
 
+### `set_sink_audio`
+
+The volume and mute of one stream's sound, for us (the app's volume per sharer), with a 10 ms
+linear ramp. Call only.
+
+| field | type | |
+|---|---|---|
+| `sink` | integer 1 to 2^32 - 1 | required: a sink added with `"kind": "stream_audio"`; a number outside it is a sink not added |
+| `gain` | number 0 to 2 | optional: absent, unchanged |
+| `muted` | boolean | optional: absent, unchanged |
+
+What is played is `gain` times the stream bus's gain times the output volume, or nothing while
+muted; deafen does not silence it. It changes that sink only. Refused, an error that is not
+fatal with `sink` set, nothing changed: a sink not added (`set_sink_audio: sink 57 is not
+added`, as `remove_sink` says it), a microphone sink (`set_sink_audio: sink 41 is a microphone`) or
+a video sink (`set_sink_audio: sink 57 is a video sink`), a `gain` out of range, fields that do not
+parse. No answer.
+
+```json
+{"set_sink_audio": {"sink": 58, "gain": 0.5, "muted": false}}
+```
+
+### `set_stream_bus`
+
+The gain of the stream bus, which every stream's sound passes through after its own gain and
+before the output volume: stream attenuation, which turns watched streams down while someone
+talks. When to duck, how far and how fast is the host's (its attenuation settings and the
+talking it is told by `remote_talking` and `mic_speaking`); the sidecar moves the gain. Call
+only.
+
+| field | type | |
+|---|---|---|
+| `gain` | number 0 to 1 | required: the bus's gain to reach (1: no attenuation) |
+| `ramp_ms` | number 0 to 10000 | required: how long the way there takes |
+
+The gain moves linearly from where it is when the request is read (a ramp under way included)
+to `gain` over `ramp_ms`, at least 10 ms. A hold before a release is the host's: it sends the
+release when it is due. The bus starts at 1 with `voice_opened`, and keeps its gain whether or
+not a stream's sound plays: a stream's sound added later starts at the bus's gain. Microphones
+and the monitor do not pass through it. Out of range or fields that do not parse refuse the
+request, an error that is not fatal. No answer.
+
+```json
+{"set_stream_bus": {"gain": 0.3, "ramp_ms": 150}}
+```
+
 ### `set_output`
 
 The output volume and deafen. Call only.
@@ -1547,8 +1934,9 @@ The output volume and deafen. Call only.
 | `deafened` | boolean | optional: absent, unchanged |
 
 Changes ramp over 10 ms. The sum of everything played passes a soft limiter (from -3 dBFS), so a
-gain above 1 does not clip. Deafened, every sink's stream is silent and sinks added meanwhile
-start silent; the monitor still plays, as Test Mic does; the microphone is not muted by it (a
+gain above 1 does not clip. Deafened, every microphone sink's stream is silent and microphone
+sinks added meanwhile start silent; a stream's sound plays on, as the app plays it while
+deafened; the monitor still plays, as Test Mic does; the microphone is not muted by it (a
 deafen mutes the microphone in the app, which says so with `set_muted`). The output keeps
 running, so the echo reference goes on. Out of range or fields that do not parse refuse the
 request, an error that is not fatal. No answer.
@@ -1686,6 +2074,24 @@ signal speaking during Test Mic is the host's. Fading in and out over 10 ms. No 
 {"set_monitor": {"on": true}}
 ```
 
+### `test_fail_video`
+
+A test hook, under `--test-hooks` only, as `test_drop_media` is in a share: makes part of a video
+sink fail, so that the host's fallback can be run without a broken decoder. Call only.
+
+| field | type | |
+|---|---|---|
+| `sink` | integer | required: a video sink added and not failed |
+| `part` | string | required: `"hardware"`: the sink's hardware decoder is taken as failed at its next picture, and software takes the sink over from the next key frame (asked for at once), as for a hardware decoder that fails by itself (`video_sink_opened` with `"hardware": false` follows); nothing happens to a sink already in software. `"sink"`: the sink fails, `video_sink_failed` with `"reason": "internal"` within a second, with or without pictures coming |
+
+Refused, an error that is not fatal: without `--test-hooks` (`test_fail_video is refused without
+--test-hooks`), before `voice_opened`, a sink that is not a video sink here (`test_fail_video:
+sink 58 is not a video sink`) or failed already, fields that do not parse. No answer.
+
+```json
+{"test_fail_video": {"sink": 57, "part": "hardware"}}
+```
+
 ## Voice: sidecar to host
 
 ### `voice_opened`
@@ -1811,10 +2217,11 @@ fatal.
 
 Whether another person is talking, from their decoded voice before their gain: a person turned
 down or muted for us is still told, and deciding whether that counts is the host's. Decided
-every 40 ms on each stream as the app decides its own `talking` (relative to the noise floor,
-at least 12 on the speech-level scale, 3 of hysteresis, 250 ms hold), and sent when a client's
-value changes. A client is talking while any of its sinks is. All start `false`. When a client's
-last sink is removed while it was talking, `talking: false` is sent. While the output does not
+every 40 ms on each microphone sink's stream as the app decides its own `talking` (relative to
+the noise floor, at least 12 on the speech-level scale, 3 of hysteresis, 250 ms hold), and sent
+when a client's value changes. A client is talking while any of its microphone sinks is; the
+sound of its stream never counts. All start `false`. When a client's last microphone sink is
+removed while it was talking, `talking: false` is sent. While the output does not
 play (its device lost, or while `set_devices` moves it) nobody is talking: each client talking
 when it stopped is sent `talking: false` then, and is decided afresh once it plays again. The
 stop is looked for every 20 ms, so an output moved and playing again within that is not told
@@ -1827,6 +2234,43 @@ and its talkers stay as they were. For stream attenuation "when others speak".
 
 ```json
 {"remote_talking": {"client": "1204998712233918464", "talking": true, "t_ms": 7340.0}}
+```
+
+### `video_sink_opened`
+
+A video sink's pictures are being decoded: sent when its first picture has been decoded, and
+again each time another decoder takes the sink over (a hardware decoder replaced by software).
+What it says is what decoded that picture, not what was tried. For the Debug Information
+overlay and the log; the host needs to do nothing.
+
+| field | |
+|---|---|
+| `sink` | as `add_video_sink` gave it |
+| `codec` | the stream's codec, `"H264"`, `"H264High"`, `"VP9"` or `"AV1"` |
+| `decoder` | the decoder: FFmpeg's decoder's name, and the hardware API in brackets when the GPU decodes (`"h264 (vaapi)"`, `"vp9 (d3d11va)"`, `"vp9"`, `"libdav1d"`) |
+| `hardware` | `true` when the GPU decodes, `false` in software |
+
+```json
+{"video_sink_opened": {"sink": 57, "codec": "AV1", "decoder": "av1 (vaapi)", "hardware": true, "t_ms": 15231.8}}
+{"video_sink_opened": {"sink": 57, "codec": "AV1", "decoder": "libdav1d", "hardware": false, "t_ms": 48810.2}}
+```
+
+### `video_sink_failed`
+
+A video sink cannot go on: it hands out no more pictures, its packets are dropped and its
+counters stay as they were, until the host removes it. Comes at most once per sink, within 1 s
+of the failure. The host receives that stream through its own path, its sound with it, closes
+the sink (and the stream's sound's sink) at the node and sends `remove_sink`. Not fatal: the
+voices and every other sink go on.
+
+| field | |
+|---|---|
+| `sink` | as `add_video_sink` gave it |
+| `reason` | `"decoder"`: no decoder here can decode the stream any more (software failed, after hardware or on its own). `"stream"`: what comes is not what the sink's codec says, or not what is received here (spatial layers in AV1, another profile, a picture wider or taller than 8192 or over 8192 x 4320 pixels). `"surfaces"`: no GPU surface can be made or handed out for it (the GPU device lost, out of memory). `"internal"`: a thread of the sink ended. Every reason asks the same of the host; it tells what to look into |
+| `message` | what went wrong, from the part that failed |
+
+```json
+{"video_sink_failed": {"sink": 57, "reason": "decoder", "message": "libdav1d: decode: Invalid data found when processing input", "t_ms": 61230.4}}
 ```
 
 ### `profile_set`
@@ -1885,7 +2329,7 @@ Counters are totals unless said.
 | `capture` | the input: `overruns`, 10 ms blocks the capture delivered that were dropped because the chain was behind; `reopens`, times the input was opened again (lost, `set_devices`, a profile change, back to the chosen device) |
 | `chain` | `erle_db`: how much the echo canceller takes out, dB (echo return loss enhancement), `null` while echo cancellation is off or has no estimate; `drift_ppm`: the output's clock against the input's, ppm, `null` without a reference |
 | `mic` | `null` in a preview and until the send transport first connected. Then the sending session's counters as it reports them once a second, from its `start` on (after a `profile_set`, the new session's, from 0), see below |
-| `receive` | `null` in a preview and until the receive transport first connected. Then `ms_since_open`, `dtls_version`, and `sinks`: every sink added and not removed, in the order added, see below |
+| `receive` | `null` in a preview and until the receive transport first connected. Then `ms_since_open`, `dtls_version`, `sinks`: every audio sink (microphones and streams' sound) added and not removed, in the order added, and `video_sinks`: every video sink added and not removed, in the order added (`[]` in a call opened with `"video": false`), see below |
 | `speaker` | `null` while no output is open. `lead_ms`: from the mixer's pull to when its first frame reaches the device, as the OS states it, mean over the last second (`null` without a pull in it); `underruns`: times a stream ran dry in speech since the output opened, every stream's, removed ones included |
 
 `mic`:
@@ -1912,18 +2356,57 @@ Each of `receive.sinks`:
 
 | field | |
 |---|---|
-| `sink`, `client` | as `add_sink` gave them |
+| `sink`, `client`, `kind` | as `add_sink` gave them |
+| `stream_key` | as `add_sink` gave it, `null` for a microphone |
 | `packets`, `bytes` | RTP packets that came, duplicates left out, and their payload bytes |
 | `loss_fraction` | of the last receiver report sent for the sink; `null` before the first |
-| `nacks` | NACKs sent for it, when its consumer takes them |
+| `nacks` | NACKs sent for it; always 0 when the consumer's `rtcpFeedback` has no plain `nack` (the node's Opus consumers have none) |
 | `decrypt_drops` | packets dropped because they did not open, by reason: `no_key` (no key of the sender for the frame's epoch), `auth` (another key, another source, or a changed frame), `replay` (a counter seen already or older than the window), `no_trailer` (sent in the clear or cut short), `malformed` |
 | `lost` | frames whose packet had not come by their play time; of those `fec_recovered`, rebuilt from in-band FEC |
 | `concealed_ms` | audio made up for lost or late packets |
-| `delay_ms`, `target_delay_ms` | the jitter buffer's delay as of the last frame played, and what it aims for, without the output's latency (what reaches the ear is this plus `speaker.lead_ms`) |
+| `delay_ms`, `target_delay_ms` | the jitter buffer's delay as of the last frame played, and what it aims for, without the output's latency (what reaches the ear is this plus `speaker.lead_ms`); a stream's sound held to its picture included |
 | `jitter_ms` | the packets' lateness the buffer sizes itself on |
 | `underruns` | times the stream ran dry in speech |
+| `sync_hold_ms` | a stream's sound only: how much of `target_delay_ms` is there to hold it to its picture, as of the last frame played; `null` while it is in no sync group or has no capture times yet, and for a microphone (the voices are never held) |
 
-The playout's figures (`lost` to `underruns`) are 0 until the stream first played.
+The playout's figures (`lost` to `sync_hold_ms`) are 0 (`sync_hold_ms` `null`) until the stream
+first played.
+
+Each of `receive.video_sinks`:
+
+| field | |
+|---|---|
+| `sink`, `client`, `kind` | as `add_video_sink` gave them |
+| `stream_key` | as `add_video_sink` gave it, `null` for a webcam |
+| `codec` | as `video_sink_opened` names it; the sink's codec from its RTP parameters before the first picture |
+| `decoder`, `hardware` | as the last `video_sink_opened` said; `null` before it |
+| `failed` | `false`, or the `reason` of the sink's `video_sink_failed` |
+| `width`, `height` | the visible size of the last picture handed out; `null` before the first |
+| `packets`, `bytes` | RTP packets that came, duplicates and retransmissions counted once, and their payload bytes |
+| `bitrate_bps` | those bytes since the last `stats` |
+| `packets_lost` | packets that never came, after NACKs, within their repair window |
+| `loss_fraction` | of the last receiver report sent for the sink; `null` before the first |
+| `nacks` | NACKs sent for it |
+| `plis` | key frames asked for (PLI) |
+| `key_frames` | key frames received and opened |
+| `decrypt_drops` | frames (each spatial layer's frame on its own) dropped because they did not open, by the reasons of `receive.sinks` |
+| `frames_received` | pictures whose packets all came and whose frames all opened, handed on toward the decoder (into its queue or the sink's backlog before it); not those dropped as `behind` (queue and backlog full), nor those held back while the sink waits for a key picture |
+| `frames_decoded` | pictures decoded |
+| `frames_presented` | pictures handed to the frame channel at their presentation time; one the channel then could not take (no channel, or the window behind) is counted here and goes back at once |
+| `frames_dropped` | pictures that were not handed out, by reason: `incomplete` (packets missing after their repair window, or waiting for a key frame after such a picture), `behind` (the decoder was too far behind to take them), `decode` (the decoder failed on them), `late` (decoded, and a newer picture was due before them, or before the sink's hand-out spacing after the last had passed), `no_surface` (decoded, and all 24 of the sink's surfaces were out, held by the presenter or the host) |
+| `received_fps`, `decoded_fps`, `presented_fps` | pictures received, decoded and handed out since the last `stats`, per second |
+| `jitter_ms` | the pictures' lateness the sink's own timing sizes itself on; pictures catching up after 250 ms or more without one arriving are left out |
+| `buffer_delay_ms` | mean over the pictures handed out since the last `stats`: from the arrival of a picture's first packet to its being handed out, less its decode time; `null` without pictures |
+| `decode_ms_median`, `decode_ms_max` | decode time per picture since the last `stats`, an upload into a surface included; `null` without pictures |
+| `sync_offset_ms` | median since the last `stats` of the sync offset against the audio (the audio output's latency included): for a stream, how much later a picture was handed out than the moment its sound is heard for its capture instant (without display latency on the picture side); for a webcam, the picture's estimated screen time (hand-out plus 33 ms, an estimate for a 60 Hz display) minus the moment its owner's voice is heard for its capture instant; `null` with no sound to follow or no capture times |
+| `surfaces_held` | the sink's surfaces handed out and not released by the host, now (of the sink's 24 surfaces shared with the presenter) |
+
+Counters are totals since `add_video_sink`. A sink paused at the node counts nothing while it is
+paused. The request loop waits at most 250 ms for the presenter thread on each `stats` tick (and
+on `remove_sink` and `close`); if the presenter does not answer in time, each live sink's row is
+written without the presenter's part for that tick (`width`, `height`, `buffer_delay_ms` and
+`sync_offset_ms` are `null`, `frames_presented`, `presented_fps` and `jitter_ms` are `0`, and
+`frames_dropped.late` counts only pictures dropped before the presenter).
 
 ```json
 {"stats": {"ms_since_open": 12004,
@@ -1936,10 +2419,21 @@ The playout's figures (`lost` to `underruns`) are 0 until the stream first playe
           "loss_fraction": 0.0, "packets_lost": 0, "jitter_ms": 1.2, "rtt_ms": 18.4,
           "capture_delay_ms_median": 21.3, "encode_ms_median": 0.21},
   "receive": {"ms_since_open": 11960, "dtls_version": "DTLS1_2",
-              "sinks": [{"sink": 41, "client": "1204998712233918464", "packets": 598, "bytes": 71811, "loss_fraction": 0.0, "nacks": 0,
+              "sinks": [{"sink": 41, "client": "1204998712233918464", "kind": "microphone", "stream_key": null,
+                         "packets": 598, "bytes": 71811, "loss_fraction": 0.0, "nacks": 0,
                          "decrypt_drops": {"no_key": 0, "auth": 0, "replay": 0, "no_trailer": 0, "malformed": 0},
                          "lost": 1, "fec_recovered": 1, "concealed_ms": 0.0, "delay_ms": 42.0, "target_delay_ms": 40.0,
-                         "jitter_ms": 3.1, "underruns": 0}]},
+                         "jitter_ms": 3.1, "underruns": 0, "sync_hold_ms": null}],
+              "video_sinks": [{"sink": 57, "client": "1204998712233918464", "kind": "stream", "stream_key": "...",
+                               "codec": "AV1", "decoder": "av1 (vaapi)", "hardware": true, "failed": false, "width": 1920, "height": 1080,
+                               "packets": 52811, "bytes": 61022310, "bitrate_bps": 5120334, "packets_lost": 0, "loss_fraction": 0.0,
+                               "nacks": 2, "plis": 1, "key_frames": 1,
+                               "decrypt_drops": {"no_key": 0, "auth": 0, "replay": 0, "no_trailer": 0, "malformed": 0},
+                               "frames_received": 598, "frames_decoded": 598, "frames_presented": 597,
+                               "frames_dropped": {"incomplete": 0, "behind": 0, "decode": 0, "late": 1, "no_surface": 0},
+                               "received_fps": 60.0, "decoded_fps": 60.0, "presented_fps": 60.0, "jitter_ms": 4.2,
+                               "buffer_delay_ms": 21.7, "decode_ms_median": 2.1, "decode_ms_max": 3.8, "sync_offset_ms": 3.0,
+                               "surfaces_held": 2}]},
   "speaker": {"lead_ms": 10.7, "underruns": 0},
   "t_ms": 12045.2}}
 ```
@@ -1949,10 +2443,11 @@ The playout's figures (`lost` to `underruns`) are 0 until the stream first playe
 `error` as in a share, with `sink` on errors about one sink. Not fatal: every refused request
 (see "Order, answers and errors"), a request of a share, a second `open_voice` or
 `open_voice_preview`, a key, sink or device request that does not fit. Devices that cannot be
-opened or are lost are `mic_device` and `speaker_device`, never an `error`. Fatal: a protocol
-other than 1, a failed `open_voice` or `open_voice_preview`, `open_voice` in a sidecar without
-voice, a microphone or receive session that fails after it opened (its source included), a
-thread of the sidecar that ends without closing.
+opened or are lost are `mic_device` and `speaker_device`, never an `error`; a video sink that
+cannot go on is `video_sink_failed`, never an `error`. Fatal: a protocol other than 1, a failed
+`open_voice` or `open_voice_preview`, `open_voice` in a sidecar without voice, a microphone or
+receive session that fails after it opened (its source included), a thread of the sidecar that
+ends without closing (a video sink's own threads excepted: their end is `video_sink_failed`).
 
 `closed`: `close`, `end_of_input`, `error` and `disconnected` (the send or the receive
 transport stopped by itself), with the exit statuses of a share.
@@ -1961,4 +2456,295 @@ transport stopped by itself), with the exit statuses of a share.
 {"error": {"message": "add_sink: sink 41 has mid 3 or SSRC 30419112 already", "fatal": false, "sink": 41, "t_ms": 8120.6}}
 {"error": {"message": "recv_key: key is not base64", "fatal": false, "t_ms": 8122.0}}
 {"error": {"message": "open_voice: missing field `gate_threshold`", "fatal": true, "t_ms": 0.4}}
+{"error": {"message": "add_video_sink: VP8 is not received here", "fatal": false, "sink": 61, "t_ms": 9310.2}}
+{"error": {"message": "set_sink_audio: sink 41 is a microphone", "fatal": false, "sink": 41, "t_ms": 9402.7}}
+```
+
+## The frame channel
+
+The transport of pictures from a voice process to the Electron host. It exists because Electron
+shows a picture by importing a GPU surface another process made; a host that presents pictures
+in the engine's own process (a native UI) takes the same surfaces there and does not use this
+channel.
+
+The channel ends in the renderer process of the window that shows the pictures, never in the
+Electron main process: the window's preload receives each picture's handles, imports them as
+textures and hands the page the pictures (on Linux through the host's frame bridge, a native
+module; on Windows with Node's own pipes). The main process only sets the channel up: it tells
+the window the pid of its voice process and tells the voice process where to connect. The
+windows that use the channel run with `sandbox: false`, so their renderer process can load the
+bridge and, on Linux, shares the network and pid namespaces of the main process and the voice
+process: the channel's socket lives in the network namespace, and its peer check compares pids.
+One channel per window; a pop-out shares its opener's renderer process, and with it the
+opener's channel.
+
+### What holds
+
+- A voice process opened with `"video": true` hands out every picture of its video sinks on the
+  frame channel, and nowhere else: never on stdout, which is written by the loop that serves the
+  voice's requests, so a host slow to take pictures would hold up the voice.
+- Every picture is a GPU surface, named by handles the window's process can import: on Linux
+  the DMA-BUF planes of the surface, on Windows a shared NT handle of a D3D11 texture. A hardware
+  decoder's picture is handed out as the decoder made it (on Windows after one copy on the GPU
+  into a texture that can be shared); a software decoder's picture is uploaded into a surface of
+  the same kind first. No picture is ever handed out as pixels in memory.
+- A picture is handed out at its presentation time (see "Sync"), within 2 ms. The host shows
+  each picture as soon as it has it, the newest at the next frame it composites, and keeps no
+  timing of its own.
+- The channel never blocks the sidecar: a host that falls behind loses pictures, never voice.
+
+### Setting the channel up (Linux)
+
+1. The window listens on an abstract Unix socket of type `SOCK_SEQPACKET` named `pylon-frames-`
+   and 32 lowercase hex digits from the kernel's random source (an abstract name has no file and
+   goes with its socket).
+2. The host writes `frame_channel` with that name to the window's voice process. The Electron
+   main process writes it only to the voice process it started for the window that asks, with
+   that window's name, so a window can bring no other process's pictures to itself.
+3. The voice process connects. The window takes the connection only from its voice process: the
+   peer's pid as the kernel recorded it at the connect (`SO_PEERCRED`) must be the pid the window
+   was given; any other peer is closed at once and the window goes on listening. Once its voice
+   process is connected the window stops listening: a channel has one peer.
+
+### `frame_channel`
+
+Host to sidecar: connect to the window's channel.
+
+| field | type | |
+|---|---|---|
+| `name` | string | required: on Linux the abstract socket name the window listens on, without the leading zero byte, 1 to 107 printable ASCII characters; on Windows the pipe's name (see "Windows") |
+| `secret` | string | Windows only, required there: 32 lowercase hex digits the main process made for this channel and gave the window and the voice process only (see "Windows"). Absent on Linux, where the socket's credentials check the peer |
+
+Only in a sidecar built with the `video` feature, after `hello` (before it: `hello must come
+first`). Connected: no answer; the window learns it on its own end. Where the sidecar hands no
+picture out (Windows until its transport is in, see "Windows"; `hello` then has no `video`) every
+`frame_channel` is refused, an error that is not fatal: `frame_channel: pictures are not handed
+out on this system`. Refused otherwise, an error that is not fatal, the channel there was kept: a
+body other than the system's (on Linux one `name`, a `secret` included: `frame_channel: the body
+is {"name": <the host's socket name>}`; on Windows `name` and `secret`: `frame_channel: the body
+is {"name": <the window's pipe name>, "secret": <32 lowercase hex digits>}`), a name that is not one
+(`frame_channel: not a frame channel name`), a name nobody listens on, or a listener whose accept
+queue does not take the connection within 500 ms (`frame_channel: ` and the system's reason). A `frame_channel` that connects replaces the channel there was, which ends
+(see "When a channel ends").
+
+```json
+{"frame_channel": {"name": "pylon-frames-5f0c3a9e11d24b7c8a60f3e2d9b41c07"}}
+```
+
+### Messages
+
+One message on the socket is one JSON object (UTF-8) of at most 4096 bytes; the socket keeps
+the messages' boundaries, so there is no other framing.
+
+From the sidecar, only pictures: `{"picture": {...}}`, with the picture's descriptors beside it
+as `SCM_RIGHTS`, one per plane, in plane order (two planes of one buffer come as two
+descriptors). From the host, only releases: `{"release": {"frame": <id>}}`, or
+`{"release": {"frames": [<id>, ...]}}` for several at once. Any other message is logged and
+ignored, and descriptors sent to the sidecar are closed unread.
+
+A picture carries:
+
+| field | |
+|---|---|
+| `sink` | the video sink, as `add_video_sink` gave it |
+| `frame` | the picture's id: an integer, increasing in the process, never used twice. The release names it |
+| `width`, `height` | the surface's size (its coded size) |
+| `visible` | `{"x", "y", "width", "height"}`: the part of the surface that is the picture (a 1080-line H264 picture is coded 1088 lines high) |
+| `format` | `"nv12"`: 8-bit 4:2:0, two planes, the luma and then the interleaved chroma at half the size |
+| `color_space` | `{"primaries", "transfer", "matrix", "full_range"}`: the first three as the code points of ITU-T H.273 (1 is BT.709, 2 unspecified, 6 BT.601 525-line), as the stream's bitstream states them, 2 where it states none; `full_range` a boolean, `false` when the stream states none |
+| `timestamp_us` | the presentation time, in microseconds since the sidecar started (the clock of `t_ms`), increasing within a sink |
+| `handle` | Linux: `{"modifier": "0x" and 16 hex digits, "planes": [{"offset", "stride", "size"}, ...]}`, one plane object per descriptor, in the same order. Windows: `{"nt_handle": <the handle's value in the window's process>}` |
+| `test` | only from the synthetic picture source (below) |
+
+```json
+{"picture": {"sink": 57, "frame": 812, "width": 1920, "height": 1088,
+  "visible": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "format": "nv12",
+  "color_space": {"primaries": 1, "transfer": 1, "matrix": 1, "full_range": false},
+  "timestamp_us": 41730215,
+  "handle": {"modifier": "0x0000000000000000",
+             "planes": [{"offset": 0, "stride": 2048, "size": 2228224},
+                        {"offset": 2228224, "stride": 2048, "size": 1114112}]}}}
+{"release": {"frame": 812}}
+{"release": {"frames": [813, 814]}}
+```
+
+### The layout and the visible size
+
+On Linux every picture on this channel is LINEAR: `modifier` `0x0000000000000000`. Chromium
+imports an NV12 DMA-BUF through GBM and samples its two planes as separate images; with the
+tiled layouts AMD's radeonsi driver gives NV12 surfaces, the chroma plane is then read from the
+wrong places (the brightness of the picture is right, its colour wrong), and with LINEAR it is
+right. The voice process has its hardware decoders write LINEAR surfaces themselves, so the
+layout costs no copy. The host imports each picture with the modifier the picture states.
+
+`width` and `height` are the surface's coded size, `visible` the picture in it. A host whose
+import takes the coded size as the picture's own size (Electron's does: a 1080-line picture coded
+1088 lines high would show its coded lines, stretched) gives the import the visible rectangle's
+extent, `visible.x + visible.width` by `visible.y + visible.height`, as the coded size, and the
+planes' offsets and strides as they are: the lines below the picture are then never shown.
+
+### Handles and release
+
+- On Linux every descriptor the host receives is its own: it closes each once it has imported the
+  picture (an import holds duplicates of its own) or once it drops the picture without
+  importing it. A surface's handles come with every picture that uses it; the host keeps no
+  import from one picture to the next.
+- The host returns each picture exactly once, by its `frame`, when every use of it is over (in
+  Electron: when the imported texture's release callback has come, every `VideoFrame` made from
+  it closed and the GPU done with it), not before. A picture the host cannot take as it comes
+  (behind, or its page going) has its descriptors closed and is released at once.
+- Until its release the sidecar never writes into that surface. Each sink has its own pool of
+  surfaces: what its decoder keeps for reference, and 24 more shared by the presenter and the
+  host. The host may hold any of those 24 (ordinary running holds 1 to 3); a decoded picture is
+  dropped (`frames_dropped.no_surface`) only when all 24 are out, until a release or presentation
+  frees one. `surfaces_held` in `stats` tells how many the host holds.
+- A release of a picture the channel does not hold (unknown, released already, of a sink
+  removed, carried by an earlier channel) is ignored.
+- After `remove_sink`, after `video_sink_failed` and at `close`, the sidecar waits for no
+  release of that sink's pictures. A surface the host still holds stays valid for it: the
+  memory lives as long as any process holds a handle to it.
+- The sidecar sends without waiting: a picture that finds the socket's buffer full (the host is
+  behind) is dropped, and its surface is the sink's again at once.
+
+### When a channel ends
+
+A channel ends when the window closes its end (its page reloads or leaves, the window closes,
+the page closes the channel), when the window's renderer process goes, when the voice process
+exits, or when a new `frame_channel` replaces it.
+
+- Every picture the channel carried that the host had not released is the sidecar's again at
+  once, and the sidecar may write new pictures into those surfaces. Their memory stays valid as
+  long as the host holds a handle to it, but not their content: a host ends a channel only when
+  it shows none of its pictures any more.
+- The host sends nothing on a channel it ended, and releases none of its pictures on another. A
+  host whose release of a picture can come after it is gone closes its end first and makes no
+  call after: in Electron a reload tears down the page's context and the preload's Node, and
+  Electron still runs the release callbacks of textures the page held after that, so the window
+  closes its channel as its context is released and its callbacks then send nothing. The end
+  returns every picture.
+- The sinks and the voice go on. With no channel a picture is dropped and its surface goes back
+  at once. A host that wants pictures again sends `frame_channel` with a new name. (The Electron
+  host closes a window's voice process when the window's page leaves or its renderer process
+  goes.)
+
+### Windows
+
+Designed, not yet built or run. The set-up runs in the same direction as on Linux, with the same
+request; what differs is the transport, how a picture's handle reaches the window, and the peer
+check. The rest of the channel is the same code on both systems (the picture's message, the
+pictures held until released, the releases); each system has its own transport behind one small
+face. Until the Windows transport is in and shown to work there, a Windows sidecar says no `video`
+in `hello` and refuses `frame_channel` (see `frame_channel`): its pictures stay with the host.
+
+- **The pipe.** The window's preload listens on a named pipe `\\.\pipe\pylon-frames-` and 32
+  lowercase hex digits, made with Node's `net` (an unsandboxed preload can; no native module is
+  needed on Windows). `frame_channel`'s `name` is that pipe's name. The voice process connects as
+  the pipe's client.
+- **The peer check: a secret.** The main process makes 32 lowercase hex digits for each channel
+  from the system's random source and gives them to the window and to the voice process only (in
+  `frame_channel`'s `secret`). The voice process writes `{"secret": "<the 32 hex>"}` as the
+  channel's first message. The window closes a connection whose first message is not exactly
+  that, and goes on listening; it stops listening once the voice process is connected. A
+  stranger that connects first can then neither feed the window nor keep the voice process out.
+- **Messages.** As on Linux, one JSON object per message, but as lines: a pipe Node opens is a
+  byte stream, so each message ends with `\n` (the objects contain none). No descriptors travel
+  beside them.
+- **Handles.** Each picture is a D3D11 texture made with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` on
+  the adapter Electron's GPU process composites on (a hardware decoder's picture is copied into
+  one on the GPU, the decoder's texture array cannot be shared slice by slice). The voice process
+  learns the window's process from the pipe (`GetNamedPipeServerProcessId`), opens it with
+  `PROCESS_DUP_HANDLE`, duplicates the texture's shared NT handle into it, and sends the value
+  in the window's process as `handle: {"nt_handle"}`. Electron's import duplicates the handle
+  again for itself; the window does not close the one it was given (it could not, without
+  native code): the voice process closes its copy in the window's process once the picture is
+  released (`DuplicateHandle` with `DUPLICATE_CLOSE_SOURCE`), and every copy still open there
+  when the channel ends.
+- **Ordering the GPU's work.** Proposed: each shared texture also carries a keyed mutex
+  (`D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`), the voice process holding key 0 around its copy into
+  it, so Chromium's reads come after the copy across the two devices; without one the voice
+  process waits for its copy to finish before each hand-out.
+- **The layout and the visible size.** No layout question exists there (an NV12 texture has
+  one); the visible size rule is the same.
+- Release, the pool, and the end of a channel: as on Linux.
+
+What a live run on a Windows machine must still establish:
+- an NV12 shared texture, with and without a keyed mutex, imports and shows the test pattern's
+  bars, range patches and frame number right, and the visible size rule holds;
+- whether Chromium's import requires, accepts or ignores the keyed mutex;
+- the voice process may open the renderer process with `PROCESS_DUP_HANDLE` (a renderer with
+  `sandbox: false` runs with the user's own token);
+- the main and renderer processes' handle counts stay flat over five minutes (no copy left
+  open), and their CPU at 1080p60 and at one 1440p60 with four 720p30;
+- on an integrated GPU (Intel UHD 620), whether the GPU process keeps up, and whether a GPU
+  process crash or a device removal happens over five minutes;
+- the time of the copy into the shared texture per picture.
+
+### The synthetic picture source
+
+Under `--test-hooks` only, a voice process can hand out pictures with no call and no media: a
+test pattern drawn on the CPU, uploaded into a pool of NV12 surfaces and handed, as a sink's
+decoded pictures are, to a presenter of the sources' own, which hands each out on the frame
+channel at its moment on the picture's own timing (no sound to follow), through the same output as
+a call's pictures. It runs the hand-out, the channel and the host's import end to end and
+measures them. Where no picture is handed out (see `frame_channel`) each request is refused
+(`test_video_source: pictures are not handed out on this system`). Its requests come after `hello`; without `--test-hooks` each is refused, an error
+that is not fatal (`test_video_source is refused without --test-hooks`).
+
+`test_video_source` starts a source; no answer:
+
+| field | type | |
+|---|---|---|
+| `sink` | integer | required: the pictures' `sink`; any number no other source and no video sink of the process uses (no video sink is needed; the channel counts a sink's pictures by it) |
+| `width`, `height` | integer | required: the picture, 16 to 7680 by 16 to 4320, both even, and large enough for the pattern (below): from 132x42 |
+| `fps` | integer | required: 1 to 240 pictures a second |
+| `coded_height` | integer | the surfaces' height, even, at least `height`. Default `height` rounded up to a multiple of 16 |
+| `surfaces` | integer | the pool, 1 to 64. Default the number of surfaces a video sink has beyond its decoder's own: those it lends the host and those its pictures wait in at the presenter (24) |
+| `modifiers` | array | the surfaces' layout: DRM format modifiers the driver may choose from, as numbers or `"0x"` strings. Default `[0]`, LINEAR, the channel's layout |
+| `pattern` | string | `"chroma-ramp"`: a still diagnostic picture whose chroma says where it is (Cb a ramp across, Cr a ramp down) in place of the pattern |
+
+Refused, an error that is not fatal: a missing or out-of-range field
+(`test_video_source: a 17x9 picture`, `test_video_source: coded_height, fps or surfaces out of
+range`), a size the pattern is not drawn right at (`test_video_source: a 64x64 picture is too
+small for the pattern`), a `sink` a source has (`test_video_source: sink 901 exists`). The
+pattern is drawn right when the 32 cells of the picture's number, each `width / 48` pixels
+rounded down to even and at least 4, starting one cell in from the left, end inside the width (so
+at least 132 wide), and their two rows, from the line at 55 % of the height, end by the line where
+the moving bar's band starts, at 72 % (both lines rounded down to even). So a wider picture needs
+more lines: from 42 at up to 287 wide, 64 at 288 to 383, 298 at 1280, 464 at 1920, 606 at 2560,
+1876 at 7680; that rounding refuses up to three heights within 8 lines above each of those.
+
+The pattern (BT.709, limited range): 75 % colour bars over the top half, a row of range patches
+(black, 100 % white, mid grey), the picture's number as 32 cells (white 1, black 0, most
+significant first) with its complement beneath, a white bar that moves 8 pixels a picture, the
+last two visible lines green, and the coded lines below the visible picture red. Each picture
+carries `test`: `pattern_frame` (the source's own number of the picture: a picture it skipped or
+dropped leaves a gap), `fps`, `handed_out_unix_us` (the hand-out on the system clock, in
+microseconds since 1970), `surface` (the pool surface's id) and `held` (the source's surfaces the
+host held then). A source that falls more than a picture behind skips to the picture due.
+
+`test_video_source_stop` (`{"sink"}`) stops a source; its pictures the host still holds are let
+go as at `remove_sink`. Refused: a sink no source has.
+
+`test_video_source_stats` (`{}`) is answered `{"test_video_source_stats": {"sinks": [...],
+"channel_open", "held_total", "t_ms"}}`: per source, its `sink`, `width`, `height`, `coded_height`,
+`fps`, `surfaces`; totals since it started: `handed_out`, `dropped_no_surface`,
+`dropped_behind` (the socket's buffer full), `dropped_closed` (no channel), `late` (pictures
+skipped, or that found the presenter's queue full), `released`; `held` (the host's) now and
+`held_max` (the most of its surfaces out at once, at the presenter or the host) since the last
+`test_video_source_stats`; and
+since the last one, `{"p50", "p95", "p99", "max", "count"}` in milliseconds or `null` without
+pictures: `release_ms` (hand-out to release), `upload_ms`, `export_ms`, `send_ms`.
+`channel_open`: whether a channel is connected; `held_total`: the pictures the host holds.
+
+A call of a source that touches the GPU and does not return within 3 s ends the process (GPU
+work that hangs has taken a video engine down).
+
+```json
+{"test_video_source": {"sink": 1, "width": 1920, "height": 1080, "coded_height": 1088, "fps": 60}}
+{"test_video_source_stats": {}}
+{"test_video_source_stats": {"sinks": [{"sink": 1, "width": 1920, "height": 1080, "coded_height": 1088, "fps": 60,
+  "surfaces": 24, "handed_out": 3612, "dropped_no_surface": 0, "dropped_behind": 0, "dropped_closed": 0, "late": 0,
+  "released": 3609, "held": 3, "held_max": 3, "release_ms": {"p50": 17.5, "p95": 26.2, "p99": 32.6, "max": 34.0, "count": 600},
+  "upload_ms": {...}, "export_ms": {...}, "send_ms": {...}}], "channel_open": true, "held_total": 3, "t_ms": 64210.5}}
+{"test_video_source_stop": {"sink": 1}}
 ```

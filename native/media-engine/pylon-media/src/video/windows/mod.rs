@@ -1,28 +1,43 @@
 // The video pipeline's Windows half: raw frames as BGRA D3D11 textures on one device, our own
 // D3D11 video processor, libavcodec's Quick Sync or NVENC encoder, the pattern producer's upload,
-// and with the `capture` feature Windows Graphics Capture (`capture/`).
+// and with the `capture` feature Windows Graphics Capture (`capture/`). With `decode` the decoder's
+// D3D11 device (device.rs) and the shareable textures its pictures are handed out in (textures.rs);
+// a build with `decode` and without `encode` has only those.
 
 #[cfg(feature = "capture")]
 pub mod capture;
+#[cfg(feature = "encode")]
 mod convert;
-mod device;
+pub(super) mod device;
+#[cfg(feature = "encode")]
 mod encoder;
+#[cfg(feature = "encode")]
 mod pattern;
+#[cfg(feature = "encode")]
 mod preview;
+#[cfg(feature = "decode")]
+pub(super) mod textures;
 
+#[cfg(feature = "encode")]
 use std::time::Instant;
 
+#[cfg(feature = "encode")]
 use ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
+#[cfg(feature = "encode")]
 use super::{EncoderConfig, PatternKind, RawFrame, VideoPipeline};
+#[cfg(feature = "encode")]
 use crate::{Error, source::Source};
 
+#[cfg(feature = "encode")]
 pub use encoder::D3d11Encoder;
+#[cfg(feature = "encode")]
 pub use pattern::PatternProducer;
 
 /// A raw frame on the GPU: a BGRA texture on the pipeline's D3D11 device. The picture is
 /// the top left `width` by `height` of the texture, which may be larger (a captured window that
 /// shrank).
+#[cfg(feature = "encode")]
 #[derive(Debug)]
 pub struct D3d11Frame {
     pub texture: ID3D11Texture2D,
@@ -36,15 +51,18 @@ pub struct D3d11Frame {
 }
 
 /// Something a frame keeps alive until it is dropped.
+#[cfg(feature = "encode")]
 #[cfg_attr(not(feature = "capture"), allow(dead_code))]
 pub(crate) struct Hold(#[allow(dead_code)] pub(crate) Box<dyn Send + Sync>);
 
+#[cfg(feature = "encode")]
 impl std::fmt::Debug for Hold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Hold")
     }
 }
 
+#[cfg(feature = "encode")]
 impl RawFrame for D3d11Frame {
     fn capture_time(&self) -> Instant {
         self.capture_time
@@ -53,6 +71,7 @@ impl RawFrame for D3d11Frame {
 
 /// The pattern source of the protocol: a test pattern through the hardware encoder, with the flash
 /// from `flash`'s epoch on when it is given. H264 only: there is no AV1 encoder on Windows.
+#[cfg(feature = "encode")]
 #[allow(clippy::too_many_arguments)]
 pub fn pattern_source(
     width: u32,
@@ -86,6 +105,7 @@ pub fn pattern_source(
 }
 
 /// The encoders here are H264's, Constrained Baseline or High.
+#[cfg(feature = "encode")]
 pub(crate) fn refuse_other_than_h264(codec: crate::VideoCodec) -> Result<(), Error> {
     match codec {
         crate::VideoCodec::H264 | crate::VideoCodec::H264High => Ok(()),
@@ -93,7 +113,7 @@ pub(crate) fn refuse_other_than_h264(codec: crate::VideoCodec) -> Result<(), Err
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encode"))]
 mod tests {
     use super::*;
     use crate::{

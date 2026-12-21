@@ -31,6 +31,11 @@
 # one fails, then one table is printed and the exit status is 1 if any step failed. Logs of the
 # steps are kept in a temporary folder whose path is printed (removed when everything passed).
 #
+# pylon-media is built with its `audio` and `decode` features: the decode tests run FFmpeg's software
+# decoders from the dev shell. native/voice builds it with the same two (pylon-voice-cli decodes the
+# video it watches), so FFmpeg and libva are linked there too. The `encode` and `capture` features
+# open the GPU and are not built.
+#
 # Re-enters the repository's nix dev shell when it is not in one, so it can be called from
 # anywhere. Never runs #[ignore] tests (those of native/media-engine touch the GPU).
 #
@@ -225,7 +230,7 @@ PY
 }
 
 clippy_voice() { clippy_ws voice --workspace; }
-clippy_engine() { clippy_ws media-engine -p pylon-media --features audio -p pylon-media-host --features pylon-media-host/voice; }
+clippy_engine() { clippy_ws media-engine -p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count; }
 clippy_core() { clippy_ws audio-capture-core; }
 
 # ---- tests -------------------------------------------------------------------------------
@@ -259,7 +264,7 @@ tests_ws() {
 }
 
 tests_voice() { tests_ws voice; }
-tests_engine() { tests_ws media-engine -p pylon-media --features audio -p pylon-media-host --features pylon-media-host/voice; }
+tests_engine() { tests_ws media-engine -p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count; }
 tests_core() { tests_ws audio-capture-core; }
 
 # ---- js ----------------------------------------------------------------------------------
@@ -272,7 +277,14 @@ js_checks() {
     src/renderer/src/lib/e2ee/engineKids.test.mjs src/renderer/src/lib/e2ee/receiveKeys.test.mjs \
     src/renderer/src/lib/e2ee/receiveKeys.worker.test.mjs \
     src/renderer/src/components/nativeVoiceAudio.test.mjs \
-    src/renderer/src/lib/soup/nativePlayout.test.mjs src/renderer/src/lib/soup/nativeVoiceStats.test.mjs || rc=1
+    src/renderer/src/lib/soup/nativePlayout.test.mjs src/renderer/src/lib/soup/nativeVoiceStats.test.mjs \
+    src/main/frameBridgePath.test.mjs src/main/nativeMediaSetting.test.mjs \
+    src/main/fakeVoiceSidecar.test.mjs src/renderer/src/lib/soup/nativeVoiceVideo.test.mjs \
+    src/preload/nativeVideo.test.mjs src/renderer/src/lib/soup/nativeVideo.test.mjs \
+    src/renderer/src/lib/soup/nativeStreams.test.mjs src/renderer/src/lib/soup/nativeStreamRows.test.mjs \
+    src/renderer/src/lib/soup/nativeFrames.test.mjs \
+    src/renderer/src/lib/streamDebugInfo.test.mjs src/renderer/src/lib/streamTiles.test.mjs \
+    src/renderer/src/lib/soup/senderCodecDowngrade.test.mjs || rc=1
   for f in src/renderer/src/lib/e2ee/*.js src/renderer/src/lib/soup/*.js src/renderer/src/lib/soup/*.mjs src/renderer/src/lib/e2ee/*.mjs \
     src/main/*.js src/main/*.mjs src/preload/*.js; do
     [ -f "$f" ] || continue

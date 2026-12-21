@@ -1,11 +1,12 @@
-// The event socket frames that join voice and get a ticket, and the capabilities an Opus-only
-// client sends, against the shapes the backend and the node read and write.
+// The event socket frames that join voice, get a ticket and ask to watch a stream, and the
+// capabilities an Opus-only client sends, against the shapes the backend and the node read and
+// write.
 
 use pylon_voice_signal::{
-    Snowflake,
+    Snowflake, StreamKey,
     capabilities::opus_receive_capabilities,
     events::{
-        self, ChannelType, ErrorData, EventFrame, Identified, Ready, VoiceTicket,
+        self, ChannelType, ErrorData, EventFrame, Identified, Ready, StreamWatching, VoiceTicket,
         find_voice_channel, is_ticket_request_op, op, voice_socket_url,
     },
 };
@@ -45,6 +46,51 @@ fn the_join_and_ticket_requests_are_the_frames_the_electron_client_sends() {
     assert_eq!(
         parse(&events::heartbeat(None)),
         json!({ "op": 2, "data": null })
+    );
+}
+
+#[test]
+fn the_watch_and_its_giving_back_are_the_frames_the_electron_client_sends() {
+    let key: StreamKey = serde_json::from_value(json!("200:3:screen")).unwrap();
+    // StreamRequest.watch with the nonce createStreamRequests adds.
+    assert_eq!(
+        parse(&events::watch_stream(&key, "c-4")),
+        json!({ "op": 9, "data": { "stream_key": "200:3:screen" }, "nonce": "c-4" })
+    );
+    // StreamRequest.stopWatching, sent without a nonce: nothing answers it.
+    assert_eq!(
+        parse(&events::stop_watching_stream(&key)),
+        json!({ "op": 10, "data": { "stream_key": "200:3:screen" } })
+    );
+}
+
+#[test]
+fn the_watch_is_answered_by_op_13_with_its_key_and_refused_by_op_0_naming_op_9() {
+    let granted =
+        EventFrame::parse(r#"{"op":13,"data":{"stream_key":"200:3:screen"},"nonce":"c-4"}"#)
+            .unwrap();
+    assert_eq!(granted.op, op::STREAM_WATCHING);
+    assert_eq!(granted.nonce.as_deref(), Some("c-4"));
+    let watching: StreamWatching = serde_json::from_value(granted.data).unwrap();
+    assert_eq!(watching.stream_key.as_str(), "200:3:screen");
+
+    let refused = EventFrame::parse(
+        r#"{"op":0,"data":{"op":9,"code":"stream_not_found","message":"Stream not found"},"nonce":"c-4"}"#,
+    )
+    .unwrap();
+    let error: ErrorData = serde_json::from_value(refused.data).unwrap();
+    assert_eq!(
+        (error.op, error.code.as_str()),
+        (Some(op::WATCH_STREAM), "stream_not_found")
+    );
+    assert!(!is_ticket_request_op(error.op));
+    assert_eq!(
+        (
+            op::WATCH_STREAM,
+            op::STOP_WATCHING_STREAM,
+            op::STREAM_WATCHING
+        ),
+        (9, 10, 13)
     );
 }
 

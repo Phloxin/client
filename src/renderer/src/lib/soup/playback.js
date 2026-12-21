@@ -141,7 +141,8 @@ function watchPlaybackContext(context) {
 
 function hasLiveRemoteAudio() {
   for (const entry of getRemoteConsumers().values()) {
-    if (entry.kind === 'audio') return true
+    // A stream's sound the native call plays has no graph here.
+    if (entry.kind === 'audio' && !entry.native) return true
   }
   return false
 }
@@ -221,7 +222,9 @@ function checkPlayback() {
 // outside the graph and keep their tracks; buildAudioGraph creates the
 // context (with the selected sink) on first use.
 function replacePlaybackContext(previous) {
-  const entries = [...getRemoteConsumers().values()].filter((entry) => entry.kind === 'audio')
+  const entries = [...getRemoteConsumers().values()].filter(
+    (entry) => entry.kind === 'audio' && !entry.native
+  )
   for (const entry of entries) teardownAudioGraph(entry)
   playbackContext = null
   previous.close().catch(() => {})
@@ -470,13 +473,18 @@ function syncNativeState() {
   nativePlayout.sync({
     volume: masterVolume,
     deafened: soundMuted,
-    stateOf: (clientId) => nativeStreamState(clientAudioOverrides.get(clientId))
+    stateOf: (clientId) => nativeStreamState(clientAudioOverrides.get(clientId)),
+    // A stream's sound: the sharer's stream volume and mute; the output volume is the process's
+    // on top, and deafen does not reach it.
+    streamStateOf: (clientId) => nativeStreamState(streamAudioOverrides.get(clientId))
   })
 }
 
-// `target`: { sinks() -> iterable of { clientId }, setStream(params), setOutput(params) } of the
-// native call that plays the others' microphones now; null when none does. Attaching writes the
-// output and every person's state to it once.
+// `target`: { sinks() -> iterable of { clientId }, streamSinks() -> iterable of { sinkNode,
+// clientId }, setStream(params), setOutput(params), setSinkAudio(params), setStreamBus(params) }
+// of the native call that plays the others' microphones and the streams' sounds it receives now;
+// null when none does. Attaching writes the output, every person's state and every stream sound's
+// state to it once, and the stream bus when attenuation has it down.
 export function setNativePlayout(target) {
   if (target) {
     nativePlayout.attach(target)
@@ -498,6 +506,17 @@ export function nativeSinksChanged() {
 // A person's volume and mute as add_sink takes them ({ gain, muted }).
 export function nativeStreamStateFor(clientId) {
   return nativeStreamState(clientAudioOverrides.get(clientId == null ? null : String(clientId)))
+}
+
+// A sharer's stream volume and mute as add_sink takes them for a stream's sound ({ gain, muted }).
+export function nativeStreamSoundStateFor(clientId) {
+  return nativeStreamState(streamAudioOverrides.get(clientId == null ? null : String(clientId)))
+}
+
+// A stream's sound the native call now plays was added with `state` (add_sink carried it).
+export function nativeStreamSoundAdded(sinkNode, state) {
+  nativePlayout.streamSinkAdded(sinkNode, state)
+  nativeSinksChanged()
 }
 
 // The output volume (0..1) for a native call's open.
@@ -583,6 +602,9 @@ function currentDuckTarget() {
 // which creates and resumes one: without a bus there is nothing to duck, and
 // the next stream's bus starts at the right gain.
 function applyStreamDuck() {
+  // The native call's bus carries the sounds of the streams it plays; it moves whether or not one
+  // plays now, so that the next starts at the right gain.
+  if (nativePlayout.attached) nativePlayout.setBus(currentDuckTarget())
   // A dropped or replaced context's bus would keep the closed context alive.
   if (streamBus && streamBus.context !== playbackContext) streamBus = null
   if (!streamBus) return
@@ -668,6 +690,8 @@ export function getAttenuationSnapshot() {
     selfTalking,
     target: currentDuckTarget(),
     busGain: bus ? bus.node.gain.value : null,
+    // The native call's bus: the gain last scheduled for it, or null without a native call.
+    nativeBusTarget: nativePlayout.attached ? nativePlayout.busTarget : null,
     talkers: remoteTalkers()
   }
 }

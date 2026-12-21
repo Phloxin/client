@@ -2,18 +2,29 @@
 // every change returns the steps to take on the voice socket and in the receiving session, which
 // the caller takes.
 //
-// Only other members' microphones get a sink, as soon as the receive transport is connected, as
-// the Electron client receives every microphone the moment it exists. A sink goes through the
-// Electron client's steps for audio (soup/index.js, `createSinkFor`): CreateSink; then the sink
-// joins the receiving session before the node is asked to start it flowing (ConfigureSink with
-// `paused: false`, since the node makes every sink paused), so its first packet is not dropped as
-// unknown.
+// Other members' microphones get a sink, as soon as the receive transport is connected, as the
+// Electron client receives every microphone the moment it exists; with `--watch` (diagnostics),
+// so do their webcams or streams, through the same steps, and with streams watched their sound
+// too, so that a watched share's picture can be held to the sound played with it. A sink goes
+// through the Electron client's steps for audio (soup/index.js, `createSinkFor`): CreateSink; then
+// the sink joins the receiving session before the node is asked to start it flowing
+// (ConfigureSink with `paused: false`, since the node makes every sink paused), so its first
+// packet is not dropped as unknown.
 //
 // A sink that fails (its CreateSink or ConfigureSink refused, or the receiving session not taking
 // it) is made again after a short wait, as the Electron client retries a microphone's sink
 // (`ensureAudioSink`): 250 ms, 750 ms, then 2 s (`life::SINK_RETRY_DELAYS`). After that its source
 // goes without a sink until a new snapshot lists it again; the call goes on. A sink refused
 // because its source is gone is not retried: the SourcesRemoved is on its way.
+//
+// A stream's sources (its picture and its sound) get a sink only once the backend has granted us
+// a watch of the stream, as in the Electron client (soup/index.js, `ensureStreamWatch` and
+// `requestSink`): the grant is asked on the event socket (op 9) as soon as one of the stream's
+// sources is seen, once per stream, and the stream's sinks are asked of the node when it is
+// answered (op 13). A refusal is not asked again until a new snapshot lists the channel. A sink
+// the node denies for want of the grant asks for it again, once until a new snapshot. A grant that
+// comes when nothing of its stream is wanted any more is given back (op 10); one whose stream's
+// sources all went goes with them, and leaving takes every grant back, so neither says anything.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,7 +33,7 @@ use std::{
 
 use pylon_media::SinkId;
 use pylon_voice_signal::{
-    LocalId, NodeId, Snowflake, Source, SourceType, Ticket, life::sink_retry_delay,
+    LocalId, NodeId, Snowflake, Source, SourceType, StreamKey, Ticket, life::sink_retry_delay,
 };
 
 /// What becomes of a source whose sink failed.
@@ -45,6 +56,27 @@ pub enum Step {
     Close(LocalId),
     /// Take this sink out of the receiving session.
     Remove(SinkId),
+    /// Ask the backend for the grant to watch this stream (event socket op 9), and report its
+    /// answer with `granted` or `refused`.
+    Watch(StreamKey),
+    /// Give this stream's grant back (event socket op 10): nothing of it is wanted any more.
+    StopWatching(StreamKey),
+}
+
+/// Where the backend's grant to watch a stream stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grant {
+    /// Op 9 sent, not answered yet.
+    Asked,
+    /// Op 13 came: the node takes sinks on the stream's sources.
+    Granted,
+    /// The backend refused it: not asked again until a new snapshot.
+    Refused,
+}
+
+/// Whether `source` is a stream's, its picture or its sound: its sink needs the stream's grant.
+fn of_a_stream(source: &Source) -> bool {
+    matches!(source.kind, SourceType::Stream | SourceType::StreamAudio)
 }
 
 /// Where a CreateSink's answer leads.
@@ -87,8 +119,12 @@ impl Sink {
 
 #[derive(Debug, Default)]
 pub struct Sinks {
-    /// Other members' microphones, by source, with their owner.
-    mics: BTreeMap<NodeId, Snowflake>,
+    /// The sources received: other members' microphones, and their sources of the kinds in
+    /// `watch`.
+    wanted: BTreeMap<NodeId, Source>,
+    /// Kinds of other members' video sources received besides microphones (diagnostics:
+    /// `--watch`).
+    watch: Vec<SourceType>,
     /// Our sink of each source that has one, in whatever state.
     sinks: BTreeMap<NodeId, Sink>,
     /// The receive transport is connected, so sinks can be made.
@@ -98,30 +134,56 @@ pub struct Sinks {
     retries: BTreeMap<NodeId, (u32, Option<Instant>)>,
     /// Sources whose retries are spent.
     given_up: BTreeSet<NodeId>,
+    /// The grant of each stream a wanted source belongs to.
+    grants: BTreeMap<StreamKey, Grant>,
+    /// Streams whose grant was asked again after the node denied a sink on one of their sources,
+    /// until a new snapshot.
+    asked_again: BTreeSet<StreamKey>,
+    /// Leaving: nothing is asked for, made or given back any more.
+    left: bool,
 }
 
 impl Sinks {
-    /// Whether this client receives `source`: another member's microphone. Webcams, streams and
-    /// a stream's sound are not received.
-    pub fn wants(source: &Source, me: &Snowflake) -> bool {
-        source.kind == SourceType::Microphone && &source.owner != me
+    /// Receives other members' video sources of the kinds in `watch` too.
+    pub fn watching(watch: Vec<SourceType>) -> Self {
+        Self {
+            watch,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this client receives `source`: another member's microphone, a video source of a
+    /// kind it watches, or a stream's sound when it watches streams.
+    pub fn wants(&self, source: &Source, me: &Snowflake) -> bool {
+        &source.owner != me
+            && match source.kind {
+                SourceType::Microphone => true,
+                SourceType::StreamAudio => self.watch.contains(&SourceType::Stream),
+                kind => self.watch.contains(&kind),
+            }
+    }
+
+    /// A wanted source, as the channel lists it.
+    pub fn source(&self, node: &NodeId) -> Option<&Source> {
+        self.wanted.get(node)
     }
 
     /// A source came into the channel.
     pub fn add(&mut self, source: &Source, me: &Snowflake) -> Vec<Step> {
-        if !Self::wants(source, me) {
+        if !self.wants(source, me) {
             return Vec::new();
         }
-        self.mics.insert(source.node.clone(), source.owner.clone());
+        self.wanted.insert(source.node.clone(), source.clone());
         self.ensure()
     }
 
     /// A source left the channel. The node closes our sink of it on its own, so only the
     /// receiving session lets go of it. A sink still being made is discarded when it lands.
     pub fn remove(&mut self, node: &NodeId) -> Vec<Step> {
-        self.mics.remove(node);
+        self.wanted.remove(node);
         self.retries.remove(node);
         self.given_up.remove(node);
+        self.forget_gone_streams();
         match self.sinks.get(node).copied() {
             Some(sink) => match sink.made() {
                 Some((_, sink)) => {
@@ -139,14 +201,14 @@ impl Sinks {
     /// them; the Electron client too drops a sink only on SourcesRemoved or the node's Closed.
     pub fn member_left(&mut self, owner: &Snowflake) -> Vec<Step> {
         let theirs: Vec<NodeId> = self
-            .mics
+            .wanted
             .iter()
-            .filter(|(_, of)| *of == owner)
+            .filter(|(_, of)| &of.owner == owner)
             .map(|(node, _)| node.clone())
             .collect();
         let mut steps = Vec::new();
         for node in theirs {
-            self.mics.remove(&node);
+            self.wanted.remove(&node);
             self.retries.remove(&node);
             self.given_up.remove(&node);
             if let Some((_, sink)) = self.sinks.get(&node).and_then(|sink| sink.made()) {
@@ -154,6 +216,7 @@ impl Sinks {
                 steps.push(Step::Remove(sink));
             }
         }
+        self.forget_gone_streams();
         steps
     }
 
@@ -163,31 +226,132 @@ impl Sinks {
         self.ensure()
     }
 
-    /// A Create for every wanted source without a sink, once the transport is connected. A
-    /// snapshot repeats the sources: one whose sink was lost gets a new one here.
-    pub fn ensure(&self) -> Vec<Step> {
-        if !self.open {
+    /// A Watch for every wanted stream whose grant is not asked yet, at once; a Create for every
+    /// wanted source without a sink, once the transport is connected and, for a stream's source,
+    /// its grant is in. A snapshot repeats the sources: one whose sink was lost gets a new one
+    /// here.
+    pub fn ensure(&mut self) -> Vec<Step> {
+        if self.left {
             return Vec::new();
         }
-        self.mics
-            .keys()
-            .filter(|node| !self.sinks.contains_key(*node))
-            .filter(|node| !self.given_up.contains(*node))
-            .filter(|node| !matches!(self.retries.get(*node), Some((_, Some(_)))))
-            .map(|node| Step::Create(node.clone()))
-            .collect()
+        let mut steps = Vec::new();
+        let streams: Vec<StreamKey> = self
+            .wanted
+            .values()
+            .filter(|source| of_a_stream(source))
+            .filter_map(|source| source.stream_key.clone())
+            .collect();
+        for key in streams {
+            if !self.grants.contains_key(&key) {
+                self.grants.insert(key.clone(), Grant::Asked);
+                steps.push(Step::Watch(key));
+            }
+        }
+        if !self.open {
+            return steps;
+        }
+        steps.extend(
+            self.wanted
+                .iter()
+                .filter(|(node, _)| !self.sinks.contains_key(*node))
+                .filter(|(node, _)| !self.given_up.contains(*node))
+                .filter(|(node, _)| !matches!(self.retries.get(*node), Some((_, Some(_)))))
+                .filter(|(_, source)| self.granted_for(source))
+                .map(|(node, _)| Step::Create(node.clone())),
+        );
+        steps
     }
 
-    /// A new snapshot lists the channel's sources again: every source gets a new budget.
+    /// Whether the node takes a sink on `source`: any source not a stream's, and a stream's once
+    /// its grant is in. A stream's source without its key has no grant to ask for.
+    fn granted_for(&self, source: &Source) -> bool {
+        !of_a_stream(source)
+            || source
+                .stream_key
+                .as_ref()
+                .is_some_and(|key| self.grants.get(key) == Some(&Grant::Granted))
+    }
+
+    /// Whether a wanted source belongs to the stream `key`.
+    fn wants_stream(&self, key: &StreamKey) -> bool {
+        self.wanted
+            .values()
+            .any(|source| of_a_stream(source) && source.stream_key.as_ref() == Some(key))
+    }
+
+    /// A stream whose sources all went takes its grant with it: the backend ends it with them.
+    fn forget_gone_streams(&mut self) {
+        let gone: Vec<StreamKey> = self
+            .grants
+            .keys()
+            .filter(|key| !self.wants_stream(key))
+            .cloned()
+            .collect();
+        for key in gone {
+            self.grants.remove(&key);
+            self.asked_again.remove(&key);
+        }
+    }
+
+    /// The backend granted us a watch of the stream `key` (op 13), whether we are still waiting
+    /// for it or not: its sources get their sinks. A grant nothing wants any more is given back.
+    pub fn granted(&mut self, key: &StreamKey) -> Vec<Step> {
+        if self.left {
+            return Vec::new();
+        }
+        if !self.wants_stream(key) {
+            self.grants.remove(key);
+            return vec![Step::StopWatching(key.clone())];
+        }
+        self.grants.insert(key.clone(), Grant::Granted);
+        self.ensure()
+    }
+
+    /// The backend refused us a watch of the stream `key` (op 0): its sources get no sink, and
+    /// it is not asked again until a new snapshot lists the channel.
+    pub fn refused(&mut self, key: &StreamKey) {
+        if self.wants_stream(key) {
+            self.grants.insert(key.clone(), Grant::Refused);
+        } else {
+            self.grants.remove(key);
+        }
+    }
+
+    /// The node denied the sink of `source` for want of its stream's grant (revoked since, or
+    /// not yet known to the node): the grant is asked again, once until a new snapshot. The sink
+    /// itself is retried as any failed sink is, once the grant is in again.
+    pub fn denied(&mut self, source: &NodeId) -> Vec<Step> {
+        let Some(key) = self
+            .wanted
+            .get(source)
+            .filter(|source| of_a_stream(source))
+            .and_then(|source| source.stream_key.clone())
+        else {
+            return Vec::new();
+        };
+        if self.left
+            || self.grants.get(&key) != Some(&Grant::Granted)
+            || !self.asked_again.insert(key.clone())
+        {
+            return Vec::new();
+        }
+        self.grants.insert(key.clone(), Grant::Asked);
+        vec![Step::Watch(key)]
+    }
+
+    /// A new snapshot lists the channel's sources again: every source gets a new budget, and a
+    /// refused grant is asked again.
     pub fn snapshot(&mut self) {
         self.retries.clear();
         self.given_up.clear();
+        self.grants.retain(|_, grant| *grant != Grant::Refused);
+        self.asked_again.clear();
     }
 
     /// The sink of `source` failed at `now` (after `failed` took it out): when it is made again.
     /// `retry`: false for a failure no retry fixes (its source is gone).
     pub fn retry(&mut self, source: &NodeId, now: Instant, retry: bool) -> Retry {
-        if !retry || !self.mics.contains_key(source) {
+        if !retry || !self.wanted.contains_key(source) {
             self.retries.remove(source);
             return Retry::No;
         }
@@ -237,9 +401,9 @@ impl Sinks {
         let Some(source) = self.source_of(|sink| sink == Sink::Creating(ticket)) else {
             return Landed::Unknown;
         };
-        match self.mics.get(&source) {
-            Some(owner) => Landed::Start {
-                owner: owner.clone(),
+        match self.wanted.get(&source) {
+            Some(wanted) => Landed::Start {
+                owner: wanted.owner.clone(),
                 source,
             },
             None => {
@@ -302,9 +466,10 @@ impl Sinks {
     }
 
     /// Leaving: every sink leaves the receiving session and is closed on the node. Nothing new
-    /// is made after.
+    /// is asked for or made after; the leave takes the stream grants back.
     pub fn close_all(&mut self) -> Vec<Step> {
         self.open = false;
+        self.left = true;
         let mut steps = Vec::new();
         for sink in std::mem::take(&mut self.sinks).into_values() {
             if let Some((node, sink)) = sink.made() {
@@ -333,7 +498,7 @@ impl Sinks {
 
 #[cfg(test)]
 mod tests {
-    use pylon_voice_signal::RequestMatcher;
+    use pylon_voice_signal::{RequestMatcher, StreamKey};
 
     use super::*;
 
@@ -408,6 +573,238 @@ mod tests {
         ];
         let steps: Vec<Step> = added.iter().flat_map(|s| sinks.add(s, &me)).collect();
         assert_eq!(steps, vec![Step::Create(node("a:1"))]);
+    }
+
+    #[test]
+    fn other_members_video_sources_of_a_watched_kind_get_a_sink_too() {
+        let me = id(ME);
+        let mut sinks = Sinks::watching(vec![SourceType::Webcam]);
+        sinks.open();
+        sinks.add(&mic("a:1", "200"), &me);
+        sinks.add(&source("a:2", "200", SourceType::Webcam), &me);
+        assert_eq!(
+            sinks.add(&source("a:3", "200", SourceType::Stream), &me),
+            vec![]
+        );
+        assert_eq!(
+            sinks.add(&source("b:2", ME, SourceType::Webcam), &me),
+            vec![]
+        );
+        // Every wanted source without a sink yet.
+        assert_eq!(
+            sinks.ensure(),
+            vec![Step::Create(node("a:1")), Step::Create(node("a:2"))]
+        );
+        assert_eq!(
+            sinks.source(&node("a:2")).map(|s| s.kind),
+            Some(SourceType::Webcam)
+        );
+    }
+
+    fn key(text: &str) -> StreamKey {
+        serde_json::from_value(serde_json::json!(text)).unwrap()
+    }
+
+    /// A source of the stream `stream`: its picture or its sound.
+    fn of_stream(text: &str, owner: &str, kind: SourceType, stream: &str) -> Source {
+        Source {
+            stream_key: Some(key(stream)),
+            ..source(text, owner, kind)
+        }
+    }
+
+    /// The node refuses a sink on a stream, or on its sound, to a member the backend has not
+    /// granted a watch of that stream ("not allowed to receive this source"). The grant is asked
+    /// once for the stream as soon as one of its sources is seen, and their sinks only once it
+    /// is granted.
+    #[test]
+    fn a_watched_stream_and_its_sound_are_asked_of_the_node_only_once_the_watch_is_granted() {
+        let me = id(ME);
+        let mut sinks = Sinks::watching(vec![SourceType::Stream]);
+        sinks.open();
+        let screen = key("200:3:screen");
+        let share = of_stream("a:3", "200", SourceType::Stream, "200:3:screen");
+        let sound = of_stream("a:4", "200", SourceType::StreamAudio, "200:3:screen");
+        assert_eq!(
+            sinks.add(&share, &me),
+            vec![Step::Watch(screen.clone())],
+            "the share's CreateSink"
+        );
+        assert_eq!(sinks.add(&sound, &me), vec![], "its sound's CreateSink");
+        assert_eq!(sinks.ensure(), vec![]);
+        assert_eq!(
+            sinks.granted(&screen),
+            vec![Step::Create(node("a:3")), Step::Create(node("a:4"))]
+        );
+        // A webcam needs no grant.
+        let mut webcams = Sinks::watching(vec![SourceType::Webcam]);
+        webcams.open();
+        assert_eq!(
+            webcams.add(&source("a:2", "200", SourceType::Webcam), &me),
+            vec![Step::Create(node("a:2"))]
+        );
+    }
+
+    #[test]
+    fn the_grant_is_asked_before_the_transport_connects_and_its_sinks_come_once_both_are_there() {
+        let me = id(ME);
+        let mut sinks = Sinks::watching(vec![SourceType::Stream]);
+        let screen = key("200:3:screen");
+        assert_eq!(
+            sinks.add(
+                &of_stream("a:3", "200", SourceType::Stream, "200:3:screen"),
+                &me
+            ),
+            vec![Step::Watch(screen.clone())]
+        );
+        assert_eq!(sinks.granted(&screen), vec![]);
+        assert_eq!(sinks.open(), vec![Step::Create(node("a:3"))]);
+    }
+
+    #[test]
+    fn a_refused_grant_gives_no_sink_and_is_asked_again_only_at_a_new_snapshot() {
+        let me = id(ME);
+        let mut sinks = Sinks::watching(vec![SourceType::Stream]);
+        sinks.open();
+        let screen = key("200:3:screen");
+        sinks.add(
+            &of_stream("a:3", "200", SourceType::Stream, "200:3:screen"),
+            &me,
+        );
+        sinks.refused(&screen);
+        assert_eq!(sinks.ensure(), vec![]);
+        assert_eq!(sinks.due(Instant::now() + Duration::from_secs(60)), vec![]);
+        // A repeated SourcesAdded asks nothing again either.
+        assert_eq!(
+            sinks.add(
+                &of_stream("a:4", "200", SourceType::StreamAudio, "200:3:screen"),
+                &me
+            ),
+            vec![]
+        );
+        sinks.snapshot();
+        assert_eq!(sinks.ensure(), vec![Step::Watch(screen)]);
+    }
+
+    #[test]
+    fn a_grant_that_comes_when_nothing_of_its_stream_is_wanted_is_given_back() {
+        let me = id(ME);
+        let mut sinks = Sinks::watching(vec![SourceType::Stream]);
+        sinks.open();
+        let screen = key("200:3:screen");
+        sinks.add(
+            &of_stream("a:3", "200", SourceType::Stream, "200:3:screen"),
+            &me,
+        );
+        // The stream's last source went: its grant goes with it, and nothing is said for that.
+        assert_eq!(sinks.remove(&node("a:3")), vec![]);
+        assert_eq!(
+            sinks.granted(&screen),
+            vec![Step::StopWatching(screen.clone())]
+        );
+        // Nor is one granted to nobody's asking kept for a stream not in the channel.
+        assert_eq!(
+            sinks.granted(&key("300:1:screen")),
+            vec![Step::StopWatching(key("300:1:screen"))]
+        );
+        // A stream whose sources come again is asked again.
+        assert_eq!(
+            sinks.add(
+                &of_stream("a:5", "200", SourceType::Stream, "200:3:screen"),
+                &me
+            ),
+            vec![Step::Watch(screen)]
+        );
+    }
+
+    #[test]
+    fn a_sink_the_node_denies_asks_for_the_grant_again_once_until_a_new_snapshot() {
+        let me = id(ME);
+        let mut tickets = Tickets::new();
+        let mut sinks = Sinks::watching(vec![SourceType::Stream]);
+        sinks.open();
+        let screen = key("200:3:screen");
+        sinks.add(
+            &of_stream("a:3", "200", SourceType::Stream, "200:3:screen"),
+            &me,
+        );
+        assert_eq!(sinks.granted(&screen), vec![Step::Create(node("a:3"))]);
+        let create = tickets.next();
+        sinks.creating(node("a:3"), create);
+        sinks.failed(create);
+        assert_eq!(
+            sinks.denied(&node("a:3")),
+            vec![Step::Watch(screen.clone())]
+        );
+        assert_eq!(sinks.ensure(), vec![], "nothing is made while it is asked");
+        assert_eq!(sinks.granted(&screen), vec![Step::Create(node("a:3"))]);
+        let create = tickets.next();
+        sinks.creating(node("a:3"), create);
+        sinks.failed(create);
+        assert_eq!(sinks.denied(&node("a:3")), vec![], "asked again once");
+        sinks.snapshot();
+        assert_eq!(sinks.denied(&node("a:3")), vec![Step::Watch(screen)]);
+        // A microphone's denial asks nothing.
+        sinks.add(&mic("c:1", "300"), &me);
+        assert_eq!(sinks.denied(&node("c:1")), vec![]);
+    }
+
+    #[test]
+    fn a_streams_source_without_its_key_gets_no_sink_and_leaving_asks_nothing_more() {
+        let me = id(ME);
+        let mut sinks = Sinks::watching(vec![SourceType::Stream]);
+        sinks.open();
+        assert_eq!(
+            sinks.add(&source("a:3", "200", SourceType::Stream), &me),
+            vec![]
+        );
+        assert_eq!(sinks.ensure(), vec![]);
+        let screen = key("200:3:screen");
+        sinks.add(
+            &of_stream("a:4", "200", SourceType::StreamAudio, "200:3:screen"),
+            &me,
+        );
+        assert_eq!(sinks.close_all(), vec![]);
+        // Leaving takes every grant back with it: nothing is asked, made or given back after.
+        assert_eq!(sinks.granted(&screen), vec![]);
+        assert_eq!(
+            sinks.add(
+                &of_stream("a:5", "200", SourceType::Stream, "200:5:screen"),
+                &me
+            ),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn a_streams_sound_gets_a_sink_only_while_streams_are_watched() {
+        let me = id(ME);
+        let sound = of_stream("a:4", "200", SourceType::StreamAudio, "200:3:screen");
+        let mut webcams = Sinks::watching(vec![SourceType::Webcam]);
+        webcams.open();
+        assert_eq!(webcams.add(&sound, &me), vec![]);
+        let mut streams = Sinks::watching(vec![SourceType::Stream]);
+        streams.open();
+        assert_eq!(
+            streams.add(&sound, &me),
+            vec![Step::Watch(key("200:3:screen"))]
+        );
+        assert_eq!(
+            streams.granted(&key("200:3:screen")),
+            vec![Step::Create(node("a:4"))]
+        );
+        // Our own share's sound is not received.
+        assert_eq!(
+            streams.add(
+                &of_stream("b:4", ME, SourceType::StreamAudio, "100:1:screen"),
+                &me
+            ),
+            vec![]
+        );
+        assert_eq!(
+            streams.source(&node("a:4")).map(|s| s.kind),
+            Some(SourceType::StreamAudio)
+        );
     }
 
     #[test]

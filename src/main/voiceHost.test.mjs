@@ -4,7 +4,15 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { createVoiceRig } from './fakeVoiceHarness.mjs'
-import { KILL_AFTER_MS, VOICE_REQUESTS, helloVoice } from './voiceHost.js'
+import {
+  FRAME_CHANNEL_NAME,
+  KILL_AFTER_MS,
+  TEST_HOOK_REQUESTS,
+  VOICE_REQUESTS,
+  helloVideo,
+  helloVoice,
+  voiceVideoStatus
+} from './voiceHost.js'
 
 const WINDOW = 7
 
@@ -15,11 +23,16 @@ function collect() {
     events.push(event)
     for (const wait of [...waiting]) wait()
   }
-  // Resolves once a message named `name` came.
-  const until = (name) =>
-    new Promise((resolve) => {
+  // Resolves once a message named `name` came; rejects saying so after `timeoutMs`.
+  const until = (name, timeoutMs = 3000) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiting.splice(waiting.indexOf(look), 1)
+        reject(new Error(`no ${name} reached the window in time`))
+      }, timeoutMs)
       const look = () => {
         if (!events.some((event) => event.name === name)) return
+        clearTimeout(timer)
         waiting.splice(waiting.indexOf(look), 1)
         resolve()
       }
@@ -81,9 +94,19 @@ test('the start resolves with the pid and the hello lists, kept for the status',
       opus: ['speech', 'hifi'],
       noise_suppression: ['off', 'rnnoise', 'standard'],
       echo_reference: ['own', 'loopback']
+    },
+    video: {
+      decode: [
+        { codec: 'H264', hardware: true, software: true },
+        { codec: 'H264High', hardware: true, software: true },
+        { codec: 'VP9', hardware: true, software: true },
+        { codec: 'AV1', hardware: true, software: true }
+      ],
+      surfaces: true
     }
   })
   assert.deepEqual(rig.host.lastVoice(), started.hello.voice)
+  assert.deepEqual(rig.host.lastVideo(), started.hello.video)
   assert.deepEqual(rig.received, [{ hello: { protocol: 1 } }])
 })
 
@@ -147,12 +170,71 @@ test('requests are written in the order they come, only to the window that owns 
   assert.equal(VOICE_REQUESTS.has('close'), false)
 })
 
+test('the test hooks requests reach only a process started with the test hooks', async (t) => {
+  const plain = createVoiceRig()
+  t.after(() => plain.cleanup())
+  const started = await plain.host.start(WINDOW, collect())
+  assert.ok(!plain.latest().spawnargs.includes('--test-hooks'))
+  for (const name of TEST_HOOK_REQUESTS) {
+    assert.equal(plain.host.request(WINDOW, started.pid, name, {}), false, name)
+  }
+
+  const hooked = createVoiceRig({ host: { testHooks: () => true } })
+  t.after(() => hooked.cleanup())
+  const { pid } = await hooked.host.start(WINDOW, collect())
+  assert.ok(hooked.latest().spawnargs.includes('--test-hooks'))
+  assert.equal(hooked.host.request(WINDOW, pid, 'test_video_source_stats', {}), true)
+  assert.equal(hooked.host.request(WINDOW + 1, pid, 'test_video_source_stats', {}), false)
+  assert.equal(hooked.host.request(WINDOW, pid, 'test_drop_media', {}), false)
+  await hooked.waitReceived((m) => 'test_video_source_stats' in m)
+  // A sink's forced failure is a test hook too: written to the hooked process only, and only
+  // from the window the process belongs to.
+  assert.equal(
+    plain.host.request(WINDOW, started.pid, 'test_fail_video', { sink: 57, part: 'sink' }),
+    false
+  )
+  assert.equal(
+    hooked.host.request(WINDOW + 1, pid, 'test_fail_video', { sink: 57, part: 'sink' }),
+    false
+  )
+  assert.equal(
+    hooked.host.request(WINDOW, pid, 'test_fail_video', { sink: 57, part: 'hardware' }),
+    true
+  )
+  const sent = await hooked.waitReceived((m) => 'test_fail_video' in m)
+  assert.deepEqual(sent, { test_fail_video: { sink: 57, part: 'hardware' } })
+})
+
+test("the frame channel's name goes only to the window's own process, and only a frame channel's", async (t) => {
+  const rig = createVoiceRig()
+  t.after(() => rig.cleanup())
+  const { pid } = await rig.host.start(WINDOW, collect())
+  const name = `pylon-frames-${'0123456789abcdef'.repeat(2)}`
+  assert.equal(rig.host.connectFrames(WINDOW + 1, pid, name), false)
+  assert.equal(rig.host.connectFrames(WINDOW, pid + 1, name), false)
+  for (const bad of [null, '', 'pylon-frames-', `${name}0`, name.toUpperCase(), `x${name}`]) {
+    assert.equal(rig.host.connectFrames(WINDOW, pid, bad), false, String(bad))
+  }
+  // Nor can the renderer write it as a request of its own.
+  assert.equal(rig.host.request(WINDOW, pid, 'frame_channel', { name }), false)
+  assert.equal(rig.host.connectFrames(WINDOW, pid, name), true)
+  const got = await rig.waitReceived((m) => 'frame_channel' in m)
+  assert.deepEqual(got, { frame_channel: { name } })
+  assert.ok(FRAME_CHANNEL_NAME.test(name))
+  await rig.host.close(WINDOW, pid)
+  assert.equal(rig.host.connectFrames(WINDOW, pid, name), false)
+})
+
 test('every message of the process reaches its window, then exit', async (t) => {
   const rig = createVoiceRig()
   t.after(() => rig.cleanup())
   const sink = collect()
   const { pid } = await rig.host.start(WINDOW, sink)
   rig.host.request(WINDOW, pid, 'devices', {})
+  // The host relays the process's lines in the order the process wrote them. The fake reads the
+  // request on its input and takes the emit on another channel, so which it writes first is
+  // known only once the answer to the request is here: the emit waits for it.
+  await sink.until('devices')
   rig.control({ emit: { remote_talking: { client: '12', talking: true } } })
   await sink.until('remote_talking')
   await rig.host.close(WINDOW, pid)
@@ -259,6 +341,94 @@ test('the last lines of a process that exits at once reach the window before its
   }
 })
 
+test("the requests for received pictures and a stream's sound reach the process, and an unknown one still does not", async (t) => {
+  const rig = createVoiceRig()
+  t.after(() => rig.cleanup())
+  const { pid } = await rig.host.start(WINDOW, collect())
+  for (const name of [
+    'add_sink',
+    'add_video_sink',
+    'remove_sink',
+    'set_sink_audio',
+    'set_stream_bus'
+  ]) {
+    assert.equal(VOICE_REQUESTS.has(name), true, name)
+    assert.equal(rig.host.request(WINDOW, pid, name, { sink: 1 }), true, name)
+  }
+  assert.equal(rig.host.request(WINDOW, pid, 'set_video_sink', { sink: 1 }), false)
+  assert.equal(rig.host.request(WINDOW, pid, 'add_video_sinks', { sink: 1 }), false)
+  // Written as they came: none is refused by the host, whatever the fake says of the bodies.
+  await rig.waitReceived((m) => 'set_stream_bus' in m)
+  assert.deepEqual(rig.received.map((m) => Object.keys(m)[0]).slice(1), [
+    'add_sink',
+    'add_video_sink',
+    'remove_sink',
+    'set_sink_audio',
+    'set_stream_bus'
+  ])
+  // The test hooks' requests are still only the synthetic picture source's and the forced
+  // failure of a video sink.
+  assert.deepEqual(
+    [...TEST_HOOK_REQUESTS],
+    ['test_video_source', 'test_video_source_stop', 'test_video_source_stats', 'test_fail_video']
+  )
+})
+
+test('the messages for a video sink reach the window like any other', async (t) => {
+  const rig = createVoiceRig()
+  t.after(() => rig.cleanup())
+  const sink = collect()
+  const { pid } = await rig.host.start(WINDOW, sink)
+  rig.control({
+    emit: { video_sink_opened: { sink: 57, codec: 'AV1', decoder: 'libdav1d', hardware: false } }
+  })
+  rig.control({ emit: { video_sink_failed: { sink: 57, reason: 'decoder', message: 'x' } } })
+  await sink.until('video_sink_failed')
+  const seen = sink.events.filter((event) => event.name.startsWith('video_sink'))
+  assert.deepEqual(
+    seen.map((event) => event.name),
+    ['video_sink_opened', 'video_sink_failed']
+  )
+  assert.ok(seen.every((event) => event.pid === pid))
+  assert.equal(seen[0].body.decoder, 'libdav1d')
+  assert.equal(seen[1].body.reason, 'decoder')
+})
+
+test('hello.video counts only as the protocol shapes it, and is null otherwise', async (t) => {
+  assert.equal(helloVideo({}), null)
+  assert.equal(helloVideo({ video: { decode: [] } }), null)
+  assert.equal(helloVideo({ video: { decode: 'H264', surfaces: true } }), null)
+  assert.equal(
+    helloVideo({ video: { decode: [{ codec: 'H264', hardware: true }], surfaces: true } }),
+    null
+  )
+  assert.equal(
+    helloVideo({
+      video: { decode: [{ codec: 1, hardware: true, software: true }], surfaces: true }
+    }),
+    null
+  )
+  const said = {
+    decode: [{ codec: 'AV1', hardware: false, software: true }],
+    surfaces: false
+  }
+  const read = helloVideo({ video: { ...said, extra: 1 } })
+  assert.deepEqual(read, said)
+  assert.notEqual(read.decode[0], said.decode[0], 'a copy')
+  assert.deepEqual(helloVideo({ video: { decode: [], surfaces: true } }), {
+    decode: [],
+    surfaces: true
+  })
+
+  // A sidecar with none gives null at the start and in lastVideo.
+  const rig = createVoiceRig({ fake: { video: null } })
+  t.after(() => rig.cleanup())
+  const started = await rig.host.start(WINDOW, collect())
+  assert.equal(started.hello.video, null)
+  assert.equal(rig.host.lastVideo(), null)
+  assert.ok(started.hello.voice)
+})
+
 test('hello.voice counts only with its three lists of strings', () => {
   assert.equal(helloVoice({}), null)
   assert.equal(helloVoice({ voice: { opus: ['speech'] } }), null)
@@ -288,4 +458,61 @@ test('nothing written is logged: the host logs only its own lines', async (t) =>
   assert.ok(rig.logs.length > 0)
   for (const line of rig.logs) assert.ok(!line.includes(secret), line)
   assert.ok(!rig.logs.join('\n').includes('recv_key'))
+})
+
+test("status's video: what the last hello said of pictures, the frame bridge, hardware acceleration, GPU compositing and a window's word that it cannot show native pictures", async (t) => {
+  assert.deepEqual(
+    voiceVideoStatus({
+      video: null,
+      frameBridge: true,
+      hardwareAcceleration: true,
+      gpuCompositing: true
+    }),
+    {
+      said: false,
+      decode: [],
+      surfaces: false,
+      frameBridge: true,
+      hardwareAcceleration: true,
+      gpuCompositing: true,
+      notShown: null
+    }
+  )
+  // GPU compositing as Chromium reports it, and the word of a window that found it cannot show
+  // native pictures, as given.
+  assert.deepEqual(
+    voiceVideoStatus({
+      video: null,
+      frameBridge: true,
+      hardwareAcceleration: true,
+      gpuCompositing: false,
+      notShown: 'this window cannot show native pictures'
+    }),
+    {
+      said: false,
+      decode: [],
+      surfaces: false,
+      frameBridge: true,
+      hardwareAcceleration: true,
+      gpuCompositing: false,
+      notShown: 'this window cannot show native pictures'
+    }
+  )
+  const rig = createVoiceRig()
+  t.after(() => rig.cleanup())
+  const started = await rig.host.start(WINDOW, {})
+  const status = voiceVideoStatus({
+    video: rig.host.lastVideo(),
+    frameBridge: false,
+    hardwareAcceleration: false
+  })
+  assert.equal(status.said, true)
+  assert.equal(status.surfaces, true)
+  assert.deepEqual(status.decode, started.hello.video.decode)
+  assert.equal(status.frameBridge, false)
+  assert.equal(status.hardwareAcceleration, false)
+  // A copy: changing it changes nothing the host holds.
+  status.decode[0].hardware = 'changed'
+  assert.notEqual(rig.host.lastVideo().decode[0].hardware, 'changed')
+  await rig.host.closeAll()
 })

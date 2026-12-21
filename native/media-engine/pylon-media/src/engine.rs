@@ -1664,7 +1664,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::{E2eeParams, FileSource, SourceBinding, VideoParams, wire};
     use serde_json::json;
-    use std::{net::UdpSocket, sync::atomic::AtomicBool};
+    use std::{
+        net::{SocketAddr, UdpSocket},
+        sync::atomic::AtomicBool,
+    };
     use str0m::{
         Candidate,
         config::Fingerprint,
@@ -1791,10 +1794,50 @@ pub(crate) mod tests {
         (*packet.header.payload_type, *packet.header.ssrc, mid, head)
     }
 
+    /// A stand-in's socket, read as the sessions read theirs: a read waits until the socket is
+    /// readable, then reads without blocking. Not a read with a timeout: on Windows a receive that
+    /// times out can lose the datagram that arrives at that moment.
+    pub(crate) struct StandInSocket {
+        readable: crate::wait::RecvWait,
+        /// Nothing wakes a stand-in early; kept so that the other end of the wait stays open.
+        _wake: crate::wait::Wake,
+        socket: UdpSocket,
+    }
+
+    impl StandInSocket {
+        /// How long a read waits for a datagram.
+        const WAIT: Duration = Duration::from_millis(1);
+
+        pub(crate) fn new(socket: UdpSocket) -> StandInSocket {
+            socket.set_nonblocking(true).unwrap();
+            let (readable, wake) = crate::wait::RecvWait::new(&socket).unwrap();
+            StandInSocket { readable, _wake: wake, socket }
+        }
+
+        /// The datagram waiting, or the first that comes within `WAIT`.
+        pub(crate) fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+            match self.socket.recv_from(buffer) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.readable.wait(&self.socket, Instant::now() + Self::WAIT);
+                    self.socket.recv_from(buffer)
+                }
+                read => read,
+            }
+        }
+
+        pub(crate) fn send_to(&self, data: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+            self.socket.send_to(data, to)
+        }
+
+        pub(crate) fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            self.socket.local_addr()
+        }
+    }
+
     /// Runs the loopback node until `stop`, handing over each media packet of `pts` as `map`
     /// makes it.
     fn run_loopback_node<T>(mut rtc: Rtc, socket: UdpSocket, stop: &AtomicBool, pts: &[u8], received: Sender<T>, map: fn(&RtpPacket) -> T) {
-        socket.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        let socket = StandInSocket::new(socket);
         let local = socket.local_addr().unwrap();
         let mut buffer = vec![0u8; 2000];
         let mut told = false;

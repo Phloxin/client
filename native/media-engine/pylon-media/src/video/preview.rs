@@ -715,6 +715,16 @@ mod tests {
         }
     }
 
+    /// Retries `worker.offer` briefly when the worker thread holds the slot lock to pop the
+    /// previous frame, since `PreviewSlot::offer` is intentionally non-blocking (`try_lock`).
+    fn offer_until_taken<F: Copy + Send + 'static>(worker: &PreviewWorker<F>, frame: F) {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while !worker.offer(frame) {
+            assert!(Instant::now() < deadline, "preview worker did not accept offered frame within 200 ms");
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn the_worker_makes_pictures_for_what_is_asked_and_stops_on_a_failure() {
         let (events_tx, events) = mpsc::channel();
@@ -728,27 +738,27 @@ mod tests {
         let wait = || events.recv_timeout(Duration::from_secs(2)).unwrap();
 
         preview.request(request(5, 480, 270)).unwrap();
-        assert!(worker.offer(1));
+        offer_until_taken(&worker, 1);
         assert!(matches!(wait(), PreviewEvent::Picture(PreviewPicture { width: 480, height: 270, .. })));
         assert_eq!(made.recv().unwrap(), (1, (480, 270)));
         // A new size is used for the next frame.
         preview.request(request(5, 320, 320)).unwrap();
-        assert!(worker.offer(2));
+        offer_until_taken(&worker, 2);
         assert!(matches!(wait(), PreviewEvent::Picture(PreviewPicture { width: 320, height: 180, .. })));
         // A skipped frame makes no picture and no failure, the preview goes on.
-        assert!(worker.offer(SKIPPED));
+        offer_until_taken(&worker, SKIPPED);
         assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
         assert_eq!(preview.current().1, Some(request(5, 320, 320)));
         // A failure stops it and says so.
-        assert!(worker.offer(7));
+        offer_until_taken(&worker, 7);
         assert!(matches!(wait(), PreviewEvent::Failed(message) if message == "preview: no surface"));
         assert_eq!(preview.current().1, None);
         // Stopped: a frame offered is not made.
-        assert!(worker.offer(3));
+        offer_until_taken(&worker, 3);
         assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
         // Asked again: made again, by a new maker.
         preview.request(request(2, 480, 270)).unwrap();
-        assert!(worker.offer(4));
+        offer_until_taken(&worker, 4);
         assert!(matches!(wait(), PreviewEvent::Picture(_)));
         assert_eq!(made.try_iter().last(), Some((4, (480, 270))));
         // Dropping the worker ends its thread.

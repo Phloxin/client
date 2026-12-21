@@ -18,6 +18,8 @@ use pylon_voice_playout::{
     FrameEvent, FrameKind, OpusDecoder, Packet, PlayoutConfig, PlayoutStats, PlayoutStream,
 };
 
+pub mod stall;
+
 pub const RATE: usize = 48_000;
 pub const FRAME: usize = 960;
 

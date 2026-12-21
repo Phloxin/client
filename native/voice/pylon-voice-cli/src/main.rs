@@ -8,8 +8,10 @@
 //
 // In the session it joins the call's MLS group (`e2ee`), makes one receive transport and a sink
 // for each other member's microphone (`media`, `sinks`), and counts what it receives, decrypted,
-// once a second (`report`). With `--speaker` it plays every sink through the playout's jitter
-// buffers and one mixer on the output device's real-time thread (`playback`, `audio`). Without
+// once a second (`report`). With `--watch` it receives other members' webcams or shares too,
+// decodes them and presents them to an output that only counts (`watch`). With `--speaker` it
+// plays every sink through the playout's jitter buffers and one mixer on the output device's
+// real-time thread (`playback`, `audio`). Without
 // `--tone` or `--mic` it sends nothing and joins muted; with one, it joins unmuted and sends a
 // test tone or the input device captured as its microphone (`mic`): a send transport, a
 // Microphone source, the audio sealed for the call, its speaking state reported.
@@ -32,6 +34,7 @@
 
 mod args;
 mod audio;
+mod capture;
 mod dial;
 mod e2ee;
 mod events;
@@ -43,11 +46,20 @@ mod report;
 mod session;
 mod sinks;
 mod timers;
+mod video_caps;
+mod watch;
 
 use std::{io::IsTerminal, process::ExitCode};
 
 use serde_json::Value;
 use tracing_subscriber::EnvFilter;
+
+/// The process's start: the clock the presenter's `timestamp_us` and the counting output's
+/// microseconds count from.
+fn epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
 
 /// One JSON line on stdout, stamped with the wall clock in milliseconds since the Unix epoch
 /// (`t_ms`) so lines from two programs can be laid side by side. `println!` holds stdout's lock for
@@ -63,6 +75,7 @@ fn emit(mut line: Value) {
 }
 
 fn main() -> ExitCode {
+    epoch();
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())

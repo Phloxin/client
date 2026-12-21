@@ -1,0 +1,83 @@
+{
+  "mid": "0",
+  "codecs": [
+    {
+      "mimeType": "video/H264",
+      "payloadType": 105,
+      "clockRate": 90000,
+      "parameters": {
+        "level-asymmetry-allowed": 1,
+        "packetization-mode": 1,
+        "profile-level-id": "42001f"
+      },
+      "rtcpFeedback": [
+        {
+          "type": "transport-cc",
+          "parameter": ""
+        },
+        {
+          "type": "ccm",
+          "parameter": "fir"
+        },
+        {
+          "type": "nack",
+          "parameter": ""
+        },
+        {
+          "type": "nack",
+          "parameter": "pli"
+        }
+      ]
+    },
+    {
+      "mimeType": "video/rtx",
+      "payloadType": 106,
+      "clockRate": 90000,
+      "parameters": {
+        "apt": 105
+      },
+      "rtcpFeedback": []
+    }
+  ],
+  "headerExtensions": [
+    {
+      "uri": "urn:ietf:params:rtp-hdrext:sdes:mid",
+      "id": 1,
+      "encrypt": false
+    },
+    {
+      "uri": "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+      "id": 4,
+      "encrypt": false
+    },
+    {
+      "uri": "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+      "id": 5,
+      "encrypt": false
+    },
+    {
+      "uri": "urn:3gpp:video-orientation",
+      "id": 8,
+      "encrypt": false
+    },
+    {
+      "uri": "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay",
+      "id": 10,
+      "encrypt": false
+    }
+  ],
+  "encodings": [
+    {
+      "ssrc": 294591491,
+      "rtx": {
+        "ssrc": 294591492
+      },
+      "maxBitrate": 10000000
+    }
+  ],
+  "rtcp": {
+    "cname": "TP/1lfT1ePi5/nWq",
+    "reducedSize": true
+  },
+  "msid": "03dae6be-20ee-4774-b49f-a7c2ff742ec2 e17f6763-3013-43f4-910e-c9039127b602"
+}

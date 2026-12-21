@@ -1,12 +1,13 @@
 // The voice part of the control protocol (PROTOCOL.md, "Voice" to the end): the requests' names
 // and fields as the host writes them, read and checked here into what `voice` acts on, and the
 // messages the sidecar writes. Built with or without the `voice` feature: a sidecar without it
-// still knows the names, to refuse them as the document says.
+// still knows the names, to refuse them as the document says, and one without `video` the names of
+// pictures.
 //
 // Like every message, a refusal never repeats what the host sent: a field is named, its value
 // never is (a request may carry a key).
 
-#![cfg_attr(not(all(feature = "voice", any(target_os = "linux", target_os = "windows"))), allow(dead_code))]
+#![cfg_attr(not(all(feature = "video", any(target_os = "linux", target_os = "windows"))), allow(dead_code))]
 
 use pylon_media::{DecryptDrops, IceState, MicStats};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use serde_json::Value;
 use crate::protocol::{self, Binding};
 
 /// Every voice request's name. `start` and `key` are the share's names with a voice meaning.
-pub const REQUESTS: [&str; 15] = [
+pub const REQUESTS: [&str; 19] = [
     "open_voice",
     "open_voice_preview",
     "devices",
@@ -25,12 +26,16 @@ pub const REQUESTS: [&str; 15] = [
     "set_muted",
     "set_profile",
     "add_sink",
+    "add_video_sink",
     "remove_sink",
     "set_stream",
+    "set_sink_audio",
+    "set_stream_bus",
     "set_output",
     "recv_key",
     "recv_key_remove",
     "restart_ice",
+    "test_fail_video",
 ];
 
 /// The share's requests a voice process refuses.
@@ -51,6 +56,34 @@ pub struct VoiceHello {
 }
 
 pub const HELLO: VoiceHello = VoiceHello { opus: OPUS, noise_suppression: NOISE_SUPPRESSION, echo_reference: ECHO_REFERENCE };
+
+/// `hello.video`: what this sidecar decodes here, and whether it hands pictures out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VideoHello {
+    pub decode: Vec<CodecDecode>,
+    pub surfaces: bool,
+}
+
+/// One codec of `hello.video.decode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct CodecDecode {
+    pub codec: &'static str,
+    pub hardware: bool,
+    pub software: bool,
+}
+
+impl VideoHello {
+    /// What is said when the GPU's questions did not come back in time: no hardware decoder, no
+    /// surfaces, H264 alone (in software, which needs no GPU to be known).
+    pub fn unanswered() -> VideoHello {
+        VideoHello { decode: vec![CodecDecode { codec: "H264", hardware: false, software: true }], surfaces: false }
+    }
+
+    /// The codec `name`'s entry, when it is listed.
+    pub fn codec(&self, name: &str) -> Option<CodecDecode> {
+        self.decode.iter().find(|entry| entry.codec == name).copied()
+    }
+}
 
 // ─── Requests ────────────────────────────────────────────────────
 
@@ -131,6 +164,8 @@ pub struct OpenVoice {
     pub volume: f32,
     pub muted: bool,
     pub deafened: bool,
+    /// The call receives pictures here (`add_video_sink`).
+    pub video: bool,
 }
 
 /// `open_voice_preview`.
@@ -151,21 +186,91 @@ pub struct SetProfile {
     pub e2ee: Option<MicE2ee>,
 }
 
+/// What an audio sink plays: the source's kind at the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioKind {
+    Microphone,
+    StreamAudio,
+}
+
+impl AudioKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            AudioKind::Microphone => "microphone",
+            AudioKind::StreamAudio => "stream_audio",
+        }
+    }
+}
+
+/// What a video sink shows: the source's kind at the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoKind {
+    Webcam,
+    Stream,
+}
+
+impl VideoKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            VideoKind::Webcam => "webcam",
+            VideoKind::Stream => "stream",
+        }
+    }
+}
+
 /// `add_sink`.
 #[derive(Debug)]
 pub struct AddSink {
     pub sink: u32,
     pub client: u64,
+    pub kind: AudioKind,
+    /// With `StreamAudio` only.
+    pub stream_key: Option<String>,
     pub rtp_parameters: Value,
     pub gain: f32,
     pub muted: bool,
 }
 
-impl AddSink {
-    /// The consumer's mid and SSRC, as far as its RTP parameters say them.
-    pub fn mid_and_ssrc(&self) -> (Option<&str>, Option<u64>) {
-        (self.rtp_parameters["mid"].as_str(), self.rtp_parameters["encodings"][0]["ssrc"].as_u64())
-    }
+/// `add_video_sink`.
+#[derive(Debug)]
+pub struct AddVideoSink {
+    pub sink: u32,
+    pub client: u64,
+    pub kind: VideoKind,
+    /// With `Stream` only.
+    pub stream_key: Option<String>,
+    pub rtp_parameters: Value,
+}
+
+/// `set_sink_audio`: the fields said.
+#[derive(Debug, PartialEq)]
+pub struct SetSinkAudio {
+    pub sink: u64,
+    pub gain: Option<f32>,
+    pub muted: Option<bool>,
+}
+
+/// `set_stream_bus`.
+#[derive(Debug, PartialEq)]
+pub struct SetStreamBus {
+    pub gain: f32,
+    pub ramp_ms: f64,
+}
+
+/// What `test_fail_video` makes fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailPart {
+    /// The sink's hardware decoder: software takes over.
+    Hardware,
+    /// The sink: `video_sink_failed`.
+    Sink,
+}
+
+/// `test_fail_video`.
+#[derive(Debug, PartialEq)]
+pub struct TestFailVideo {
+    pub sink: u64,
+    pub part: FailPart,
 }
 
 /// `set_stream`.
@@ -295,6 +400,7 @@ struct OpenVoiceFields {
     volume: Option<f64>,
     muted: bool,
     deafened: bool,
+    video: bool,
 }
 
 #[derive(Deserialize)]
@@ -321,6 +427,9 @@ struct SetProfileFields {
 struct AddSinkFields {
     sink: u64,
     client: String,
+    kind: String,
+    #[serde(default)]
+    stream_key: Option<String>,
     rtp_parameters: Value,
     #[serde(default)]
     gain: Option<f64>,
@@ -329,8 +438,39 @@ struct AddSinkFields {
 }
 
 #[derive(Deserialize)]
+struct AddVideoSinkFields {
+    sink: u64,
+    client: String,
+    kind: String,
+    #[serde(default)]
+    stream_key: Option<String>,
+    rtp_parameters: Value,
+}
+
+#[derive(Deserialize)]
 struct SinkField {
     sink: u64,
+}
+
+#[derive(Deserialize)]
+struct SetSinkAudioFields {
+    sink: u64,
+    #[serde(default)]
+    gain: Option<f64>,
+    #[serde(default)]
+    muted: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SetStreamBusFields {
+    gain: f64,
+    ramp_ms: f64,
+}
+
+#[derive(Deserialize)]
+struct TestFailVideoFields {
+    sink: u64,
+    part: String,
 }
 
 #[derive(Deserialize)]
@@ -495,6 +635,7 @@ pub fn open_voice(body: Value) -> Result<OpenVoice, String> {
         volume: f.volume.map(|v| gain("volume", v)).transpose()?.unwrap_or(1.0),
         muted: f.muted,
         deafened: f.deafened,
+        video: f.video,
     })
 }
 
@@ -527,21 +668,88 @@ pub fn set_profile(body: Value) -> Result<SetProfile, String> {
     Ok(SetProfile { opus: opus(&f.opus)?, transport: f.transport, e2ee: f.e2ee.map(mic_e2ee).transpose()? })
 }
 
+/// A sink's number as `add_sink` and `add_video_sink` take it.
+fn sink_number(sink: u64) -> Result<u32, String> {
+    u32::try_from(sink).ok().filter(|sink| *sink != 0).ok_or_else(|| "sink is not in 1 to 2^32 - 1".to_string())
+}
+
+/// The stream key a sink of `kind` has: required with the kind that names a stream (`keyed`),
+/// absent or `null` with the other.
+fn stream_key(keyed: bool, stream_key: Option<String>, kind: &str) -> Result<Option<String>, String> {
+    match (keyed, stream_key) {
+        (true, Some(key)) if !key.is_empty() => Ok(Some(key)),
+        (true, _) => Err(format!("stream_key is required with kind {kind}")),
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(format!("stream_key is not for kind {kind}")),
+    }
+}
+
 pub fn add_sink(body: Value) -> Result<AddSink, String> {
     let f: AddSinkFields = fields(body)?;
-    let sink = u32::try_from(f.sink).ok().filter(|sink| *sink != 0).ok_or_else(|| "sink is not in 1 to 2^32 - 1".to_string())?;
+    let sink = sink_number(f.sink)?;
+    let kind = match f.kind.as_str() {
+        "microphone" => AudioKind::Microphone,
+        "stream_audio" => AudioKind::StreamAudio,
+        _ => return Err("kind is neither microphone nor stream_audio".into()),
+    };
     Ok(AddSink {
         sink,
         client: client_id(&f.client, "client")?,
+        stream_key: stream_key(kind == AudioKind::StreamAudio, f.stream_key, kind.name())?,
+        kind,
         rtp_parameters: f.rtp_parameters,
         gain: f.gain.map(|g| gain("gain", g)).transpose()?.unwrap_or(1.0),
         muted: f.muted.unwrap_or(false),
     })
 }
 
+pub fn add_video_sink(body: Value) -> Result<AddVideoSink, String> {
+    let f: AddVideoSinkFields = fields(body)?;
+    let sink = sink_number(f.sink)?;
+    let kind = match f.kind.as_str() {
+        "webcam" => VideoKind::Webcam,
+        "stream" => VideoKind::Stream,
+        _ => return Err("kind is neither webcam nor stream".into()),
+    };
+    Ok(AddVideoSink {
+        sink,
+        client: client_id(&f.client, "client")?,
+        stream_key: stream_key(kind == VideoKind::Stream, f.stream_key, kind.name())?,
+        kind,
+        rtp_parameters: f.rtp_parameters,
+    })
+}
+
 /// The sink of a `remove_sink`; any number a sink of `add_sink` could not have is not added.
 pub fn remove_sink(body: Value) -> Result<u64, String> {
     fields::<SinkField>(body).map(|f| f.sink)
+}
+
+/// `set_sink_audio`; a sink number no sink could have is not added.
+pub fn set_sink_audio(body: Value) -> Result<SetSinkAudio, String> {
+    let f: SetSinkAudioFields = fields(body)?;
+    Ok(SetSinkAudio { sink: f.sink, gain: f.gain.map(|g| gain("gain", g)).transpose()?, muted: f.muted })
+}
+
+pub fn set_stream_bus(body: Value) -> Result<SetStreamBus, String> {
+    let f: SetStreamBusFields = fields(body)?;
+    if !(0.0..=1.0).contains(&f.gain) {
+        return Err("gain is not in 0 to 1".into());
+    }
+    if !(0.0..=10_000.0).contains(&f.ramp_ms) {
+        return Err("ramp_ms is not in 0 to 10000".into());
+    }
+    Ok(SetStreamBus { gain: f.gain as f32, ramp_ms: f.ramp_ms })
+}
+
+pub fn test_fail_video(body: Value) -> Result<TestFailVideo, String> {
+    let f: TestFailVideoFields = fields(body)?;
+    let part = match f.part.as_str() {
+        "hardware" => FailPart::Hardware,
+        "sink" => FailPart::Sink,
+        _ => return Err("part is neither hardware nor sink".into()),
+    };
+    Ok(TestFailVideo { sink: f.sink, part })
 }
 
 pub fn set_stream(body: Value) -> Result<SetStream, String> {
@@ -645,13 +853,16 @@ pub struct ReceiveOut {
     pub ms_since_open: u64,
     pub dtls_version: Option<String>,
     pub sinks: Vec<SinkOut>,
+    pub video_sinks: Vec<VideoSinkOut>,
 }
 
 /// One sink's counters: the receiving session's, then its playout's.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct SinkOut {
     pub sink: u32,
     pub client: String,
+    pub kind: &'static str,
+    pub stream_key: Option<String>,
     pub packets: u64,
     pub bytes: u64,
     pub loss_fraction: Option<f32>,
@@ -664,6 +875,97 @@ pub struct SinkOut {
     pub target_delay_ms: f32,
     pub jitter_ms: f32,
     pub underruns: u64,
+    /// A stream's sound in a sync group with capture times: how much of the target is the hold.
+    pub sync_hold_ms: Option<f32>,
+}
+
+impl SinkOut {
+    /// A sink's row before anything is counted for it.
+    pub fn new(sink: u32, client: u64, kind: AudioKind, stream_key: Option<String>) -> SinkOut {
+        SinkOut {
+            sink,
+            client: client.to_string(),
+            kind: kind.name(),
+            stream_key,
+            packets: 0,
+            bytes: 0,
+            loss_fraction: None,
+            nacks: 0,
+            decrypt_drops: DecryptDrops::default(),
+            lost: 0,
+            fec_recovered: 0,
+            concealed_ms: 0.0,
+            delay_ms: 0.0,
+            target_delay_ms: 0.0,
+            jitter_ms: 0.0,
+            underruns: 0,
+            sync_hold_ms: None,
+        }
+    }
+}
+
+/// Pictures that were not handed out, by reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FramesDropped {
+    pub incomplete: u64,
+    pub behind: u64,
+    pub decode: u64,
+    pub late: u64,
+    pub no_surface: u64,
+}
+
+/// One video sink's row of `stats`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct VideoSinkOut {
+    pub sink: u32,
+    pub client: String,
+    pub kind: &'static str,
+    pub stream_key: Option<String>,
+    pub codec: &'static str,
+    pub decoder: Option<String>,
+    pub hardware: Option<bool>,
+    /// `false`, or the reason of the sink's `video_sink_failed`.
+    pub failed: Failed,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub packets: u64,
+    pub bytes: u64,
+    pub bitrate_bps: u64,
+    pub packets_lost: u64,
+    pub loss_fraction: Option<f32>,
+    pub nacks: u64,
+    pub plis: u64,
+    pub key_frames: u64,
+    pub decrypt_drops: DecryptDrops,
+    pub frames_received: u64,
+    pub frames_decoded: u64,
+    pub frames_presented: u64,
+    pub frames_dropped: FramesDropped,
+    pub received_fps: f64,
+    pub decoded_fps: f64,
+    pub presented_fps: f64,
+    pub jitter_ms: f64,
+    pub buffer_delay_ms: Option<f64>,
+    pub decode_ms_median: Option<f64>,
+    pub decode_ms_max: Option<f64>,
+    pub sync_offset_ms: Option<f64>,
+    pub surfaces_held: u32,
+}
+
+/// `failed` of a video sink's row: `false`, or a reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failed {
+    No,
+    Reason(&'static str),
+}
+
+impl Serialize for Failed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Failed::No => serializer.serialize_bool(false),
+            Failed::Reason(reason) => serializer.serialize_str(reason),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -695,6 +997,9 @@ pub enum Message {
         sources: Vec<&'static str>,
         audio_backends: Vec<&'static str>,
         voice: VoiceHello,
+        /// Absent in a sidecar that hands no picture out here.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        video: Option<VideoHello>,
     },
     VoiceOpened {
         send: SendOpened,
@@ -739,6 +1044,17 @@ pub enum Message {
     RemoteTalking {
         client: String,
         talking: bool,
+    },
+    VideoSinkOpened {
+        sink: u32,
+        codec: &'static str,
+        decoder: String,
+        hardware: bool,
+    },
+    VideoSinkFailed {
+        sink: u32,
+        reason: &'static str,
+        message: String,
     },
     ProfileSet {
         opus: &'static str,
@@ -789,7 +1105,8 @@ mod tests {
                        "gain_control": false, "gate": false, "gate_threshold": 15},
           "volume": 1,
           "muted": false,
-          "deafened": false})
+          "deafened": false,
+          "video": true})
     }
 
     #[test]
@@ -861,17 +1178,16 @@ mod tests {
 
     #[test]
     fn the_documents_call_requests_read() {
-        let sink = add_sink(json!({"sink": 41, "client": "1204998712233918464",
+        let sink = add_sink(json!({"sink": 41, "client": "1204998712233918464", "kind": "microphone",
             "rtp_parameters": {"mid": "3", "encodings": [{"ssrc": 30419112}]}, "gain": 1, "muted": false}))
         .unwrap();
-        assert_eq!((sink.sink, sink.client, sink.gain, sink.muted), (41, 1_204_998_712_233_918_464, 1.0, false));
-        assert_eq!(sink.mid_and_ssrc(), (Some("3"), Some(30_419_112)));
-        let defaults = add_sink(json!({"sink": 4294967295u64, "client": "1", "rtp_parameters": {}})).unwrap();
+        assert_eq!((sink.sink, sink.client, sink.kind, sink.stream_key, sink.gain, sink.muted), (41, 1_204_998_712_233_918_464, AudioKind::Microphone, None, 1.0, false));
+        let defaults = add_sink(json!({"sink": 4294967295u64, "client": "1", "kind": "microphone", "rtp_parameters": {}})).unwrap();
         assert_eq!((defaults.sink, defaults.gain, defaults.muted), (u32::MAX, 1.0, false));
-        assert_eq!(add_sink(json!({"sink": 0, "client": "1", "rtp_parameters": {}})).unwrap_err(), "sink is not in 1 to 2^32 - 1");
-        assert_eq!(add_sink(json!({"sink": 4294967296u64, "client": "1", "rtp_parameters": {}})).unwrap_err(), "sink is not in 1 to 2^32 - 1");
-        assert_eq!(add_sink(json!({"sink": 1, "client": "1", "rtp_parameters": {}, "gain": 3})).unwrap_err(), "gain is not in 0 to 2");
-        assert_eq!(add_sink(json!({"sink": 1, "client": 1, "rtp_parameters": {}})).unwrap_err(), "the fields do not fit the message");
+        assert_eq!(add_sink(json!({"sink": 0, "client": "1", "kind": "microphone", "rtp_parameters": {}})).unwrap_err(), "sink is not in 1 to 2^32 - 1");
+        assert_eq!(add_sink(json!({"sink": 4294967296u64, "client": "1", "kind": "microphone", "rtp_parameters": {}})).unwrap_err(), "sink is not in 1 to 2^32 - 1");
+        assert_eq!(add_sink(json!({"sink": 1, "client": "1", "kind": "microphone", "rtp_parameters": {}, "gain": 3})).unwrap_err(), "gain is not in 0 to 2");
+        assert_eq!(add_sink(json!({"sink": 1, "client": 1, "kind": "microphone", "rtp_parameters": {}})).unwrap_err(), "the fields do not fit the message");
 
         assert_eq!(remove_sink(json!({"sink": 41})), Ok(41));
         assert_eq!(set_stream(json!({"client": "1204998712233918464", "gain": 1.5, "muted": false})), Ok(SetStream { client: 1_204_998_712_233_918_464, gain: Some(1.5), muted: Some(false) }));
@@ -927,7 +1243,7 @@ mod tests {
         assert_eq!(line(Message::Error { message: "x".into(), fatal: true, sink: None }), json!({"error": {"message": "x", "fatal": true, "t_ms": 5120.0}}));
         assert_eq!(line(Message::RemoteTalking { client: "1204998712233918464".into(), talking: true }), json!({"remote_talking": {"client": "1204998712233918464", "talking": true, "t_ms": 5120.0}}));
         assert_eq!(line(Message::MicDevice { state: "lost", id: Some("a".into()), name: None }), json!({"mic_device": {"state": "lost", "id": "a", "name": null, "t_ms": 5120.0}}));
-        let hello = line(Message::Hello { protocol: 1, engine: "0.1.0", codecs: vec!["H264"], sources: vec!["file"], audio_backends: vec!["pipewire"], voice: HELLO });
+        let hello = line(Message::Hello { protocol: 1, engine: "0.1.0", codecs: vec!["H264"], sources: vec!["file"], audio_backends: vec!["pipewire"], voice: HELLO, video: None });
         assert_eq!(hello["hello"]["voice"], json!({"opus": ["speech", "hifi"], "noise_suppression": ["off", "rnnoise", "standard"], "echo_reference": ["own", "loopback"]}));
         assert_eq!(hello["hello"]["audio_backends"], json!(["pipewire"]));
 
@@ -936,7 +1252,7 @@ mod tests {
             capture: CaptureStats { overruns: 0, reopens: 0 },
             chain: ChainStats { erle_db: None, drift_ppm: None },
             mic: Some(MicOut { opus: "speech", muted: false, session: MicStats::default() }),
-            receive: Some(ReceiveOut { ms_since_open: 1, dtls_version: None, sinks: vec![SinkOut { sink: 41, client: "7".into(), ..SinkOut::default() }] }),
+            receive: Some(ReceiveOut { ms_since_open: 1, dtls_version: None, sinks: vec![SinkOut::new(41, 7, AudioKind::Microphone, None)], video_sinks: Vec::new() }),
             speaker: Some(SpeakerOut { lead_ms: None, underruns: 0 }),
         }));
         let stats = &stats["stats"];
@@ -954,11 +1270,142 @@ mod tests {
         assert_eq!(
             keys(&stats["receive"]["sinks"][0]),
             names(&[
-                "sink", "client", "packets", "bytes", "loss_fraction", "nacks", "decrypt_drops", "lost", "fec_recovered", "concealed_ms", "delay_ms",
-                "target_delay_ms", "jitter_ms", "underruns",
+                "sink", "client", "kind", "stream_key", "packets", "bytes", "loss_fraction", "nacks", "decrypt_drops", "lost", "fec_recovered", "concealed_ms",
+                "delay_ms", "target_delay_ms", "jitter_ms", "underruns", "sync_hold_ms",
             ])
         );
         assert_eq!(keys(&stats["receive"]["sinks"][0]["decrypt_drops"]), names(&["no_key", "auth", "replay", "no_trailer", "malformed"]));
         assert_eq!(keys(&stats["speaker"]), names(&["lead_ms", "underruns"]));
+        assert_eq!(stats["receive"]["video_sinks"], json!([]));
+        assert_eq!(stats["receive"]["sinks"][0]["stream_key"], Value::Null);
+        assert_eq!(stats["receive"]["sinks"][0]["sync_hold_ms"], Value::Null);
+    }
+
+    #[test]
+    fn open_voice_says_whether_the_call_receives_pictures_and_must_say_it() {
+        assert!(open_voice(open_voice_example()).unwrap().video);
+        let mut body = open_voice_example();
+        body["video"] = json!(false);
+        assert!(!open_voice(body).unwrap().video);
+        let mut body = open_voice_example();
+        body.as_object_mut().unwrap().remove("video");
+        assert_eq!(open_voice(body).unwrap_err(), "missing field `video`");
+        let mut body = open_voice_example();
+        body["video"] = json!(1);
+        assert_eq!(open_voice(body).unwrap_err(), "the fields do not fit the message");
+    }
+
+    #[test]
+    fn an_audio_sink_is_a_microphone_or_a_streams_sound_with_its_key() {
+        let sound = add_sink(json!({"sink": 58, "client": "1204998712233918464", "kind": "stream_audio", "stream_key": "1204998712233918464:3:screen",
+            "rtp_parameters": {"mid": "7"}, "gain": 0.8, "muted": false}))
+        .unwrap();
+        assert_eq!((sound.sink, sound.kind, sound.stream_key.as_deref(), sound.gain), (58, AudioKind::StreamAudio, Some("1204998712233918464:3:screen"), 0.8));
+        let body = |kind: &str, key: Value| json!({"sink": 1, "client": "1", "kind": kind, "stream_key": key, "rtp_parameters": {}});
+        assert_eq!(add_sink(body("stream_audio", Value::Null)).unwrap_err(), "stream_key is required with kind stream_audio");
+        assert_eq!(add_sink(body("stream_audio", json!(""))).unwrap_err(), "stream_key is required with kind stream_audio");
+        assert_eq!(add_sink(body("microphone", json!("k"))).unwrap_err(), "stream_key is not for kind microphone");
+        assert_eq!(add_sink(body("microphone", Value::Null)).unwrap().stream_key, None);
+        assert_eq!(add_sink(body("webcam", Value::Null)).unwrap_err(), "kind is neither microphone nor stream_audio");
+        assert_eq!(add_sink(json!({"sink": 1, "client": "1", "rtp_parameters": {}})).unwrap_err(), "missing field `kind`");
+    }
+
+    #[test]
+    fn a_video_sink_is_a_webcam_or_a_stream_with_its_key() {
+        let stream = add_video_sink(json!({"sink": 57, "client": "1204998712233918464", "kind": "stream", "stream_key": "s", "rtp_parameters": {"mid": "6"}})).unwrap();
+        assert_eq!((stream.sink, stream.client, stream.kind, stream.stream_key.as_deref()), (57, 1_204_998_712_233_918_464, VideoKind::Stream, Some("s")));
+        assert_eq!(stream.rtp_parameters["mid"], "6");
+        let webcam = add_video_sink(json!({"sink": 61, "client": "1", "kind": "webcam", "rtp_parameters": {}})).unwrap();
+        assert_eq!((webcam.kind, webcam.stream_key), (VideoKind::Webcam, None));
+        let body = |kind: &str, key: Value| json!({"sink": 1, "client": "1", "kind": kind, "stream_key": key, "rtp_parameters": {}});
+        assert_eq!(add_video_sink(body("stream", Value::Null)).unwrap_err(), "stream_key is required with kind stream");
+        assert_eq!(add_video_sink(body("webcam", json!("s"))).unwrap_err(), "stream_key is not for kind webcam");
+        assert_eq!(add_video_sink(body("stream_audio", json!("s"))).unwrap_err(), "kind is neither webcam nor stream");
+        assert_eq!(add_video_sink(json!({"sink": 0, "client": "1", "kind": "webcam", "rtp_parameters": {}})).unwrap_err(), "sink is not in 1 to 2^32 - 1");
+        assert_eq!(add_video_sink(json!({"sink": 1, "client": "x", "kind": "webcam", "rtp_parameters": {}})).unwrap_err(), "client is not a client id");
+        assert_eq!(add_video_sink(json!({"sink": 1, "client": "1", "kind": "webcam"})).unwrap_err(), "missing field `rtp_parameters`");
+    }
+
+    #[test]
+    fn a_streams_sound_its_bus_and_the_test_hook_read() {
+        assert_eq!(set_sink_audio(json!({"sink": 58, "gain": 0.5, "muted": false})), Ok(SetSinkAudio { sink: 58, gain: Some(0.5), muted: Some(false) }));
+        assert_eq!(set_sink_audio(json!({"sink": 58})), Ok(SetSinkAudio { sink: 58, gain: None, muted: None }));
+        assert_eq!(set_sink_audio(json!({"sink": 58, "gain": 2.5})).unwrap_err(), "gain is not in 0 to 2");
+        assert_eq!(set_sink_audio(json!({"gain": 1})).unwrap_err(), "missing field `sink`");
+        assert_eq!(set_stream_bus(json!({"gain": 0.3, "ramp_ms": 150})), Ok(SetStreamBus { gain: 0.3, ramp_ms: 150.0 }));
+        assert_eq!(set_stream_bus(json!({"gain": 1.01, "ramp_ms": 150})).unwrap_err(), "gain is not in 0 to 1");
+        assert_eq!(set_stream_bus(json!({"gain": 1, "ramp_ms": 10_001})).unwrap_err(), "ramp_ms is not in 0 to 10000");
+        assert_eq!(set_stream_bus(json!({"gain": 1})).unwrap_err(), "missing field `ramp_ms`");
+        assert_eq!(test_fail_video(json!({"sink": 57, "part": "hardware"})), Ok(TestFailVideo { sink: 57, part: FailPart::Hardware }));
+        assert_eq!(test_fail_video(json!({"sink": 57, "part": "sink"})), Ok(TestFailVideo { sink: 57, part: FailPart::Sink }));
+        assert_eq!(test_fail_video(json!({"sink": 57, "part": "decoder"})).unwrap_err(), "part is neither hardware nor sink");
+    }
+
+    #[test]
+    fn the_video_messages_and_rows_print_as_the_document_names_them() {
+        let line = |message: Message| serde_json::from_str::<Value>(&Reply::Voice(message).to_line(15231.8)).unwrap();
+        assert_eq!(
+            line(Message::VideoSinkOpened { sink: 57, codec: "AV1", decoder: "av1 (vaapi)".into(), hardware: true }),
+            json!({"video_sink_opened": {"sink": 57, "codec": "AV1", "decoder": "av1 (vaapi)", "hardware": true, "t_ms": 15231.8}})
+        );
+        assert_eq!(
+            line(Message::VideoSinkFailed { sink: 57, reason: "decoder", message: "libdav1d: decode: Invalid data".into() }),
+            json!({"video_sink_failed": {"sink": 57, "reason": "decoder", "message": "libdav1d: decode: Invalid data", "t_ms": 15231.8}})
+        );
+        let video = VideoHello { decode: vec![CodecDecode { codec: "H264", hardware: true, software: true }], surfaces: true };
+        let hello = line(Message::Hello { protocol: 1, engine: "0.1.0", codecs: vec!["H264"], sources: vec![], audio_backends: vec![], voice: HELLO, video: Some(video) });
+        assert_eq!(hello["hello"]["video"], json!({"decode": [{"codec": "H264", "hardware": true, "software": true}], "surfaces": true}));
+        assert_eq!(serde_json::to_value(VideoHello::unanswered()).unwrap(), json!({"decode": [{"codec": "H264", "hardware": false, "software": true}], "surfaces": false}));
+
+        let row = VideoSinkOut {
+            sink: 57,
+            client: "1204998712233918464".into(),
+            kind: "stream",
+            stream_key: Some("s".into()),
+            codec: "AV1",
+            decoder: Some("av1 (vaapi)".into()),
+            hardware: Some(true),
+            failed: Failed::No,
+            width: Some(1920),
+            height: Some(1080),
+            packets: 1,
+            bytes: 2,
+            bitrate_bps: 3,
+            packets_lost: 0,
+            loss_fraction: Some(0.0),
+            nacks: 2,
+            plis: 1,
+            key_frames: 1,
+            decrypt_drops: DecryptDrops::default(),
+            frames_received: 598,
+            frames_decoded: 598,
+            frames_presented: 597,
+            frames_dropped: FramesDropped { late: 1, ..FramesDropped::default() },
+            received_fps: 60.0,
+            decoded_fps: 60.0,
+            presented_fps: 60.0,
+            jitter_ms: 4.2,
+            buffer_delay_ms: Some(21.7),
+            decode_ms_median: Some(2.1),
+            decode_ms_max: Some(3.8),
+            sync_offset_ms: Some(3.0),
+            surfaces_held: 2,
+        };
+        let value = serde_json::to_value(&row).unwrap();
+        let keys: std::collections::BTreeSet<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        // Every field of the document's row, and no other.
+        assert_eq!(
+            keys,
+            [
+                "sink", "client", "kind", "stream_key", "codec", "decoder", "hardware", "failed", "width", "height", "packets", "bytes", "bitrate_bps",
+                "packets_lost", "loss_fraction", "nacks", "plis", "key_frames", "decrypt_drops", "frames_received", "frames_decoded", "frames_presented",
+                "frames_dropped", "received_fps", "decoded_fps", "presented_fps", "jitter_ms", "buffer_delay_ms", "decode_ms_median", "decode_ms_max",
+                "sync_offset_ms", "surfaces_held",
+            ]
+            .into()
+        );
+        assert_eq!(value["frames_dropped"], json!({"incomplete": 0, "behind": 0, "decode": 0, "late": 1, "no_surface": 0}));
+        assert_eq!(value["failed"], false);
+        assert_eq!(serde_json::to_value(VideoSinkOut { failed: Failed::Reason("surfaces"), ..row }).unwrap()["failed"], "surfaces");
     }
 }

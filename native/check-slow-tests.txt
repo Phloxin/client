@@ -11,6 +11,7 @@ time_scaled_speech_stays_close_to_the_clean_decode  # 35.1 s
 a_sender_clock_300_ppm_off_keeps_the_delay_bounded_through_continuous_speech  # 25.3 s
 expand_keeps_a_slow_sender_from_running_the_stream_dry  # 7.9 s
 a_lasting_step_of_the_paths_latency_starts_the_window_afresh_within_a_few_underruns  # 5.1 s
+three_hundred_ms_sender_stalls_every_3_8_or_15_s_are_heard_at_most_once_more_in_a_shares_sound_than_with_every_raise_kept_10_s  # 6.7 s (2026-12-19)
 
 # native/voice: pylon-voice-capture (the two realtime tests of both crates share this name)
 drifting_clocks_are_followed_through_the_time_stamps  # 23.7 s
@@ -52,3 +53,11 @@ setup_against_a_daemon_that_never_answers_ends_in_its_stated_time_with_an_error 
 # of two `offer` assertions): the test offers a frame while the worker may still hold the one
 # before
 the_worker_makes_pictures_for_what_is_asked_and_stops_on_a_failure  # 0.2 s
+
+# native/media-engine: pylon-media, paced in real time and sensitive to the machine's load
+# (it compares the voices' arrival stamps with and without 20 Mbps of pictures beside them)
+the_voices_arrival_stamps_keep_their_time_while_20_mbps_of_pictures_come  # 6 s
+
+# native/media-engine: pylon-media, real time: a gap given up at the 400 ms repair ceiling, its
+# assertion a bound in milliseconds
+a_gap_whose_repair_would_take_longer_than_400_ms_is_given_up_at_400_ms_asks_for_a_key_frame_and_the_key_picture_goes_on  # 0.9 s

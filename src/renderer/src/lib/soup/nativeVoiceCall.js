@@ -1,9 +1,11 @@
 // A call's voice through the native media engine's voice process (nativeVoice.js): the
 // microphone sent on a send transport of the process's own, the others' microphones received on
-// a receive transport of its own. This holds what lies between soup/index.js and the process: the
-// order of the requests at the node and to the process, the keys, the sinks, ICE and the
-// failure signal. soup/index.js owns the voice socket and the Chromium path, and passes in what
-// is done at the node (`node`) and with the encryption worker (`e2ee`).
+// a receive transport of its own, and on that same transport the pictures and the streams'
+// sounds soup/index.js gives it (their pictures go to the window on its frame channel). This
+// holds what lies between soup/index.js and the process: the order of the requests at the node
+// and to the process, the keys, the sinks, ICE and the failure signal. soup/index.js owns the
+// voice socket and the Chromium path, and passes in what is done at the node (`node`) and with
+// the encryption worker (`e2ee`).
 //
 // startNativeVoiceCall opens the call: two transports at the node (Send and Receive), an engine
 // registration for our sending key (waiting for the worker to send under one), a registration
@@ -162,9 +164,16 @@ const isUp = (state) => state === 'connected' || state === 'completed'
 //   hooks        onSpeaking({ sound, talking }, call), onStateChange(call),
 //                onFailure(reason, call), onIceFailed(transport, call),
 //                onRemoteTalking({ client, talking }, call), onSpeakerDevice(body, call),
-//                onSinkRefused({ sink, sourceId }, call) (the process refused a sink's add_sink
-//                once: close it at the node and make it again; a second refusal for the same
-//                source is a failure): each told only once live
+//                onSinkRefused({ sink, sourceId }, call) (the process refused a microphone's
+//                add_sink once: close it at the node and make it again; a second refusal for the
+//                same source is a failure),
+//                onStreamSinkFailed({ sink, sourceId, reason, message }, call) (a picture or a
+//                stream's sound is not received here: a refused add_video_sink or add_sink,
+//                reason 'refused', or video_sink_failed with its reason; never a failure of the
+//                call), onVideoSinkOpened(body, call) (video_sink_opened): each told only once live
+//   video        whether the window can show the process's pictures (its frame bridge is there
+//                and the app's hardware acceleration is on): the call then opens with video when
+//                the sidecar's hello says it hands pictures out here, and without when not
 //   dtls         checks the process's DTLS parameters before they go to the node (a message the
 //                node cannot parse ends the whole voice session)
 // Returns { result, setMuted, abort }: `result` the call once live; `setMuted` while opening;
@@ -178,6 +187,7 @@ export function startNativeVoiceCall({
   deafened = false,
   volume,
   replaces = null,
+  video = false,
   isActive = () => true,
   superseded = () => new Error('native voice was superseded'),
   hooks = {},
@@ -223,8 +233,12 @@ export function startNativeVoiceCall({
   const guard = (promise) => Promise.race([promise, stopped])
   // Who waits for a sending key to come back during the open.
   const keyWaiters = new Set()
-  // Sinks written with add_sink: sink -> { source, pending (receiveMic under way), refused }.
+  // Sinks written with add_sink or add_video_sink: sink -> { source, pending (being received),
+  // refused, stream (a picture or a stream's sound: its failures are the caller's to move),
+  // failed (video_sink_failed came while it was being received) }.
   const sinkEntries = new Map()
+  // Whether open_voice said video: true (decided once the sidecar said hello).
+  let openedVideo = false
   // Sources whose sink the process refused once, and sinks it refused (never removed again).
   const refusedSources = new Set()
   const refusedSinks = new Set()
@@ -342,15 +356,22 @@ export function startNativeVoiceCall({
 
   // A non-fatal error naming a sink whose add_sink was refused: nothing was added. The first
   // refusal for a source is told (the sink is closed and made again); a second is a failure.
+  // A picture's or a stream's sound's refusal is told as its failure: the caller moves that
+  // stream (to Chromium, or closes it), never the call.
   function onSinkError(body) {
-    if (body?.fatal || !Number.isInteger(body?.sink) || !refusalOf(body.message, 'add_sink')) {
-      return
-    }
+    if (body?.fatal || !Number.isInteger(body?.sink)) return
+    const addSink = refusalOf(body.message, 'add_sink')
+    if (!addSink && !refusalOf(body.message, 'add_video_sink')) return
     const entry = sinkEntries.get(body.sink)
     if (!entry) return
     sinkEntries.delete(body.sink)
     refusedSinks.add(body.sink)
     entry.refused = true
+    if (entry.stream) {
+      // One still being received is given up by its receive call itself.
+      if (!entry.pending) streamSinkFailed(body.sink, entry, 'refused', body.message)
+      return
+    }
     if (refusedSources.has(entry.source)) {
       fail('sink-refused')
       return
@@ -358,6 +379,24 @@ export function startNativeVoiceCall({
     refusedSources.add(entry.source)
     // One still being made is given up by receiveMic itself.
     if (!entry.pending) tell('onSinkRefused', { sink: body.sink, sourceId: entry.source })
+  }
+
+  function streamSinkFailed(sink, entry, reason, message) {
+    tell('onStreamSinkFailed', {
+      sink,
+      sourceId: entry.source,
+      reason,
+      message: typeof message === 'string' ? message : null
+    })
+  }
+
+  // video_sink_failed: the picture is not received here any more. Its sink stays added (its
+  // claim on its mid and SSRCs too) until it is removed.
+  function onVideoSinkFailed(body) {
+    const entry = Number.isInteger(body?.sink) ? sinkEntries.get(body.sink) : null
+    if (!entry?.stream || entry.failed) return
+    entry.failed = typeof body.reason === 'string' ? body.reason : 'unknown'
+    if (!entry.pending) streamSinkFailed(body.sink, entry, entry.failed, body.message)
   }
 
   // ---- keys --------------------------------------------------------------------------------
@@ -633,6 +672,12 @@ export function startNativeVoiceCall({
         }
       }),
       handle.on('error', onSinkError),
+      handle.on('video_sink_failed', onVideoSinkFailed),
+      handle.on('video_sink_opened', (body) => {
+        if (Number.isInteger(body?.sink) && sinkEntries.has(body.sink)) {
+          tell('onVideoSinkOpened', { ...body })
+        }
+      }),
       handle.on('remote_talking', (body) => {
         if (body?.client == null) return
         tell('onRemoteTalking', { client: String(body.client), talking: body.talking === true })
@@ -803,9 +848,18 @@ export function startNativeVoiceCall({
         settings: current.settings,
         volume: current.volume,
         muted: openedMuted,
-        deafened: deafened === true
+        deafened: deafened === true,
+        video: false
       },
-      { onSession: subscribe, signal: stopOpen.signal }
+      {
+        onSession: subscribe,
+        signal: stopOpen.signal,
+        // Pictures here only where this sidecar hands them out; its voice either way.
+        video: (hello) => {
+          openedVideo = video === true && hello?.video?.surfaces === true
+          return openedVideo
+        }
+      }
     )
     // Settled by the race below or not at all: a given-up open still rejects.
     opened.catch(() => {})
@@ -921,6 +975,70 @@ export function startNativeVoiceCall({
   // ---- the call's interface ----------------------------------------------------------------
 
   const usable = () => live && !closed && !failure && session != null
+
+  // A picture's or a stream's sound's sink: CreateSink on the receive transport, `add(sink)`
+  // (add_video_sink or add_sink, resolving whether it was written), and with `resume` the
+  // sink's ConfigureSink. A refusal, or a failure of the sink, that came while it was received
+  // rejects with `nativeRefused`; the call no longer able to take it (failed, its process gone,
+  // or not live) with `callUnusable`; anything else that ends it rejects as receiveMic's does.
+  async function receiveStream({ source, onSink, gone, add, resume = false }) {
+    const unusable = (message) => Object.assign(new Error(message), { callUnusable: true })
+    if (!usable() || receiveId == null) throw unusable('the native call is not live')
+    const sink = await node.createSink(receiveId, source)
+    onSink(sink.node)
+    let added = false
+    const entry = { source, pending: true, refused: false, stream: true, failed: null }
+    const discard = () => {
+      sinkEntries.delete(sink.node)
+      if (added && !entry.refused && usable()) session.removeSink(sink.node).catch(() => {})
+      node.closeNode(sink.node)
+    }
+    const wentError = () =>
+      Object.assign(new Error(`source ${source} or its sink went`), {
+        sourceGone: gone(),
+        callUnusable: !usable()
+      })
+    if (!usable() || gone()) {
+      discard()
+      throw wentError()
+    }
+    sinkEntries.set(sink.node, entry)
+    let written = false
+    try {
+      written = await add(sink)
+    } catch (err) {
+      // A body the process would not take: the stream goes the app's own way.
+      discard()
+      throw Object.assign(new Error(err?.message ?? String(err)), { nativeRefused: true })
+    }
+    added = written
+    if (!written) {
+      discard()
+      throw unusable('the sink was not written to the voice process')
+    }
+    if (resume) {
+      try {
+        await node.resumeSink(sink.node)
+      } catch (err) {
+        discard()
+        throw err
+      }
+    }
+    entry.pending = false
+    if (entry.refused || entry.failed) {
+      const what = entry.refused ? 'refused' : `failed (${entry.failed})`
+      discard()
+      throw Object.assign(new Error(`the voice process ${what} sink ${sink.node}`), {
+        nativeRefused: true
+      })
+    }
+    if (!usable() || gone()) {
+      discard()
+      throw wentError()
+    }
+    return sink
+  }
+
   const writeOrFail = (promise, reason) =>
     promise.then(
       (written) => written,
@@ -1076,6 +1194,7 @@ export function startNativeVoiceCall({
         written = await session.addSink({
           sink: sink.node,
           client: clientId,
+          kind: 'microphone',
           rtp_parameters: sink.rtp_parameters,
           gain: Number.isFinite(Number(gain)) ? clamp(Number(gain), 0, 2) : 1,
           muted: muted === true
@@ -1107,12 +1226,86 @@ export function startNativeVoiceCall({
       }
       return sink.node
     },
-    // Stops receiving a sink: remove_sink (not for one the process refused), and the sink closed
-    // at the node when we let it go (not when the node closed it).
-    releaseMic(sinkNode, { closeSink = false } = {}) {
+    // What the call receives pictures with: hello.video of a call opened with video, else null.
+    get video() {
+      return openedVideo ? (session?.hello?.video ?? null) : null
+    },
+    // Receives a remote picture (`kind` 'webcam' or 'stream', the latter with its `streamKey`) on
+    // the receive transport: CreateSink naming it, then add_video_sink. The sink stays paused at
+    // the node: its view role resumes it (ConfigureSink), always after add_video_sink was
+    // written. `onSink` and `gone` as receiveMic's. Resolves with the Sink answer ({ node,
+    // rtp_parameters }); rejects with the sink closed, `nativeRefused` set when the process
+    // refused it or failed it at once (the caller moves the stream).
+    async receiveVideo({
+      sourceId: source,
+      clientId,
+      kind,
+      streamKey = null,
+      onSink = () => {},
+      gone = () => false
+    }) {
+      return receiveStream({
+        source,
+        onSink,
+        gone,
+        add: (sink) =>
+          session.addVideoSink({
+            sink: sink.node,
+            client: clientId,
+            kind,
+            ...(kind === 'stream' ? { stream_key: streamKey } : {}),
+            rtp_parameters: sink.rtp_parameters
+          })
+      })
+    },
+    // Receives a stream's sound (a share's) on the receive transport: CreateSink, add_sink of kind
+    // 'stream_audio' with its stream key and its volume and mute for us (`gain` 0 to 2, `muted`),
+    // then ConfigureSink resumes it. As receiveVideo otherwise.
+    async receiveStreamAudio({
+      sourceId: source,
+      clientId,
+      streamKey,
+      gain = 1,
+      muted = false,
+      onSink = () => {},
+      gone = () => false
+    }) {
+      return receiveStream({
+        source,
+        onSink,
+        gone,
+        resume: true,
+        add: (sink) =>
+          session.addSink({
+            sink: sink.node,
+            client: clientId,
+            kind: 'stream_audio',
+            stream_key: streamKey,
+            rtp_parameters: sink.rtp_parameters,
+            gain: Number.isFinite(Number(gain)) ? clamp(Number(gain), 0, 2) : 1,
+            muted: muted === true
+          })
+      })
+    },
+    // Stops receiving a sink of any kind: remove_sink (not for one the process refused), and the
+    // sink closed at the node when we let it go (not when the node closed it).
+    releaseSink(sinkNode, { closeSink = false } = {}) {
       sinkEntries.delete(sinkNode)
       if (usable() && !refusedSinks.has(sinkNode)) session.removeSink(sinkNode).catch(() => {})
       if (closeSink) node.closeNode(sinkNode)
+    },
+    releaseMic(sinkNode, options) {
+      call.releaseSink(sinkNode, options)
+    },
+    // A stream's sound's volume (0 to 2) and mute for us (set_sink_audio).
+    setSinkAudio({ sink, gain, muted }) {
+      if (!usable()) return Promise.resolve(false)
+      return session.setSinkAudio({ sink, gain, muted })
+    },
+    // The stream bus's gain (0 to 1) to reach over `ramp_ms` (set_stream_bus).
+    setStreamBus({ gain, ramp_ms: rampMs }) {
+      if (!usable()) return Promise.resolve(false)
+      return session.setStreamBus({ gain, ramp_ms: rampMs })
     },
     // Both transports' ICE restarted (the network came back).
     restartIce(reason) {
