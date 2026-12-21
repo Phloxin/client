@@ -292,6 +292,16 @@ impl WatchedVideo {
     /// Starts the call's presenter on `output`. What the sinks' stages tell comes on the receiver
     /// handed back: give each to `notice`, on the owner's thread.
     pub fn start(params: WatchParams, output: Box<dyn FrameOutput<DecodedFrame>>) -> Result<(WatchedVideo, Receiver<WatchNotice>), Error> {
+        Self::start_with_device(params, output, None)
+    }
+
+    /// As `start`, optionally seeding a pre-opened unified `GpuDevice` shared with an in-process
+    /// native video layer.
+    pub fn start_with_device(
+        params: WatchParams,
+        output: Box<dyn FrameOutput<DecodedFrame>>,
+        device: Option<GpuDevice>,
+    ) -> Result<(WatchedVideo, Receiver<WatchNotice>), Error> {
         let WatchParams { decodes, layout, adapter, sync, epoch } = params;
         let presenter = Presenter::start(output, sync, epoch)?;
         let (notices, told) = mpsc::channel();
@@ -301,13 +311,28 @@ impl WatchedVideo {
             presenter: Some(presenter),
             open,
             deadline: GPU_DEADLINE,
-            device: None,
+            device,
             device_timed_out: None,
             notices: Some(notices),
             next_generation: 0,
             sinks: Vec::new(),
         };
         Ok((video, told))
+    }
+
+    /// The active GPU device shared by watched sinks, once opened.
+    pub fn device_handle(&self) -> Option<GpuDevice> {
+        self.device.clone()
+    }
+
+    /// The presenter's display-feedback receiver, if the presenter is running.
+    pub fn feedback(&self) -> Option<Arc<dyn pylon_video_output::PresentationFeedback>> {
+        self.presenter.as_ref().map(Presenter::feedback)
+    }
+
+    /// Whether the presenter thread caught a panic and exited (Ruling 85).
+    pub fn presenter_panicked(&self) -> bool {
+        self.presenter.as_ref().is_some_and(Presenter::panicked)
     }
 
     /// Opens the call's device with `open`, waiting for it at most `deadline`.
@@ -357,8 +382,8 @@ impl WatchedVideo {
         if let Some(message) = &self.device_timed_out {
             return Err(message.clone());
         }
-        if self.device.as_ref().is_some_and(GpuDevice::lost) {
-            tracing::warn!("the GPU device is lost: a new one opens for the next sinks");
+        if self.device.as_ref().is_some_and(GpuDevice::unusable) {
+            tracing::warn!("the GPU device is unusable (lost or stuck): a new one opens for the next sinks");
             self.device = None;
         }
         if let Some(device) = &self.device {
@@ -468,8 +493,8 @@ impl WatchedVideo {
         sink.last = Some(row);
         sink.failed = Some(reason);
         take_down(self.presenter.as_ref(), sink);
-        if self.device.as_ref().is_some_and(GpuDevice::lost) {
-            tracing::warn!("the GPU device is lost: a new one opens for the next sinks");
+        if self.device.as_ref().is_some_and(GpuDevice::unusable) {
+            tracing::warn!("the GPU device is unusable (lost or stuck): a new one opens for the next sinks");
             self.device = None;
         }
         tracing::warn!(sink = id.0, ?reason, %message, "watched video sink failed");

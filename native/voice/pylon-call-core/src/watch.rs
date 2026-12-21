@@ -19,7 +19,7 @@ use pylon_media::{
 use pylon_video_count::{CountingOutput, Counts, SIZES_KEPT, SinkCounts};
 use serde_json::json;
 
-use crate::emit;
+use crate::{CustomVideoOutput, emit};
 
 /// The layout the decoded pictures' surfaces are made in: the counting output reads none of them,
 /// so the driver's own.
@@ -39,7 +39,7 @@ struct Total {
 /// The watched video of a receiving session.
 pub struct Watching {
     video: WatchedVideo,
-    counts: Counts,
+    counts: Option<Counts>,
     /// The receive session's last report, for the figures a failing sink keeps.
     last: Option<RecvStats>,
     totals: BTreeMap<SinkId, Total>,
@@ -68,11 +68,61 @@ impl Watching {
             .map_err(|error| format!("the presenter did not start: {error}"))?;
         let watching = Watching {
             video,
-            counts,
+            counts: Some(counts),
             last: None,
             totals: BTreeMap::new(),
         };
         Ok((watching, notices))
+    }
+
+    /// Starts the session's presenter on a custom native video output with an optional shared
+    /// `GpuDevice` and `PresentationFeedback` callback.
+    pub fn start_custom(
+        decodes: DecodeProbe,
+        adapter: DecodeAdapter,
+        played: PlayedClocks,
+        reports: SenderReports,
+        epoch: Instant,
+        custom: CustomVideoOutput,
+    ) -> Result<(Watching, Receiver<WatchNotice>), String> {
+        let CustomVideoOutput {
+            output,
+            device,
+            layout,
+            on_feedback,
+        } = custom;
+        let params = WatchParams {
+            decodes,
+            layout,
+            adapter,
+            sync: SyncInputs { played, reports },
+            epoch,
+        };
+        let (video, notices) = WatchedVideo::start_with_device(params, output, device)
+            .map_err(|error| format!("the presenter did not start: {error}"))?;
+        if let Some(cb) = on_feedback
+            && let Some(fb) = video.feedback()
+        {
+            cb(fb);
+        }
+        let watching = Watching {
+            video,
+            counts: None,
+            last: None,
+            totals: BTreeMap::new(),
+        };
+        Ok((watching, notices))
+    }
+
+    /// Returns a reason when the presenter panicked or the shared GPU device became unusable.
+    pub fn video_unusable_reason(&self) -> Option<String> {
+        if self.video.presenter_panicked() {
+            return Some("presenter thread panicked".into());
+        }
+        if self.video.device_handle().is_some_and(|d| d.unusable()) {
+            return Some("GPU device lost or stuck".into());
+        }
+        None
     }
 
     /// Whether a stream of `codec` with `spatial_layers` is decoded here, or why not.
@@ -125,23 +175,26 @@ impl Watching {
             .receive_failed(id, reason, message, self.last.as_ref())
     }
 
-    /// The receive session's report, once a second: one line per live sink with the counting
-    /// output's figures of the second gone by, taken, and its row now.
-    pub fn second(&mut self, stats: &RecvStats) {
+    /// The receive session's report, once a second: emits `video_counts` when using the CLI
+    /// counting output and returns the latest rows for GUI hosts.
+    pub fn second(&mut self, stats: &RecvStats) -> Vec<WatchedRow> {
         self.video.received(stats);
         let rows = self.video.rows(Some(stats));
-        let counted = self.counts.take();
-        for row in rows.iter().filter(|row| row.failed.is_none()) {
-            let counts = counted.iter().find(|counts| counts.sink == row.sink);
-            emit(json!({
-                "event": "video_counts",
-                "sink": row.sink,
-                "video": row,
-                "counted": counts,
-            }));
+        if let Some(counts) = &self.counts {
+            let counted = counts.take();
+            for row in rows.iter().filter(|row| row.failed.is_none()) {
+                let row_counts = counted.iter().find(|counts| counts.sink == row.sink);
+                emit(json!({
+                    "event": "video_counts",
+                    "sink": row.sink,
+                    "video": row,
+                    "counted": row_counts,
+                }));
+            }
+            self.add_up(rows.clone(), counted);
         }
-        self.add_up(rows, counted);
         self.last = Some(stats.clone());
+        rows
     }
 
     /// Adds a second's rows and figures to the totals.
@@ -158,21 +211,23 @@ impl Watching {
 
     /// The session ends: every sink still decoded is removed with its last row (`received` gives
     /// the receive session's counters of a sink now), everything stops, and one line gives every
-    /// sink's totals.
+    /// sink's totals when using the CLI counting output.
     pub fn finish(mut self, received: impl Fn(SinkId) -> Option<VideoSinkStats>) {
         for id in self.video.watched() {
             self.remove(id, received(id).as_ref());
         }
         self.video.close();
-        // Taken after the presenter stopped: nothing is handed out after this.
-        let counted = self.counts.take();
-        self.add_up(Vec::new(), counted);
-        let sinks: Vec<_> = self
-            .totals
-            .iter()
-            .map(|(sink, total)| json!({ "sink": sink, "video": total.row, "counted": total.counted }))
-            .collect();
-        emit(json!({ "event": "video_totals", "sinks": sinks }));
+        if let Some(counts) = &self.counts {
+            // Taken after the presenter stopped: nothing is handed out after this.
+            let counted = counts.take();
+            self.add_up(Vec::new(), counted);
+            let sinks: Vec<_> = self
+                .totals
+                .iter()
+                .map(|(sink, total)| json!({ "sink": sink, "video": total.row, "counted": total.counted }))
+                .collect();
+            emit(json!({ "event": "video_totals", "sinks": sinks }));
+        }
     }
 }
 
@@ -283,6 +338,54 @@ mod tests {
             capture_negative: 0,
             capture_histogram: vec![pictures; 101],
         }
+    }
+
+    #[test]
+    fn start_custom_delivers_feedback_and_reports_unusable_device() {
+        use pylon_media::video::{
+            decode::{DecodeAdapter, GpuDevice, SurfaceLayout},
+            present::{FrameOutput, PresentationFeedback, PresentedFrame},
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct NoopOutput;
+        impl FrameOutput<pylon_media::video::decode::DecodedFrame> for NoopOutput {
+            fn present(&mut self, _frame: PresentedFrame) {}
+            fn sink_removed(&mut self, _sink: SinkId) {}
+        }
+
+        let got_fb = Arc::new(Mutex::new(None::<Arc<dyn PresentationFeedback>>));
+        let got_fb_cb = got_fb.clone();
+        let dev = GpuDevice::software_only();
+        let dev_check = dev.clone();
+        let custom = CustomVideoOutput {
+            output: Box::new(NoopOutput),
+            device: Some(dev),
+            layout: SurfaceLayout::Linear,
+            on_feedback: Some(Box::new(move |fb| {
+                *got_fb_cb.lock().unwrap() = Some(fb);
+            })),
+        };
+        let (watching, _notices) = Watching::start_custom(
+            pylon_media::video::decode::probe_software(),
+            DecodeAdapter::System,
+            PlayedClocks::new(1),
+            SenderReports::default(),
+            Instant::now(),
+            custom,
+        )
+        .unwrap();
+        assert!(
+            got_fb.lock().unwrap().is_some(),
+            "on_feedback must be called"
+        );
+        assert!(watching.video_unusable_reason().is_none());
+        dev_check.mark_stuck();
+        assert_eq!(
+            watching.video_unusable_reason().as_deref(),
+            Some("GPU device lost or stuck")
+        );
+        watching.finish(|_| None);
     }
 
     #[test]

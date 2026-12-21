@@ -15,18 +15,16 @@
 use std::{
     fmt,
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
-
-#[cfg(test)]
-use std::sync::Mutex;
 
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 
 use ffmpeg_sys_next as ff;
+use pylon_video_output::BufferKey;
 
 use super::device::{GpuDevice, Kind};
 #[cfg(any(target_os = "linux", test))]
@@ -44,19 +42,20 @@ use crate::video::{
 use crate::video::windows::textures::{Leased, TexturePool, WriteError};
 
 /// The host's share in sizing `SINK_SURFACES` (not a separate limit: the host may hold any of the
-/// sink's 24 surfaces, and `no_surface` drops only when all 24 are out). Electron holds a picture
+/// sink's 30 surfaces, and `no_surface` drops only when all 30 are out). Electron holds a picture
 /// until the next one replaced it on screen and its release came back from the window's renderer
 /// process: 1 to 3 in ordinary running at 60 pictures a second, so one surface to spare.
 pub const HOST_SURFACES: usize = 4;
 
 /// How many of a sink's surfaces the presenter may hold at once: its 2-picture input queue and up
-/// to 18 pictures kept waiting for their moment (300 ms at 60 pictures a second), so a 60 fps
-/// share held to its sound stays in sync even on a high-latency output. The pools make surfaces as
-/// they are needed, so a sink that does not wait that long uses no more than before.
-pub const PRESENT_SURFACES: usize = 20;
+/// to 24 pictures kept waiting for their moment (400 ms at 60 pictures a second), so a 60 fps
+/// share held to its sound stays in sync even on a high-latency output or after a sender stall
+/// (Ruling 76). The pools make surfaces as they are needed, so a sink that does not wait that long
+/// uses no more than before.
+pub const PRESENT_SURFACES: usize = 26;
 
 /// How many of a sink's surfaces may be out at once, beyond what its decoder keeps for reference:
-/// the presenter's and the host's (24). A picture decoded while all are out is dropped. Because
+/// the presenter's and the host's (30). A picture decoded while all are out is dropped. Because
 /// the pools make surfaces as they are needed, a sink that does not wait that long uses no more
 /// than before.
 pub const SINK_SURFACES: usize = HOST_SURFACES + PRESENT_SURFACES;
@@ -140,11 +139,29 @@ impl From<PlaceError> for Error {
     }
 }
 
+/// Process-wide monotonic pool generation identifier so `BufferKey` never collides after a pool
+/// or FFmpeg frames context is recreated (0 is reserved for `Surface::empty`).
+pub(crate) fn next_pool_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Read-only view of CPU-backed NV12 planes (`wl_shm` path on `nvidia-vaapi-driver` and minimal
+/// Wayland compositors).
+#[derive(Clone, Copy)]
+pub struct Nv12PlanesRef<'a> {
+    pub y: &'a [u8],
+    pub y_stride: usize,
+    pub uv: &'a [u8],
+    pub uv_stride: usize,
+}
+
 /// A lease of one NV12 surface of a sink's pool. While it lives nothing writes into the surface;
 /// dropping it gives the surface back. Send, not Clone. Its Debug names the surface only.
 pub struct Surface {
     // Dropped before the count, so a surface counted back is free in its pool.
     backing: Backing,
+    pool_generation: u64,
     id: u32,
     width: u32,
     height: u32,
@@ -157,16 +174,29 @@ enum Backing {
     /// DMA-BUF planes, exported when the surface was leased.
     #[cfg(target_os = "linux")]
     Va { frame: Frame, exported: Exported },
-    /// A shareable D3D11 texture of a pool, with the picture copied or uploaded into it.
+    /// A D3D11 texture of a pool, with the picture copied or uploaded into it.
     #[cfg(target_os = "windows")]
     D3d11(Leased),
-    /// A picture in memory of a pool in memory.
-    #[cfg(test)]
-    Memory(MemorySlot),
+    /// Direct slice of FFmpeg's D3D11VA decode texture array (same-device native path only).
+    #[cfg(target_os = "windows")]
+    D3d11Slice {
+        _frame: Frame,
+        texture: ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        slice: u32,
+        device_id: u64,
+        _slice_lease: Counted,
+    },
+    /// A CPU-backed NV12 picture of a `CpuPool`.
+    Cpu(CpuSlot),
     /// Nothing: a surface for tests that move pictures without a GPU.
     #[cfg(test)]
     Empty,
 }
+
+// SAFETY: `D3d11Slice` holds an owned ref-counted FFmpeg `AVFrame`, a free-threaded COM
+// `ID3D11Texture2D` reference, plain scalars, and `Send` lease counters.
+#[cfg(target_os = "windows")]
+unsafe impl Send for Surface {}
 
 /// A VA surface's DMA-BUF planes and their modifier.
 #[cfg(target_os = "linux")]
@@ -217,7 +247,7 @@ impl Surface {
     /// decode or the upload): so the lease is handed on finished, and `export` later only
     /// duplicates descriptors, with no driver call that a stuck decode on the same display could
     /// hold up. Refuses a surface whose exported modifier is not in `layout`.
-    pub(crate) fn from_va(frame: Frame, counted: Counted, layout: SurfaceLayout) -> Result<Surface, VaSurfaceError> {
+    pub(crate) fn from_va(frame: Frame, pool_generation: u64, counted: Counted, layout: SurfaceLayout) -> Result<Surface, VaSurfaceError> {
         // SAFETY: a VA frame's data[3] is its surface id, and its hw_frames_ctx is the frames
         // context it was made from.
         let (id, width, height) = unsafe {
@@ -226,16 +256,69 @@ impl Surface {
         };
         let (modifier, planes) = va::export_nv12_planes(&frame).map_err(VaSurfaceError::Export)?;
         check_exported_layout(layout, modifier).map_err(VaSurfaceError::WrongLayout)?;
-        Ok(Surface { backing: Backing::Va { frame, exported: Exported { modifier, planes } }, id, width, height, _counted: Some(counted) })
+        Ok(Surface {
+            backing: Backing::Va { frame, exported: Exported { modifier, planes } },
+            pool_generation,
+            id,
+            width,
+            height,
+            _counted: Some(counted),
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Surface {
+    /// Leases a single slice directly from FFmpeg's D3D11VA decode texture array (same-device
+    /// native viewer path only; never used by `pylon-media-host`).
+    pub(crate) fn from_d3d11_slice(
+        frame: Frame,
+        slice_counted: Counted,
+        counted: Counted,
+        device_id: u64,
+        pool_generation: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<Surface, Error> {
+        use ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        use ::windows::core::Interface;
+
+        // SAFETY: a D3D11VA frame holds a COM reference to its texture array in `data[0]` and the
+        // array slice index in `data[1]`.
+        let (texture, slice) = unsafe {
+            let raw = (*frame.0).data[0] as *mut std::ffi::c_void;
+            let borrowed = ID3D11Texture2D::from_raw_borrowed(&raw)
+                .ok_or_else(|| Error::Media("direct D3D11 frame has no texture".into()))?;
+            let owned = borrowed.clone();
+            let slice = (*frame.0).data[1] as usize as u32;
+            (owned, slice)
+        };
+        Ok(Surface {
+            backing: Backing::D3d11Slice { _frame: frame, texture, slice, device_id, _slice_lease: slice_counted },
+            pool_generation,
+            id: slice,
+            width,
+            height,
+            _counted: Some(counted),
+        })
     }
 }
 
 impl Surface {
     /// The surface's id within its pool (on Linux its VA surface id, on Windows the id its device
-    /// gave the texture), stable for the pool's life (for a host that imports a surface once and
-    /// names it after).
+    /// gave the texture or direct array slice), stable for the pool's life.
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// Monotonic generation of the backing pool or FFmpeg frames context.
+    pub fn pool_generation(&self) -> u64 {
+        self.pool_generation
+    }
+
+    /// Pool-safe surface identity across reallocations and size changes.
+    pub fn buffer_key(&self) -> BufferKey {
+        BufferKey { pool_generation: self.pool_generation, surface_id: self.id, coded_width: self.width, coded_height: self.height }
     }
 
     /// The surface's coded size.
@@ -243,10 +326,30 @@ impl Surface {
         (self.width, self.height)
     }
 
+    /// Read-only view of CPU NV12 planes when backed by a `CpuPool`.
+    pub fn cpu_nv12(&self) -> Option<Nv12PlanesRef<'_>> {
+        match self.backing {
+            Backing::Cpu(ref slot) => {
+                let (y, y_stride, uv, uv_stride) = slot.picture.as_ref()?.rows();
+                Some(Nv12PlanesRef { y, y_stride, uv, uv_stride })
+            }
+            _ => None,
+        }
+    }
+
+    /// Borrowed D3D11 texture, array slice index, and owning `DefaultDevice` id (same-device
+    /// native Windows path). Valid strictly while this `Surface` lease lives.
+    #[cfg(target_os = "windows")]
+    pub fn d3d11_texture(&self) -> Option<(&::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, u32, u64)> {
+        match self.backing {
+            Backing::D3d11Slice { ref texture, slice, device_id, .. } => Some((texture, slice, device_id)),
+            Backing::D3d11(ref leased) => Some((leased.texture_ref(), 0, leased.device_id())),
+            _ => None,
+        }
+    }
+
     /// The surface's picture read back into memory (for checks: it waits for the GPU).
     pub fn download(&self) -> Result<Nv12Picture, Error> {
-        // Matched on the place, not on a reference: in a Windows build outside tests `Backing` has
-        // no variant and this match no arm.
         match self.backing {
             #[cfg(target_os = "linux")]
             Backing::Va { ref frame, .. } => {
@@ -271,8 +374,11 @@ impl Surface {
                 })?;
                 Ok(picture)
             }
-            #[cfg(test)]
-            Backing::Memory(ref slot) => {
+            #[cfg(target_os = "windows")]
+            Backing::D3d11Slice { .. } => {
+                Err(Error::Media("direct D3D11 slice download is not supported; use same-device presentation".into()))
+            }
+            Backing::Cpu(ref slot) => {
                 let mut copy = Nv12Picture::new(self.width, self.height)?;
                 copy.copy_from(slot.picture.as_ref().expect("a leased slot holds its picture"))?;
                 Ok(copy)
@@ -285,7 +391,6 @@ impl Surface {
     /// Handles another process can import, made afresh on each call (duplicated descriptors on
     /// Linux; a new NT handle on Windows): the caller owns and closes them.
     pub fn export(&self) -> Result<SurfaceHandle, Error> {
-        // Matched on the place, as in `download`.
         match self.backing {
             #[cfg(target_os = "linux")]
             Backing::Va { ref exported, .. } => {
@@ -298,8 +403,9 @@ impl Surface {
             }
             #[cfg(target_os = "windows")]
             Backing::D3d11(ref leased) => Ok(SurfaceHandle::NtHandle(leased.export()?)),
-            #[cfg(test)]
-            Backing::Memory(_) => Err(Error::Media(format!("{self:?} is in memory: nothing to export"))),
+            #[cfg(target_os = "windows")]
+            Backing::D3d11Slice { .. } => Err(Error::Media("direct slice surfaces are same-device only; no NT handle".into())),
+            Backing::Cpu(_) => Err(Error::Media(format!("{self:?} is in memory: nothing to export"))),
             #[cfg(test)]
             Backing::Empty => Err(Error::Media(format!("{self:?} is empty: nothing to export"))),
         }
@@ -316,7 +422,7 @@ impl Surface {
             out.fetch_add(1, Ordering::AcqRel);
             Counted(out)
         });
-        Surface { backing: Backing::Empty, id, width, height, _counted: counted }
+        Surface { backing: Backing::Empty, pool_generation: 0, id, width, height, _counted: counted }
     }
 }
 
@@ -406,7 +512,6 @@ impl Nv12Picture {
     }
 }
 
-#[cfg(any(test, target_os = "windows"))]
 impl Nv12Picture {
     /// The two planes to read: the luma and its stride, the chroma and its stride.
     fn rows(&self) -> (&[u8], usize, &[u8], usize) {
@@ -418,24 +523,6 @@ impl Nv12Picture {
             let uv = std::slice::from_raw_parts(f.data[1], uv_stride * (self.height as usize / 2));
             (y, y_stride, uv, uv_stride)
         }
-    }
-}
-
-#[cfg(test)]
-impl Nv12Picture {
-    /// The picture's bytes without the strides' padding: `height` luma lines of `width` bytes,
-    /// then `height / 2` chroma lines of `width` bytes.
-    pub(crate) fn packed(&self) -> Vec<u8> {
-        let (y, y_stride, uv, uv_stride) = self.rows();
-        let w = self.width as usize;
-        let mut out = Vec::with_capacity(w * self.height as usize * 3 / 2);
-        for row in y.chunks(y_stride).take(self.height as usize) {
-            out.extend_from_slice(&row[..w]);
-        }
-        for row in uv.chunks(uv_stride).take(self.height as usize / 2) {
-            out.extend_from_slice(&row[..w]);
-        }
-        out
     }
 
     /// Copies `other`, a picture of the same size, into this one.
@@ -456,17 +543,32 @@ impl Nv12Picture {
     }
 }
 
-/// A slot of a pool in memory, leased: its picture goes back to the pool's free list when the
-/// lease is dropped.
 #[cfg(test)]
-struct MemorySlot {
-    picture: Option<Nv12Picture>,
-    id: u32,
-    pool: Arc<Mutex<MemoryPool>>,
+impl Nv12Picture {
+    /// The picture's bytes without the strides' padding: `height` luma lines of `width` bytes,
+    /// then `height / 2` chroma lines of `width` bytes.
+    pub(crate) fn packed(&self) -> Vec<u8> {
+        let (y, y_stride, uv, uv_stride) = self.rows();
+        let w = self.width as usize;
+        let mut out = Vec::with_capacity(w * self.height as usize * 3 / 2);
+        for row in y.chunks(y_stride).take(self.height as usize) {
+            out.extend_from_slice(&row[..w]);
+        }
+        for row in uv.chunks(uv_stride).take(self.height as usize / 2) {
+            out.extend_from_slice(&row[..w]);
+        }
+        out
+    }
 }
 
-#[cfg(test)]
-impl Drop for MemorySlot {
+/// A slot of a CPU NV12 pool, leased: its picture goes back to the pool's free list when dropped.
+struct CpuSlot {
+    picture: Option<Nv12Picture>,
+    id: u32,
+    pool: Arc<Mutex<CpuPool>>,
+}
+
+impl Drop for CpuSlot {
     fn drop(&mut self) {
         if let Some(picture) = self.picture.take() {
             self.pool.lock().unwrap_or_else(|e| e.into_inner()).free.push((self.id, picture));
@@ -474,10 +576,9 @@ impl Drop for MemorySlot {
     }
 }
 
-/// The surfaces of a pool in memory: those free for reuse, and the id of the next one made.
-#[cfg(test)]
+/// The surfaces of a CPU NV12 pool: those free for reuse, and the id of the next one made.
 #[derive(Default)]
-struct MemoryPool {
+struct CpuPool {
     free: Vec<(u32, Nv12Picture)>,
     next: u32,
 }
@@ -487,6 +588,7 @@ struct MemoryPool {
 /// while all are out gets none.
 pub struct UploadPool {
     backend: PoolBackend,
+    pool_generation: u64,
     width: u32,
     height: u32,
     #[cfg(target_os = "linux")]
@@ -498,11 +600,11 @@ enum PoolBackend {
     /// FFmpeg's VA-API frames context, which owns the layout it was asked for.
     #[cfg(target_os = "linux")]
     Va(Buffer),
-    /// Shareable D3D11 textures on the decoder's device.
+    /// D3D11 textures on the decoder's device.
     #[cfg(target_os = "windows")]
     D3d11(TexturePool),
-    #[cfg(test)]
-    Memory(Arc<Mutex<MemoryPool>>),
+    /// CPU-backed NV12 pictures (`wl_shm` path and tests).
+    Cpu(Arc<Mutex<CpuPool>>),
 }
 
 // SAFETY: the FFmpeg contexts are reference counted and only the owner's thread makes surfaces
@@ -551,6 +653,7 @@ impl UploadPool {
         let backend = Self::backend(device, width, height, modifiers)?;
         Ok(UploadPool {
             backend,
+            pool_generation: next_pool_generation(),
             width,
             height,
             #[cfg(target_os = "linux")]
@@ -572,8 +675,9 @@ impl UploadPool {
             }
             #[cfg(target_os = "windows")]
             Kind::D3d11(device) => Ok(PoolBackend::D3d11(TexturePool::new(device.clone(), width, height))),
+            Kind::Cpu => Ok(PoolBackend::Cpu(Arc::default())),
             #[cfg(test)]
-            Kind::Memory(_) => Ok(PoolBackend::Memory(Arc::default())),
+            Kind::Memory(_) => Ok(PoolBackend::Cpu(Arc::default())),
         }
     }
 
@@ -643,19 +747,23 @@ impl UploadPool {
         match self.backend {
             PoolBackend::D3d11(ref pool) => {
                 let leased = pool.copy(frame).map_err(|e| self.written(e))?;
-                let surface = Surface { id: leased.id(), backing: Backing::D3d11(leased), width: self.width, height: self.height, _counted: Some(counted) };
+                let surface = Surface {
+                    id: leased.id(),
+                    pool_generation: self.pool_generation,
+                    backing: Backing::D3d11(leased),
+                    width: self.width,
+                    height: self.height,
+                    _counted: Some(counted),
+                };
                 Ok(Some(surface))
             }
-            #[cfg(test)]
-            PoolBackend::Memory(_) => Err(PlaceError::Surfaces(Error::Media("a pool in memory takes no hardware picture".into()))),
+            PoolBackend::Cpu(_) => Err(PlaceError::Surfaces(Error::Media("a CPU pool takes no hardware picture".into()))),
         }
     }
 
     /// A free surface of the pool, or a new one, with `picture` in it, leased. A function of its
     /// own for the reason `backend` is.
     fn fill(&self, picture: &Nv12Picture, counted: Counted) -> Result<Surface, PlaceError> {
-        #[cfg(not(any(target_os = "linux", target_os = "windows", test)))]
-        let _ = (picture, counted);
         match self.backend {
             #[cfg(target_os = "linux")]
             PoolBackend::Va(ref frames) => {
@@ -669,16 +777,22 @@ impl UploadPool {
                     }
                     check(ff::av_hwframe_transfer_data(frame.0, picture.frame.0, 0), "upload")?;
                 }
-                Ok(Surface::from_va(frame, counted, self.layout).map_err(Error::from)?)
+                Ok(Surface::from_va(frame, self.pool_generation, counted, self.layout).map_err(Error::from)?)
             }
             #[cfg(target_os = "windows")]
             PoolBackend::D3d11(ref pool) => {
                 let (y, y_stride, uv, uv_stride) = picture.rows();
                 let leased = pool.upload(y, y_stride, uv, uv_stride).map_err(|e| self.written(e))?;
-                Ok(Surface { id: leased.id(), backing: Backing::D3d11(leased), width: self.width, height: self.height, _counted: Some(counted) })
+                Ok(Surface {
+                    id: leased.id(),
+                    pool_generation: self.pool_generation,
+                    backing: Backing::D3d11(leased),
+                    width: self.width,
+                    height: self.height,
+                    _counted: Some(counted),
+                })
             }
-            #[cfg(test)]
-            PoolBackend::Memory(ref pool) => {
+            PoolBackend::Cpu(ref pool) => {
                 let reused = pool.lock().unwrap_or_else(|e| e.into_inner()).free.pop();
                 let (id, mut slot) = match reused {
                     Some(free) => free,
@@ -692,8 +806,8 @@ impl UploadPool {
                     }
                 };
                 slot.copy_from(picture)?;
-                let backing = Backing::Memory(MemorySlot { picture: Some(slot), id, pool: pool.clone() });
-                Ok(Surface { backing, id, width: self.width, height: self.height, _counted: Some(counted) })
+                let backing = Backing::Cpu(CpuSlot { picture: Some(slot), id, pool: pool.clone() });
+                Ok(Surface { backing, pool_generation: self.pool_generation, id, width: self.width, height: self.height, _counted: Some(counted) })
             }
         }
     }
@@ -874,11 +988,14 @@ mod tests {
         let leases = Leases::new(2);
         let small = UploadPool::sharing(&device, 4, 2, leases.clone()).unwrap();
         let kept = small.upload(&filled(4, 2, 9)).unwrap().unwrap();
+        let kept_key = kept.buffer_key();
         drop(small);
         let big = UploadPool::sharing(&device, 8, 4, leases.clone()).unwrap();
-        let _one = big.upload(&filled(8, 4, 1)).unwrap().unwrap();
+        let one = big.upload(&filled(8, 4, 1)).unwrap().unwrap();
+        assert_ne!(kept_key.pool_generation, one.buffer_key().pool_generation, "recreated pools must have distinct pool_generation");
         assert!(big.upload(&filled(8, 4, 1)).unwrap().is_none(), "the old size's lease still counts");
         assert_eq!(kept.download().unwrap().packed(), vec![9; 4 * 2 * 3 / 2]);
+        assert!(kept.cpu_nv12().is_some());
         drop(kept);
         assert_eq!(leases.held(), 1);
     }

@@ -1460,3 +1460,42 @@ fn a_hardware_surface_with_the_wrong_layout_goes_to_software_at_once_and_later_s
     assert_eq!(test_default.open_attempts.load(Ordering::Acquire), 1);
     default_rig.stage.stop();
 }
+
+#[test]
+fn software_only_device_decodes_into_cpu_nv12_planes() {
+    let packets = ivf("vp9-profile0-320x180.ivf");
+    let device = GpuDevice::software_only();
+    let rig = rig_on(RecvCodec::Vp9, 2, device, true);
+    rig.send(true, 0, &packets[0]);
+    let pic = rig.picture();
+    let planes = pic.surface.cpu_nv12().expect("software_only must produce CPU NV12 surface");
+    assert_eq!(planes.y.len(), planes.y_stride * pic.surface.size().1 as usize);
+    assert_eq!(planes.uv.len(), planes.uv_stride * (pic.surface.size().1 as usize / 2));
+    assert!(pic.surface.pool_generation() > 0);
+    assert_eq!(told(rig.notices()), vec![opened("vp9", false)]);
+    rig.stage.stop();
+}
+
+#[test]
+fn decoder_worker_panic_is_caught_and_fails_only_that_sink() {
+    let packets = ivf("vp9-profile0-320x180.ivf");
+    let test = Arc::new(TestHardware::default());
+    test.panic_once.store(true, Ordering::Release);
+    let device = GpuDevice::memory_with_hardware(SurfaceLayout::DriverDefault, test);
+    let rig = rig_on(RecvCodec::Vp9, 2, device, true);
+    rig.send(true, 0, &packets[0]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = Vec::new();
+    while Instant::now() < deadline {
+        got.extend(rig.notices());
+        if !got.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        matches!(got.as_slice(), [DecodeNotice::Failed { failure: DecodeFailure::Internal(msg), .. }] if msg.contains("panicked")),
+        "expected caught worker panic failure, got {got:?}"
+    );
+    rig.stage.stop();
+}

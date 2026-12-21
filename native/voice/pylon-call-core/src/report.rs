@@ -55,6 +55,7 @@ enum Control {
     Add(SinkInfo),
     Remove(SinkId),
     Stats(RecvStats),
+    Deafen(bool),
 }
 
 /// One sink's counts.
@@ -392,6 +393,10 @@ impl Reporter {
         let _ = self.control.send(Control::Stats(stats));
     }
 
+    pub fn set_deafened(&self, deafened: bool) {
+        let _ = self.control.send(Control::Deafen(deafened));
+    }
+
     /// Waits for the thread, which ends once the receiving session is closed, and hands back the
     /// playback with none of this session's streams left in it, for the next session to use.
     pub fn finish(&mut self) -> Option<Feeder> {
@@ -556,6 +561,11 @@ fn control(controls: &Receiver<Control>, tallies: &mut Vec<Tally>, feeder: &mut 
                         tally.drops = sink.decrypt_drops;
                         tally.loss_fraction = sink.loss_fraction;
                     }
+                }
+            }
+            Ok(Control::Deafen(deafened)) => {
+                if let Some(feeder) = feeder {
+                    feeder.set_deafened(deafened);
                 }
             }
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,

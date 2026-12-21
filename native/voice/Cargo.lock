@@ -2499,6 +2499,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "pylon-call-core"
+version = "0.1.0"
+dependencies = [
+ "audio-capture-core",
+ "futures-util",
+ "pylon-media",
+ "pylon-video-count",
+ "pylon-video-output",
+ "pylon-voice-audio",
+ "pylon-voice-capture",
+ "pylon-voice-e2ee",
+ "pylon-voice-playout",
+ "pylon-voice-signal",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "pylon-e2ee"
 version = "0.1.0"
 dependencies = [
@@ -2574,24 +2599,7 @@ dependencies = [
 name = "pylon-voice-cli"
 version = "0.1.0"
 dependencies = [
- "audio-capture-core",
- "futures-util",
- "pylon-media",
- "pylon-video-count",
- "pylon-voice-audio",
- "pylon-voice-capture",
- "pylon-voice-e2ee",
- "pylon-voice-playout",
- "pylon-voice-signal",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "webpki-roots 1.0.12",
+ "pylon-call-core",
 ]
 
 [[package]]

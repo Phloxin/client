@@ -8,15 +8,17 @@
 // process composites on the default adapter, and a texture shared with it must be opened there. A
 // D3D11 fence on it tells when the GPU has finished the work a picture waits for.
 
-#[cfg(feature = "encode")]
-use std::sync::Arc;
 #[cfg(feature = "decode")]
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
     sync::{
         OnceLock,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
+};
+use std::{
+    sync::{Arc, Condvar, Mutex},
+    thread::ThreadId,
     time::Duration,
 };
 
@@ -202,12 +204,111 @@ fn choose(adapters: Vec<Adapter>, which: Option<&str>, monitor: Option<isize>) -
     }
 }
 
+/// Re-entrant mutex backing FFmpeg's `AVD3D11VADeviceContext::{lock, unlock}` callbacks so Rust
+/// callers can wait with a timeout (`try_lock_for`) instead of hanging forever if a driver stalls
+/// while holding the immediate context lock (M20, Ruling 87).
+#[derive(Default)]
+pub(crate) struct TimedContextLock {
+    state: Mutex<LockState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct LockState {
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
+impl TimedContextLock {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn lock(&self) {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(owner) = state.owner
+            && owner != me
+        {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.owner = Some(me);
+        state.depth += 1;
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn try_lock_for(&self, timeout: Duration) -> bool {
+        let me = std::thread::current().id();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(owner) = state.owner
+            && owner != me
+        {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (next, _) = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
+        state.owner = Some(me);
+        state.depth += 1;
+        true
+    }
+
+    pub(crate) fn unlock(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert_eq!(state.owner, Some(std::thread::current().id()));
+        if state.depth > 1 {
+            state.depth -= 1;
+            return;
+        }
+        state.depth = 0;
+        state.owner = None;
+        self.changed.notify_one();
+    }
+}
+
+unsafe extern "C" fn timed_lock_cb(ctx: *mut std::ffi::c_void) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` is an `Arc::into_raw` pointer kept alive until `free_timed_lock`.
+        unsafe { (*(ctx as *const TimedContextLock)).lock() };
+    }
+}
+
+unsafe extern "C" fn timed_unlock_cb(ctx: *mut std::ffi::c_void) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` is an `Arc::into_raw` pointer kept alive until `free_timed_lock`.
+        unsafe { (*(ctx as *const TimedContextLock)).unlock() };
+    }
+}
+
+/// Reclaims the `Arc<TimedContextLock>` stored in `AVD3D11VADeviceContext::lock_ctx`.
+/// FFmpeg calls `hwdev->free` before `d3d11va_device_uninit`, which releases only COM pointers and
+/// closes `lock_ctx` only when `lock == d3d11va_default_lock` (never calling our callbacks).
+unsafe extern "C" fn free_timed_lock(hwdev: *mut ff::AVHWDeviceContext) {
+    if hwdev.is_null() {
+        return;
+    }
+    // SAFETY: initialized in `make()` with an `Arc::into_raw` pointer in `hwctx->lock_ctx`.
+    unsafe {
+        let hw = (*hwdev).hwctx as *mut ff::AVD3D11VADeviceContext;
+        if !hw.is_null() && !(*hw).lock_ctx.is_null() {
+            let ptr = std::mem::replace(&mut (*hw).lock_ctx, std::ptr::null_mut());
+            (*hw).lock = None;
+            (*hw).unlock = None;
+            drop(Arc::from_raw(ptr as *const TimedContextLock));
+        }
+    }
+}
+
 /// A device just made, with FFmpeg's D3D11VA device context on it.
 struct Made {
     /// FFmpeg's device context, which holds a reference to `device`.
     ffmpeg: Buffer,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    lock: Arc<TimedContextLock>,
     level: D3D_FEATURE_LEVEL,
 }
 
@@ -241,11 +342,17 @@ fn make(adapter: &IDXGIAdapter1, name: &str, prepare: impl FnOnce(&ID3D11Device)
         if ffmpeg.0.is_null() {
             return Err(Error::Media("av_hwdevice_ctx_alloc failed".into()));
         }
-        let hw = (*((*ffmpeg.0).data as *mut ff::AVHWDeviceContext)).hwctx as *mut ff::AVD3D11VADeviceContext;
+        let dev_ctx = (*ffmpeg.0).data as *mut ff::AVHWDeviceContext;
+        let hw = (*dev_ctx).hwctx as *mut ff::AVD3D11VADeviceContext;
+        let lock = TimedContextLock::new();
+        (*hw).lock_ctx = Arc::into_raw(lock.clone()) as *mut std::ffi::c_void;
+        (*hw).lock = Some(timed_lock_cb);
+        (*hw).unlock = Some(timed_unlock_cb);
+        (*dev_ctx).free = Some(free_timed_lock);
         // FFmpeg's context takes this reference and releases it when it goes.
         (*hw).device = device.clone().into_raw() as *mut _;
         check(ff::av_hwdevice_ctx_init(ffmpeg.0), &format!("FFmpeg's D3D11VA device on {name}"))?;
-        Ok(Made { ffmpeg, device, context, level })
+        Ok(Made { ffmpeg, device, context, lock, level })
     }
 }
 
@@ -292,9 +399,49 @@ impl Device {
         let (adapter, vendor) = choose(adapters()?, which.as_deref(), monitor)?;
         let name = adapter.name();
         // The GPU's priority for the capture's device.
-        let Made { ffmpeg, device, context, level } = make(&adapter.adapter, &name, crate::priority::gpu)?;
+        let Made { ffmpeg, device, context, lock: _, level } = make(&adapter.adapter, &name, crate::priority::gpu)?;
         tracing::info!(adapter = %name, ?vendor, level = format!("{:#x}", level.0), "D3D11 device");
         Ok(Arc::new(Device { ffmpeg, device, context, vendor, adapter: name }))
+    }
+}
+
+/// Process-wide monotonic identifier assigned to each opened `DefaultDevice`.
+#[cfg(feature = "decode")]
+fn next_device_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Safe handle exposing the decoder's unified D3D11 device and timed immediate-context lock to
+/// an in-process Windows DirectComposition video layer.
+#[cfg(feature = "decode")]
+#[derive(Clone)]
+pub struct D3d11DeviceAccess(Arc<DefaultDevice>);
+
+#[cfg(feature = "decode")]
+impl D3d11DeviceAccess {
+    pub fn device(&self) -> &ID3D11Device {
+        &self.0.device
+    }
+
+    pub fn device_id(&self) -> u64 {
+        self.0.device_id
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.0.adapter
+    }
+
+    pub fn try_with_context<R>(&self, timeout: Duration, f: impl FnOnce(&ID3D11DeviceContext) -> R) -> Option<R> {
+        self.0.try_with_context(timeout, f)
+    }
+
+    pub fn mark_stuck(&self) {
+        self.0.mark_stuck();
+    }
+
+    pub fn is_unusable(&self) -> bool {
+        self.0.lost().is_some() || self.0.is_stuck()
     }
 }
 
@@ -302,10 +449,18 @@ impl Device {
 /// context on it and the fence its pictures are made ready by.
 #[cfg(feature = "decode")]
 pub(crate) struct DefaultDevice {
+    /// Process-wide unique identifier so a video layer rejects stale-device frames cleanly.
+    pub(crate) device_id: u64,
     /// FFmpeg's device context, which holds a reference to `device`.
     pub(crate) ffmpeg: Buffer,
     pub(crate) device: ID3D11Device,
     pub(crate) context: ID3D11DeviceContext,
+    lock: Arc<TimedContextLock>,
+    /// Set when a timed lock or decode deadline marks this shared device stuck (whole-call recovery).
+    stuck: AtomicBool,
+    /// Whether this device uses same-device direct slice leasing & `MiscFlags = 0` pool textures
+    /// (native viewer) instead of NT-handle shared textures (frozen Electron sidecar).
+    pub(crate) same_device_direct: bool,
     /// The adapter as messages name it: its index and description.
     pub(crate) adapter: String,
     /// Whether the shareable textures made on it carry a keyed mutex (`PYLON_MEDIA_KEYED_MUTEX`).
@@ -418,6 +573,34 @@ impl DefaultDevice {
         locked(&self.ffmpeg, &self.context, f)
     }
 
+    /// Attempts to run `f` with the immediate context under FFmpeg's lock, returning `None` if the
+    /// lock cannot be acquired within `timeout` (M20).
+    pub(crate) fn try_with_context<R>(&self, timeout: Duration, f: impl FnOnce(&ID3D11DeviceContext) -> R) -> Option<R> {
+        if !self.lock.try_lock_for(timeout) {
+            return None;
+        }
+        struct Unlock<'a>(&'a TimedContextLock);
+        impl Drop for Unlock<'_> {
+            fn drop(&mut self) {
+                self.0.unlock();
+            }
+        }
+        let _unlock = Unlock(&self.lock);
+        Some(f(&self.context))
+    }
+
+    pub(crate) fn mark_stuck(&self) {
+        self.stuck.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_stuck(&self) -> bool {
+        self.stuck.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn access(self: &Arc<Self>) -> D3d11DeviceAccess {
+        D3d11DeviceAccess(self.clone())
+    }
+
     /// Runs `f` under FFmpeg's lock and, when it succeeds, signals the fence after the work it
     /// queued and sends the queue to the GPU. Returns the value `wait` waits for.
     pub(crate) fn submit<E: From<Error>>(&self, f: impl FnOnce(&ID3D11DeviceContext) -> Result<(), E>) -> Result<u64, E> {
@@ -433,6 +616,27 @@ impl DefaultDevice {
             }
             Ok(value)
         })
+    }
+
+    /// As `submit`, but fails cleanly if FFmpeg's context lock is held past `timeout` (M20).
+    pub(crate) fn submit_timeout<E: From<Error>>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&ID3D11DeviceContext) -> Result<(), E>,
+    ) -> Result<u64, E> {
+        let Some(result) = self.try_with_context(timeout, |context| {
+            f(context)?;
+            let value = self.fence.last.fetch_add(1, Ordering::AcqRel) + 1;
+            // SAFETY: the fence and the context are the device's own; Flush submits queued work.
+            unsafe {
+                self.fence.context.Signal(&self.fence.fence, value).map_err(|e| self.failed("signal the fence", e))?;
+                context.Flush();
+            }
+            Ok(value)
+        }) else {
+            return Err(E::from(self.lost_or(format!("the D3D11 context lock was busy for {} ms", timeout.as_millis()))));
+        };
+        result
     }
 
     /// Waits on `event`, without polling, until the GPU has done the work `submit` gave `value`
@@ -534,27 +738,35 @@ fn nv12_sharing(device: &ID3D11Device) -> Result<bool, String> {
 /// it. A device without D3D11 fences (Windows 10 before 1703, or a driver older than WDDM 2) is
 /// refused: its pictures could not be made ready without polling the GPU.
 #[cfg(feature = "decode")]
-pub(crate) fn open_decoding(pick: Option<crate::video::decode::AdapterPick>) -> Result<DefaultDevice, Error> {
+pub(crate) fn open_decoding(pick: Option<crate::video::decode::AdapterPick>, same_device_direct: bool) -> Result<DefaultDevice, Error> {
     let listed = adapters()?;
     let adapter = match pick {
         None => listed.into_iter().next().ok_or_else(|| Error::Media("DXGI lists no adapter".into()))?,
         Some(pick) => {
-            let at = pick
-                .find(listed.iter().map(|a| (a.index, a.vendor_id)))
+            let at = listed
+                .iter()
+                .position(|a| {
+                    let desc = unsafe { a.adapter.GetDesc1() }.ok();
+                    pick.matches(a.index, a.vendor_id, desc.map(|d| (d.AdapterLuid.HighPart, d.AdapterLuid.LowPart)))
+                })
                 .ok_or_else(|| Error::Media(format!("DXGI lists no {pick}: it lists {}", listed.iter().map(Adapter::name).collect::<Vec<_>>().join(", "))))?;
             listed.into_iter().nth(at).ok_or_else(|| Error::Media("DXGI lists no adapter".into()))?
         }
     };
     let name = adapter.name();
-    let Made { ffmpeg, device, context, level } = make(&adapter.adapter, &name, |_| ())?;
+    let Made { ffmpeg, device, context, lock, level } = make(&adapter.adapter, &name, |_| ())?;
     let fence =
         Fence::new(&device, &context).map_err(|e| Error::Media(format!("{name}: no D3D11 fence (Windows 10 1703 and a WDDM 2 driver): {e}")))?;
-    let keyed_mutex = keyed_mutex_wanted();
+    let keyed_mutex = if same_device_direct { false } else { keyed_mutex_wanted() };
     let nv12_sharing = nv12_sharing(&device);
     let opened = DefaultDevice {
+        device_id: next_device_id(),
         ffmpeg,
         device,
         context,
+        lock,
+        stuck: AtomicBool::new(false),
+        same_device_direct,
         adapter: name,
         keyed_mutex,
         nv12_sharing,
@@ -562,12 +774,46 @@ pub(crate) fn open_decoding(pick: Option<crate::video::decode::AdapterPick>) -> 
         next_texture: AtomicU32::new(0),
     };
     tracing::info!(
+        device_id = opened.device_id,
         adapter = %opened.adapter,
         vendor = format!("{:#06x}", adapter.vendor_id),
         software = adapter.software,
+        same_device_direct,
         level = format!("{:#x}", level.0),
         sharing = opened.sharing(),
         "D3D11 device for decoding"
     );
     Ok(opened)
+}
+
+#[cfg(all(test, feature = "decode"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_context_lock_is_reentrant_times_out_across_threads_and_reacquires() {
+        let lock = TimedContextLock::new();
+        assert!(lock.try_lock_for(Duration::from_millis(10)));
+        assert!(lock.try_lock_for(Duration::from_millis(10)), "same thread must re-enter");
+
+        let other = lock.clone();
+        let blocked = std::thread::spawn(move || other.try_lock_for(Duration::from_millis(25)));
+        assert!(!blocked.join().unwrap(), "other thread must time out while held");
+
+        lock.unlock();
+        let other = lock.clone();
+        let still_blocked = std::thread::spawn(move || other.try_lock_for(Duration::from_millis(25)));
+        assert!(!still_blocked.join().unwrap(), "must remain held until depth reaches zero");
+
+        lock.unlock();
+        let other = lock.clone();
+        let acquired = std::thread::spawn(move || {
+            let ok = other.try_lock_for(Duration::from_millis(100));
+            if ok {
+                other.unlock();
+            }
+            ok
+        });
+        assert!(acquired.join().unwrap(), "other thread must acquire after release");
+    }
 }

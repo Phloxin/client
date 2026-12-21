@@ -1058,13 +1058,13 @@ fn delay_longer_than_present_surfaces_at_60_fps_shows_every_picture_evenly() {
     let audio_sink = SinkId(102);
     let video_sink = SinkId(103);
 
-    // Sound delay of 450 ms exceeds the waiting bound (18 pictures at 60 fps = 300 ms): once the
+    // Sound delay of 550 ms exceeds the waiting bound (24 pictures at 60 fps = 400 ms): once the
     // waiting queue fills, each incoming picture must hand out the oldest waiting picture one by
     // one and evenly rather than dropping pictures or handing them out in a burst.
     let mut clocks = SimClocks::new(epoch);
     let mut audio = SimAudio::stream_audio(audio_sink, origin);
-    audio.natural_delay_ms = 450.0;
-    audio.current_delay_ms = 450.0;
+    audio.natural_delay_ms = 550.0;
+    audio.current_delay_ms = 550.0;
     clocks.add_audio(audio);
 
     let mut core = Core::new(epoch, MAX_QUEUED);
@@ -1287,14 +1287,14 @@ fn presenter_bounds_leases_to_present_surfaces_and_never_drops_on_overflow() {
     let presenter = Presenter::start(Box::new(output), SyncInputs { played: clocks.clone(), reports: reports.clone() }, epoch).unwrap();
     let tx = presenter.add_sink(video_sink, Follow::Sound { audio: audio_sink });
 
-    // Audio plays 350 ms in the future (longer than `PRESENT_SURFACES` = 20 frames at 60 fps).
+    // Audio plays 500 ms in the future (longer than `MAX_QUEUED` = 24 frames / 400 ms at 60 fps).
     let start = Instant::now();
-    clocks.publish(0, audio_sink.0, Some(Played { rtp_time: 0, plays_at: start + Duration::from_millis(350), delay: Duration::from_millis(350) }));
+    clocks.publish(0, audio_sink.0, Some(Played { rtp_time: 0, plays_at: start + Duration::from_millis(500), delay: Duration::from_millis(500) }));
     reports.set(audio_sink, SenderReport { rtp_time: 0, ntp_time: origin, clock_rate: 48_000, received: start });
 
     let leases = Arc::new(AtomicUsize::new(0));
     let mut peak_leases = 0usize;
-    let total = 30u32;
+    let total = 36u32;
     for i in 0..total {
         let at = start + Duration::from_micros(u64::from(i) * 16_667);
         let cap = origin + Duration::from_micros(u64::from(i) * 16_667);
@@ -1320,9 +1320,9 @@ fn presenter_bounds_leases_to_present_surfaces_and_never_drops_on_overflow() {
     }
     assert!(peak_leases <= PRESENT_SURFACES, "peak leases {peak_leases} > PRESENT_SURFACES ({PRESENT_SURFACES})");
     assert_eq!(HOST_SURFACES, 4);
-    assert_eq!(PRESENT_SURFACES, 20);
-    assert_eq!(SINK_SURFACES, 24);
-    assert_eq!(MAX_QUEUED, 18);
+    assert_eq!(PRESENT_SURFACES, 26);
+    assert_eq!(SINK_SURFACES, 30);
+    assert_eq!(MAX_QUEUED, 24);
     assert_eq!(INPUT_QUEUE + MAX_QUEUED, PRESENT_SURFACES);
 
     // Wait for the oldest pictures evicted on overflow to have been presented; none dropped.
@@ -1701,9 +1701,16 @@ fn clock_step_on_both_streams_seven_and_a_half_seconds_apart_keeps_hold_and_sync
         at_17,
         &mut out2,
     );
-    let poll_at = core.next_deadline().unwrap_or(at_17).max(at_17);
-    clocks.advance(poll_at.saturating_duration_since(epoch).as_secs_f64() * 1000.0);
-    core.poll(&mut clocks, poll_at, &mut out2);
+    let mut poll_at = at_17;
+    for _ in 0..32 {
+        let Some(due) = core.next_deadline() else { break };
+        poll_at = due.max(at_17);
+        clocks.advance(poll_at.saturating_duration_since(epoch).as_secs_f64() * 1000.0);
+        core.poll(&mut clocks, poll_at, &mut out2);
+        if !out2.is_empty() {
+            break;
+        }
+    }
     // If +700 ms was adopted on both sides, a video capture_time of +650 ms (relative to +700 ms
     // audio) is -50 ms behind audio -> `sync_offset_ms` reflects ~+50 ms (video later than audio),
     // not 0 ms (which would happen if both sides were still stuck on the old 0 ms anchor).
@@ -3398,7 +3405,7 @@ fn share_down_a_course(course: &[(f64, Option<f64>)], pictures_stall: bool, from
 }
 
 #[test]
-fn a_share_held_to_its_sound_comes_down_with_it_after_a_sender_stall_with_no_stay_over_two_refreshes_no_hold_on_the_sound_and_pictures_30_ms_early_to_50_ms_late() {
+fn a_share_held_to_its_sound_is_never_more_than_30_ms_from_it_from_1_s_after_a_sender_stall_until_1_s_after_the_sound_is_back_down() {
     // After a sender's stall the share's sound plays 270 ms later until the raise is let go, then
     // comes down; each picture is due when its sound plays, so the picture comes down with it. A
     // 20 ms frame dropped from the sound moves the dues 20 ms earlier, more than a 60 fps picture's
@@ -3434,12 +3441,201 @@ fn a_share_held_to_its_sound_comes_down_with_it_after_a_sender_stall_with_no_sta
             if down.largest_hold_ms > 0.0 {
                 wrong.push(format!("{case}: the sound held {:.1} ms", down.largest_hold_ms));
             }
-            if down.earliest_ms < -30.0 || down.latest_ms > 50.0 {
+            if down.earliest_ms < -30.0 || down.latest_ms > 30.0 {
                 wrong.push(format!("{case}: pictures from {:.1} to {:.1} ms from their sound", down.earliest_ms, down.latest_ms));
             }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn follow_sound_recomputes_live_due_when_audio_drains_without_new_video_frames() {
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let video = SinkId(401);
+    let audio = SinkId(402);
+    let mut clocks = SimClocks::new(epoch);
+    let mut stream = SimAudio::stream_audio(audio, origin);
+    stream.rtp_origin = 0;
+    stream.last_played = Some(Played { rtp_time: 0, plays_at: epoch + Duration::from_millis(250), delay: Duration::from_millis(250) });
+    clocks.add_audio(stream);
+    clocks.extra_reports.insert(audio, SenderReport { rtp_time: 0, ntp_time: origin + OPUS_DECODE_DELAY, clock_rate: 48_000, received: epoch });
+
+    let mut core = Core::new(epoch, MAX_QUEUED);
+    core.add_sink(video, Follow::Sound { audio }, epoch);
+    let mut out = Vec::new();
+    let meta = FrameMeta {
+        key: true,
+        rtp_time: 0,
+        capture_time: Some(origin),
+        arrival: epoch,
+        decoded: epoch,
+        decode_time: Duration::ZERO,
+        width: 1280,
+        height: 720,
+    };
+    core.push(video, meta, 1u64, &mut clocks, epoch, &mut out);
+    core.poll(&mut clocks, epoch, &mut out);
+    assert!(out.is_empty(), "picture must wait for 250 ms delayed audio");
+    // While waiting, next_deadline must wake within 8 ms to track draining audio.
+    let deadline = core.next_deadline().expect("waiting sound sink must have a deadline");
+    assert!(deadline <= epoch + Duration::from_millis(8), "expected <= 8 ms poll cap, got {:?}", deadline - epoch);
+
+    // No new video arrives; audio drains down so capture 0 plays at 50 ms instead of 250 ms.
+    let at_50 = epoch + Duration::from_millis(50);
+    clocks.audio.get_mut(&audio).unwrap().last_played = Some(Played { rtp_time: 0, plays_at: at_50, delay: Duration::from_millis(50) });
+    core.poll(&mut clocks, at_50, &mut out);
+    assert_eq!(out.len(), 1, "queued picture should be handed out immediately when audio drains");
+    assert_eq!(out[0].payload, 1u64);
+    assert_eq!(core.next_deadline(), None, "drained queue must have no deadline");
+}
+
+#[test]
+fn glass_latency_defaults_to_33_ms_uses_30_sample_median_clamps_and_ignores_discarded() {
+    use pylon_video_output::{DisplaySample, PresentationFeedback, PresentationFlags};
+
+    let epoch = Instant::now();
+    let glass = super::core::GlassLatency::new();
+    assert_eq!(glass.allowance(), DISPLAY_ALLOWANCE);
+    assert_eq!(glass.refresh_period(), None);
+
+    // Discarded sample updates refresh period but does not affect glass allowance.
+    glass.report(DisplaySample {
+        sink: SinkId(1),
+        frame: 1,
+        handout: epoch,
+        presented: epoch + Duration::from_millis(80),
+        refresh_period: Some(Duration::from_micros(6_944)),
+        discarded: true,
+        flags: PresentationFlags::default(),
+    });
+    assert_eq!(glass.allowance(), DISPLAY_ALLOWANCE);
+    assert_eq!(glass.refresh_period(), Some(Duration::from_micros(6_944)));
+
+    // 30 samples of 18 ms latency replace the 33 ms default.
+    for i in 0..30u64 {
+        glass.report(DisplaySample {
+            sink: SinkId(1),
+            frame: i + 2,
+            handout: epoch,
+            presented: epoch + Duration::from_millis(18),
+            refresh_period: None,
+            discarded: false,
+            flags: PresentationFlags::default(),
+        });
+    }
+    assert_eq!(glass.allowance(), Duration::from_millis(18));
+
+    // Extreme values clamp at 120 ms.
+    for i in 0..30u64 {
+        glass.report(DisplaySample {
+            sink: SinkId(1),
+            frame: i + 100,
+            handout: epoch,
+            presented: epoch + Duration::from_millis(250),
+            refresh_period: None,
+            discarded: false,
+            flags: PresentationFlags::default(),
+        });
+    }
+    assert_eq!(glass.allowance(), Duration::from_millis(120));
+}
+
+#[test]
+fn follow_voice_uses_measured_glass_allowance_and_ruling_72_caps_spacing_to_refresh() {
+    use pylon_video_output::{DisplaySample, PresentationFeedback, PresentationFlags};
+
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let glass = super::core::GlassLatency::new();
+    // 144 Hz refresh (6944 us) and 10 ms measured glass latency.
+    for i in 0..5u64 {
+        glass.report(DisplaySample {
+            sink: SinkId(1),
+            frame: i,
+            handout: epoch,
+            presented: epoch + Duration::from_millis(10),
+            refresh_period: Some(Duration::from_micros(6_944)),
+            discarded: false,
+            flags: PresentationFlags::default(),
+        });
+    }
+
+    let video = SinkId(501);
+    let mic = SinkId(502);
+    let mut clocks = SimClocks::new(epoch);
+    let mut stream = SimAudio::microphone(mic, origin);
+    stream.rtp_origin = 0;
+    stream.last_played = Some(Played { rtp_time: 0, plays_at: epoch + Duration::from_millis(100), delay: Duration::from_millis(25) });
+    clocks.add_audio(stream);
+    clocks.extra_reports.insert(mic, SenderReport { rtp_time: 0, ntp_time: origin + OPUS_DECODE_DELAY, clock_rate: 48_000, received: epoch });
+
+    let mut core = Core::with_glass(epoch, MAX_QUEUED, glass);
+    core.add_sink(video, Follow::Voice { mic }, epoch);
+    let mut out = Vec::new();
+    let meta = FrameMeta {
+        key: true,
+        rtp_time: 0,
+        capture_time: Some(origin),
+        arrival: epoch,
+        decoded: epoch,
+        decode_time: Duration::ZERO,
+        width: 640,
+        height: 360,
+    };
+    core.push(video, meta, 1u64, &mut clocks, epoch, &mut out);
+    // With 10 ms glass latency, frame 1 is due at 100 - 10 = 90 ms (not 100 - 33 = 67 ms).
+    core.poll(&mut clocks, epoch + Duration::from_millis(85), &mut out);
+    assert!(out.is_empty(), "must wait until 90 ms under 10 ms glass allowance");
+    core.poll(&mut clocks, epoch + Duration::from_millis(90), &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].payload, 1u64);
+    // Push frame 2 already due at 90 ms with a 16.667 ms RTP step so Ruling 72's
+    // 0.7 * 6.944 ms (~4.86 ms) refresh spacing governs `next_deadline()`.
+    let meta2 = FrameMeta {
+        key: false,
+        rtp_time: 1_500,
+        capture_time: Some(origin),
+        arrival: epoch + Duration::from_millis(17),
+        decoded: epoch + Duration::from_millis(17),
+        decode_time: Duration::ZERO,
+        width: 640,
+        height: 360,
+    };
+    core.push(video, meta2, 2u64, &mut clocks, epoch + Duration::from_millis(90), &mut out);
+    let next = core.next_deadline().expect("frame 2 waiting");
+    let spacing = next.saturating_duration_since(epoch + Duration::from_millis(90));
+    assert!(spacing <= Duration::from_micros(5_000), "expected ~4.86 ms spacing at 144 Hz, got {spacing:?}");
+}
+
+#[test]
+fn presenter_catches_output_panic_and_reports_panicked() {
+    struct PanickingOutput;
+    impl FrameOutput<DecodedFrame> for PanickingOutput {
+        fn present(&mut self, _frame: PresentedFrame) {
+            panic!("boom from output");
+        }
+        fn sink_removed(&mut self, _sink: SinkId) {}
+    }
+
+    let epoch = Instant::now();
+    let presenter = Presenter::start(
+        Box::new(PanickingOutput),
+        SyncInputs { played: PlayedClocks::new(1), reports: SenderReports::default() },
+        epoch,
+    )
+    .unwrap();
+    assert!(!presenter.panicked());
+    let sink = SinkId(601);
+    let tx = presenter.add_sink(sink, Follow::Own);
+    tx.try_send(empty_picture(sink, 1, true, 0, None, epoch, None)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !presenter.panicked() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(presenter.panicked(), "presenter must catch unwind and report panicked()");
+    presenter.stop();
 }
 
 #[test]

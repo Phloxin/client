@@ -14,7 +14,11 @@
 // (`take_watch_requests`) and hands back here (`watch_granted`, `watch_refused`).
 
 use std::{
-    collections::HashMap, net::SocketAddr, path::PathBuf, sync::mpsc, thread::JoinHandle,
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    thread::JoinHandle,
     time::Instant,
 };
 
@@ -38,6 +42,7 @@ use tracing::{debug, info, warn};
 use pylon_voice_audio::Feeder;
 
 use crate::{
+    CallEvent, CallEventSink, VideoOutputBuilder,
     args::WatchVideo,
     capture, dial,
     e2ee::KeyChange,
@@ -47,6 +52,8 @@ use crate::{
     sinks::{Landed, Retry, Sinks, Step},
     watch::Watching,
 };
+
+pub(crate) type SharedVideoOutputBuilder = Arc<Mutex<VideoOutputBuilder>>;
 
 /// The microphone's binding in the frame AAD (lib/e2ee/index.js, `SOURCE_TAG`).
 const MICROPHONE_TAG: u8 = 1;
@@ -136,6 +143,16 @@ pub struct Media {
     threads: Vec<JoinHandle<()>>,
     /// What the sinks ask of the backend, until the session's loop sends it on the event socket.
     watch_requests: Vec<WatchRequest>,
+    /// Optional native video output builder for GUI hosts.
+    video_output: Option<SharedVideoOutputBuilder>,
+    /// Optional typed call event sink for GUI hosts.
+    ui_events: Option<CallEventSink>,
+    /// Known member display names for `CallEvent::VideoSinkAdded`.
+    member_names: HashMap<Snowflake, String>,
+    /// Current deafened state (re-applied when a new session opens `Reporter`).
+    deafened: bool,
+    /// Ensures `CallEvent::VideoRecoveryNeeded` is emitted once per unusable device.
+    recovery_reported: bool,
 }
 
 /// A watched video sink: its node, and the timed requests still to make.
@@ -237,6 +254,38 @@ impl Media {
             layer_requests: HashMap::new(),
             threads: Vec::new(),
             watch_requests: Vec::new(),
+            video_output: None,
+            ui_events: None,
+            member_names: HashMap::new(),
+            deafened: false,
+            recovery_reported: false,
+        }
+    }
+
+    pub fn with_hooks(
+        mut self,
+        video_output: Option<SharedVideoOutputBuilder>,
+        ui_events: Option<CallEventSink>,
+        member_names: HashMap<Snowflake, String>,
+        deafened: bool,
+    ) -> Self {
+        self.video_output = video_output;
+        self.ui_events = ui_events;
+        self.member_names = member_names;
+        self.deafened = deafened;
+        self
+    }
+
+    pub fn set_deafened(&mut self, deafened: bool) {
+        self.deafened = deafened;
+        if let Some(reporter) = &self.reporter {
+            reporter.set_deafened(deafened);
+        }
+    }
+
+    fn emit_ui(&self, event: CallEvent) {
+        if let Some(sink) = &self.ui_events {
+            sink(event);
         }
     }
 
@@ -476,11 +525,11 @@ impl Media {
             .as_ref()
             .map_or_else(|| PlayedClocks::new(0), Feeder::played_clocks);
         let notices = self.start_watching(&session, played);
-        self.reporter = Some(Reporter::start(
-            packets,
-            self.dump.clone(),
-            self.feeder.take(),
-        )?);
+        let reporter = Reporter::start(packets, self.dump.clone(), self.feeder.take())?;
+        if self.deafened {
+            reporter.set_deafened(true);
+        }
+        self.reporter = Some(reporter);
         self.events = Some(forward_media(events, notices)?);
         self.session = Some(session);
         info!(transport = %transport, "receiving session open; connecting the transport");
@@ -516,15 +565,32 @@ impl Media {
             return None;
         };
         let adapter = decode_adapter(&self.watch);
-        match Watching::start(
-            decodes,
-            adapter,
-            played,
-            session.sender_reports(),
-            crate::epoch(),
-        ) {
+        let started = match &self.video_output {
+            Some(builder) => {
+                let custom = builder.lock().unwrap_or_else(|e| e.into_inner())(&decodes, &adapter);
+                custom.and_then(|custom| {
+                    Watching::start_custom(
+                        decodes,
+                        adapter,
+                        played,
+                        session.sender_reports(),
+                        crate::epoch(),
+                        custom,
+                    )
+                })
+            }
+            None => Watching::start(
+                decodes,
+                adapter,
+                played,
+                session.sender_reports(),
+                crate::epoch(),
+            ),
+        };
+        match started {
             Ok((watching, notices)) => {
                 self.watching = Some(watching);
+                self.recovery_reported = false;
                 Some(notices)
             }
             Err(error) => {
@@ -689,6 +755,11 @@ impl Media {
         }
         let audio = audio_views(&self.infos, &self.videos);
         let capturing = self.watch.capture.is_some();
+        let stream_key = source
+            .stream_key
+            .as_ref()
+            .map(|key| key.as_str().to_string());
+        let kind = video_kind(source.kind);
         let frames = match &mut self.watching {
             None => Some(added.frames),
             Some(watching) => match watching.decodable(added.codec, added.spatial_layers) {
@@ -704,18 +775,29 @@ impl Media {
                                 codec: added.codec,
                                 spatial_layers: added.spatial_layers,
                                 frames: added.frames,
-                                kind: video_kind(source.kind),
+                                kind,
                                 client: sender,
-                                stream_key: source
-                                    .stream_key
-                                    .as_ref()
-                                    .map(|key| key.as_str().to_string()),
+                                stream_key: stream_key.clone(),
                             },
                             &audio,
                         )
                     });
                     match started {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            let member_name = self
+                                .member_names
+                                .get(&source.owner)
+                                .cloned()
+                                .unwrap_or_else(|| sender.to_string());
+                            self.emit_ui(CallEvent::VideoSinkAdded {
+                                sink: added.id,
+                                client: sender,
+                                member_name,
+                                kind,
+                                stream_key: stream_key.clone(),
+                                codec: added.codec,
+                            });
+                        }
                         // The capture is what was asked for, and it goes on without the decoding:
                         // the receiving session drops the pictures nobody takes, and its tap keeps
                         // writing the packets.
@@ -866,6 +948,7 @@ impl Media {
                             .as_ref()
                             .and_then(|session| session.video_sink_stats(sink));
                         watching.remove(sink, received.as_ref());
+                        self.emit_ui(CallEvent::VideoSinkRemoved(sink));
                     }
                     if let Some(session) = &mut self.session
                         && let Err(error) = session.remove_sink(sink)
@@ -970,8 +1053,21 @@ impl Media {
                         "sender_reports": sender_reports,
                     }));
                 }
+                let mut rows = Vec::new();
+                let mut unusable = None;
                 if let Some(watching) = &mut self.watching {
-                    watching.second(&stats);
+                    rows = watching.second(&stats);
+                    unusable = watching.video_unusable_reason();
+                }
+                if !rows.is_empty() {
+                    self.emit_ui(CallEvent::VideoStats(rows));
+                }
+                self.emit_ui(CallEvent::SessionHeartbeat);
+                if let Some(reason) = unusable
+                    && !self.recovery_reported
+                {
+                    self.recovery_reported = true;
+                    self.emit_ui(CallEvent::VideoRecoveryNeeded(reason));
                 }
                 if let Some(reporter) = &self.reporter {
                     reporter.stats(stats);
@@ -1108,6 +1204,7 @@ impl Media {
         {
             debug!(sink = sink.0, "remove_sink: {error}");
         }
+        self.emit_ui(CallEvent::VideoSinkRemoved(sink));
     }
 
     /// When the transport's path is next taken for lost if nothing changes.

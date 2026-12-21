@@ -13,7 +13,7 @@ use crate::Error;
 #[cfg(target_os = "linux")]
 use crate::video::ffi::Buffer;
 #[cfg(target_os = "windows")]
-use crate::video::windows::device::DefaultDevice;
+use crate::video::windows::device::{D3d11DeviceAccess, DefaultDevice};
 
 /// How a surface's memory is laid out, as the output that imports the surfaces can read it. On
 /// Windows it says nothing: a D3D11 texture shared by an NT handle carries the driver's layout and
@@ -42,6 +42,8 @@ pub enum DecodeAdapter {
     /// On Linux the path of a render node (`/dev/dri/renderD129`); on Windows an adapter's index
     /// in DXGI's order, or its vendor: `intel`, `nvidia` or `amd` (the first of that vendor).
     Named(String),
+    /// On Windows, the exact DXGI adapter LUID (`HighPart`, `LowPart`) driving the window's monitor.
+    Luid(i32, u32),
 }
 
 impl std::fmt::Display for DecodeAdapter {
@@ -49,17 +51,19 @@ impl std::fmt::Display for DecodeAdapter {
         match self {
             DecodeAdapter::System => f.write_str("the system's adapter"),
             DecodeAdapter::Named(name) => write!(f, "adapter {name:?}"),
+            DecodeAdapter::Luid(high, low) => write!(f, "adapter LUID ({high:#x},{low:#x})"),
         }
     }
 }
 
-/// What a Windows adapter's name asks for: its index in DXGI's order, or the first adapter of a
-/// vendor (by its PCI vendor id).
+/// What a Windows adapter's name asks for: its index in DXGI's order, the first adapter of a
+/// vendor (by its PCI vendor id), or an exact adapter LUID.
 #[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdapterPick {
     Index(u32),
     Vendor(u32),
+    Luid(i32, u32),
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -74,13 +78,19 @@ impl AdapterPick {
         }
     }
 
+    pub(crate) fn matches(self, index: u32, vendor: u32, luid: Option<(i32, u32)>) -> bool {
+        match self {
+            AdapterPick::Index(wanted) => index == wanted,
+            AdapterPick::Vendor(wanted) => vendor == wanted,
+            AdapterPick::Luid(high, low) => luid == Some((high, low)),
+        }
+    }
+
     /// Where the first of `adapters` (each its DXGI index and PCI vendor id, in DXGI's order) that
     /// this names is in that order.
+    #[cfg(test)]
     pub(crate) fn find(self, adapters: impl Iterator<Item = (u32, u32)>) -> Option<usize> {
-        adapters.enumerate().find(|(_, (index, vendor))| match self {
-            AdapterPick::Index(wanted) => *index == wanted,
-            AdapterPick::Vendor(wanted) => *vendor == wanted,
-        }).map(|(at, _)| at)
+        adapters.enumerate().find(|(_, (index, vendor))| self.matches(*index, *vendor, None)).map(|(at, _)| at)
     }
 }
 
@@ -90,6 +100,7 @@ impl std::fmt::Display for AdapterPick {
         match self {
             AdapterPick::Index(index) => write!(f, "adapter {index}"),
             AdapterPick::Vendor(vendor) => write!(f, "adapter of vendor {vendor:#06x}"),
+            AdapterPick::Luid(high, low) => write!(f, "adapter LUID ({high:#x},{low:#x})"),
         }
     }
 }
@@ -110,6 +121,8 @@ struct Inner {
     /// Set once hardware decoding on this device produced a surface in a layout it cannot export
     /// (for example a tiled surface on a LINEAR device), so later sinks start in software.
     hardware_disabled: AtomicBool,
+    /// Set when a timed lock or decode deadline marks this device stuck (whole-call recovery).
+    stuck: AtomicBool,
     /// A device that is none, told to be lost.
     #[cfg(test)]
     lost: AtomicBool,
@@ -117,11 +130,13 @@ struct Inner {
 
 impl Inner {
     fn new(layout: SurfaceLayout, adapter: DecodeAdapter, kind: Kind) -> Inner {
+        let hardware_disabled = matches!(kind, Kind::Cpu);
         Inner {
             layout,
             adapter,
             kind,
-            hardware_disabled: AtomicBool::new(false),
+            hardware_disabled: AtomicBool::new(hardware_disabled),
+            stuck: AtomicBool::new(false),
             #[cfg(test)]
             lost: AtomicBool::new(false),
         }
@@ -136,6 +151,8 @@ pub(crate) enum Kind {
     /// The D3D11 device on the default adapter, with FFmpeg's D3D11VA device context.
     #[cfg(target_os = "windows")]
     D3d11(Arc<DefaultDevice>),
+    /// CPU-only NV12 pools (used on Linux `nvidia-vaapi-driver` per Ruling 82 and `wl_shm` fallbacks).
+    Cpu,
     /// No GPU: surfaces are pictures in memory, with the same pools, leases and limits as on a
     /// GPU, so that a test sees the bytes a picture was handed on with; with a fake hardware
     /// decoder when given one.
@@ -161,10 +178,51 @@ impl GpuDevice {
         GpuDevice::open_on(layout, &DecodeAdapter::System)
     }
 
-    /// As `open`, on the GPU `adapter` names.
+    /// As `open`, on the GPU `adapter` names (NT-handle mode on Windows for the frozen sidecar).
     pub fn open_on(layout: SurfaceLayout, adapter: &DecodeAdapter) -> Result<GpuDevice, DecodeFailure> {
-        let kind = open_kind(layout, adapter).map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
+        let kind = open_kind(layout, adapter, false).map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
         Ok(GpuDevice { inner: Arc::new(Inner::new(layout, adapter.clone(), kind)) })
+    }
+
+    /// CPU-only device decoding everything in software into CPU NV12 pools (`wl_shm` path on
+    /// `nvidia-vaapi-driver` per Ruling 82 and minimal compositors).
+    pub fn software_only() -> GpuDevice {
+        GpuDevice { inner: Arc::new(Inner::new(SurfaceLayout::Linear, DecodeAdapter::System, Kind::Cpu)) }
+    }
+
+    /// Opens the device for the in-process native video layer:
+    /// - Linux: detects `nvidia-vaapi-driver` via `vaQueryVendorString` and returns
+    ///   `GpuDevice::software_only()` so its DMA-BUFs are never attached (Ruling 82).
+    /// - Windows: opens D3D11 in `same_device_direct` mode (no NT handles, direct slice leasing).
+    pub fn open_native(layout: SurfaceLayout, adapter: &DecodeAdapter) -> Result<GpuDevice, DecodeFailure> {
+        #[cfg(target_os = "linux")]
+        {
+            let node = render_node(adapter).map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
+            let kind = va_kind(&node).map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
+            if let Kind::Va(ref va) = kind {
+                let vendor = crate::video::linux::va::vendor_string(&va.0);
+                if crate::video::linux::va::is_nvidia_vaapi_driver(&vendor) {
+                    tracing::warn!(
+                        render_node = %node.to_string_lossy(),
+                        vendor,
+                        "detected nvidia-vaapi-driver: disabling VA-API DMA-BUF export and using software decode to wl_shm (Ruling 82)"
+                    );
+                    return Ok(GpuDevice::software_only());
+                }
+            }
+            tracing::info!(render_node = %node.to_string_lossy(), ?layout, "VA display for native decoding");
+            Ok(GpuDevice { inner: Arc::new(Inner::new(layout, adapter.clone(), kind)) })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let kind = open_kind(layout, adapter, true).map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
+            Ok(GpuDevice { inner: Arc::new(Inner::new(layout, adapter.clone(), kind)) })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (layout, adapter);
+            Ok(GpuDevice::software_only())
+        }
     }
 
     /// A device on the VA display of the render node `node`, its opening not logged: for the probe,
@@ -196,11 +254,52 @@ impl GpuDevice {
     /// this device got stuck in a driver call, which may hold the device's lock (Mesa's VA driver
     /// keeps one per display, held through a picture's submission).
     pub(crate) fn reopen(&self) -> Result<GpuDevice, DecodeFailure> {
+        if let Kind::Cpu = self.kind() {
+            return Ok(self.clone());
+        }
         #[cfg(test)]
         if let Kind::Memory(_) = self.kind() {
             return Ok(self.clone());
         }
+        #[cfg(target_os = "windows")]
+        if self.same_device_direct() {
+            return GpuDevice::open_native(self.layout(), &self.inner.adapter);
+        }
         GpuDevice::open_on(self.layout(), &self.inner.adapter)
+    }
+
+    pub fn is_cpu_only(&self) -> bool {
+        matches!(self.kind(), Kind::Cpu)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn same_device_direct(&self) -> bool {
+        self.d3d11().is_some_and(|d| d.same_device_direct)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn d3d11_access(&self) -> Option<D3d11DeviceAccess> {
+        self.d3d11().map(DefaultDevice::access)
+    }
+
+    pub fn stuck(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        if self.d3d11().is_some_and(|d| d.is_stuck()) {
+            return true;
+        }
+        self.inner.stuck.load(Ordering::Acquire)
+    }
+
+    pub fn mark_stuck(&self) {
+        self.inner.stuck.store(true, Ordering::Release);
+        #[cfg(target_os = "windows")]
+        if let Some(d) = self.d3d11() {
+            d.mark_stuck();
+        }
+    }
+
+    pub fn unusable(&self) -> bool {
+        self.lost() || self.stuck()
     }
 
     /// The layout its surfaces are made in.
@@ -230,6 +329,7 @@ impl GpuDevice {
     pub(crate) fn va(&self) -> Option<&Buffer> {
         match self.kind() {
             Kind::Va(va) => Some(&va.0),
+            Kind::Cpu => None,
             #[cfg(test)]
             Kind::Memory(_) => None,
         }
@@ -246,6 +346,7 @@ impl GpuDevice {
     pub(crate) fn d3d11(&self) -> Option<&Arc<DefaultDevice>> {
         match self.kind() {
             Kind::D3d11(device) => Some(device),
+            Kind::Cpu => None,
             #[cfg(test)]
             Kind::Memory(_) => None,
         }
@@ -297,7 +398,7 @@ impl SurfaceLayout {
 }
 
 #[cfg(target_os = "linux")]
-fn open_kind(layout: SurfaceLayout, adapter: &DecodeAdapter) -> Result<Kind, Error> {
+fn open_kind(layout: SurfaceLayout, adapter: &DecodeAdapter, _same_device_direct: bool) -> Result<Kind, Error> {
     let node = render_node(adapter)?;
     let kind = va_kind(&node)?;
     tracing::info!(render_node = %node.to_string_lossy(), ?layout, "VA display for decoding");
@@ -308,7 +409,7 @@ fn open_kind(layout: SurfaceLayout, adapter: &DecodeAdapter) -> Result<Kind, Err
 #[cfg(target_os = "linux")]
 pub(crate) fn render_node(adapter: &DecodeAdapter) -> Result<std::ffi::CString, Error> {
     match adapter {
-        DecodeAdapter::System => Ok(crate::video::linux::va::RENDER_NODE.to_owned()),
+        DecodeAdapter::System | DecodeAdapter::Luid(..) => Ok(crate::video::linux::va::RENDER_NODE.to_owned()),
         DecodeAdapter::Named(path) => std::ffi::CString::new(path.as_str()).map_err(|_| Error::invalid(format!("a render node's path has no NUL in it: {path:?}"))),
     }
 }
@@ -326,17 +427,18 @@ fn va_kind(node: &std::ffi::CStr) -> Result<Kind, Error> {
 /// The D3D11 device on the default adapter. The layout says nothing there: a texture shared by an
 /// NT handle has the driver's layout whatever is asked.
 #[cfg(target_os = "windows")]
-fn open_kind(_layout: SurfaceLayout, adapter: &DecodeAdapter) -> Result<Kind, Error> {
+fn open_kind(_layout: SurfaceLayout, adapter: &DecodeAdapter, same_device_direct: bool) -> Result<Kind, Error> {
     let pick = match adapter {
         DecodeAdapter::System => None,
         DecodeAdapter::Named(name) => Some(AdapterPick::parse(name).map_err(Error::invalid)?),
+        DecodeAdapter::Luid(high, low) => Some(AdapterPick::Luid(*high, *low)),
     };
     crate::video::ffi::quiet_logs();
-    Ok(Kind::D3d11(Arc::new(crate::video::windows::device::open_decoding(pick)?)))
+    Ok(Kind::D3d11(Arc::new(crate::video::windows::device::open_decoding(pick, same_device_direct)?)))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn open_kind(_layout: SurfaceLayout, _adapter: &DecodeAdapter) -> Result<Kind, Error> {
+fn open_kind(_layout: SurfaceLayout, _adapter: &DecodeAdapter, _same_device_direct: bool) -> Result<Kind, Error> {
     Err(Error::Media("no GPU surfaces on this system".into()))
 }
 
@@ -365,6 +467,19 @@ mod tests {
         assert_eq!(AdapterPick::Index(3).find(laptop.into_iter()), None);
         assert_eq!(AdapterPick::Vendor(0x1002).find(laptop.into_iter()), None);
         assert_eq!(AdapterPick::Vendor(0x10de).find([(0, 0x10de), (1, 0x10de)].into_iter()), Some(0));
+        assert!(AdapterPick::Luid(0, 0x11b0f).matches(0, 0x8086, Some((0, 0x11b0f))));
+        assert!(!AdapterPick::Luid(0, 0x11b0f).matches(1, 0x10de, Some((0, 0x11f6c))));
+        assert!(!AdapterPick::Luid(0, 0x11b0f).matches(0, 0x8086, None));
+    }
+
+    #[test]
+    fn cpu_only_device_disables_hardware_and_stuck_marks_unusable() {
+        let cpu = GpuDevice::software_only();
+        assert!(cpu.is_cpu_only());
+        assert!(cpu.hardware_disabled());
+        assert!(!cpu.unusable());
+        cpu.mark_stuck();
+        assert!(cpu.stuck() && cpu.unusable());
     }
 
     #[cfg(target_os = "linux")]

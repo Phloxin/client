@@ -12,9 +12,6 @@ linux media-engine pylon-media-host/src/main.rs clippy::enum_variant_names 1
 linux media-engine pylon-media-host/src/protocol.rs clippy::large_enum_variant 1
 linux audio-capture-core src/lib.rs clippy::type_complexity 1
 linux audio-capture-core src/linux.rs clippy::useless_conversion 2
-# The laptop's toolchain is clippy 1.99; the dev box's is 1.100. Only the older one reports the
-# first lint below.
-windows voice pylon-voice-playout/src/stretch.rs clippy::needless_range_loop 1
 windows media-engine pylon-media/src/engine.rs clippy::large_enum_variant 1
 windows media-engine pylon-media/src/engine.rs clippy::drop_non_drop 1
 windows media-engine pylon-media-host/src/main.rs clippy::large_enum_variant 1

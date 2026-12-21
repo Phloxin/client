@@ -56,13 +56,14 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    CallCommand, CallEvent, CallEventSink, CallHooks, MemberSummary, QuietGuard,
     args::{Join, WatchVideo},
     audio::{self, MicSetup, event_line},
     dial,
     e2ee::{Call, Effect},
     emit,
     events::{EventSocket, Received},
-    media::{Media, MediaInput, WatchRequest},
+    media::{Media, MediaInput, SharedVideoOutputBuilder, WatchRequest},
     mic::{Mic, MicInput, SharedSource},
     net::{self, CLIENT_NAME, Heard, Incoming, Ws},
     path::{Flow, PathWatch},
@@ -170,6 +171,8 @@ enum Input {
     Device(AudioEvent),
     /// The microphone chain's speaking decision changed.
     Speaking,
+    /// A runtime command from a GUI host.
+    Command(CallCommand),
 }
 
 /// Why the voice session can't go on as it is.
@@ -199,6 +202,8 @@ struct Link {
     device: Option<UnboundedReceiver<AudioEvent>>,
     /// A wake-up for each change of the microphone chain's speaking decision.
     speaking: Option<UnboundedReceiver<bool>>,
+    /// Runtime commands from a GUI host.
+    commands: Option<UnboundedReceiver<CallCommand>>,
     interrupt: watch::Receiver<bool>,
     stop_at: Option<Instant>,
     nonces: u64,
@@ -206,7 +211,14 @@ struct Link {
     declared: bool,
 }
 
-pub async fn join(args: Join, password: String) -> Result<(), String> {
+pub async fn join_with_hooks(args: Join, password: String, hooks: CallHooks) -> Result<(), String> {
+    let CallHooks {
+        video_output,
+        commands,
+        events,
+        quiet_stdout,
+    } = hooks;
+    let _quiet = QuietGuard::set(quiet_stdout);
     let mut interrupt = watch_interrupts();
     let tls = net::tls_config();
     let login = net::login(&tls, &args.host, &args.user, &password);
@@ -221,18 +233,19 @@ pub async fn join(args: Join, password: String) -> Result<(), String> {
 
     let url = events::event_socket_url(&args.host);
     let connecting = net::connect(&tls, &url);
-    let Some(events) = until_interrupted(&mut interrupt, connecting).await else {
+    let Some(events_ws) = until_interrupted(&mut interrupt, connecting).await else {
         info!("interrupted while connecting the event socket");
         return Ok(());
     };
     let mut link = Link {
-        events: EventSocket::start(events?),
+        events: EventSocket::start(events_ws?),
         voice: None,
         voice_heard: Heard::now(),
         media: None,
         mic: None,
         device: None,
         speaking: None,
+        commands,
         interrupt,
         stop_at: None,
         nonces: 0,
@@ -240,6 +253,7 @@ pub async fn join(args: Join, password: String) -> Result<(), String> {
     };
     // From here every way out leaves through `leave`, whatever stopped the session.
     let mut channel = None;
+    let video_output = video_output.map(|b| std::sync::Arc::new(std::sync::Mutex::new(b)));
     let outcome = session(
         &mut link,
         &tls,
@@ -247,6 +261,8 @@ pub async fn join(args: Join, password: String) -> Result<(), String> {
         &login.access_token,
         &me,
         &mut channel,
+        video_output,
+        events,
     )
     .await;
     link.leave(&me).await;
@@ -263,6 +279,7 @@ pub async fn join(args: Join, password: String) -> Result<(), String> {
 }
 
 /// Identifies on the event socket, finds the channel (into `found`) and holds its voice session.
+#[allow(clippy::too_many_arguments)]
 async fn session(
     link: &mut Link,
     tls: &rustls::ClientConfig,
@@ -270,6 +287,8 @@ async fn session(
     token: &str,
     me: &Snowflake,
     found: &mut Option<Channel>,
+    video_output: Option<SharedVideoOutputBuilder>,
+    ui_events: Option<CallEventSink>,
 ) -> Result<(), String> {
     link.send_events(events::identify(token, Some(CLIENT_NAME)))
         .await?;
@@ -284,11 +303,22 @@ async fn session(
         .ok_or_else(|| format!("no voice channel {:?} on {}", args.channel, args.host))?;
     info!(channel = %channel.id, name = %channel.name, "voice channel");
     let channel = found.insert(channel.clone());
-    in_channel(link, tls, &ready, me, channel, args).await
+    in_channel(
+        link,
+        tls,
+        &ready,
+        me,
+        channel,
+        args,
+        video_output,
+        ui_events,
+    )
+    .await
 }
 
 /// Joins `channel`, holds its voice session as `args` ask (how long, the dump, the tone), and
 /// returns once we stop or the stay ends.
+#[allow(clippy::too_many_arguments)]
 async fn in_channel(
     link: &mut Link,
     tls: &rustls::ClientConfig,
@@ -296,6 +326,8 @@ async fn in_channel(
     me: &Snowflake,
     channel: &Channel,
     args: &Join,
+    video_output: Option<SharedVideoOutputBuilder>,
+    ui_events: Option<CallEventSink>,
 ) -> Result<(), String> {
     let (stay, dump, tone) = (args.stay, args.dump_opus.clone(), args.tone);
     // The devices first: one that cannot be opened ends the run before it joins.
@@ -389,12 +421,23 @@ async fn in_channel(
         }),
         (None, None) => None,
     };
+    if let Some(sink) = &ui_events {
+        sink(CallEvent::Joined {
+            channel_id: channel.id.as_str().to_string(),
+            channel_name: channel.name.clone(),
+            me: me.as_str().to_string(),
+        });
+        sink(CallEvent::AudioState {
+            muted: self_mute,
+            deafened: false,
+        });
+    }
     let mut voice = VoiceSession {
         matcher: RequestMatcher::default(),
         life: Resumable::new(),
         recovery: Recovery::new(),
         state: VoiceChannelState::new(),
-        names,
+        names: names.clone(),
         me: me.clone(),
         channel: channel.id.clone(),
         identify: None,
@@ -405,7 +448,8 @@ async fn in_channel(
         media: Media::new(me.clone(), dump.clone(), feeder)
             .with_media_via(args.media_via)
             .with_watch(watch.clone())
-            .with_decoding(decodes.clone()),
+            .with_decoding(decodes.clone())
+            .with_hooks(video_output.clone(), ui_events.clone(), names, false),
         mic: None,
         microphone,
         audio,
@@ -417,6 +461,10 @@ async fn in_channel(
         watch,
         decodes,
         watch_nonces: HashMap::new(),
+        video_output,
+        ui_events,
+        muted: self_mute,
+        deafened: false,
         url: None,
         live: false,
         next: None,
@@ -630,6 +678,10 @@ struct VoiceSession {
     /// The op 9s of this session waiting for their answer, by nonce: the stream each asked to
     /// watch.
     watch_nonces: HashMap<String, StreamKey>,
+    video_output: Option<SharedVideoOutputBuilder>,
+    ui_events: Option<CallEventSink>,
+    muted: bool,
+    deafened: bool,
     /// The voice socket's URL, from the current session's ticket: a Resume goes back to it.
     url: Option<String>,
     /// The session has media built for it that a new session would have to tear down.
@@ -715,6 +767,30 @@ impl VoiceSession {
                     info!("{}: leaving", stop.describe());
                     return Ok(());
                 }
+                Input::Command(cmd) => match cmd {
+                    CallCommand::Leave => {
+                        info!("command: leaving");
+                        return Ok(());
+                    }
+                    CallCommand::SetMuted(muted) => {
+                        self.muted = muted;
+                        self.audio.set_muted(muted);
+                        self.emit_ui(CallEvent::AudioState {
+                            muted: self.muted,
+                            deafened: self.deafened,
+                        });
+                        Ok(())
+                    }
+                    CallCommand::SetDeafened(deafened) => {
+                        self.deafened = deafened;
+                        self.media.set_deafened(deafened);
+                        self.emit_ui(CallEvent::AudioState {
+                            muted: self.muted,
+                            deafened: self.deafened,
+                        });
+                        Ok(())
+                    }
+                },
             };
             if let Err(fault) = step {
                 self.fault(link, fault).await?;
@@ -1064,7 +1140,13 @@ impl VoiceSession {
         self.media = Media::new(self.me.clone(), self.dump.clone(), feeder)
             .with_media_via(self.media_via)
             .with_watch(self.watch.clone())
-            .with_decoding(self.decodes.clone());
+            .with_decoding(self.decodes.clone())
+            .with_hooks(
+                self.video_output.clone(),
+                self.ui_events.clone(),
+                self.names.clone(),
+                self.deafened,
+            );
         // The new session asks for its watches again. A grant still on its way for the old one
         // is taken as one nothing waits for; a refusal of then is not the new session's.
         self.watch_nonces.clear();
@@ -1654,6 +1736,35 @@ impl VoiceSession {
         }
     }
 
+    fn emit_ui(&self, event: CallEvent) {
+        if let Some(sink) = &self.ui_events {
+            sink(event);
+        }
+    }
+
+    fn emit_members(&self) {
+        let Some(sink) = &self.ui_events else {
+            return;
+        };
+        let list = std::iter::once(&self.me)
+            .chain(self.state.clients.iter())
+            .map(|id| {
+                let is_me = id == &self.me;
+                MemberSummary {
+                    client_id: id.as_str().to_string(),
+                    display_name: self
+                        .names
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| id.as_str().to_string()),
+                    muted: is_me && self.muted,
+                    deafened: is_me && self.deafened,
+                }
+            })
+            .collect();
+        sink(CallEvent::Members(list));
+    }
+
     /// Everyone in the channel, us first.
     fn members(&self) -> Value {
         let ids = std::iter::once(&self.me).chain(self.state.clients.iter());
@@ -1685,6 +1796,7 @@ impl VoiceSession {
                         "clients": self.named(&joined),
                         "members": self.members(),
                     }));
+                    self.emit_members();
                 }
             }
             ServerMessage::ClientsLeft { clients } => {
@@ -1696,6 +1808,7 @@ impl VoiceSession {
                         "clients": self.named(&left),
                         "members": self.members(),
                     }));
+                    self.emit_members();
                 }
                 self.media.members_left(&left, &mut self.matcher);
             }
@@ -1779,6 +1892,7 @@ impl VoiceSession {
             "channel_id": snapshot.channel_id,
             "members": self.members(),
         }));
+        self.emit_members();
         if first {
             // The transport first, so the node has it before any key reaches us.
             self.media.start(&mut self.matcher).map_err(broken)?;
@@ -1943,6 +2057,7 @@ impl Link {
             Mic(Option<MicEvent>),
             Device(Option<AudioEvent>),
             Speaking(Option<bool>),
+            Command(Option<CallCommand>),
         }
         loop {
             let silent_at = self
@@ -1958,6 +2073,7 @@ impl Link {
                 let mic = &mut self.mic;
                 let device = &mut self.device;
                 let speaking = &mut self.speaking;
+                let commands = &mut self.commands;
                 tokio::select! {
                     biased;
                     () = interrupted(interrupt) => Got::Interrupted,
@@ -1969,6 +2085,7 @@ impl Link {
                     event = receive_media(mic) => Got::Mic(event),
                     note = receive_media(device) => Got::Device(note),
                     change = receive_media(speaking) => Got::Speaking(change),
+                    cmd = receive_media(commands) => Got::Command(cmd),
                     () = sleep_until_some(silent_at) => Got::Silent,
                 }
             };
@@ -1996,6 +2113,8 @@ impl Link {
                 // The microphone's source is gone: no more changes come.
                 Got::Speaking(None) => self.speaking = None,
                 Got::Speaking(Some(_)) => return Ok(Input::Speaking),
+                Got::Command(None) => self.commands = None,
+                Got::Command(Some(cmd)) => return Ok(Input::Command(cmd)),
                 Got::Voice(incoming) => match incoming {
                     Ok(Incoming::Text(text)) => return Ok(Input::Voice(text)),
                     Ok(Incoming::Closed(close)) => {
@@ -2056,6 +2175,7 @@ impl Link {
                 | Input::VoiceClosed(_)
                 | Input::VoiceSilent
                 | Input::Media(_)
+                | Input::Command(_)
                 | Input::Mic(_)
                 | Input::Speaking => {}
                 Input::Device(note) => {
@@ -2097,6 +2217,7 @@ impl Link {
                 | Input::VoiceClosed(_)
                 | Input::VoiceSilent
                 | Input::Media(_)
+                | Input::Command(_)
                 | Input::Mic(_)
                 | Input::Speaking => {}
                 Input::Device(note) => {
@@ -2457,6 +2578,10 @@ mod tests {
             watch: WatchVideo::default(),
             decodes: None,
             watch_nonces: HashMap::new(),
+            video_output: None,
+            ui_events: None,
+            muted: false,
+            deafened: false,
             url: None,
             live: false,
             next: None,

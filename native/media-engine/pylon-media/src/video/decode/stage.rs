@@ -392,6 +392,11 @@ impl Run {
             Err(lost) => {
                 // The worker is stuck or gone: it is left behind with whatever it holds.
                 self.worker = None;
+                #[cfg(target_os = "windows")]
+                if lost == Lost::Stuck && self.device.same_device_direct() {
+                    self.device.mark_stuck();
+                    return Some(End::Failed(DecodeFailure::Surfaces("the GPU device is stuck".into())));
+                }
                 if lost == Lost::Stuck && hardware_deadline {
                     self.fresh_device = true;
                     self.give_up_hardware(format!("a hardware decode did not return within {} ms", HARDWARE_DEADLINE.as_millis()));
@@ -572,13 +577,40 @@ impl Worker {
     fn start(sink: SinkId, codec: RecvCodec, device: GpuDevice, fresh: bool, leases: Leases, hardware: bool) -> Result<Worker, DecodeFailure> {
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (done_tx, done) = mpsc::channel();
-        let mut decoding =
-            Decoding { codec, device, fresh, leases, hardware, engine: None, untold: None, gave_way: None, pool: None, nv12: None };
+        let mut decoding = Decoding {
+            codec,
+            device,
+            fresh,
+            leases,
+            #[cfg(target_os = "windows")]
+            slice_leases: Leases::new(DIRECT_SLICE_LEASES),
+            #[cfg(target_os = "windows")]
+            slice_event: std::cell::RefCell::default(),
+            hardware,
+            engine: None,
+            untold: None,
+            gave_way: None,
+            pool: None,
+            nv12: None,
+            direct_pool_ptr: 0,
+            direct_pool_gen: 0,
+        };
         let thread = std::thread::Builder::new()
             .name(format!("pylon-media decoder {}", sink.0))
             .spawn(move || {
                 for job in job_rx {
-                    if done_tx.send(decoding.decode(job)).is_err() {
+                    let reply = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoding.decode(job))) {
+                        Ok(reply) => reply,
+                        Err(_) => {
+                            let _ = done_tx.send(Reply {
+                                done: Done::Failed(DecodeFailure::Internal("decoder thread panicked".into())),
+                                hardware: false,
+                                gave_way: None,
+                            });
+                            return;
+                        }
+                    };
+                    if done_tx.send(reply).is_err() {
                         return;
                     }
                 }
@@ -630,6 +662,11 @@ impl Worker {
     }
 }
 
+/// Maximum direct slices leased simultaneously from FFmpeg's D3D11VA decode texture array per
+/// sink (matches `D3D11_SPARE_SURFACES = 4 + 4` in `decoder.rs`, Ruling 87).
+#[cfg(target_os = "windows")]
+const DIRECT_SLICE_LEASES: usize = 4;
+
 /// The worker thread's own: the device, the decoder, and the pool and picture of the size in force.
 struct Decoding {
     codec: RecvCodec,
@@ -637,6 +674,10 @@ struct Decoding {
     /// The device is to be opened afresh before anything is made on it.
     fresh: bool,
     leases: Leases,
+    #[cfg(target_os = "windows")]
+    slice_leases: Leases,
+    #[cfg(target_os = "windows")]
+    slice_event: std::cell::RefCell<crate::video::windows::device::Event>,
     /// A hardware decoder may be opened.
     hardware: bool,
     engine: Option<Engine>,
@@ -647,9 +688,22 @@ struct Decoding {
     pool: Option<UploadPool>,
     /// The NV12 picture a decoded one is converted into before its upload, of the pool's size.
     nv12: Option<Nv12Picture>,
+    /// Tracks the current FFmpeg frames context / D3D11 texture array pointer so direct surfaces
+    /// get a fresh `pool_generation` whenever FFmpeg reallocates it.
+    direct_pool_ptr: usize,
+    direct_pool_gen: u64,
 }
 
 impl Decoding {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn direct_pool_gen(pool_ptr: &mut usize, pool_gen: &mut u64, ptr: usize) -> u64 {
+        if *pool_gen == 0 || *pool_ptr != ptr {
+            *pool_ptr = ptr;
+            *pool_gen = super::surface::next_pool_generation();
+        }
+        *pool_gen
+    }
+
     fn decode(&mut self, job: Job) -> Reply {
         let done = self.decode_job(&job);
         let hardware = self.engine.as_ref().is_some_and(Engine::is_hardware);
@@ -843,7 +897,9 @@ impl Decoding {
                 }
                 // The export in `from_va` waits for the decode to finish on the GPU: `decoded` is
                 // when the surface is ready to be shown.
-                let surface = match Surface::from_va(leased, counted, self.device.layout()) {
+                let frames_ptr = frame.hw_frames_ctx as usize;
+                let pool_gen = Self::direct_pool_gen(&mut self.direct_pool_ptr, &mut self.direct_pool_gen, frames_ptr);
+                let surface = match Surface::from_va(leased, pool_gen, counted, self.device.layout()) {
                     Ok(surface) => surface,
                     Err(VaSurfaceError::WrongLayout(why)) => return self.wrong_hardware_layout(job, began, why),
                     Err(VaSurfaceError::Export(e)) => return surface_failed(format!("the picture's surface: {e}")),
@@ -864,6 +920,47 @@ impl Decoding {
                 }
                 let info = picture_info(frame);
                 let visible = super::decoder::visible_part(frame);
+                // Native same-device path: lease up to `DIRECT_SLICE_LEASES` (4) slices directly
+                // from FFmpeg's decode array with zero pool copies; spill excess frames into the
+                // same-device pool (`MiscFlags = 0`).
+                if self.device.same_device_direct()
+                    && let Some(d3d11) = self.device.d3d11()
+                    && let Some(slice_counted) = self.slice_leases.take()
+                {
+                    let Some(counted) = self.leases.take() else {
+                        return Done::NoSurface { opened: self.untold.take() };
+                    };
+                    let fenced = d3d11
+                        .submit_timeout(Duration::from_millis(100), |_| Ok::<(), crate::Error>(()))
+                        .and_then(|val| d3d11.wait(val, &mut self.slice_event.borrow_mut()));
+                    if let Err(e) = fenced {
+                        return place_failed(PlaceError::Surfaces(e));
+                    }
+                    let leased = match crate::video::ffi::Frame::alloc() {
+                        Ok(leased) => leased,
+                        Err(e) => return Done::Failed(DecodeFailure::Surfaces(e.to_string())),
+                    };
+                    // SAFETY: both frames are valid; the new one takes a reference to the picture.
+                    if let Err(e) = crate::video::ffi::check(unsafe { ffmpeg_sys_next::av_frame_ref(leased.0, frame) }, "lease direct D3D11 slice") {
+                        return Done::Failed(DecodeFailure::Surfaces(e.to_string()));
+                    }
+                    let array_ptr = frame.data[0] as usize;
+                    let device_id = d3d11.device_id;
+                    let size = surface_size(frame.width as u32, frame.height as u32);
+                    let pool_gen = Self::direct_pool_gen(&mut self.direct_pool_ptr, &mut self.direct_pool_gen, array_ptr);
+                    let surface = match Surface::from_d3d11_slice(leased, slice_counted, counted, device_id, pool_gen, size.0, size.1) {
+                        Ok(surface) => surface,
+                        Err(e) => return surface_failed(e.to_string()),
+                    };
+                    let decoded = Instant::now();
+                    tracing::trace!(
+                        decoder_ms = (out_of_decoder - began).as_secs_f64() * 1000.0,
+                        gpu_wait_ms = (decoded - out_of_decoder).as_secs_f64() * 1000.0,
+                        slice = surface.id(),
+                        "direct hardware D3D11 slice"
+                    );
+                    return Done::Picture(Picture { surface, visible, color: info.color, decoded, decode_time: decoded - began, opened: self.untold.take() });
+                }
                 // The picture is copied out of its slice from the top left, at its size rounded up
                 // to even (the slice is larger: aligned for the driver).
                 let size = surface_size(frame.width as u32, frame.height as u32);

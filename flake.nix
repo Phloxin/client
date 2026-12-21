@@ -19,6 +19,12 @@
       url = "github:Phloxin/str0m/44a6720e8d25b6374af08222e3bba2fcb4e210a8";
       flake = false;
     };
+
+    # Pinned Rust 1.100.1 for the dev shell without moving nixpkgs (Electron 45 and FFmpeg stay fixed).
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -27,6 +33,7 @@
       nixpkgs,
       pylon-e2ee,
       str0m,
+      rust-overlay,
     }:
     let
       systems = [
@@ -90,6 +97,18 @@
           # AV1), so native/media-engine's `decode` feature builds and its tests run in this
           # shell. ffmpeg-sys-next finds it through pkg-config (the .dev output).
           ffmpeg = import ./nix/ffmpeg-pylon.nix { inherit (pkgs) ffmpeg-headless; };
+
+          rustOverlayPkgs = import nixpkgs {
+            inherit (pkgs.stdenv.hostPlatform) system;
+            overlays = [ rust-overlay.overlays.default ];
+          };
+          rustToolchain = rustOverlayPkgs.rust-bin.stable."1.100.1".default.override {
+            extensions = [
+              "rust-src"
+              "clippy"
+              "rustfmt"
+            ];
+          };
         in
         {
           default = pkgs.mkShell {
@@ -99,8 +118,7 @@
               pkg-config
 
               # native/audio-capture (Rust napi module, PipeWire capture)
-              cargo
-              rustc
+              rustToolchain
               rustPlatform.bindgenHook # LIBCLANG_PATH for pipewire-sys / libspa-sys
               cmake # native/media-engine's `audio` feature builds the libopus opusic-sys carries
 
@@ -114,6 +132,11 @@
               ffmpeg # libavcodec for native/media-engine's `decode` feature
               ffmpeg.dev
               libva # native/media-engine's `decode` asks the VA driver which codecs it decodes
+              fontconfig # GPUI 0.3 Linux text & font discovery
+              freetype # GPUI 0.3 Linux glyph rasterization
+              libxkbcommon # GPUI 0.3 Wayland keyboard handling
+              wayland # GPUI 0.3 + pylon-video-layer Wayland client
+              vulkan-loader # GPUI 0.3 wgpu Vulkan backend
               libx11 # uiohook-napi links -lX11 -lXtst -lXrandr -lXt
               libxtst
               libxrandr
@@ -128,6 +151,7 @@
             ELECTRON_OVERRIDE_DIST_PATH = "${electronDist}";
 
             shellHook = ''
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath (with pkgs; [ wayland libxkbcommon vulkan-loader fontconfig freetype ])}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               echo "pylon dev shell — node $(node --version), electron ${electron.version}"
             '';
           };

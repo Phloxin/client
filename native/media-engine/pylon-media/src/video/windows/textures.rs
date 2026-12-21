@@ -19,7 +19,7 @@ use std::{
 use ::windows::{
     Win32::Graphics::{
         Direct3D11::{
-            D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+            D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
             D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
             D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
         },
@@ -85,14 +85,17 @@ impl From<WriteError> for Error {
     }
 }
 
-/// One shareable NV12 texture: its id on the device, its size, the NT handle made for it, and its
-/// keyed mutex when the device's textures carry one.
+/// How long a pool copy or upload waits for FFmpeg's context lock before failing the picture (M20).
+const CONTEXT_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// One NV12 texture: its id on the device, its size, an optional NT handle (shared sidecar path),
+/// and its keyed mutex when the device's textures carry one.
 struct Texture {
     id: u32,
     width: u32,
     height: u32,
     texture: ID3D11Texture2D,
-    handle: OwnedHandle,
+    handle: Option<OwnedHandle>,
     mutex: Option<IDXGIKeyedMutex>,
 }
 
@@ -121,9 +124,21 @@ fn make_texture(device: &DefaultDevice, desc: &D3D11_TEXTURE2D_DESC, what: &str)
 }
 
 impl Texture {
-    /// A new shareable texture: sampled by the importer, shared by an NT handle, with a keyed mutex
-    /// when the device asks for one (NT handles need one of the two kinds of sharing).
+    /// A new texture: either same-device (`MiscFlags = 0`, `DECODER|SHADER_RESOURCE` falling back
+    /// to `DECODER` alone) for the native viewer, or NT-handle shared for the frozen sidecar.
     fn make(device: &DefaultDevice, width: u32, height: u32) -> Result<Texture, Error> {
+        if device.same_device_direct {
+            let combined = (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+            let desc = nv12(width, height, D3D11_USAGE_DEFAULT, combined, 0, 0);
+            let texture = match make_texture(device, &desc, &format!("a same-device {width}x{height} NV12 texture (DECODER|SRV)")) {
+                Ok(tex) => tex,
+                Err(_) => {
+                    let fallback = nv12(width, height, D3D11_USAGE_DEFAULT, D3D11_BIND_DECODER.0 as u32, 0, 0);
+                    make_texture(device, &fallback, &format!("a same-device {width}x{height} NV12 texture (DECODER)"))?
+                }
+            };
+            return Ok(Texture { id: device.texture_id(), width, height, texture, handle: None, mutex: None });
+        }
         let sharing = if device.keyed_mutex { D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX } else { D3D11_RESOURCE_MISC_SHARED };
         let misc = (sharing.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32;
         let desc = nv12(width, height, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, misc);
@@ -141,7 +156,7 @@ impl Texture {
             };
             (handle, mutex)
         };
-        Ok(Texture { id: device.texture_id(), width, height, texture, handle, mutex })
+        Ok(Texture { id: device.texture_id(), width, height, texture, handle: Some(handle), mutex })
     }
 
     /// Runs `access`, which queues work on the texture, between taking its keyed mutex and giving
@@ -236,7 +251,7 @@ impl TexturePool {
         let texture = self.take()?;
         // NV12 copies take even sizes, which the pool's are.
         let area = D3D11_BOX { left: 0, top: 0, front: 0, right: self.width, bottom: self.height, back: 1 };
-        let value = self.device.submit(|context| {
+        let value = self.device.submit_timeout(CONTEXT_LOCK_TIMEOUT, |context| {
             texture.accessed(&self.device, || {
                 // SAFETY: both textures are NV12 on this device; the box is inside the source's
                 // slice and the size of the destination.
@@ -280,10 +295,12 @@ impl TexturePool {
         let pause = |pause: Duration| if pause.is_zero() { std::thread::yield_now() } else { std::thread::sleep(pause) };
         let tried = until_free(STAGING_BUSY_BOUND, STAGING_BUSY_YIELDS, STAGING_BUSY_PAUSE, || began.elapsed(), pause, || {
             tries += 1;
-            let result = self.device.with_context(|context| {
+            let Some(result) = self.device.try_with_context(CONTEXT_LOCK_TIMEOUT, |context| {
                 // SAFETY: the staging texture is the pool's own, mapped for writing.
                 unsafe { context.Map(&staging, 0, D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped)) }
-            });
+            }) else {
+                return Try::Busy;
+            };
             match result {
                 Ok(()) => Try::Done(()),
                 Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => Try::Busy,
@@ -321,7 +338,7 @@ impl TexturePool {
         for (row, line) in to_uv.chunks_mut(pitch).enumerate() {
             line[..w].copy_from_slice(&uv[row * uv_stride..][..w]);
         }
-        let value = self.device.submit(|context| {
+        let value = self.device.submit_timeout(CONTEXT_LOCK_TIMEOUT, |context| {
             // SAFETY: the staging texture was mapped above; both textures are NV12 of one size on
             // this device.
             unsafe { context.Unmap(&staging, 0) };
@@ -382,9 +399,24 @@ impl Leased {
         self.texture().id
     }
 
+    /// Borrowed D3D11 texture for same-device presentation.
+    pub(crate) fn texture_ref(&self) -> &ID3D11Texture2D {
+        &self.texture().texture
+    }
+
+    /// Identifier of the `DefaultDevice` that owns this texture.
+    pub(crate) fn device_id(&self) -> u64 {
+        self.device.device_id
+    }
+
     /// A new NT handle of the texture, the caller's to close.
     pub(crate) fn export(&self) -> Result<OwnedHandle, Error> {
-        self.texture().handle.try_clone().map_err(|e| Error::io("duplicate a texture's NT handle", e))
+        let handle = self
+            .texture()
+            .handle
+            .as_ref()
+            .ok_or_else(|| Error::Media("same-device pool texture has no NT handle".into()))?;
+        handle.try_clone().map_err(|e| Error::io("duplicate a texture's NT handle", e))
     }
 
     /// Reads the texture back into memory (for checks: it waits for the GPU): `into` is given the

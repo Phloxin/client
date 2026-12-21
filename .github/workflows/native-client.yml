@@ -1,0 +1,203 @@
+name: Build Native Client
+
+on:
+  push:
+    branches: [native-client, main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.vscode/**'
+      - '.editorconfig'
+      - '.gitignore'
+      - '.prettierignore'
+      - '.prettierrc.yaml'
+      - '.env.example'
+      - 'LICENSE'
+  pull_request:
+    branches: [native-client, main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.vscode/**'
+      - '.editorconfig'
+      - '.gitignore'
+      - '.prettierignore'
+      - '.prettierrc.yaml'
+      - '.env.example'
+      - 'LICENSE'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            # 45: FFmpeg build when its cache misses plus the three native workspaces.
+            timeout: 45
+          - os: windows-latest
+            # 60: FFmpeg build (about 20 min on cache miss) plus the three native workspaces.
+            timeout: 60
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native/audio-capture-core
+            native/media-engine
+            native/voice
+            native/client
+
+      - name: Install native build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm meson ninja-build pkg-config patchelf cmake \
+            libva-dev libdrm-dev libegl-dev libclang-dev libpipewire-0.3-dev \
+            libxkbcommon-dev libfontconfig1-dev libfreetype-dev libwayland-dev libvulkan-dev
+
+      - name: Read the runner's distribution (Linux)
+        id: os-release
+        if: runner.os == 'Linux'
+        run: echo "id=$(. /etc/os-release && echo "${ID}-${VERSION_ID}")" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the media engine's FFmpeg (Linux)
+        id: ffmpeg-cache-linux
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@v5
+        with:
+          path: native/media-engine/ffmpeg-linux
+          key: ffmpeg-linux-${{ steps.os-release.outputs.id }}-${{ hashFiles('native/media-engine/linux/ffmpeg-build.sh', 'native/media-engine/ffmpeg-vaapi-rate-change.patch') }}
+
+      - name: Build the media engine's FFmpeg (Linux, FFmpeg not cached)
+        if: runner.os == 'Linux' && steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
+        run: |
+          bash native/media-engine/linux/ffmpeg-build.sh \
+            "$RUNNER_TEMP/ffbuild" "$GITHUB_WORKSPACE/native/media-engine/ffmpeg-linux"
+
+      - name: Save the media engine's FFmpeg (Linux, FFmpeg not cached)
+        if: runner.os == 'Linux' && steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: native/media-engine/ffmpeg-linux
+          key: ${{ steps.ffmpeg-cache-linux.outputs.cache-primary-key }}
+
+      - name: Restore the media engine's FFmpeg (Windows)
+        id: ffmpeg-cache-win
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v5
+        with:
+          path: native/media-engine/ffmpeg-win
+          key: ffmpeg-win-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch') }}
+
+      - name: Setup MSYS2 for FFmpeg (Windows, FFmpeg not cached)
+        if: runner.os == 'Windows' && steps.ffmpeg-cache-win.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make diffutils patch tar xz curl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-libvpl
+            mingw-w64-ucrt-x86_64-ffnvcodec-headers
+
+      - name: Build the media engine's FFmpeg (Windows, FFmpeg not cached)
+        if: runner.os == 'Windows' && steps.ffmpeg-cache-win.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          bash native/media-engine/windows/ffmpeg-build.sh \
+            "$(cygpath -u "$RUNNER_TEMP")/ffbuild" \
+            "$(cygpath -u "$GITHUB_WORKSPACE")/native/media-engine/ffmpeg-win"
+
+      - name: Save the media engine's FFmpeg (Windows, FFmpeg not cached)
+        if: runner.os == 'Windows' && steps.ffmpeg-cache-win.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: native/media-engine/ffmpeg-win
+          key: ${{ steps.ffmpeg-cache-win.outputs.cache-primary-key }}
+
+      - name: Check formatting (native/voice, native/client)
+        run: |
+          (cd native/voice && cargo fmt --check)
+          (cd native/client && cargo fmt --check)
+
+      - name: Test and build native workspaces (Linux)
+        if: runner.os == 'Linux'
+        env:
+          FFMPEG_DIR: ${{ github.workspace }}/native/media-engine/ffmpeg-linux
+          PKG_CONFIG_PATH: ${{ github.workspace }}/native/media-engine/ffmpeg-linux/lib/pkgconfig
+          LD_LIBRARY_PATH: ${{ github.workspace }}/native/media-engine/ffmpeg-linux/lib
+        run: |
+          set -euo pipefail
+          # Never pass --ignored: GPU tests are kept behind #[ignore].
+          (cd native/audio-capture-core && cargo test --locked)
+          (cd native/media-engine && cargo test --locked -p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count)
+          (cd native/voice && cargo test --locked --workspace)
+          (cd native/client && cargo test --locked --workspace)
+          (cd native/media-engine && cargo build --release --locked -p pylon-media --features audio,decode -p pylon-video-output -p pylon-video-count)
+          (cd native/voice && cargo build --release --locked -p pylon-voice-cli --bins)
+          (cd native/client && cargo build --release --locked --workspace)
+
+      - name: Test and build native workspaces (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FFMPEG_DIR: ${{ github.workspace }}\native\media-engine\ffmpeg-win
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: |
+          $env:PATH = "${{ github.workspace }}\native\media-engine\ffmpeg-win\bin;$env:PATH"
+          function Run-Checked([string]$Dir, [string[]]$CargoArgs) {
+            Push-Location $Dir
+            try {
+              & cargo @CargoArgs
+              if ($LASTEXITCODE -ne 0) {
+                throw "cargo $($CargoArgs -join ' ') failed in $Dir with exit code $LASTEXITCODE"
+              }
+            } finally {
+              Pop-Location
+            }
+          }
+          # Never pass --ignored: GPU tests are kept behind #[ignore].
+          Run-Checked 'native/audio-capture-core' @('test', '--locked')
+          Run-Checked 'native/media-engine' @('test', '--locked', '-p', 'pylon-media', '--features', 'audio,decode', '-p', 'pylon-media-host', '--features', 'pylon-media-host/video', '-p', 'pylon-video-output', '-p', 'pylon-video-count')
+          Run-Checked 'native/voice' @('test', '--locked', '--workspace')
+          Run-Checked 'native/client' @('test', '--locked', '--workspace')
+          Run-Checked 'native/media-engine' @('build', '--release', '--locked', '-p', 'pylon-media', '--features', 'audio,decode', '-p', 'pylon-video-output', '-p', 'pylon-video-count')
+          Run-Checked 'native/voice' @('build', '--release', '--locked', '-p', 'pylon-voice-cli', '--bins')
+          Run-Checked 'native/client' @('build', '--release', '--locked', '--workspace')
+
+  native-client-status:
+    name: Native client build status
+    needs: build-native
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.build-native.result }}" = "success"

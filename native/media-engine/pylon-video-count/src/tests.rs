@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use pylon_video_output::{ColorDescription, FrameOutput, Picture, PresentedFrame, Rect, SinkId};
+use pylon_video_output::{BufferKey, ColorDescription, FrameOutput, Picture, PresentedFrame, Rect, SinkId};
 
 use super::{CAPTURE_BUCKETS, Clock, CountingOutput, Counts, SIZES_KEPT, STAY_BUCKETS, SinkCounts, SizeSeen};
 
@@ -32,6 +32,11 @@ impl Drop for TestPicture {
 impl Picture for TestPicture {
     fn sink(&self) -> SinkId {
         self.sink
+    }
+
+    fn buffer_key(&self) -> BufferKey {
+        let (coded_width, coded_height) = self.coded_size();
+        BufferKey { pool_generation: 0, surface_id: 0, coded_width, coded_height }
     }
 
     fn coded_size(&self) -> (u32, u32) {

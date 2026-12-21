@@ -26,9 +26,14 @@
 
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
+
+use pylon_video_output::{DisplaySample, PresentationFeedback};
 
 use super::{Follow, PresentStats};
 use crate::{Played, SenderReport, SinkId};
@@ -459,10 +464,72 @@ impl VideoJitter {
     }
 }
 
+/// Sliding-window measurement of display presentation latency (`presented - handout`) and latest
+/// refresh period reported by a video layer. Falls back to `DISPLAY_ALLOWANCE` (33 ms) before the
+/// first non-discarded sample so tests without display feedback keep their exact baseline.
+#[derive(Default)]
+pub(crate) struct GlassLatency {
+    state: Mutex<GlassState>,
+}
+
+#[derive(Default)]
+struct GlassState {
+    samples: VecDeque<Duration>,
+    refresh_period: Option<Duration>,
+}
+
+const GLASS_SAMPLES_KEPT: usize = 30;
+const GLASS_MAX_ALLOWANCE: Duration = Duration::from_millis(120);
+
+impl GlassLatency {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn allowance(&self) -> Duration {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.samples.is_empty() {
+            return DISPLAY_ALLOWANCE;
+        }
+        let mut sorted: Vec<Duration> = state.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        let med = sorted[sorted.len() / 2];
+        med.min(GLASS_MAX_ALLOWANCE)
+    }
+
+    pub(crate) fn refresh_period(&self) -> Option<Duration> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).refresh_period
+    }
+}
+
+impl PresentationFeedback for GlassLatency {
+    fn report(&self, sample: DisplaySample) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(period) = sample.refresh_period
+            && !period.is_zero()
+        {
+            state.refresh_period = Some(period);
+        }
+        if sample.discarded {
+            return;
+        }
+        let latency = sample.presented.saturating_duration_since(sample.handout);
+        if state.samples.len() == GLASS_SAMPLES_KEPT {
+            state.samples.pop_front();
+        }
+        state.samples.push_back(latency);
+    }
+}
+
+/// How often a waiting `Follow::Sound` sink wakes to recompute live dues from draining audio even
+/// when no new video pictures arrive (Ruling 76).
+const SOUND_DRAIN_POLL_MS: u64 = 8;
+
 /// One picture waiting in a sink's presentation queue.
 struct Queued<P> {
     meta: FrameMeta,
     capture_time: Option<SystemTime>,
+    own_due: Instant,
     due: Instant,
     payload: P,
 }
@@ -536,6 +603,9 @@ struct SinkState<P> {
     video_guard: ReportGuard,
     audio_rtp: RtpUnwrapper,
     audio_guard: ReportGuard,
+    /// Last `(plays_at, rtp_time)` fed to `audio_guard`, so repeated 8 ms drain polls do not
+    /// refresh a pending candidate's `last_seen_us`.
+    last_observed_played: Option<(Instant, u32)>,
     jitter: VideoJitter,
     /// Last arrival and RTP times seen on this sink, for gap detection.
     last_arrival_us: Option<i64>,
@@ -573,6 +643,7 @@ impl<P> SinkState<P> {
             video_guard: ReportGuard::default(),
             audio_rtp: RtpUnwrapper::new(48_000),
             audio_guard: ReportGuard::default(),
+            last_observed_played: None,
             jitter: VideoJitter::new(),
             last_arrival_us: None,
             last_rtp_us: None,
@@ -592,19 +663,26 @@ impl<P> SinkState<P> {
         }
     }
 
-    /// The least time between two hand-outs (see `HANDOUT_SPACING_MAX_US`); none before the
+    /// The least time between two hand-outs (see `HANDOUT_SPACING_MAX_US`, Ruling 72: bounded by
+    /// 12 ms, `0.7 * T_refresh` when known, and `0.7 * stream_interval`); none before the
     /// stream's picture interval is known.
-    fn handout_spacing(&self) -> Duration {
+    fn handout_spacing(&self, refresh_period: Option<Duration>) -> Duration {
         let Some(interval) = self.rtp_steps.iter().min() else {
             return Duration::ZERO;
         };
-        let spacing = ((*interval as f64) * HANDOUT_SPACING_OF_INTERVAL) as i64;
-        Duration::from_micros(spacing.clamp(0, HANDOUT_SPACING_MAX_US) as u64)
+        let mut limit_us = ((*interval as f64) * HANDOUT_SPACING_OF_INTERVAL) as i64;
+        if let Some(period) = refresh_period
+            && !period.is_zero()
+        {
+            let refresh_us = ((period.as_secs_f64() * 1_000_000.0) * HANDOUT_SPACING_OF_INTERVAL) as i64;
+            limit_us = limit_us.min(refresh_us);
+        }
+        Duration::from_micros(limit_us.clamp(0, HANDOUT_SPACING_MAX_US) as u64)
     }
 
     /// The earliest a picture may be handed out after the last one.
-    fn next_handout_at(&self) -> Option<Instant> {
-        self.last_handout.map(|at| at + self.handout_spacing())
+    fn next_handout_at(&self, refresh_period: Option<Duration>) -> Option<Instant> {
+        self.last_handout.map(|at| at + self.handout_spacing(refresh_period))
     }
 
     fn release_hold(&mut self, clocks: &mut impl ClockSource) {
@@ -633,9 +711,67 @@ impl<P> SinkState<P> {
         }
         let now_us = instant_us(epoch, now);
         let audio_rtp_us = self.audio_rtp.unwrap_us(played.rtp_time);
-        let raw_cap = clocks.report(audio).and_then(|sr| sr.capture_time(played.rtp_time).checked_sub(OPUS_DECODE_DELAY));
-        self.audio_guard.observe(audio_rtp_us, raw_cap, now_us);
+        let sample_key = (played.plays_at, played.rtp_time);
+        if self.last_observed_played != Some(sample_key) {
+            self.last_observed_played = Some(sample_key);
+            let raw_cap = clocks.report(audio).and_then(|sr| sr.capture_time(played.rtp_time).checked_sub(OPUS_DECODE_DELAY));
+            self.audio_guard.observe(audio_rtp_us, raw_cap, now_us);
+        }
         Some((played.plays_at, audio_rtp_us, played.delay))
+    }
+
+    /// Recomputes `due` for waiting `Follow::Sound` / `Follow::Voice` pictures from the latest
+    /// `Played` sample so draining audio delay does not leave queued frames trailing (Ruling 76).
+    fn refresh_waiting_dues(&mut self, clocks: &impl ClockSource, epoch: Instant, now: Instant, allowance: Duration) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let now_us = instant_us(epoch, now);
+        match self.follow {
+            Follow::Own => {}
+            Follow::Sound { audio } => {
+                let Some((plays_at, audio_rtp_us, _)) = self.observe_audio(audio, clocks, epoch, now) else {
+                    return;
+                };
+                self.reconcile_reports(now_us, epoch, true);
+                let Some(audio_capture) = self.audio_guard.project(audio_rtp_us) else {
+                    return;
+                };
+                let plays_at_us = instant_us(epoch, plays_at);
+                for q in &mut self.waiting {
+                    let Some(cap) = q.capture_time else { continue };
+                    let Some(diff_us) = system_diff_us(cap, audio_capture) else { continue };
+                    let audio_due_us = plays_at_us + diff_us;
+                    let own_due_us = instant_us(epoch, q.own_due);
+                    if (audio_due_us - own_due_us).abs() <= MAX_SYNC_OFFSET_US {
+                        q.due = handout_moment(us_to_instant(epoch, own_due_us.max(audio_due_us)));
+                    }
+                }
+            }
+            Follow::Voice { mic } => {
+                let Some((plays_at, audio_rtp_us, _)) = self.observe_audio(mic, clocks, epoch, now) else {
+                    return;
+                };
+                self.reconcile_reports(now_us, epoch, true);
+                let Some(audio_capture) = self.audio_guard.project(audio_rtp_us) else {
+                    return;
+                };
+                let plays_at_us = instant_us(epoch, plays_at);
+                let allowance_us = allowance.as_micros() as i64;
+                for q in &mut self.waiting {
+                    let Some(cap) = q.capture_time else { continue };
+                    let Some(diff_us) = system_diff_us(cap, audio_capture) else { continue };
+                    let audio_due_us = plays_at_us + diff_us;
+                    let voice_handout_us = audio_due_us - allowance_us;
+                    let own_due_us = instant_us(epoch, q.own_due);
+                    if (voice_handout_us - own_due_us).abs() <= MAX_SYNC_OFFSET_US {
+                        let decoded_us = instant_us(epoch, q.meta.decoded);
+                        let target_us = own_due_us.clamp(voice_handout_us, voice_handout_us + WEBCAM_VOICE_LAG_CAP_US);
+                        q.due = handout_moment(us_to_instant(epoch, decoded_us.max(target_us)));
+                    }
+                }
+            }
+        }
     }
 
     /// Coordinates candidate report adoption between this video sink and its followed audio sink:
@@ -783,14 +919,21 @@ impl<P> SinkState<P> {
 pub(crate) struct Core<P> {
     epoch: Instant,
     max_queued: usize,
+    last_poll_at: Option<Instant>,
+    glass: Arc<GlassLatency>,
     sinks: Vec<SinkState<P>>,
 }
 
 impl<P> Core<P> {
     /// Creates a core counting `timestamp_us` from `epoch`, holding at most `max_queued` waiting
     /// pictures per sink before handing out the oldest ahead of its time.
+    #[cfg(test)]
     pub(crate) fn new(epoch: Instant, max_queued: usize) -> Self {
-        Core { epoch, max_queued: max_queued.max(1), sinks: Vec::new() }
+        Self::with_glass(epoch, max_queued, GlassLatency::new())
+    }
+
+    pub(crate) fn with_glass(epoch: Instant, max_queued: usize, glass: Arc<GlassLatency>) -> Self {
+        Core { epoch, max_queued: max_queued.max(1), last_poll_at: None, glass, sinks: Vec::new() }
     }
 
     pub(crate) fn add_sink(&mut self, sink: SinkId, follow: Follow, now: Instant) {
@@ -823,6 +966,7 @@ impl<P> Core<P> {
         if prev_audio != next_audio {
             state.audio_rtp.reset();
             state.audio_guard.reset();
+            state.last_observed_played = None;
             state.last_audio_extra_us = None;
         }
     }
@@ -849,13 +993,21 @@ impl<P> Core<P> {
     /// across all sinks, or the next refresh of an active (> 0) audio hold. `None` when idle.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         let epoch = self.epoch;
-        // A sink's earliest picture waits for the spacing after its last hand-out.
+        let poll_cap = self.last_poll_at.map(|at| at + Duration::from_millis(SOUND_DRAIN_POLL_MS));
+        let refresh = self.glass.refresh_period();
+        // A sink's earliest picture waits for the spacing after its last hand-out; waiting
+        // `Follow::Sound` sinks wake at least every 8 ms to track draining audio.
         let earliest_picture = self
             .sinks
             .iter()
             .filter_map(|s| {
-                let due = s.waiting.iter().map(|q| q.due).min()?;
-                Some(s.next_handout_at().map_or(due, |at| due.max(at)))
+                let mut due = s.waiting.iter().map(|q| q.due).min()?;
+                if matches!(s.follow, Follow::Sound { .. })
+                    && let Some(cap) = poll_cap
+                {
+                    due = due.min(cap);
+                }
+                Some(s.next_handout_at(refresh).map_or(due, |at| due.max(at)))
             })
             .min();
         let earliest_refresh = self.sinks.iter().filter_map(|s| s.next_hold_refresh(epoch)).min();
@@ -963,7 +1115,7 @@ impl<P> Core<P> {
                 let synced = capture_time.zip(audio_observed).and_then(|(cap, (plays_at, audio_rtp_us, _))| {
                     state.audio_play_us_at(plays_at, audio_rtp_us, cap, epoch)
                 });
-                let allowance_us = DISPLAY_ALLOWANCE.as_micros() as i64;
+                let allowance_us = self.glass.allowance().as_micros() as i64;
                 if let Some(audio_due_us) = synced
                     && let voice_handout_us = audio_due_us - allowance_us
                     && (voice_handout_us - own_due_us).abs() <= MAX_SYNC_OFFSET_US
@@ -985,11 +1137,14 @@ impl<P> Core<P> {
             }
         };
 
+        let own_due = us_to_instant(epoch, own_due_us);
         let due = handout_moment(us_to_instant(epoch, due_us));
-        state.waiting.push_back(Queued { meta, capture_time, due, payload });
+        state.waiting.push_back(Queued { meta, capture_time, own_due, due, payload });
 
         if state.waiting.len() > max_queued {
-            Self::drain_sink(&mut self.sinks[idx], epoch, max_queued, clocks, now, out);
+            let allowance = self.glass.allowance();
+            let refresh = self.glass.refresh_period();
+            Self::drain_sink(&mut self.sinks[idx], epoch, max_queued, clocks, now, allowance, refresh, out);
         }
     }
 
@@ -998,41 +1153,48 @@ impl<P> Core<P> {
         let epoch = self.epoch;
         let max_queued = self.max_queued;
         let now_us = instant_us(epoch, now);
+        let allowance = self.glass.allowance();
+        let refresh = self.glass.refresh_period();
+        self.last_poll_at = Some(now);
         for state in &mut self.sinks {
             state.refresh_hold_if_due(now_us, clocks);
-            Self::drain_sink(state, epoch, max_queued, clocks, now, out);
+            state.refresh_waiting_dues(clocks, epoch, now, allowance);
+            Self::drain_sink(state, epoch, max_queued, clocks, now, allowance, refresh, out);
         }
     }
 
     /// Drains due pictures (dropping any older ones superseded by a newer due picture as late), no
     /// sooner than the sink's hand-out spacing after its last, and enforces the per-sink waiting
     /// bound by handing out the oldest picture ahead of its time.
+    #[allow(clippy::too_many_arguments)]
     fn drain_sink(
         state: &mut SinkState<P>,
         epoch: Instant,
         max_queued: usize,
         clocks: &impl ClockSource,
         now: Instant,
+        allowance: Duration,
+        refresh: Option<Duration>,
         out: &mut Vec<Handout<P>>,
     ) {
         // Find the newest picture already due at `now`. Every picture before it is superseded and
         // dropped as late so output order is always preserved.
         if let Some(latest_due) = state.waiting.iter().rposition(|q| q.due <= now)
-            && state.next_handout_at().is_none_or(|at| now >= at)
+            && state.next_handout_at(refresh).is_none_or(|at| now >= at)
         {
             for _ in 0..latest_due {
                 state.waiting.pop_front();
                 state.frames_dropped_late += 1;
             }
             if let Some(item) = state.waiting.pop_front() {
-                Self::emit(state, epoch, clocks, now, item, out);
+                Self::emit(state, epoch, clocks, now, allowance, item, out);
             }
         }
         // When the waiting queue is over its surface bound, hand out the oldest waiting picture at
         // once, ahead of its time, and drop none for that.
         while state.waiting.len() > max_queued {
             if let Some(item) = state.waiting.pop_front() {
-                Self::emit(state, epoch, clocks, now, item, out);
+                Self::emit(state, epoch, clocks, now, allowance, item, out);
             }
         }
     }
@@ -1042,6 +1204,7 @@ impl<P> Core<P> {
         epoch: Instant,
         clocks: &impl ClockSource,
         now: Instant,
+        allowance: Duration,
         item: Queued<P>,
         out: &mut Vec<Handout<P>>,
     ) {
@@ -1062,7 +1225,7 @@ impl<P> Core<P> {
             }
             (Follow::Voice { mic }, Some(cap)) => {
                 state.audio_play_us(mic, cap, clocks, epoch, now).and_then(|(audio_play_us, _)| {
-                    let screen_us = instant_us(epoch, presentation) + DISPLAY_ALLOWANCE.as_micros() as i64;
+                    let screen_us = instant_us(epoch, presentation) + allowance.as_micros() as i64;
                     let offset_us = screen_us - audio_play_us;
                     (offset_us.abs() <= MAX_SYNC_OFFSET_US).then_some(offset_us as f64 / 1000.0)
                 })

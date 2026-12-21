@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-pub use pylon_video_output::{ColorDescription, Rect};
+pub use pylon_video_output::{BufferKey, ColorDescription, Rect};
 use pylon_video_output::Picture;
 
 use super::Surface;
@@ -36,6 +36,10 @@ pub struct DecodedFrame {
 impl Picture for DecodedFrame {
     fn sink(&self) -> SinkId {
         self.sink
+    }
+
+    fn buffer_key(&self) -> BufferKey {
+        self.surface.buffer_key()
     }
 
     fn coded_size(&self) -> (u32, u32) {

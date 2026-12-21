@@ -895,6 +895,7 @@ impl Engine {
             Kind::Va(va) => Ok(Engine::Vaapi(Vaapi::open(codec, &va.0, device.modifiers())?)),
             #[cfg(target_os = "windows")]
             Kind::D3d11(d3d11) => Ok(Engine::D3d11va(D3d11va::open(codec, &d3d11.ffmpeg)?)),
+            Kind::Cpu => Err("a CPU-only device decodes in software only".into()),
             #[cfg(test)]
             Kind::Memory(Some(test)) => Ok(Engine::Fake(Fake::open(codec, test.clone())?)),
             #[cfg(test)]
@@ -1123,12 +1124,11 @@ unsafe extern "C" fn vaapi_get_buffer2(
 }
 
 /// Surfaces of a D3D11VA decoder's texture array beyond what FFmpeg asks for the codec's references
-/// (1 + 16 for H264, 1 + 8 for VP9 and AV1): FFmpeg's own 3 base work surfaces, which it adds when
-/// it makes the frames context itself, and the picture the decoder keeps until the next one is fed.
-/// A picture handed on holds a copy, never a slice of the array, so the sink's leases are not
-/// counted here.
+/// (1 + 16 for H264, 1 + 8 for VP9 and AV1): FFmpeg's own 3 base work surfaces, the picture the
+/// decoder keeps until the next one is fed, and up to `DIRECT_SLICE_LEASES` (4) direct slices
+/// leased straight to the same-device native video layer (Ruling 87).
 #[cfg(target_os = "windows")]
-const D3D11_SPARE_SURFACES: i32 = 3 + 1;
+const D3D11_SPARE_SURFACES: i32 = 4 + 4;
 
 /// What the format and buffer setup of a D3D11VA decoder found: read and written by FFmpeg's
 /// `get_format` and `get_buffer2` callbacks, on the decoding thread.
@@ -1270,28 +1270,48 @@ unsafe extern "C" fn d3d11_get_format(context: *mut ff::AVCodecContext, formats:
             };
             return refuse(setup, why.into());
         }
-        let mut frames = std::ptr::null_mut();
-        let code = ff::avcodec_get_hw_frames_parameters(context, (*context).hw_device_ctx, AV_PIX_FMT_D3D11, &mut frames);
-        if code < 0 {
-            return refuse(setup, format!("the driver does not decode the stream: {} ({code})", av_error(code)));
-        }
-        let frames = crate::video::ffi::Buffer(frames);
-        let parameters = (*frames.0).data as *mut ff::AVHWFramesContext;
-        if (*parameters).sw_format != AV_PIX_FMT_NV12 {
-            return refuse(setup, format!("{} surfaces are not decoded here", format_name((*parameters).sw_format as i32)));
-        }
         // FFmpeg's parameters align the size for the driver (16, AV1 128), so the texture is even,
-        // and give the decoder's binding.
-        (*parameters).initial_pool_size += D3D11_SPARE_SURFACES;
-        let slices = (*parameters).initial_pool_size;
-        let code = ff::av_hwframe_ctx_init(frames.0);
-        if code < 0 {
-            return refuse(setup, format!("the decoder's {slices} textures cannot be made: {} ({code})", av_error(code)));
-        }
+        // and give the decoder's binding. Try adding `D3D11_BIND_SHADER_RESOURCE` for Tier 3 SRV
+        // sampling (Phase 0 confirmed both Intel UHD 620 and Quadro P500 accept the combo), and
+        // fall back to a fresh frames context with default `D3D11_BIND_DECODER` alone if rejected.
+        let init_frames = |with_srv: bool| -> Result<(crate::video::ffi::Buffer, i32, i32, i32), String> {
+            let mut frames = std::ptr::null_mut();
+            let code = ff::avcodec_get_hw_frames_parameters(context, (*context).hw_device_ctx, AV_PIX_FMT_D3D11, &mut frames);
+            if code < 0 {
+                return Err(format!("the driver does not decode the stream: {} ({code})", av_error(code)));
+            }
+            let frames = crate::video::ffi::Buffer(frames);
+            let parameters = (*frames.0).data as *mut ff::AVHWFramesContext;
+            if (*parameters).sw_format != AV_PIX_FMT_NV12 {
+                return Err(format!("{} surfaces are not decoded here", format_name((*parameters).sw_format as i32)));
+            }
+            (*parameters).initial_pool_size += D3D11_SPARE_SURFACES;
+            let slices = (*parameters).initial_pool_size;
+            let (width, height) = ((*parameters).width, (*parameters).height);
+            if with_srv {
+                let d3d11_frames = (*parameters).hwctx as *mut ff::AVD3D11VAFramesContext;
+                (*d3d11_frames).BindFlags |= ::windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            }
+            let code = ff::av_hwframe_ctx_init(frames.0);
+            if code < 0 {
+                return Err(format!("the decoder's {slices} textures cannot be made: {} ({code})", av_error(code)));
+            }
+            Ok((frames, slices, width, height))
+        };
+        let (frames, slices, width, height) = match init_frames(true) {
+            Ok(ok) => ok,
+            Err(first) => {
+                tracing::debug!(error = %first, "D3D11VA frames with DECODER|SHADER_RESOURCE failed; retrying DECODER alone");
+                match init_frames(false) {
+                    Ok(ok) => ok,
+                    Err(why) => return refuse(setup, why),
+                }
+            }
+        };
         tracing::debug!(
             slices,
-            width = (*parameters).width,
-            height = (*parameters).height,
+            width,
+            height,
             "the D3D11VA decoder's texture array"
         );
         ff::av_buffer_unref(&mut (*context).hw_frames_ctx);
@@ -1335,6 +1355,8 @@ pub(crate) struct TestHardware {
     pub(crate) fail: std::sync::atomic::AtomicBool,
     /// The next picture fed, in hardware or in software, waits this many ms first.
     pub(crate) stall_ms: std::sync::atomic::AtomicU64,
+    /// The next picture fed panics inside the decoder worker thread (tests `catch_unwind`).
+    pub(crate) panic_once: std::sync::atomic::AtomicBool,
     /// Every picture fed gives none.
     pub(crate) swallow: std::sync::atomic::AtomicBool,
     /// Every picture's surface fails to be made ready, in hardware or in software.
@@ -1515,6 +1537,9 @@ pub(crate) fn test_export_modifier(device: &GpuDevice) -> Option<u64> {
 #[cfg(test)]
 pub(crate) fn test_stall(device: &GpuDevice) {
     if let Kind::Memory(Some(test)) = device.kind() {
+        if test.panic_once.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            panic!("boom from test decoder worker");
+        }
         let ms = test.stall_ms.swap(0, std::sync::atomic::Ordering::AcqRel);
         if ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(ms));

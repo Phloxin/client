@@ -5,3 +5,7 @@
 	path = native/media-engine/vendor/str0m
 	url = https://github.com/Phloxin/str0m.git
 	branch = pylon-native-client
+[submodule "native/client/vendor/gpui"]
+	path = native/client/vendor/gpui
+	url = https://github.com/Phloxin/gpui.git
+	branch = pylon-native-client

@@ -69,6 +69,12 @@ pub fn probe_with(layout: SurfaceLayout, adapter: &DecodeAdapter) -> DecodeProbe
     }
 }
 
+/// Answer describing software-only decoding with CPU NV12 surfaces (for `nvidia-vaapi-driver`
+/// under Linux per Ruling 82, and `wl_shm` fallbacks).
+pub fn probe_software() -> DecodeProbe {
+    answer(|_| false, true)
+}
+
 /// The answer from what the GPU said: whether its driver decodes a codec, and whether a surface
 /// was made and exported.
 fn answer(hardware: impl Fn(RecvCodec) -> bool, surfaces: bool) -> DecodeProbe {

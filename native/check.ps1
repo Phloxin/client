@@ -1,29 +1,31 @@
 # One command that says whether the native code is green on Windows: format, clippy and every
-# test suite of the three native workspaces. Needs no nix and no git.
+# test suite of the four native workspaces. Needs no nix and no git.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File check.ps1 [-Mode quick|full] [-Root <dir>] [-Archive <tgz>]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File check.ps1 [-Mode quick|full] [-Root <dir>] [-Archive <tgz>] [-Select <all|csv>]
 #
 #   -Mode quick   (default) skips the tests listed in check-slow-tests.txt, which sits next to
-#                 this script. There is no change detection here: every workspace runs.
+#                 this script.
 #   -Mode full    runs everything.
+#   -Select       'all' (default) or a comma-separated list of tokens from:
+#                 fmt:voice, fmt:client, voice, media-engine, audio-capture-core, client.
+#                 Untouched steps are marked SKIP (matching native/check.sh quick).
 #   -Root         the source copy, default C:\Users\Chris\pylon\client-native-voice. Cargo's
 #                 target directory is <Root>\target for the tests and <Root>\target-clippy for
 #                 clippy, so the two do not invalidate each other's builds.
 #   -Archive      a tgz of native/media-engine, native/voice, native/audio-capture-core,
-#                 pylon-e2ee and src/renderer/src/assets/soundpacks/tts. Those folders are
-#                 removed from the root first so files deleted in the sender do not linger, then
-#                 the archive is unpacked over it. The target folders are kept.
+#                 native/client, pylon-e2ee and src/renderer/src/assets/soundpacks/tts. Unpacked
+#                 to a temp staging folder and synced incrementally by exact byte comparison so
+#                 unchanged files keep their mtimes (Cargo skips re-fingerprinting them),
+#                 changed files get a fresh UTC timestamp, and removed files are deleted. The
+#                 target folders are kept.
 #   -FfmpegDir    the install prefix of native/media-engine/windows/ffmpeg-build.sh (FFmpeg with the
-#                 decoders: pylon-media's `decode` feature links it and its tests load its DLLs, in
-#                 native/media-engine and in native/voice, whose pylon-voice-cli decodes the video it
-#                 watches), default C:\Users\Chris\pylon\ffmpeg-9.0.2-engine. Its bin folder goes on
-#                 PATH for every step. LIBCLANG_PATH (the bindings) defaults to C:\Program Files\LLVM\bin
-#                 when unset.
+#                 decoders: pylon-media's `decode` feature links it and its tests load its DLLs),
+#                 default C:\Users\Chris\pylon\ffmpeg-9.0.2-engine. Its bin folder goes on PATH
+#                 for every step. LIBCLANG_PATH defaults to C:\Program Files\LLVM\bin when unset.
 #
 # The js step does not exist here (the copy holds no renderer sources) and says so. Clippy runs
 # only when the toolchain has it and is judged like on Linux: any warning not listed in
 # check-known-warnings.txt (platform "windows") fails, and so does a listed one that has gone.
-# Formatting is checked in native/voice only: the other two workspaces are formatted by hand.
 #
 # Programs run through cmd with their output in a log file: PowerShell treats a program's
 # stderr as an error and would end the script on cargo's progress lines. All steps run even when
@@ -33,7 +35,8 @@ param(
   [ValidateSet('quick', 'full')][string]$Mode = 'quick',
   [string]$Root = 'C:\Users\Chris\pylon\client-native-voice',
   [string]$Archive = '',
-  [string]$FfmpegDir = 'C:\Users\Chris\pylon\ffmpeg-9.0.2-engine'
+  [string]$FfmpegDir = 'C:\Users\Chris\pylon\ffmpeg-9.0.2-engine',
+  [string]$Select = 'all'
 )
 $ErrorActionPreference = 'Continue'
 $native = Join-Path $Root 'native'
@@ -47,17 +50,149 @@ $rows = @()
 $failed = $false
 $script:note = ''
 
-if ($Archive -ne '') {
-  foreach ($d in 'native\voice', 'native\media-engine', 'native\audio-capture-core', 'pylon-e2ee', 'src\renderer\src\assets\soundpacks\tts') {
-    Remove-Item -Recurse -Force (Join-Path $Root $d) -ErrorAction SilentlyContinue
+$selectAll = ($Select -eq '' -or $Select -eq 'all')
+$selectedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+if (-not $selectAll) {
+  foreach ($tok in ($Select -split ',')) {
+    $t = $tok.Trim()
+    if ($t -ne '') { [void]$selectedSet.Add($t) }
   }
+}
+function Is-Selected([string]$Token) {
+  if ($selectAll) { return $true }
+  return $selectedSet.Contains($Token)
+}
+
+if ($Archive -ne '') {
+  $stage = Join-Path $logs 'stage'
+  New-Item -ItemType Directory -Force $stage | Out-Null
   New-Item -ItemType Directory -Force $Root | Out-Null
-  cmd /c "tar -xzf `"$Archive`" -C `"$Root`" > `"$logs\unpack.log`" 2>&1"
+  cmd /c "tar -xzf `"$Archive`" -C `"$stage`" > `"$logs\unpack.log`" 2>&1"
   if ($LASTEXITCODE -ne 0) {
     Get-Content "$logs\unpack.log" -Tail 25
     Write-Host "RESULT: FAIL (unpacking $Archive)"
     exit 1
   }
+
+  Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Collections.Generic;
+
+public static class PylonTreeSync {
+    public class Stats {
+        public int Updated { get; set; }
+        public int Deleted { get; set; }
+        public int Unchanged { get; set; }
+    }
+
+    private static bool BytesEqual(string a, string b) {
+        var fa = new FileInfo(a);
+        var fb = new FileInfo(b);
+        if (fa.Length != fb.Length) return false;
+        const int BufSize = 65536;
+        byte[] ba = new byte[BufSize];
+        byte[] bb = new byte[BufSize];
+        using (var sa = File.OpenRead(a))
+        using (var sb = File.OpenRead(b)) {
+            while (true) {
+                int ra = sa.Read(ba, 0, BufSize);
+                int rb = sb.Read(bb, 0, BufSize);
+                if (ra != rb) return false;
+                if (ra == 0) return true;
+                for (int i = 0; i < ra; i++) {
+                    if (ba[i] != bb[i]) return false;
+                }
+            }
+        }
+    }
+
+    private static void SyncDir(string srcDir, string dstDir, DateTime nowUtc, Stats stats) {
+        Directory.CreateDirectory(dstDir);
+
+        var srcFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string srcFile in Directory.GetFiles(srcDir)) {
+            if ((File.GetAttributes(srcFile) & FileAttributes.ReparsePoint) != 0) continue;
+            string name = Path.GetFileName(srcFile);
+            srcFiles.Add(name);
+            string dstFile = Path.Combine(dstDir, name);
+            if (!File.Exists(dstFile) || !BytesEqual(srcFile, dstFile)) {
+                File.Copy(srcFile, dstFile, true);
+                File.SetLastWriteTimeUtc(dstFile, nowUtc);
+                stats.Updated++;
+            } else {
+                stats.Unchanged++;
+            }
+        }
+
+        foreach (string dstFile in Directory.GetFiles(dstDir)) {
+            string name = Path.GetFileName(dstFile);
+            if (!srcFiles.Contains(name)) {
+                File.SetAttributes(dstFile, FileAttributes.Normal);
+                File.Delete(dstFile);
+                stats.Deleted++;
+            }
+        }
+
+        var srcDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string sub in Directory.GetDirectories(srcDir)) {
+            if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+            string name = Path.GetFileName(sub);
+            if (name.Equals("target", StringComparison.OrdinalIgnoreCase)) continue;
+            srcDirs.Add(name);
+            SyncDir(sub, Path.Combine(dstDir, name), nowUtc, stats);
+        }
+
+        foreach (string sub in Directory.GetDirectories(dstDir)) {
+            string name = Path.GetFileName(sub);
+            if (name.Equals("target", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!srcDirs.Contains(name)) {
+                if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) {
+                    Directory.Delete(sub, false);
+                } else {
+                    Directory.Delete(sub, true);
+                }
+                stats.Deleted++;
+            }
+        }
+    }
+
+    public static Stats SyncRoots(string stageRoot, string dstRoot, string[] relRoots) {
+        var stats = new Stats();
+        DateTime nowUtc = DateTime.UtcNow;
+        foreach (string rel in relRoots) {
+            string s = Path.Combine(stageRoot, rel);
+            string d = Path.Combine(dstRoot, rel);
+            if (Directory.Exists(s)) {
+                SyncDir(s, d, nowUtc, stats);
+            } else if (Directory.Exists(d)) {
+                Directory.Delete(d, true);
+                stats.Deleted++;
+            }
+        }
+        return stats;
+    }
+}
+"@
+
+  $syncRoots = @(
+    'native\voice',
+    'native\media-engine',
+    'native\audio-capture-core',
+    'native\client',
+    'pylon-e2ee',
+    'src\renderer\src\assets\soundpacks\tts'
+  )
+  $tSync = Get-Date
+  try {
+    $syncStats = [PylonTreeSync]::SyncRoots($stage, $Root, $syncRoots)
+  } catch {
+    Write-Host "RESULT: FAIL (syncing sources: $_)"
+    exit 1
+  }
+  $syncSecs = ((Get-Date) - $tSync).TotalSeconds
+  Write-Host ("synced sources in {0:N1}s ({1} updated, {2} deleted, {3} unchanged)" -f $syncSecs, $syncStats.Updated, $syncStats.Deleted, $syncStats.Unchanged)
+  Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 }
 
 $skipArgs = ''
@@ -75,7 +210,11 @@ function Invoke-Logged([string]$Line, [string]$Log) {
 }
 
 # A step's body returns 0 (PASS), 1 (FAIL) or 2 (SKIP) and may set $script:note.
-function Step([string]$Name, [scriptblock]$Body) {
+function Step([string]$Name, [bool]$Selected, [scriptblock]$Body) {
+  if (-not $Selected) {
+    $script:rows += ('{0,-28} {1,-5} {2,7}  {3}' -f $Name, 'SKIP', '-', 'not touched by the change')
+    return
+  }
   Write-Host ">> $Name"
   $script:note = ''
   $t0 = Get-Date
@@ -104,10 +243,16 @@ $env:PATH = (Join-Path $FfmpegDir 'bin') + ';' + $env:PATH
 
 # ---- fmt -------------------------------------------------------------------------------
 
-Step 'fmt:voice' {
+Step 'fmt:voice' (Is-Selected 'fmt:voice') {
   cmd /c "cargo fmt --version > nul 2>&1"
   if ($LASTEXITCODE -ne 0) { $script:note = 'rustfmt is not installed on this machine'; return 2 }
   return (Invoke-Logged "cd /d `"$native\voice`" && cargo fmt --check" (Logfile 'fmt:voice'))
+}
+
+Step 'fmt:client' (Is-Selected 'fmt:client') {
+  cmd /c "cargo fmt --version > nul 2>&1"
+  if ($LASTEXITCODE -ne 0) { $script:note = 'rustfmt is not installed on this machine'; return 2 }
+  return (Invoke-Logged "cd /d `"$native\client`" && cargo fmt --check" (Logfile 'fmt:client'))
 }
 
 # ---- clippy ----------------------------------------------------------------------------
@@ -117,7 +262,7 @@ $haveClippy = ($LASTEXITCODE -eq 0)
 
 # clippy <step name> <workspace dir name> <cargo arguments>
 function Clippy([string]$Name, [string]$Ws, [string]$CargoArgs) {
-  Step $Name {
+  Step $Name (Is-Selected $Ws) {
     if (-not $haveClippy) { $script:note = 'clippy is not installed on this machine'; return 2 }
     $json = Join-Path $logs "clippy-$Ws.json"
     $line = "cd /d `"$native\$Ws`" && set CARGO_TARGET_DIR=$Root\target-clippy&& cargo clippy $CargoArgs --all-targets --no-deps --message-format=json"
@@ -177,13 +322,14 @@ function Clippy([string]$Name, [string]$Ws, [string]$CargoArgs) {
 Clippy 'clippy:voice' 'voice' '--workspace'
 Clippy 'clippy:media-engine' 'media-engine' '-p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count'
 Clippy 'clippy:audio-capture-core' 'audio-capture-core' ''
+Clippy 'clippy:client' 'client' '--workspace'
 
 # ---- tests -----------------------------------------------------------------------------
 
 # Tests <step name> <workspace dir name> <cargo arguments>: sums the "test result" lines of
 # every test binary, doc tests included.
 function Tests([string]$Name, [string]$Ws, [string]$CargoArgs) {
-  Step $Name {
+  Step $Name (Is-Selected $Ws) {
     $log = Logfile $Name
     $rc = Invoke-Logged "cd /d `"$native\$Ws`" && cargo test $CargoArgs -- $skipArgs" $log
     $p = 0; $f = 0; $g = 0; $o = 0
@@ -200,10 +346,11 @@ function Tests([string]$Name, [string]$Ws, [string]$CargoArgs) {
 Tests 'test:voice' 'voice' ''
 Tests 'test:media-engine' 'media-engine' '-p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count'
 Tests 'test:audio-capture-core' 'audio-capture-core' ''
+Tests 'test:client' 'client' '--workspace'
 
 # ---- js --------------------------------------------------------------------------------
 
-Step 'js' {
+Step 'js' $true {
   $script:note = 'the renderer sources are not on this machine'
   return 2
 }

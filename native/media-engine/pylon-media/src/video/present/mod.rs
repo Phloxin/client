@@ -24,7 +24,8 @@ use std::{
 };
 
 pub use self::core::next_frame_id;
-use self::core::{ClockSource, Core, FrameMeta, Handout};
+use self::core::{ClockSource, Core, FrameMeta, GlassLatency, Handout};
+pub use pylon_video_output::{BufferKey, DisplaySample, PresentationFeedback, PresentationFlags};
 use crate::{
     Error, Played, PlayedClocks, SenderReport, SenderReports, SinkId,
     video::decode::{DecodedFrame, PRESENT_SURFACES},
@@ -216,6 +217,10 @@ struct PresenterLoop<P: FramePayload> {
     /// Set once `shutdown` passes `COMMAND_DEADLINE` and leaves the presenter thread behind: when
     /// the thread unblocks it tells its output nothing more and exits, dropping its leases in place.
     abandoned: Arc<AtomicBool>,
+    /// Shared display-latency feedback receiver wired into `Core`.
+    glass: Arc<GlassLatency>,
+    /// Set if the presenter thread unwound out of `run` (Ruling 85: restarts the call's video).
+    panicked: Arc<AtomicBool>,
     #[cfg(test)]
     probe: Arc<ThreadProbe>,
 }
@@ -227,6 +232,10 @@ impl<P: FramePayload> PresenterLoop<P> {
         let (ended_tx, ended) = mpsc::channel();
         let abandoned = Arc::new(AtomicBool::new(false));
         let thread_abandoned = abandoned.clone();
+        let glass = GlassLatency::new();
+        let thread_glass = glass.clone();
+        let panicked = Arc::new(AtomicBool::new(false));
+        let thread_panicked = panicked.clone();
         #[cfg(test)]
         let probe = Arc::new(ThreadProbe::default());
         #[cfg(test)]
@@ -235,16 +244,22 @@ impl<P: FramePayload> PresenterLoop<P> {
             .name("pylon-media present".into())
             .spawn(move || {
                 let _ended = ended_tx;
-                run(
-                    output,
-                    sync,
-                    epoch,
-                    commands_rx,
-                    wait,
-                    thread_abandoned,
-                    #[cfg(test)]
-                    thread_probe,
-                )
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(
+                        output,
+                        sync,
+                        Core::with_glass(epoch, MAX_QUEUED, thread_glass),
+                        commands_rx,
+                        wait,
+                        thread_abandoned,
+                        #[cfg(test)]
+                        thread_probe,
+                    )
+                }));
+                if res.is_err() {
+                    tracing::error!("presenter thread panicked");
+                    thread_panicked.store(true, Ordering::Release);
+                }
             })
             .map_err(|e| Error::Media(format!("presenter thread: {e}")))?;
         Ok(PresenterLoop {
@@ -254,6 +269,8 @@ impl<P: FramePayload> PresenterLoop<P> {
             ended,
             stuck: AtomicBool::new(false),
             abandoned,
+            glass,
+            panicked,
             #[cfg(test)]
             probe,
         })
@@ -414,6 +431,16 @@ impl Presenter {
         self.0.sink_stats(sink)
     }
 
+    /// Display presentation feedback receiver feeding measured glass latency and refresh period.
+    pub fn feedback(&self) -> Arc<dyn PresentationFeedback> {
+        self.0.glass.clone()
+    }
+
+    /// Whether the presenter thread caught a panic and exited (Ruling 85).
+    pub fn panicked(&self) -> bool {
+        self.0.panicked.load(Ordering::Acquire)
+    }
+
     pub fn stop(self) {
         self.0.stop();
     }
@@ -472,13 +499,12 @@ fn drain_inputs<P: FramePayload>(
 fn run<P: FramePayload>(
     mut output: Box<dyn PayloadOutput<P>>,
     mut sync: SyncInputs,
-    epoch: Instant,
+    mut core: Core<P>,
     commands: Receiver<Command<P>>,
     wait: waiter::Wait,
     abandoned: Arc<AtomicBool>,
     #[cfg(test)] probe: Arc<ThreadProbe>,
 ) {
-    let mut core: Core<P> = Core::new(epoch, MAX_QUEUED);
     let mut inputs: Vec<(SinkId, Receiver<P>)> = Vec::new();
     let mut out: Vec<Handout<P>> = Vec::with_capacity(8);
 

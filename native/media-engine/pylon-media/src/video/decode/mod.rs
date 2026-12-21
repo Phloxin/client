@@ -19,10 +19,12 @@ pub mod surface;
 pub use device::{DecodeAdapter, GpuDevice, SurfaceLayout};
 #[cfg(target_os = "windows")]
 pub(crate) use device::AdapterPick;
-pub use frame::{ColorDescription, DecodedFrame, Rect};
-pub use probe::{CodecSupport, DecodeProbe, probe, probe_with};
+#[cfg(target_os = "windows")]
+pub use crate::video::windows::device::D3d11DeviceAccess;
+pub use frame::{BufferKey, ColorDescription, DecodedFrame, Rect};
+pub use probe::{CodecSupport, DecodeProbe, probe, probe_software, probe_with};
 pub use stage::{DecodeNotice, DecodePolicy, DecodeStage, DecodeStats, DecoderInfo, TestFailure};
-pub use surface::{HOST_SURFACES, Nv12Picture, Nv12Planes, PRESENT_SURFACES, SINK_SURFACES, Surface, SurfaceHandle, UploadPool};
+pub use surface::{HOST_SURFACES, Nv12Picture, Nv12Planes, Nv12PlanesRef, PRESENT_SURFACES, SINK_SURFACES, Surface, SurfaceHandle, UploadPool};
 #[cfg(target_os = "linux")]
 pub use surface::DmaBufPlaneHandle;
 

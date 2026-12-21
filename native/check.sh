@@ -84,38 +84,17 @@ STARTED=$(date +%s.%N)
 
 # ---- what changed ------------------------------------------------------------------------
 
-changed_files() {
-  git diff --name-only "$BASE" --
-  git status --porcelain | sed -e 's/^...//' -e 's/.* -> //' -e 's/^"//' -e 's/"$//'
-}
+# shellcheck source=native/check-select.sh
+source "$NATIVE/check-select.sh" || exit $?
 
-SEL_VOICE=0 SEL_ENGINE=0 SEL_CORE=0 SEL_JS=0 SEL_FMT=0
-select_all() { SEL_VOICE=1 SEL_ENGINE=1 SEL_CORE=1 SEL_JS=1 SEL_FMT=1; }
-
-if [ "$MODE" = full ]; then
-  select_all
-else
-  if ! git rev-parse --verify --quiet "$BASE^{commit}" > /dev/null; then
-    echo "base $BASE is not a commit" >&2; exit 2
-  fi
-  CHANGED=$(changed_files | sort -u)
-  hit() { printf '%s\n' "$CHANGED" | grep -Eq "^($1)(/|$)"; }
-  hit 'native/audio-capture-core' && SEL_CORE=1 SEL_ENGINE=1 SEL_VOICE=1
-  hit 'native/media-engine|pylon-e2ee' && SEL_ENGINE=1 SEL_VOICE=1
-  hit 'native/voice|src/renderer/src/assets/soundpacks/tts' && SEL_VOICE=1
-  hit 'native/voice/pylon-voice-(audio|capture|playout)' && SEL_ENGINE=1
-  hit 'native/voice' && SEL_FMT=1
-  hit 'src/renderer/src/lib/(soup|e2ee)|src/renderer/src/components/nativeVoice|src/main|src/preload' && SEL_JS=1
-fi
-
-if [ "$((SEL_VOICE + SEL_ENGINE + SEL_CORE + SEL_JS + SEL_FMT))" -eq 0 ]; then
+if [ "$((SEL_VOICE + SEL_ENGINE + SEL_CORE + SEL_CLIENT + SEL_JS + SEL_FMT + SEL_FMT_CLIENT))" -eq 0 ]; then
   echo "nothing changed against $BASE (neither committed since, nor modified, nor untracked in a checked path): nothing to run"
   rmdir "$LOGS"
   exit 0
 fi
 
 if [ "$PLAN" = 1 ]; then
-  echo "would run (base $BASE, $MODE): fmt=$SEL_FMT clippy+test voice=$SEL_VOICE media-engine=$SEL_ENGINE audio-capture-core=$SEL_CORE js=$SEL_JS"
+  echo "would run (base $BASE, $MODE): fmt=$SEL_FMT fmt:client=$SEL_FMT_CLIENT clippy+test voice=$SEL_VOICE media-engine=$SEL_ENGINE audio-capture-core=$SEL_CORE client=$SEL_CLIENT js=$SEL_JS"
   rmdir "$LOGS"
   exit 0
 fi
@@ -159,6 +138,10 @@ fmt_voice() {
   # Without --all: that would also format the path dependencies (the other two workspaces and
   # the pylon-e2ee submodule), which are not formatted by rustfmt.
   (cd native/voice && cargo fmt --check)
+}
+
+fmt_client() {
+  (cd native/client && cargo fmt --check)
 }
 
 # ---- clippy ------------------------------------------------------------------------------
@@ -232,6 +215,7 @@ PY
 clippy_voice() { clippy_ws voice --workspace; }
 clippy_engine() { clippy_ws media-engine -p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count; }
 clippy_core() { clippy_ws audio-capture-core; }
+clippy_client() { clippy_ws client --workspace; }
 
 # ---- tests -------------------------------------------------------------------------------
 
@@ -266,6 +250,7 @@ tests_ws() {
 tests_voice() { tests_ws voice; }
 tests_engine() { tests_ws media-engine -p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count; }
 tests_core() { tests_ws audio-capture-core; }
+tests_client() { tests_ws client --workspace; }
 
 # ---- js ----------------------------------------------------------------------------------
 
@@ -298,12 +283,15 @@ js_checks() {
 # ---- run ---------------------------------------------------------------------------------
 
 step "fmt:voice" $SEL_FMT fmt_voice
+step "fmt:client" $SEL_FMT_CLIENT fmt_client
 step "clippy:voice" $SEL_VOICE clippy_voice
 step "clippy:media-engine" $SEL_ENGINE clippy_engine
 step "clippy:audio-capture-core" $SEL_CORE clippy_core
+step "clippy:client" $SEL_CLIENT clippy_client
 step "test:voice" $SEL_VOICE tests_voice
 step "test:media-engine" $SEL_ENGINE tests_engine
 step "test:audio-capture-core" $SEL_CORE tests_core
+step "test:client" $SEL_CLIENT tests_client
 step "js" $SEL_JS js_checks
 
 WALL=$(awk "BEGIN{print $(date +%s.%N)-$STARTED}")

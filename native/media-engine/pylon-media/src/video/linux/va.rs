@@ -4,9 +4,10 @@
 // descriptors. The encoder's limits and the decoder's profiles call libva itself, so `encode` and
 // `decode` both link it.
 
+#[cfg(any(feature = "encode", feature = "decode"))]
+use std::ffi::{c_char, c_void};
 #[cfg(feature = "encode")]
 use std::{
-    ffi::{c_char, c_void},
     os::fd::{FromRawFd, OwnedFd},
     ptr,
 };
@@ -276,6 +277,12 @@ struct VaConfigAttrib {
     value: u32,
 }
 
+#[cfg(any(feature = "encode", feature = "decode"))]
+#[link(name = "va")]
+unsafe extern "C" {
+    fn vaQueryVendorString(display: *mut c_void) -> *const c_char;
+}
+
 #[cfg(feature = "encode")]
 #[link(name = "va")]
 unsafe extern "C" {
@@ -289,7 +296,6 @@ unsafe extern "C" {
         config: *mut u32,
     ) -> i32;
     fn vaDestroyConfig(display: *mut c_void, config: u32) -> i32;
-    fn vaQueryVendorString(display: *mut c_void) -> *const c_char;
 }
 
 #[cfg(feature = "decode")]
@@ -332,7 +338,7 @@ pub(crate) fn decode_profiles(va: &Buffer) -> Vec<i32> {
 }
 
 /// The VA driver's vendor string for the VA display of `va`, empty when it gives none.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode", feature = "decode"))]
 pub(crate) fn vendor_string(va: &Buffer) -> String {
     // SAFETY: `va` is a VA-API device context, the string belongs to the display and is copied.
     unsafe {
@@ -341,6 +347,13 @@ pub(crate) fn vendor_string(va: &Buffer) -> String {
         let vendor = vaQueryVendorString(display);
         if vendor.is_null() { String::new() } else { CStr::from_ptr(vendor).to_string_lossy().into_owned() }
     }
+}
+
+/// Whether a VA vendor string names `nvidia-vaapi-driver` (Ruling 82: never export its DMA-BUFs).
+#[cfg(any(feature = "decode", test))]
+pub(crate) fn is_nvidia_vaapi_driver(vendor: &str) -> bool {
+    let lower = vendor.to_ascii_lowercase();
+    lower.contains("nvdec") || lower.contains("nvidia")
 }
 
 /// The chip families radeonsi encodes on with the older VCE block, as its vendor string names them.
@@ -462,5 +475,19 @@ mod tests {
         assert!(!is_radeonsi_vcn("Intel iHD driver for Intel(R) Gen Graphics - 25.2.6"));
         assert!(!is_radeonsi_vcn("VA-API NVDEC driver [direct backend]"));
         assert!(!is_radeonsi_vcn(""));
+    }
+}
+
+#[cfg(test)]
+mod nvidia_tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_vaapi_driver_is_detected_from_its_vendor_string() {
+        assert!(is_nvidia_vaapi_driver("VA-API NVDEC driver [direct backend]"));
+        assert!(is_nvidia_vaapi_driver("nvidia-vaapi-driver 0.0.13"));
+        assert!(!is_nvidia_vaapi_driver("Mesa Gallium driver 25.0.0 for AMD Radeon RX 7900 XTX (radeonsi, navi31, ACO)"));
+        assert!(!is_nvidia_vaapi_driver("Intel iHD driver for Intel(R) Gen Graphics - 25.2.6"));
+        assert!(!is_nvidia_vaapi_driver(""));
     }
 }

@@ -29,12 +29,51 @@ pub struct ColorDescription {
     pub full_range: bool,
 }
 
+/// Stable identity of a surface across pool reallocations and size changes.
+/// Pairing `surface_id` with a process-wide monotonic `pool_generation` prevents
+/// cache collisions when FFmpeg recreates a frames context or `UploadPool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferKey {
+    pub pool_generation: u64,
+    pub surface_id: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+}
+
+/// Flags reported by a display layer about how a picture was presented.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentationFlags {
+    pub vsync: bool,
+    pub hw_clock: bool,
+    pub zero_copy: bool,
+}
+
+/// Timing feedback reported by a display layer for one handed-out picture.
+#[derive(Clone, Copy, Debug)]
+pub struct DisplaySample {
+    pub sink: SinkId,
+    pub frame: u64,
+    pub handout: Instant,
+    pub presented: Instant,
+    pub refresh_period: Option<Duration>,
+    pub discarded: bool,
+    pub flags: PresentationFlags,
+}
+
+/// Receives actual display presentation timestamps from a video layer so the presenter can
+/// replace its static glass-latency estimate and align late-burst spacing to the refresh rate.
+pub trait PresentationFeedback: Send + Sync + 'static {
+    fn report(&self, sample: DisplaySample);
+}
+
 /// A decoded picture as an output may read it without knowing what holds it. Whatever holds the
 /// picture's surface gives it back when the picture is dropped; nothing here reaches the surface
 /// itself.
 pub trait Picture: Send + 'static {
     /// The sink the picture belongs to.
     fn sink(&self) -> SinkId;
+    /// Stable identity of the picture's backing surface across pool reallocations.
+    fn buffer_key(&self) -> BufferKey;
     /// The surface's coded size, width and height; the picture is the `visible` part of it.
     fn coded_size(&self) -> (u32, u32);
     /// The picture's part of the surface (an odd size stays exact where the surface is rounded up).
