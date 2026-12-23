@@ -737,6 +737,9 @@ impl Camera {
         match &mut self.run {
             Some(run) if run.next.is_some() => {
                 info!(reason, "the camera failed while another one opens");
+                if let Some(device) = &mut run.device {
+                    device.until = None;
+                }
                 run.broken = Some(reason);
             }
             _ => self.end(Some(reason), cx),
@@ -1555,7 +1558,7 @@ impl Camera {
             if due(run.next.as_ref().and_then(|next| next.until)) {
                 self.give_up_next(SILENT, cx);
             } else if due(run.device.as_ref().and_then(|device| device.until)) {
-                self.end(Some(SILENT.into()), cx);
+                self.broke(SILENT.into(), cx);
             }
         }
         let stalled = self

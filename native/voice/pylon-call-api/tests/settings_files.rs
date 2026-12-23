@@ -108,7 +108,8 @@ fn a_key_combination_that_does_not_parse_reads_as_unassigned_and_keeps_the_rest(
     for unreadable in [
         r#""""#,
         r#""Ctrl+""#,
-        r#""Ctrl""#,
+        r#""Shift""#,
+        r#""Ctrl+Ctrl""#,
         r#""Hyper+A""#,
         r#""Ctrl+Ctrl+A""#,
         r#""Ctrl+ArrowLeft""#,

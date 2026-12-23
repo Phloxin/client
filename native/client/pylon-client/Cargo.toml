@@ -3,3 +3,23 @@ name = "pylon-client"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+gpui = { path = "../vendor/gpui/crates/gpui", default-features = false, features = ["font-kit", "wayland"] }
+gpui_platform = { path = "../vendor/gpui/crates/gpui_platform", default-features = false, features = ["font-kit", "wayland"] }
+pylon-call-api = { path = "../../voice/pylon-call-api" }
+pylon-call-core = { path = "../../voice/pylon-call-core" }
+pylon-client-host = { path = "../pylon-client-host" }
+pylon-client-state = { path = "../pylon-client-state" }
+pylon-global-keys = { path = "../pylon-global-keys" }
+pylon-media = { path = "../../media-engine/pylon-media", features = ["audio", "decode"] }
+pylon-ui = { path = "../pylon-ui" }
+pylon-video-layer = { path = "../pylon-video-layer" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+
+[dev-dependencies]
+gpui = { path = "../vendor/gpui/crates/gpui", default-features = false, features = ["font-kit", "wayland", "test-support"] }

@@ -29,7 +29,10 @@ use std::{
 use pylon_media::{
     SinkId,
     video::{
-        decode::{DecodeAdapter, DecodedFrame, GpuDevice, SurfaceHandle, SurfaceLayout},
+        decode::{
+            DecodeAdapter, DecodedFrame, GpuDevice, SurfaceHandle, SurfaceLayout, VaRgbFormat,
+            VaRgbSurface, VaVppRgb,
+        },
         present::{DisplaySample, PresentationFeedback, PresentationFlags, PresentedFrame},
     },
 };
@@ -80,7 +83,25 @@ use crate::{
 };
 
 const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+fn env_disables_nv12_dmabuf() -> bool {
+    std::env::var("PYLON_VIDEO_NO_NV12_DMABUF")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn dmabuf_modifiers_for(formats: &HashSet<(u32, u64)>, fourcc: u32) -> Vec<u64> {
+    let mut mods: Vec<u64> = formats
+        .iter()
+        .filter(|&&(f, m)| f == fourcc && m != DRM_FORMAT_MOD_INVALID)
+        .map(|&(_, m)| m)
+        .collect();
+    mods.sort_unstable();
+    mods.dedup();
+    mods
+}
 
 /// How long the layer's thread waits at a time for a compositor that has stopped reading.
 const SOCKET_FULL_WAIT: Duration = Duration::from_millis(100);
@@ -112,6 +133,7 @@ struct TileSurface {
     /// The sink whose picture is attached.
     showing: Option<SinkId>,
     shm_slots: Vec<ShmSlot>,
+    vpp_slots: Vec<VppSlot>,
 }
 
 impl TileSurface {
@@ -156,6 +178,57 @@ impl TileSurface {
     fn shm_slot(&mut self, buffer: &WlBuffer) -> Option<&mut ShmSlot> {
         self.shm_slots.iter_mut().find(|s| s.buffer == *buffer)
     }
+
+    fn vpp_slot(&mut self, buffer: &WlBuffer) -> Option<&mut VppSlot> {
+        self.vpp_slots.iter_mut().find(|s| s.buffer == *buffer)
+    }
+}
+
+struct VppSlot {
+    buffer: WlBuffer,
+    surface: Arc<VaRgbSurface>,
+    width: u32,
+    height: u32,
+    state: SlotState,
+}
+
+impl Drop for VppSlot {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotAction {
+    Reuse(usize),
+    Replace(usize),
+    Grow,
+    Full,
+}
+
+fn plan_slot_action<T>(
+    slots: &[T],
+    width: u32,
+    height: u32,
+    dims: impl Fn(&T) -> (u32, u32),
+    state: impl Fn(&T) -> SlotState,
+) -> SlotAction {
+    let free = |s: &T| state(s) == SlotState::Free;
+    if let Some(idx) = slots
+        .iter()
+        .position(|s| free(s) && dims(s) == (width, height))
+    {
+        return SlotAction::Reuse(idx);
+    }
+    if slots.len() >= 2
+        && let Some(idx) = slots.iter().position(free)
+    {
+        return SlotAction::Replace(idx);
+    }
+    if slots.len() < 3 {
+        return SlotAction::Grow;
+    }
+    SlotAction::Full
 }
 
 struct ShmSlot {
@@ -247,6 +320,7 @@ impl Shared {
                     last_visible: None,
                     showing: None,
                     shm_slots: Vec::new(),
+                    vpp_slots: Vec::new(),
                 },
             );
             let _ = self.conn.flush();
@@ -523,6 +597,7 @@ struct WaylandState {
     clock_id: Option<u32>,
     imported: BufferCache<WlBuffer, SharedPicture>,
     shared: Option<Arc<Mutex<Shared>>>,
+    wake: Option<Arc<OwnedFd>>,
     created_buffer: Option<Result<WlBuffer, ()>>,
     /// Called while a picture is being converted.
     #[cfg(test)]
@@ -544,6 +619,7 @@ impl WaylandState {
             clock_id: None,
             imported: BufferCache::new(),
             shared: None,
+            wake: None,
             created_buffer: None,
             #[cfg(test)]
             during_conversion: None,
@@ -570,9 +646,17 @@ impl WaylandState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DmaBufMode {
+    DirectNv12,
+    VppRgb(VaRgbFormat),
+    ShmOnly,
+}
+
 trait DecodeDevice {
     fn layout(&self) -> SurfaceLayout;
     fn outputs_cpu_frames(&self) -> bool;
+    fn supports_va_vpp_rgb(&self, format: VaRgbFormat) -> bool;
 }
 
 impl DecodeDevice for GpuDevice {
@@ -583,60 +667,145 @@ impl DecodeDevice for GpuDevice {
     fn outputs_cpu_frames(&self) -> bool {
         GpuDevice::outputs_cpu_frames(self)
     }
+
+    fn supports_va_vpp_rgb(&self, format: VaRgbFormat) -> bool {
+        GpuDevice::supports_va_vpp_rgb(self, format)
+    }
 }
 
 struct DeviceSelection<D> {
     device: D,
     layout: SurfaceLayout,
     tier: PresentTier,
+    mode: DmaBufMode,
+    vpp_supported: bool,
     error: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_decode_device<D: DecodeDevice>(
     force_software: bool,
     has_nv12_dmabuf: bool,
+    has_xr24_dmabuf: bool,
+    has_ar24_dmabuf: bool,
     preferred_layout: SurfaceLayout,
     software_only: impl FnOnce() -> D,
     open_cpu_backed: impl FnOnce() -> D,
     open_native: impl FnOnce(SurfaceLayout) -> Result<D, String>,
+    init_vpp: impl FnOnce(&D, VaRgbFormat) -> Result<(), String>,
 ) -> DeviceSelection<D> {
     if force_software {
         return DeviceSelection {
             device: software_only(),
             layout: SurfaceLayout::Linear,
             tier: PresentTier::WaylandShm,
+            mode: DmaBufMode::ShmOnly,
+            vpp_supported: false,
             error: None,
         };
     }
-    if !has_nv12_dmabuf {
-        return DeviceSelection {
-            device: open_cpu_backed(),
-            layout: SurfaceLayout::Linear,
-            tier: PresentTier::WaylandShm,
-            error: None,
-        };
-    }
-    match open_native(preferred_layout) {
-        Ok(device) => {
-            let tier = if device.outputs_cpu_frames() {
-                PresentTier::WaylandShm
-            } else {
-                PresentTier::WaylandDmaBuf
-            };
-            let layout = device.layout();
-            DeviceSelection {
-                device,
-                layout,
-                tier,
-                error: None,
+    if has_nv12_dmabuf {
+        return match open_native(preferred_layout) {
+            Ok(device) => {
+                let (tier, mode) = if device.outputs_cpu_frames() {
+                    (PresentTier::WaylandShm, DmaBufMode::ShmOnly)
+                } else {
+                    (PresentTier::WaylandDmaBuf, DmaBufMode::DirectNv12)
+                };
+                let layout = device.layout();
+                DeviceSelection {
+                    device,
+                    layout,
+                    tier,
+                    mode,
+                    vpp_supported: false,
+                    error: None,
+                }
             }
-        }
-        Err(err) => DeviceSelection {
-            device: software_only(),
-            layout: SurfaceLayout::Linear,
-            tier: PresentTier::WaylandShm,
-            error: Some(err),
-        },
+            Err(err) => DeviceSelection {
+                device: software_only(),
+                layout: SurfaceLayout::Linear,
+                tier: PresentTier::WaylandShm,
+                mode: DmaBufMode::ShmOnly,
+                vpp_supported: false,
+                error: Some(err),
+            },
+        };
+    }
+    let mut candidates = Vec::with_capacity(2);
+    if has_xr24_dmabuf {
+        candidates.push(VaRgbFormat::Xr24);
+    }
+    if has_ar24_dmabuf {
+        candidates.push(VaRgbFormat::Ar24);
+    }
+    if !candidates.is_empty() {
+        return match open_native(SurfaceLayout::DriverDefault) {
+            Ok(device) => {
+                if device.outputs_cpu_frames() {
+                    return DeviceSelection {
+                        device,
+                        layout: SurfaceLayout::Linear,
+                        tier: PresentTier::WaylandShm,
+                        mode: DmaBufMode::ShmOnly,
+                        vpp_supported: false,
+                        error: None,
+                    };
+                }
+                if let Some(fmt) = candidates
+                    .into_iter()
+                    .find(|&fmt| device.supports_va_vpp_rgb(fmt))
+                {
+                    match init_vpp(&device, fmt) {
+                        Ok(()) => {
+                            let layout = device.layout();
+                            return DeviceSelection {
+                                device,
+                                layout,
+                                tier: PresentTier::WaylandDmaBuf,
+                                mode: DmaBufMode::VppRgb(fmt),
+                                vpp_supported: true,
+                                error: None,
+                            };
+                        }
+                        Err(err) => {
+                            return DeviceSelection {
+                                device: open_cpu_backed(),
+                                layout: SurfaceLayout::Linear,
+                                tier: PresentTier::WaylandShm,
+                                mode: DmaBufMode::ShmOnly,
+                                vpp_supported: true,
+                                error: Some(err),
+                            };
+                        }
+                    }
+                }
+                DeviceSelection {
+                    device: open_cpu_backed(),
+                    layout: SurfaceLayout::Linear,
+                    tier: PresentTier::WaylandShm,
+                    mode: DmaBufMode::ShmOnly,
+                    vpp_supported: false,
+                    error: None,
+                }
+            }
+            Err(err) => DeviceSelection {
+                device: software_only(),
+                layout: SurfaceLayout::Linear,
+                tier: PresentTier::WaylandShm,
+                mode: DmaBufMode::ShmOnly,
+                vpp_supported: false,
+                error: Some(err),
+            },
+        };
+    }
+    DeviceSelection {
+        device: open_cpu_backed(),
+        layout: SurfaceLayout::Linear,
+        tier: PresentTier::WaylandShm,
+        mode: DmaBufMode::ShmOnly,
+        vpp_supported: false,
+        error: None,
     }
 }
 
@@ -726,20 +895,78 @@ impl WaylandVideoLayer {
                 .unwrap_or(DecodeAdapter::System),
         };
 
-        let has_nv12_dmabuf =
+        let mut has_nv12_dmabuf =
             dmabuf.is_some() && state.formats.iter().any(|&(fmt, _)| fmt == DRM_FORMAT_NV12);
+        let has_xr24_dmabuf = dmabuf.is_some()
+            && state
+                .formats
+                .iter()
+                .any(|&(fmt, _)| fmt == DRM_FORMAT_XRGB8888);
+        let has_ar24_dmabuf = dmabuf.is_some()
+            && state
+                .formats
+                .iter()
+                .any(|&(fmt, _)| fmt == DRM_FORMAT_ARGB8888);
+        if has_nv12_dmabuf && env_disables_nv12_dmabuf() {
+            tracing::info!("PYLON_VIDEO_NO_NV12_DMABUF forced has_nv12_dmabuf=false");
+            has_nv12_dmabuf = false;
+        }
 
+        let mut vpp: Option<VaVppRgb> = None;
         let selection = select_decode_device(
             config.force_software,
             has_nv12_dmabuf,
+            has_xr24_dmabuf,
+            has_ar24_dmabuf,
             config.preferred_layout,
             GpuDevice::software_only,
             || GpuDevice::open_cpu_backed(&adapter),
             |layout| GpuDevice::open_native(layout, &adapter).map_err(|err| format!("{err:?}")),
+            |device, format| {
+                VaVppRgb::new(device, format)
+                    .map(|ctx| {
+                        vpp = Some(ctx);
+                    })
+                    .map_err(|err| format!("{err}"))
+            },
         );
-        if let Some(err) = selection.error {
-            tracing::warn!(%adapter, err, "VA-API open failed; falling back to software decode -> wl_shm");
+        if let Some(err) = selection.error.as_deref() {
+            tracing::warn!(
+                %adapter,
+                has_nv12_dmabuf,
+                has_xr24_dmabuf,
+                has_ar24_dmabuf,
+                vpp_supported = selection.vpp_supported,
+                mode = ?selection.mode,
+                tier = ?selection.tier,
+                err,
+                "hardware DMA-BUF setup failed; falling back to wl_shm"
+            );
             stats.set_last_error(err);
+        } else if selection.tier == PresentTier::WaylandDmaBuf {
+            tracing::info!(
+                %adapter,
+                has_nv12_dmabuf,
+                has_xr24_dmabuf,
+                has_ar24_dmabuf,
+                vpp_supported = selection.vpp_supported,
+                mode = ?selection.mode,
+                tier = ?selection.tier,
+                layout = ?selection.layout,
+                "selected Wayland DMA-BUF presentation"
+            );
+        } else {
+            tracing::warn!(
+                %adapter,
+                has_nv12_dmabuf,
+                has_xr24_dmabuf,
+                has_ar24_dmabuf,
+                vpp_supported = selection.vpp_supported,
+                force_software = config.force_software,
+                mode = ?selection.mode,
+                tier = ?selection.tier,
+                "selected wl_shm presentation"
+            );
         }
         let (gpu_device, layout, initial_tier) =
             (Some(selection.device), selection.layout, selection.tier);
@@ -773,6 +1000,7 @@ impl WaylandVideoLayer {
             gpu_device,
             adapter,
             layout,
+            vpp,
         )
         .map(Arc::new)
     }
@@ -789,6 +1017,7 @@ impl WaylandVideoLayer {
         gpu_device: Option<GpuDevice>,
         adapter: DecodeAdapter,
         layout: SurfaceLayout,
+        vpp: Option<VaVppRgb>,
     ) -> Result<Self, VideoLayerError> {
         let Globals {
             compositor,
@@ -821,6 +1050,7 @@ impl WaylandVideoLayer {
 
         let (tx, rx) = mpsc::channel();
         let wake = Arc::new(make_eventfd()?);
+        state.wake = Some(wake.clone());
         let thread_shared = shared.clone();
         let thread_stats = stats.clone();
         let thread_recovery = recovery_reason.clone();
@@ -847,6 +1077,7 @@ impl WaylandVideoLayer {
                         loop_stats,
                         loop_recovery,
                         thread_dev,
+                        vpp,
                     );
                 }));
                 if res.is_err() {
@@ -1054,6 +1285,7 @@ fn run_wayland_loop(
     stats: Arc<AtomicStats>,
     recovery_reason: Arc<Mutex<Option<String>>>,
     gpu_device: Option<GpuDevice>,
+    vpp: Option<VaVppRgb>,
 ) {
     let display_fd = conn.backend().poll_fd().as_raw_fd();
     let mut fail_next_dmabuf = false;
@@ -1132,6 +1364,7 @@ fn run_wayland_loop(
                     &stats,
                     &recovery_reason,
                     &mut fail_next_dmabuf,
+                    vpp.as_ref(),
                 );
                 match outcome {
                     PresentOutcome::Shown => pictures.shown(due.sink),
@@ -1214,8 +1447,9 @@ fn run_wayland_loop(
         }
     }
 
-    // Release cached buffers cleanly on shutdown.
+    // Release cached buffers and VPP context cleanly on shutdown.
     state.imported.clear();
+    drop(vpp);
     let _ = conn.flush();
     tracing::info!(stats = ?stats.snapshot(), "the video layer's thread ends");
 }
@@ -1303,6 +1537,7 @@ fn present_frame(
     stats: &AtomicStats,
     recovery_reason: &Mutex<Option<String>>,
     fail_next_dmabuf: &mut bool,
+    vpp: Option<&VaVppRgb>,
 ) -> PresentOutcome {
     let Due { sink, handout } = due;
     let frame = shared_picture.lock().unwrap_or_else(|e| e.into_inner());
@@ -1428,7 +1663,32 @@ fn present_frame(
         return PresentOutcome::Shown;
     }
 
-    // Path B: VA-API NV12 DMA-BUF zero-copy import cached by BufferKey.
+    // Path B1: VA-API VPP NV12 -> XR24/AR24 DMA-BUF zero-copy presentation into a per-tile ring.
+    if let Some(vpp) = vpp {
+        return present_vpp_rgb(
+            conn,
+            queue,
+            state,
+            shared,
+            dmabuf,
+            qh,
+            sink,
+            coded_w,
+            coded_h,
+            crop,
+            visible,
+            color,
+            &picture.surface,
+            handout,
+            feedback(true),
+            stats,
+            recovery_reason,
+            fail_next_dmabuf,
+            vpp,
+        );
+    }
+
+    // Path B2: VA-API NV12 DMA-BUF zero-copy import cached by BufferKey.
     let key = picture.surface.buffer_key();
     state
         .imported
@@ -1554,6 +1814,222 @@ fn present_frame(
     PresentOutcome::Shown
 }
 
+/// Converts a decoded NV12 VA surface to an exported RGB DMA-BUF slot via VA-API VPP and
+/// attaches it to `sink`'s tile without holding the `Shared` lock during surface allocation,
+/// compositor buffer import, or GPU blit.
+#[allow(clippy::too_many_arguments)]
+fn present_vpp_rgb(
+    conn: &Connection,
+    queue: &mut EventQueue<WaylandState>,
+    state: &mut WaylandState,
+    shared: &Arc<Mutex<Shared>>,
+    dmabuf: Option<&ZwpLinuxDmabufV1>,
+    qh: &QueueHandle<WaylandState>,
+    sink: SinkId,
+    coded_w: u32,
+    coded_h: u32,
+    crop: SourceCrop,
+    visible: Rect,
+    color: ResolvedColor,
+    src_surface: &pylon_media::video::decode::Surface,
+    handout: Option<Instant>,
+    feedback: Option<(&WpPresentation, FeedbackMeta)>,
+    stats: &AtomicStats,
+    recovery_reason: &Mutex<Option<String>>,
+    fail_next_dmabuf: &mut bool,
+    vpp: &VaVppRgb,
+) -> PresentOutcome {
+    let action = {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(t) = s.tile_of(sink).filter(|t| t.seen()) else {
+            return PresentOutcome::NotNow;
+        };
+        let planned = plan_slot_action(
+            &t.vpp_slots,
+            coded_w,
+            coded_h,
+            |slot| (slot.width, slot.height),
+            |slot| slot.state,
+        );
+        match planned {
+            SlotAction::Reuse(idx) => {
+                let slot = &mut t.vpp_slots[idx];
+                slot.state = SlotState::Filling;
+                Ok((slot.buffer.clone(), slot.surface.clone()))
+            }
+            SlotAction::Replace(idx) => Err(Some(idx)),
+            SlotAction::Grow => Err(None),
+            SlotAction::Full => return PresentOutcome::NotNow,
+        }
+    };
+
+    let (buffer, surface) = match action {
+        Ok(pair) => pair,
+        Err(replace_idx) => {
+            if *fail_next_dmabuf {
+                *fail_next_dmabuf = false;
+                stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+                stats.set_last_error("injected DMA-BUF import failure");
+                *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("injected DMA-BUF import failure".into());
+                return PresentOutcome::Failed;
+            }
+            let Some(dmabuf) = dmabuf else {
+                stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+                *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("compositor lacks zwp_linux_dmabuf_v1".into());
+                return PresentOutcome::Failed;
+            };
+            let drm_fourcc = vpp.format().drm_fourcc();
+            let modifiers = dmabuf_modifiers_for(&state.formats, drm_fourcc);
+            let surface = match vpp.alloc_surface(coded_w, coded_h, &modifiers) {
+                Ok(s) => Arc::new(s),
+                Err(err) => {
+                    stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+                    let msg = format!("VPP RGB surface allocation failed: {err}");
+                    stats.set_last_error(msg.clone());
+                    *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    return PresentOutcome::Failed;
+                }
+            };
+            let handle = match surface.export() {
+                Ok(h) => h,
+                Err(err) => {
+                    stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+                    let msg = format!("VPP RGB DMA-BUF export failed: {err}");
+                    stats.set_last_error(msg.clone());
+                    *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    return PresentOutcome::Failed;
+                }
+            };
+            let SurfaceHandle::DmaBuf {
+                fourcc,
+                modifier,
+                planes,
+            } = handle;
+            if !dmabuf_format_supported(&state.formats, fourcc, modifier) {
+                let msg = format!(
+                    "compositor does not advertise VPP RGB fourcc {fourcc:#x} with modifier {modifier:#x}"
+                );
+                tracing::warn!("{msg}");
+                stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+                stats.set_last_error(msg.clone());
+                *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                return PresentOutcome::Failed;
+            }
+            let params = dmabuf.create_params(qh, ());
+            for (i, plane) in planes.iter().enumerate() {
+                params.add(
+                    plane.fd.as_fd(),
+                    i as u32,
+                    plane.offset,
+                    plane.stride,
+                    (modifier >> 32) as u32,
+                    modifier as u32,
+                );
+            }
+            params.create(
+                coded_w as i32,
+                coded_h as i32,
+                fourcc,
+                zwp_linux_buffer_params_v1::Flags::empty(),
+            );
+            state.created_buffer = None;
+            while state.created_buffer.is_none() {
+                if let Err(err) = dispatch_waiting(conn, queue, state) {
+                    params.destroy();
+                    stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+                    let msg = format!("wayland dispatch during VPP import: {err}");
+                    stats.set_last_error(msg.clone());
+                    *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    return PresentOutcome::Failed;
+                }
+            }
+            params.destroy();
+            let buffer = match state.created_buffer.take() {
+                Some(Ok(buffer)) => {
+                    stats.wl_buffer_imports.fetch_add(1, Ordering::Relaxed);
+                    buffer
+                }
+                _ => {
+                    let msg = format!(
+                        "compositor refused VPP RGB DMA-BUF import (fourcc {fourcc:#x}, modifier {modifier:#x})"
+                    );
+                    tracing::warn!("{msg}");
+                    stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+                    stats.set_last_error(msg.clone());
+                    *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    return PresentOutcome::Failed;
+                }
+            };
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(t) = s.tile_of(sink).filter(|t| t.seen()) else {
+                buffer.destroy();
+                return PresentOutcome::NotNow;
+            };
+            let slot = VppSlot {
+                buffer: buffer.clone(),
+                surface: surface.clone(),
+                width: coded_w,
+                height: coded_h,
+                state: SlotState::Filling,
+            };
+            if let Some(idx) = replace_idx
+                && idx < t.vpp_slots.len()
+                && t.vpp_slots[idx].state == SlotState::Free
+            {
+                t.vpp_slots[idx] = slot;
+            } else if t.vpp_slots.len() < 3 {
+                t.vpp_slots.push(slot);
+            } else {
+                drop(slot);
+                return PresentOutcome::NotNow;
+            }
+            (buffer, surface)
+        }
+    };
+
+    let bt709 = color.matrix == ColorMatrix::Bt709;
+    let full_range = color.range == ColorRange::Full;
+    if let Err(err) = vpp.blit(src_surface, &surface, bt709, full_range) {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = s.tile_of(sink).and_then(|t| t.vpp_slot(&buffer)) {
+            slot.state = SlotState::Free;
+        }
+        stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+        stats.set_last_error(format!("VPP RGB blit failed: {err}"));
+        return PresentOutcome::Failed;
+    }
+
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = s
+        .tile_of(sink)
+        .filter(|t| t.vpp_slots.iter().any(|slot| slot.buffer == buffer))
+    else {
+        return PresentOutcome::NotNow;
+    };
+    if let Some(cs) = t.color_surface.take() {
+        cs.destroy();
+        t.color_applied = None;
+    }
+    let shown = s.show(sink, &buffer, (coded_w, coded_h), crop, visible, feedback);
+    if let Some(slot) = s.tile_of(sink).and_then(|t| t.vpp_slot(&buffer)) {
+        slot.state = if shown {
+            SlotState::Shown
+        } else {
+            SlotState::Free
+        };
+    }
+    drop(s);
+    if !shown {
+        return PresentOutcome::NotNow;
+    }
+    let _ = conn.flush();
+    stats.set_tier(PresentTier::WaylandDmaBuf);
+    stats.count_shown(handout.is_none());
+    PresentOutcome::Shown
+}
+
 /// A slot of `width` by `height` that the compositor does not have; none while it has them all.
 fn acquire_shm_slot<'a>(
     tile: &'a mut TileSurface,
@@ -1562,24 +2038,25 @@ fn acquire_shm_slot<'a>(
     shm: &WlShm,
     qh: &QueueHandle<WaylandState>,
 ) -> Result<Option<&'a mut ShmSlot>, String> {
+    let action = plan_slot_action(
+        &tile.shm_slots,
+        width,
+        height,
+        |s| (s.width, s.height),
+        |s| s.state,
+    );
     let slots = &mut tile.shm_slots;
-    let free = |s: &ShmSlot| s.state == SlotState::Free;
-    let fitting = slots
-        .iter()
-        .position(|s| free(s) && s.width == width && s.height == height);
-    let idx = if let Some(idx) = fitting {
-        idx
-    } else if slots.len() >= 2
-        && let Some(idx) = slots.iter().position(free)
-    {
-        // One of a different size gives way before a third is made.
-        slots[idx] = create_shm_slot(width, height, shm, qh)?;
-        idx
-    } else if slots.len() < 3 {
-        slots.push(create_shm_slot(width, height, shm, qh)?);
-        slots.len() - 1
-    } else {
-        return Ok(None);
+    let idx = match action {
+        SlotAction::Reuse(idx) => idx,
+        SlotAction::Replace(idx) => {
+            slots[idx] = create_shm_slot(width, height, shm, qh)?;
+            idx
+        }
+        SlotAction::Grow => {
+            slots.push(create_shm_slot(width, height, shm, qh)?);
+            slots.len() - 1
+        }
+        SlotAction::Full => return Ok(None),
     };
     Ok(Some(&mut slots[idx]))
 }
@@ -1936,12 +2413,28 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
             return;
         }
         if let Some(shared) = &state.shared {
-            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            let mut tiles = s.tiles.values_mut();
-            if let Some(slot) = tiles.find_map(|t| t.shm_slot(buffer))
-                && slot.state == SlotState::Shown
+            let mut freed = false;
             {
-                slot.state = SlotState::Free;
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                for t in s.tiles.values_mut() {
+                    if let Some(slot) = t.shm_slot(buffer) {
+                        if slot.state == SlotState::Shown {
+                            slot.state = SlotState::Free;
+                            freed = true;
+                        }
+                        break;
+                    }
+                    if let Some(slot) = t.vpp_slot(buffer) {
+                        if slot.state == SlotState::Shown {
+                            slot.state = SlotState::Free;
+                            freed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if freed && let Some(wake) = &state.wake {
+                wake_eventfd(wake);
             }
         }
     }
@@ -2417,6 +2910,7 @@ mod tests {
             Some(GpuDevice::software_only()),
             DecodeAdapter::System,
             SurfaceLayout::Linear,
+            None,
         )
         .unwrap();
         (layer, Compositor::new(theirs))
@@ -2889,54 +3383,100 @@ mod tests {
     enum FakeDevice {
         Software,
         NvdecCpuBacked,
-        VaapiDmaBuf(SurfaceLayout),
+        Vaapi {
+            layout: SurfaceLayout,
+            vpp_xr24: bool,
+            vpp_ar24: bool,
+        },
+    }
+
+    impl FakeDevice {
+        fn vaapi(layout: SurfaceLayout) -> Self {
+            Self::Vaapi {
+                layout,
+                vpp_xr24: false,
+                vpp_ar24: false,
+            }
+        }
+
+        fn vaapi_vpp(layout: SurfaceLayout, vpp_xr24: bool, vpp_ar24: bool) -> Self {
+            Self::Vaapi {
+                layout,
+                vpp_xr24,
+                vpp_ar24,
+            }
+        }
     }
 
     impl DecodeDevice for FakeDevice {
         fn layout(&self) -> SurfaceLayout {
             match self {
                 FakeDevice::Software | FakeDevice::NvdecCpuBacked => SurfaceLayout::Linear,
-                FakeDevice::VaapiDmaBuf(layout) => *layout,
+                FakeDevice::Vaapi { layout, .. } => *layout,
             }
         }
 
         fn outputs_cpu_frames(&self) -> bool {
             matches!(self, FakeDevice::Software | FakeDevice::NvdecCpuBacked)
         }
+
+        fn supports_va_vpp_rgb(&self, format: VaRgbFormat) -> bool {
+            match self {
+                FakeDevice::Vaapi {
+                    vpp_xr24, vpp_ar24, ..
+                } => match format {
+                    VaRgbFormat::Xr24 => *vpp_xr24,
+                    VaRgbFormat::Ar24 => *vpp_ar24,
+                },
+                _ => false,
+            }
+        }
     }
 
     #[test]
     fn select_decode_device_honors_force_software_regardless_of_dmabuf_support() {
-        for has_nv12_dmabuf in [false, true] {
+        for (has_nv12, has_xr24, has_ar24) in [
+            (false, false, false),
+            (true, true, true),
+            (false, true, true),
+        ] {
             let sel = select_decode_device(
                 true,
-                has_nv12_dmabuf,
+                has_nv12,
+                has_xr24,
+                has_ar24,
                 SurfaceLayout::DriverDefault,
                 || FakeDevice::Software,
                 || panic!("open_cpu_backed called when force_software is true"),
                 |_| panic!("open_native called when force_software is true"),
+                |_, _| panic!("init_vpp called when force_software is true"),
             );
             assert_eq!(sel.device, FakeDevice::Software);
             assert_eq!(sel.layout, SurfaceLayout::Linear);
             assert_eq!(sel.tier, PresentTier::WaylandShm);
+            assert_eq!(sel.mode, DmaBufMode::ShmOnly);
             assert_eq!(sel.error, None);
         }
     }
 
     #[test]
-    fn select_decode_device_uses_cpu_backed_device_when_compositor_lacks_nv12_dmabuf() {
+    fn select_decode_device_uses_cpu_backed_device_when_compositor_lacks_any_dmabuf_format() {
         for expected in [FakeDevice::NvdecCpuBacked, FakeDevice::Software] {
             let sel = select_decode_device(
+                false,
+                false,
                 false,
                 false,
                 SurfaceLayout::DriverDefault,
                 || panic!("software_only called instead of open_cpu_backed"),
                 || expected,
-                |_| panic!("open_native called when compositor lacks NV12 DMA-BUF"),
+                |_| panic!("open_native called when compositor lacks DMA-BUF formats"),
+                |_, _| panic!("init_vpp called when compositor lacks DMA-BUF formats"),
             );
             assert_eq!(sel.device, expected);
             assert_eq!(sel.layout, SurfaceLayout::Linear);
             assert_eq!(sel.tier, PresentTier::WaylandShm);
+            assert_eq!(sel.mode, DmaBufMode::ShmOnly);
             assert_eq!(sel.error, None);
         }
     }
@@ -2946,44 +3486,150 @@ mod tests {
         let nvdec = select_decode_device(
             false,
             true,
+            true,
+            true,
             SurfaceLayout::DriverDefault,
             || panic!("software_only called on open_native Ok"),
             || panic!("open_cpu_backed called when compositor advertises NV12 DMA-BUF"),
             |_| Ok(FakeDevice::NvdecCpuBacked),
+            |_, _| panic!("init_vpp called for direct NV12"),
         );
         assert_eq!(nvdec.device, FakeDevice::NvdecCpuBacked);
         assert_eq!(nvdec.layout, SurfaceLayout::Linear);
         assert_eq!(nvdec.tier, PresentTier::WaylandShm);
+        assert_eq!(nvdec.mode, DmaBufMode::ShmOnly);
         assert_eq!(nvdec.error, None);
 
         let vaapi = select_decode_device(
             false,
             true,
+            true,
+            true,
             SurfaceLayout::DriverDefault,
             || panic!("software_only called on open_native Ok"),
             || panic!("open_cpu_backed called when compositor advertises NV12 DMA-BUF"),
-            |layout| Ok(FakeDevice::VaapiDmaBuf(layout)),
+            |layout| Ok(FakeDevice::vaapi(layout)),
+            |_, _| panic!("init_vpp called for direct NV12"),
         );
         assert_eq!(
             vaapi.device,
-            FakeDevice::VaapiDmaBuf(SurfaceLayout::DriverDefault)
+            FakeDevice::vaapi(SurfaceLayout::DriverDefault)
         );
         assert_eq!(vaapi.layout, SurfaceLayout::DriverDefault);
         assert_eq!(vaapi.tier, PresentTier::WaylandDmaBuf);
+        assert_eq!(vaapi.mode, DmaBufMode::DirectNv12);
         assert_eq!(vaapi.error, None);
 
         let software = select_decode_device(
             false,
             true,
+            false,
+            false,
             SurfaceLayout::DriverDefault,
             || panic!("software_only called on open_native Ok"),
             || panic!("open_cpu_backed called when compositor advertises NV12 DMA-BUF"),
             |_| Ok(FakeDevice::Software),
+            |_, _| panic!("init_vpp called for direct NV12"),
         );
         assert_eq!(software.device, FakeDevice::Software);
         assert_eq!(software.layout, SurfaceLayout::Linear);
         assert_eq!(software.tier, PresentTier::WaylandShm);
+        assert_eq!(software.mode, DmaBufMode::ShmOnly);
         assert_eq!(software.error, None);
+    }
+
+    #[test]
+    fn select_decode_device_selects_vpp_xr24_or_ar24_when_nv12_is_absent() {
+        let mut init_fmt = None;
+        let xr24 = select_decode_device(
+            false,
+            false,
+            true,
+            true,
+            SurfaceLayout::Linear,
+            || panic!("software_only called"),
+            || panic!("open_cpu_backed called"),
+            |layout| Ok(FakeDevice::vaapi_vpp(layout, true, true)),
+            |_, fmt| {
+                init_fmt = Some(fmt);
+                Ok(())
+            },
+        );
+        assert_eq!(xr24.mode, DmaBufMode::VppRgb(VaRgbFormat::Xr24));
+        assert_eq!(xr24.tier, PresentTier::WaylandDmaBuf);
+        assert_eq!(xr24.layout, SurfaceLayout::DriverDefault);
+        assert!(xr24.vpp_supported);
+        assert_eq!(init_fmt, Some(VaRgbFormat::Xr24));
+
+        let mut init_fmt = None;
+        let ar24 = select_decode_device(
+            false,
+            false,
+            false,
+            true,
+            SurfaceLayout::DriverDefault,
+            || panic!("software_only called"),
+            || panic!("open_cpu_backed called"),
+            |layout| Ok(FakeDevice::vaapi_vpp(layout, false, true)),
+            |_, fmt| {
+                init_fmt = Some(fmt);
+                Ok(())
+            },
+        );
+        assert_eq!(ar24.mode, DmaBufMode::VppRgb(VaRgbFormat::Ar24));
+        assert_eq!(ar24.tier, PresentTier::WaylandDmaBuf);
+        assert!(ar24.vpp_supported);
+        assert_eq!(init_fmt, Some(VaRgbFormat::Ar24));
+    }
+
+    #[test]
+    fn select_decode_device_falls_back_to_shm_when_vpp_unavailable_or_cpu_backed_or_init_fails() {
+        let no_vpp = select_decode_device(
+            false,
+            false,
+            true,
+            false,
+            SurfaceLayout::DriverDefault,
+            || panic!("software_only called instead of open_cpu_backed"),
+            || FakeDevice::Software,
+            |layout| Ok(FakeDevice::vaapi_vpp(layout, false, false)),
+            |_, _| panic!("init_vpp called when unsupported"),
+        );
+        assert_eq!(no_vpp.mode, DmaBufMode::ShmOnly);
+        assert_eq!(no_vpp.tier, PresentTier::WaylandShm);
+        assert!(!no_vpp.vpp_supported);
+        assert_eq!(no_vpp.error, None);
+
+        let nvdec = select_decode_device(
+            false,
+            false,
+            true,
+            false,
+            SurfaceLayout::DriverDefault,
+            || panic!("software_only called"),
+            || panic!("open_cpu_backed called when open_native returned NVDEC"),
+            |_| Ok(FakeDevice::NvdecCpuBacked),
+            |_, _| panic!("init_vpp called for NVDEC"),
+        );
+        assert_eq!(nvdec.device, FakeDevice::NvdecCpuBacked);
+        assert_eq!(nvdec.mode, DmaBufMode::ShmOnly);
+        assert_eq!(nvdec.tier, PresentTier::WaylandShm);
+
+        let init_err = select_decode_device(
+            false,
+            false,
+            true,
+            false,
+            SurfaceLayout::DriverDefault,
+            || panic!("software_only called instead of open_cpu_backed"),
+            || FakeDevice::Software,
+            |layout| Ok(FakeDevice::vaapi_vpp(layout, true, false)),
+            |_, _| Err("vpp init failed".into()),
+        );
+        assert_eq!(init_err.mode, DmaBufMode::ShmOnly);
+        assert_eq!(init_err.tier, PresentTier::WaylandShm);
+        assert!(init_err.vpp_supported);
+        assert_eq!(init_err.error.as_deref(), Some("vpp init failed"));
     }
 
     #[test]
@@ -2991,14 +3637,18 @@ mod tests {
         let sel = select_decode_device(
             false,
             true,
+            false,
+            false,
             SurfaceLayout::DriverDefault,
             || FakeDevice::Software,
             || panic!("open_cpu_backed called when compositor advertises NV12 DMA-BUF"),
             |_| Err("no VA display".into()),
+            |_, _| panic!("init_vpp called when open_native failed"),
         );
         assert_eq!(sel.device, FakeDevice::Software);
         assert_eq!(sel.layout, SurfaceLayout::Linear);
         assert_eq!(sel.tier, PresentTier::WaylandShm);
+        assert_eq!(sel.mode, DmaBufMode::ShmOnly);
         assert_eq!(sel.error.as_deref(), Some("no VA display"));
     }
 
@@ -3008,15 +3658,94 @@ mod tests {
         let sel = select_decode_device(
             false,
             false,
+            false,
+            false,
             SurfaceLayout::DriverDefault,
             GpuDevice::software_only,
             || GpuDevice::open_cpu_backed(&missing),
-            |_| panic!("open_native called without NV12 DMA-BUF"),
+            |_| panic!("open_native called without DMA-BUF formats"),
+            |_, _| panic!("init_vpp called without DMA-BUF formats"),
         );
         assert!(sel.device.is_cpu_only());
         assert!(sel.device.outputs_cpu_frames());
         assert_eq!(sel.layout, SurfaceLayout::Linear);
         assert_eq!(sel.tier, PresentTier::WaylandShm);
+        assert_eq!(sel.mode, DmaBufMode::ShmOnly);
         assert_eq!(sel.error, None);
+    }
+
+    #[test]
+    fn dmabuf_modifiers_for_filters_invalid_and_deduplicates() {
+        let set: HashSet<(u32, u64)> = [
+            (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_INVALID),
+            (DRM_FORMAT_XRGB8888, 0x0200_0000_0000_0001),
+            (DRM_FORMAT_XRGB8888, 0),
+            (DRM_FORMAT_ARGB8888, 0),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            dmabuf_modifiers_for(&set, DRM_FORMAT_XRGB8888),
+            vec![0, 0x0200_0000_0000_0001]
+        );
+        assert_eq!(
+            dmabuf_modifiers_for(&set, DRM_FORMAT_NV12),
+            Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    fn plan_slot_action_reuses_recycles_resizes_and_waits_when_full() {
+        #[derive(Clone, Copy)]
+        struct FakeSlot {
+            dims: (u32, u32),
+            state: SlotState,
+        }
+        let plan =
+            |slots: &[FakeSlot], w, h| plan_slot_action(slots, w, h, |s| s.dims, |s| s.state);
+
+        let empty: Vec<FakeSlot> = Vec::new();
+        assert_eq!(plan(&empty, 1280, 720), SlotAction::Grow);
+
+        let one_shown = [FakeSlot {
+            dims: (1280, 720),
+            state: SlotState::Shown,
+        }];
+        assert_eq!(plan(&one_shown, 1280, 720), SlotAction::Grow);
+
+        let one_free = [FakeSlot {
+            dims: (1280, 720),
+            state: SlotState::Free,
+        }];
+        assert_eq!(plan(&one_free, 1280, 720), SlotAction::Reuse(0));
+        assert_eq!(plan(&one_free, 1920, 1080), SlotAction::Grow);
+
+        let two_resized = [
+            FakeSlot {
+                dims: (1280, 720),
+                state: SlotState::Shown,
+            },
+            FakeSlot {
+                dims: (1280, 720),
+                state: SlotState::Free,
+            },
+        ];
+        assert_eq!(plan(&two_resized, 1920, 1080), SlotAction::Replace(1));
+
+        let three_shown = [
+            FakeSlot {
+                dims: (1280, 720),
+                state: SlotState::Shown,
+            },
+            FakeSlot {
+                dims: (1280, 720),
+                state: SlotState::Shown,
+            },
+            FakeSlot {
+                dims: (1280, 720),
+                state: SlotState::Shown,
+            },
+        ];
+        assert_eq!(plan(&three_shown, 1280, 720), SlotAction::Full);
     }
 }

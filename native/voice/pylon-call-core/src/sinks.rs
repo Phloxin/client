@@ -31,10 +31,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+use pylon_call_api::{TileKey, VideoSource};
 use pylon_media::SinkId;
 use pylon_voice_signal::{
     LocalId, NodeId, Snowflake, Source, SourceType, StreamKey, Ticket, life::sink_retry_delay,
 };
+
+/// Periodic retry interval for a failed remote microphone sink after the initial fast retries.
+pub const MIC_SLOW_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Tile identifier for a video (or stream-audio) source; `None` for microphones.
+pub fn source_tile_key(source: &Source) -> Option<TileKey> {
+    let kind = match source.kind {
+        SourceType::Stream | SourceType::StreamAudio => VideoSource::Screen,
+        SourceType::Webcam => VideoSource::Camera,
+        SourceType::Microphone => return None,
+    };
+    Some(TileKey {
+        client: source.owner.clone(),
+        source: kind,
+    })
+}
 
 /// What becomes of a source whose sink failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,14 +81,14 @@ pub enum Step {
 }
 
 /// Where the backend's grant to watch a stream stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Grant {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Grant {
     /// Op 9 sent, not answered yet.
     Asked,
     /// Op 13 came: the node takes sinks on the stream's sources.
     Granted,
     /// The backend refused it: not asked again until a new snapshot.
-    Refused,
+    Refused(String),
 }
 
 /// Whether `source` is a stream's, its picture or its sound: its sink needs the stream's grant.
@@ -128,6 +145,9 @@ pub struct Sinks {
     watch: Vec<SourceType>,
     /// Streams explicitly requested via `watch_stream` (survives reconnect and codec swap).
     explicit_streams: BTreeSet<StreamKey>,
+    /// Tiles (screen shares and cameras) explicitly watched via `watch_tile` (retained until
+    /// their source appears and across session rebuilds).
+    explicit_tiles: BTreeSet<TileKey>,
     /// Our sink of each source that has one, in whatever state.
     sinks: BTreeMap<NodeId, Sink>,
     /// The receive transport is connected, so sinks can be made.
@@ -161,13 +181,54 @@ impl Sinks {
         self
     }
 
+    /// Restores explicit tile watch intent (shares and cameras) across a session rebuild.
+    pub fn with_watched_tiles(mut self, tiles: BTreeSet<TileKey>) -> Self {
+        self.explicit_tiles = tiles;
+        self
+    }
+
     /// Current explicit stream watch intent (preserved across reconnects and codec swaps).
     pub fn watched_streams(&self) -> BTreeSet<StreamKey> {
         self.explicit_streams.clone()
     }
 
+    /// Current explicit tile watch intent (preserved across reconnects and codec swaps).
+    pub fn watched_tiles(&self) -> BTreeSet<TileKey> {
+        self.explicit_tiles.clone()
+    }
+
+    /// Every other member's video source (`Stream` or `Webcam`) currently known in the channel.
+    pub fn known_videos(&self) -> impl Iterator<Item = (&NodeId, &Source)> {
+        self.known
+            .iter()
+            .filter(|(_, src)| matches!(src.kind, SourceType::Stream | SourceType::Webcam))
+    }
+
+    /// Current backend watch grant state for `key`, if any.
+    pub fn grant_state(&self, key: &StreamKey) -> Option<&Grant> {
+        self.grants.get(key)
+    }
+
+    /// Active receiving `SinkId` for `node`, if a sink has landed in the receiving session.
+    pub fn sink_id(&self, node: &NodeId) -> Option<SinkId> {
+        self.sinks
+            .get(node)
+            .and_then(|s| s.made())
+            .map(|(_, id)| id)
+    }
+
+    /// Updates a known source's metadata (for example `paused` from `SourceUpdated`).
+    pub fn source_updated(&mut self, source: &Source) {
+        if let Some(existing) = self.known.get_mut(&source.node) {
+            *existing = source.clone();
+        }
+        if let Some(existing) = self.wanted.get_mut(&source.node) {
+            *existing = source.clone();
+        }
+    }
+
     /// Whether this client receives `source`: another member's microphone, a video source of a
-    /// kind it watches automatically, or a stream's video/audio whose key is explicitly watched.
+    /// kind it watches automatically, or a source matching explicit stream/tile watch intent.
     pub fn wants(&self, source: &Source, me: &Snowflake) -> bool {
         &source.owner != me
             && match source.kind {
@@ -178,9 +239,93 @@ impl Sinks {
                             .stream_key
                             .as_ref()
                             .is_some_and(|key| self.explicit_streams.contains(key))
+                        || self.explicit_tiles.contains(&TileKey {
+                            client: source.owner.clone(),
+                            source: VideoSource::Screen,
+                        })
                 }
-                kind => self.watch.contains(&kind),
+                SourceType::Webcam => {
+                    self.watch.contains(&SourceType::Webcam)
+                        || self.explicit_tiles.contains(&TileKey {
+                            client: source.owner.clone(),
+                            source: VideoSource::Camera,
+                        })
+                }
             }
+    }
+
+    /// Starts or stops explicitly watching a remote tile (screen share or camera).
+    ///
+    /// Intent is retained even before the source appears and survives session rebuilds and codec
+    /// replacements until turned off or the channel switches.
+    pub fn watch_tile(&mut self, tile: TileKey, on: bool, me: &Snowflake) -> Vec<Step> {
+        if on {
+            if self.left {
+                return Vec::new();
+            }
+            self.explicit_tiles.insert(tile.clone());
+            let mut refused_keys: Vec<StreamKey> = Vec::new();
+            for (node, source) in &self.known {
+                if source_tile_key(source).as_ref() == Some(&tile) && self.wants(source, me) {
+                    if let Some(key) = &source.stream_key
+                        && matches!(self.grants.get(key), Some(Grant::Refused(_)))
+                    {
+                        refused_keys.push(key.clone());
+                    }
+                    self.wanted.insert(node.clone(), source.clone());
+                }
+            }
+            for key in refused_keys {
+                self.grants.remove(&key);
+            }
+            return self.ensure();
+        }
+        self.explicit_tiles.remove(&tile);
+        let mut released_streams: BTreeSet<StreamKey> = BTreeSet::new();
+        if tile.source == VideoSource::Screen {
+            for source in self.known.values().chain(self.wanted.values()) {
+                if source_tile_key(source).as_ref() == Some(&tile)
+                    && let Some(key) = &source.stream_key
+                {
+                    self.explicit_streams.remove(key);
+                    released_streams.insert(key.clone());
+                }
+            }
+        }
+        let matching: Vec<NodeId> = self
+            .wanted
+            .iter()
+            .filter(|(_, src)| source_tile_key(src).as_ref() == Some(&tile) && !self.wants(src, me))
+            .map(|(node, _)| node.clone())
+            .collect();
+        let mut steps = Vec::new();
+        for node in matching {
+            self.wanted.remove(&node);
+            self.retries.remove(&node);
+            self.given_up.remove(&node);
+            if let Some((local, sink_id)) = self
+                .sinks
+                .get(&node)
+                .and_then(|s| s.made())
+                .and_then(|_| self.sinks.remove(&node).and_then(Sink::made))
+            {
+                steps.push(Step::Remove(sink_id));
+                steps.push(Step::Close(local));
+            }
+        }
+        for key in released_streams {
+            if !self.wants_stream(&key) {
+                let had_active_grant = matches!(
+                    self.grants.remove(&key),
+                    Some(Grant::Asked | Grant::Granted)
+                );
+                self.asked_again.remove(&key);
+                if had_active_grant && !self.left {
+                    steps.push(Step::StopWatching(key));
+                }
+            }
+        }
+        steps
     }
 
     /// A wanted source, as the channel lists it.
@@ -206,6 +351,9 @@ impl Sinks {
             }
         }
         let mut steps = Vec::new();
+        if matches!(self.grants.get(&key), Some(Grant::Refused(_))) {
+            self.grants.remove(&key);
+        }
         if !self.grants.contains_key(&key) {
             self.grants.insert(key.clone(), Grant::Asked);
             steps.push(Step::Watch(key));
@@ -240,9 +388,10 @@ impl Sinks {
                     steps.push(Step::Close(local));
                 }
             }
-            let had_grant = self.grants.remove(key).is_some();
+            let had_active_grant =
+                matches!(self.grants.remove(key), Some(Grant::Asked | Grant::Granted));
             self.asked_again.remove(key);
-            if had_grant && !self.left {
+            if had_active_grant && !self.left {
                 steps.push(Step::StopWatching(key.clone()));
             }
         }
@@ -328,6 +477,7 @@ impl Sinks {
         self.retries.clear();
         self.given_up.clear();
         self.explicit_streams.clear();
+        self.explicit_tiles.clear();
         self.asked_again.clear();
         self.grants.clear();
         let mut steps = Vec::new();
@@ -398,6 +548,12 @@ impl Sinks {
                 .wanted
                 .values()
                 .any(|source| of_a_stream(source) && source.stream_key.as_ref() == Some(key))
+            || self.known.values().any(|source| {
+                of_a_stream(source)
+                    && source.stream_key.as_ref() == Some(key)
+                    && source_tile_key(source)
+                        .is_some_and(|tile| self.explicit_tiles.contains(&tile))
+            })
     }
 
     /// A stream whose sources all went takes its grant with it: the backend ends it with them.
@@ -419,6 +575,15 @@ impl Sinks {
         }
     }
 
+    /// A Watch for every stream whose grant was asked for and not yet answered.
+    pub fn unanswered(&self) -> Vec<Step> {
+        self.grants
+            .iter()
+            .filter(|(_, grant)| matches!(grant, Grant::Asked))
+            .map(|(key, _)| Step::Watch(key.clone()))
+            .collect()
+    }
+
     /// The backend granted us a watch of the stream `key` (op 13), whether we are still waiting
     /// for it or not: its sources get their sinks. A grant nothing wants any more is given back.
     pub fn granted(&mut self, key: &StreamKey) -> Vec<Step> {
@@ -435,9 +600,9 @@ impl Sinks {
 
     /// The backend refused us a watch of the stream `key` (op 0): its sources get no sink, and
     /// it is not asked again until a new snapshot lists the channel.
-    pub fn refused(&mut self, key: &StreamKey) {
+    pub fn refused(&mut self, key: &StreamKey, reason: String) {
         if self.wants_stream(key) {
-            self.grants.insert(key.clone(), Grant::Refused);
+            self.grants.insert(key.clone(), Grant::Refused(reason));
         } else {
             self.grants.remove(key);
         }
@@ -470,17 +635,26 @@ impl Sinks {
     pub fn snapshot(&mut self) {
         self.retries.clear();
         self.given_up.clear();
-        self.grants.retain(|_, grant| *grant != Grant::Refused);
+        self.grants
+            .retain(|_, grant| !matches!(grant, Grant::Refused(_)));
         self.asked_again.clear();
     }
 
     /// The sink of `source` failed at `now` (after `failed` took it out): when it is made again.
     /// `retry`: false for a failure no retry fixes (its source is gone).
+    ///
+    /// Remote microphone sinks retry every 30 s after the initial fast retries rather than staying
+    /// silent until a new snapshot; video and stream sinks give up after the initial budget.
     pub fn retry(&mut self, source: &NodeId, now: Instant, retry: bool) -> Retry {
-        if !retry || !self.wanted.contains_key(source) {
+        let Some(wanted) = self.wanted.get(source) else {
+            self.retries.remove(source);
+            return Retry::No;
+        };
+        if !retry {
             self.retries.remove(source);
             return Retry::No;
         }
+        let is_mic = wanted.kind == SourceType::Microphone;
         let attempts = self
             .retries
             .get(source)
@@ -492,6 +666,16 @@ impl Sinks {
                 Retry::After {
                     attempt: attempts + 1,
                     delay,
+                }
+            }
+            None if is_mic => {
+                self.retries.insert(
+                    source.clone(),
+                    (attempts + 1, Some(now + MIC_SLOW_RETRY_DELAY)),
+                );
+                Retry::After {
+                    attempt: attempts + 1,
+                    delay: MIC_SLOW_RETRY_DELAY,
                 }
             }
             None => {
@@ -823,7 +1007,7 @@ mod tests {
             &of_stream("a:3", "200", SourceType::Stream, "200:3:screen"),
             &me,
         );
-        sinks.refused(&screen);
+        sinks.refused(&screen, "denied".into());
         assert_eq!(sinks.ensure(), vec![]);
         assert_eq!(sinks.due(Instant::now() + Duration::from_secs(60)), vec![]);
         // A repeated SourcesAdded asks nothing again either.
@@ -1125,14 +1309,14 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_sink_is_made_again_three_times_then_left_until_a_new_snapshot() {
+    fn a_failed_non_microphone_sink_is_made_again_three_times_then_left_until_a_new_snapshot() {
         let me = id(ME);
         let mut tickets = Tickets::new();
-        let mut sinks = Sinks::default();
+        let mut sinks = Sinks::watching(vec![SourceType::Webcam]);
         let t0 = Instant::now();
         let ms = |ms: u64| t0 + Duration::from_millis(ms);
         sinks.open();
-        sinks.add(&mic("a:1", "200"), &me);
+        sinks.add(&source("a:1", "200", SourceType::Webcam), &me);
         let mut now = t0;
         let mut waits = Vec::new();
         loop {
@@ -1286,5 +1470,51 @@ mod tests {
             sinks.add(&mic("b:1", "300"), &me),
             vec![Step::Create(node("b:1"))]
         );
+    }
+
+    #[test]
+    fn failed_remote_microphone_sink_retries_every_30s_after_initial_three_retries() {
+        let me = id(ME);
+        let mut tickets = Tickets::new();
+        let mut sinks = Sinks::default();
+        let t0 = Instant::now();
+        sinks.open();
+        sinks.add(&mic("a:1", "200"), &me);
+        let mut now = t0;
+
+        // Initial three fast retries: 250 ms, 750 ms, 2000 ms.
+        for expected_ms in [250u64, 750, 2000] {
+            let create = tickets.next();
+            sinks.creating(node("a:1"), create);
+            let (source, _) = sinks.failed(create).unwrap();
+            let Retry::After { delay, .. } = sinks.retry(&source, now, true) else {
+                panic!("expected fast retry for microphone sink");
+            };
+            assert_eq!(delay.as_millis() as u64, expected_ms);
+            now += delay;
+            assert_eq!(sinks.due(now), vec![Step::Create(node("a:1"))]);
+        }
+
+        // Fourth and fifth failures keep retrying every 30 s rather than staying silent.
+        for expected_attempt in [4u32, 5] {
+            let create = tickets.next();
+            sinks.creating(node("a:1"), create);
+            let (source, _) = sinks.failed(create).unwrap();
+            assert_eq!(
+                sinks.retry(&source, now, true),
+                Retry::After {
+                    attempt: expected_attempt,
+                    delay: Duration::from_secs(30),
+                }
+            );
+            assert_eq!(sinks.retry_deadline(), Some(now + Duration::from_secs(30)));
+            assert!(
+                sinks
+                    .due(now + Duration::from_secs(30) - Duration::from_millis(1))
+                    .is_empty()
+            );
+            now += Duration::from_secs(30);
+            assert_eq!(sinks.due(now), vec![Step::Create(node("a:1"))]);
+        }
     }
 }

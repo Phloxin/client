@@ -7,8 +7,8 @@ fn every_key_a_combination_may_use_has_a_name() {
     names.extend((0..=9).map(|n| format!("num{n}")));
     let named = "numadd numsub nummult numdiv numdec Up Down Left Right ` \\ [ ] , = - . \" ; / \
                  VolumeUp VolumeDown VolumeMute MediaPlayPause MediaStop MediaNextTrack \
-                 MediaPreviousTrack Backspace CapsLock Delete End Enter Escape Home Insert NumLock \
-                 PageDown PageUp PrintScreen ScrollLock Space Tab";
+                 MediaPreviousTrack XButton1 XButton2 Ctrl Alt Backspace CapsLock Delete End \
+                 Enter Escape Home Insert NumLock PageDown PageUp PrintScreen ScrollLock Space Tab";
     names.extend(named.split_whitespace().map(String::from));
     for name in names {
         let parsed = KeyName::parse(&name).unwrap_or_else(|| panic!("{name} is refused"));
@@ -32,12 +32,35 @@ fn other_names_are_refused() {
         "Semicolon",
         "+",
         "'",
-        "Ctrl",
         "Shift",
+        "Meta",
+        "AltGr",
+        "XButton3",
         "space",
         "AA",
     ] {
         assert_eq!(KeyName::parse(name), None, "{name:?}");
+    }
+}
+
+#[test]
+fn mouse_side_buttons_and_single_modifiers_parse_with_rules() {
+    let x1 = KeyCombo::parse("XButton1").unwrap();
+    assert!(x1.key.is_mouse_button());
+    assert!(!x1.key.is_standalone_modifier());
+    assert_eq!(x1.to_string(), "XButton1");
+
+    let mod_x2 = KeyCombo::parse("Ctrl+XButton2").unwrap();
+    assert!(mod_x2.ctrl && mod_x2.key.is_mouse_button());
+    assert_eq!(mod_x2.to_string(), "Ctrl+XButton2");
+
+    for standalone in ["Ctrl", "Alt"] {
+        let combo = KeyCombo::parse(standalone).unwrap();
+        assert!(combo.key.is_standalone_modifier());
+        assert!(!combo.key.is_mouse_button());
+        assert_eq!(combo.to_string(), standalone);
+        assert_eq!(KeyCombo::parse(&format!("Ctrl+{standalone}")), None);
+        assert_eq!(KeyCombo::parse(&format!("Shift+{standalone}")), None);
     }
 }
 

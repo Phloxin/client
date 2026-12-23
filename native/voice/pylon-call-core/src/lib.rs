@@ -8,8 +8,10 @@ pub mod audio;
 pub mod auth;
 mod camera;
 mod capture;
+pub mod client;
 pub mod cues;
 mod dial;
+pub mod directory;
 mod e2ee;
 pub mod event_bus;
 mod events;
@@ -17,6 +19,7 @@ pub mod idle_audio;
 mod media;
 mod mic;
 mod net;
+mod net_watch;
 mod path;
 mod pickers;
 mod preview;
@@ -24,6 +27,7 @@ mod report;
 pub mod rings;
 mod session;
 pub mod settings;
+pub mod settings_store;
 mod share;
 mod sinks;
 mod timers;
@@ -51,13 +55,19 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::MissedTickBehavior};
 use tracing_subscriber::EnvFilter;
 
+pub use api::MAX_AVATAR_BYTES;
 pub use attenuation::{AttenuationController, AttenuationSettings, BusRamp};
 pub use audio::{DeviceNotice, MicTestHandle};
-pub use auth::{AccountSession, AuthError, AuthTiming, RefreshTokenSink, SessionNotice};
+pub use auth::{
+    AccountSession, AuthError, AuthTiming, LOGOUT_TIMEOUT, RefreshTokenSink, SessionNotice,
+};
+pub use client::{ClientConfig, TestRoutes, run_client};
+pub use directory::{Directory, DirectoryChanges, DirectorySink, RingsSink};
 pub use event_bus::{BusConfig, BusEvent, BusSnapshot, EventBus};
 pub use pylon_call_api::{
-    DeviceEntry, Listing, Notice, ShareOptions, ShareRequest, ShareSource, ShareState, SoundApp,
-    VideoSource,
+    CallEnd, CallPhase, CallQuality, ChangedBy, Cue, DeviceEntry, Listing, Notice, RemoteVideo,
+    ShareOptions, ShareRequest, ShareSource, ShareState, SoundApp, TileKey, VideoSource,
+    WatchState,
 };
 pub use pylon_media::{
     RecvCodec, SinkId,
@@ -68,8 +78,8 @@ pub use pylon_media::{
     },
 };
 pub use pylon_voice_audio::{
-    Device, DeviceLists, EchoReference, InputMode, MicLevel, NoiseSuppression, Profile,
-    Settings as MicSettings,
+    Device, DeviceLists, Devices as AudioBackend, EchoReference, InputMode, MicLevel,
+    NoiseSuppression, Profile, Settings as MicSettings,
 };
 pub use pylon_voice_e2ee::Status as E2eeStatus;
 pub use pylon_voice_signal::{
@@ -77,10 +87,12 @@ pub use pylon_voice_signal::{
     events::{ChannelType, ReadyRing, ReadyStream, VoiceStatePatch},
 };
 pub use rings::{IncomingRing, RingEndedInfo, RingNotification, RingTracker};
+pub use session::CallSetup;
 pub use settings::{
     AudioSettings, ChannelAudioOverride, NativeSettings, SETTINGS_VERSION, ServerAudioOverrides,
     SettingsError, VideoSettings,
 };
+pub use settings_store::{SettingsStore, WRITE_DEBOUNCE, WriteErrorSink};
 pub use transports::{MAX_TRANSPORTS, TransportBudget, TransportBudgetError, TransportSlot};
 pub use uplink::{SenderStats, SendingStats};
 pub use view_roles::{LayerCapabilities, ViewRole};
@@ -168,7 +180,14 @@ pub enum CallCommand {
     SwitchChannelNamed(String),
     WatchStream(StreamKey),
     StopWatchingStream(StreamKey),
+    /// Starts or stops watching a tile (remote screen share or camera, or own preview).
+    Watch {
+        tile: TileKey,
+        on: bool,
+    },
     SetVideoViewRoles(HashMap<SinkId, ViewRole>),
+    /// Whole tile view-role assignment keyed by `TileKey`; tiles not named default to `Hidden`.
+    SetTileViewRoles(Vec<(TileKey, ViewRole)>),
     /// The output received video goes to was lost or replaced: everything made on it goes
     /// (`CallEvent::VideoSinkRemoved` for each sink), the `VideoOutputBuilder` is asked for an
     /// output again, and what was watched is watched on that one, each sink under a new id with the
@@ -206,6 +225,11 @@ pub enum CallCommand {
     /// The same for the programs whose sound a share can carry.
     ListSoundApps(bool),
     ListCameras(bool),
+    /// Plays a sound cue on the active call audio output at `gain` (0.0..=1.0).
+    PlayCue {
+        cue: Cue,
+        gain: f32,
+    },
     Leave,
 }
 
@@ -450,11 +474,22 @@ async fn say_words(
 }
 
 /// The call of the headless program, told what its arguments ask for beside the microphone.
-async fn join_as_told(join_args: args::Join, password: String) -> Result<(), String> {
+async fn join_as_told(
+    join_args: args::Join,
+    password: String,
+    interrupt: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(), String> {
     let sends = join_args.sends.clone();
     let first = sends.first();
     if first.is_empty() && !sends.control && sends.at.is_empty() {
-        return Box::pin(join(join_args, password)).await;
+        let events = None;
+        let call = Box::pin(session::join_with_credential_and_interrupt(
+            join_args,
+            AuthCredential::Password(password),
+            CallHooks::default(),
+            interrupt,
+        ));
+        return with_session_heartbeat(events, call).await;
     }
     let (commands, received) = mpsc::unbounded_channel();
     for command in first {
@@ -468,11 +503,20 @@ async fn join_as_told(join_args: args::Join, password: String) -> Result<(), Str
     });
     let hooks = CallHooks {
         commands: Some(received),
-        events: Some(events),
+        events: Some(events.clone()),
         ..CallHooks::default()
     };
+    let call = with_session_heartbeat(
+        Some(events),
+        Box::pin(session::join_with_credential_and_interrupt(
+            join_args,
+            AuthCredential::Password(password),
+            hooks,
+            interrupt,
+        )),
+    );
     tokio::select! {
-        ended = Box::pin(join_with_hooks(join_args, password, hooks)) => ended,
+        ended = call => ended,
         never = Box::pin(say_words(sends, commands, joined)) => match never {},
     }
 }
@@ -542,7 +586,13 @@ pub fn cli_main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match with_room(move || runtime.block_on(join_as_told(join_args, password))) {
+    match with_room(move || {
+        runtime.block_on(async move {
+            // Only the CLI binary installs the process-wide Ctrl-C handler.
+            let interrupt = session::watch_interrupts();
+            join_as_told(join_args, password, Some(interrupt)).await
+        })
+    }) {
         Ok(Ok(())) => ExitCode::SUCCESS,
         Ok(Err(error)) => {
             tracing::error!("{error}");

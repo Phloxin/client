@@ -18,6 +18,8 @@ mod preview;
 #[cfg(feature = "encode")]
 pub mod share;
 pub(crate) mod va;
+#[cfg(feature = "decode")]
+pub(crate) mod va_vpp;
 
 use std::{os::fd::OwnedFd, time::Instant};
 

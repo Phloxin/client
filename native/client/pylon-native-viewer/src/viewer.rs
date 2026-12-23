@@ -16,7 +16,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -28,14 +28,17 @@ use gpui::{
 };
 use gpui_platform::application;
 use pylon_call_core::{
-    AuthCredential, CallCommand, CallEvent, CallHooks, CustomVideoOutput, DecodeAdapter, GpuDevice,
-    MemberSummary, SinkId, VideoDevice, VideoKind, VideoOutputBuilder, WatchedRow,
+    AuthCredential, CallCommand, CallEvent, CallHooks, DecodeAdapter, MemberSummary, SinkId,
+    VideoKind, WatchedRow,
 };
 use pylon_client_host::{
     crash::unbiased_now_ms,
     exit::{Asked, Ends, Exit},
     heartbeat::{HEARTBEAT_INTERVAL, HeartbeatWriter, WorkerPulse},
-    layer_glue::{Holes, WindowHandles, complement_rects, hole_element, keep_holes_of, output_on},
+    layer_glue::{
+        CurrentLayer, Holes, WindowHandles, complement_rects, hole_element, keep_holes_of,
+        output_on, use_for_call, video_device, video_output_builder,
+    },
     parent,
     recovery_driver::{Attempted, Recovered, RecoveryDriver},
     supervisor,
@@ -164,64 +167,6 @@ fn open_at_start<L>(open: impl FnOnce() -> Result<L, String>) -> Result<L, Strin
         tracing::error!(%reason, "the video layer did not open: going on without video");
         video_off_banner(&reason)
     })
-}
-
-/// The video layer in use, or none while a lost one is being replaced: what the interface puts in
-/// is what the call's thread takes its video output from.
-struct CurrentLayer<L>(Arc<Mutex<Option<L>>>);
-
-impl<L> Clone for CurrentLayer<L> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl<L: Clone> CurrentLayer<L> {
-    fn new(layer: Option<L>) -> Self {
-        Self(Arc::new(Mutex::new(layer)))
-    }
-
-    fn get(&self) -> Option<L> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    fn set(&self, layer: Option<L>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = layer;
-    }
-}
-
-/// Gives the call core `output_of` the layer in use each time it asks.
-fn video_output_builder<L: Clone + Send + 'static>(
-    current: CurrentLayer<L>,
-    output_of: impl Fn(L) -> CustomVideoOutput + Send + 'static,
-) -> VideoOutputBuilder {
-    Box::new(move |_probe: &_, _adapter: &_| {
-        current
-            .get()
-            .map(&output_of)
-            .ok_or_else(|| "there is no video layer".to_string())
-    })
-}
-
-/// `layer` replaces the lost one, and the call moves its video there.
-fn use_for_call<L: Clone>(
-    current: &CurrentLayer<L>,
-    commands: Option<&UnboundedSender<CallCommand>>,
-    layer: L,
-) {
-    // First, so that the builder finds it when the call acts on the command.
-    current.set(Some(layer));
-    if let Some(commands) = commands {
-        let _ = commands.send(CallCommand::RestartVideo);
-    }
-}
-
-/// What the call is told that a layer with `device`, opened for `adapter`, shows video from.
-fn video_device(device: Option<&GpuDevice>, adapter: DecodeAdapter) -> VideoDevice {
-    match device {
-        Some(device) if !device.is_cpu_only() => VideoDevice::Adapter(adapter),
-        _ => VideoDevice::SoftwareOnly,
-    }
 }
 
 /// Whether the join starts muted, and deafened: as the command line says, or in a worker started
@@ -590,7 +535,11 @@ impl ViewerView {
         layer.record_recovered();
         self.shown_stats = layer.stats();
         self.layer = Some(layer.clone());
-        use_for_call(&self.current_layer, self.bridge.cmd_tx.as_ref(), layer);
+        use_for_call(&self.current_layer, layer, || {
+            if let Some(commands) = &self.bridge.cmd_tx {
+                let _ = commands.send(CallCommand::RestartVideo);
+            }
+        });
         self.recoveries_completed += 1;
     }
 
@@ -1124,6 +1073,7 @@ impl Render for ViewerView {
                 let hole = hole_element(
                     tile_id,
                     z_idx as i32,
+                    ScaleFit::Contain,
                     self.layer.clone(),
                     self.hole_bounds.clone(),
                 );
@@ -1779,7 +1729,6 @@ fn spawn_windows_resize_wobble(hwnd: isize, start_s: f64, stop_s: f64) {
 #[cfg(test)]
 mod tests {
     use gpui::point;
-    use pylon_call_core::{DecodeProbe, DecodedFrame, FrameOutput, SurfaceLayout};
 
     use super::*;
 
@@ -1844,56 +1793,6 @@ mod tests {
         let tile = add(&mut tiles, &mut next, 2, "Ana");
         assert_eq!(add(&mut tiles, &mut next, 2, "Ben"), tile);
         assert_eq!(shown(&tiles), [(tile, SinkId(2), "Ben")]);
-    }
-
-    /// An output of `layer`, told by its layout.
-    fn output_of(layer: SurfaceLayout) -> CustomVideoOutput {
-        struct Nothing;
-        impl FrameOutput<DecodedFrame> for Nothing {
-            fn present(&mut self, _frame: pylon_media::video::present::PresentedFrame) {}
-            fn sink_removed(&mut self, _sink: SinkId) {}
-        }
-        CustomVideoOutput {
-            output: Box::new(Nothing),
-            device: None,
-            layout: layer,
-            on_feedback: None,
-        }
-    }
-
-    #[test]
-    fn after_a_recovery_the_call_is_told_and_gets_the_output_of_the_new_layer() {
-        let (first, second) = (SurfaceLayout::Linear, SurfaceLayout::DriverDefault);
-        let current = CurrentLayer::new(Some(first));
-        let mut builder = video_output_builder(current.clone(), output_of);
-        let mut ask = || {
-            let probe = DecodeProbe {
-                decode: Vec::new(),
-                surfaces: true,
-            };
-            builder(&probe, &DecodeAdapter::System).map(|output| output.layout)
-        };
-        assert_eq!(ask(), Ok(first));
-
-        let (commands, mut told) = unbounded_channel();
-        use_for_call(&current, Some(&commands), second);
-        assert_eq!(ask(), Ok(second));
-        assert!(matches!(told.try_recv(), Ok(CallCommand::RestartVideo)));
-
-        // While a lost layer has no successor there is no output, rather than a dead one.
-        current.set(None);
-        assert!(ask().is_err());
-    }
-
-    #[test]
-    fn a_layer_without_a_gpu_has_video_decoded_in_software() {
-        let adapter = || DecodeAdapter::Named("/dev/dri/renderD129".into());
-        let cpu = GpuDevice::software_only();
-        assert_eq!(
-            video_device(Some(&cpu), adapter()),
-            VideoDevice::SoftwareOnly
-        );
-        assert_eq!(video_device(None, adapter()), VideoDevice::SoftwareOnly);
     }
 
     #[test]

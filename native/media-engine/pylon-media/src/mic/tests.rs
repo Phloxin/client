@@ -1048,3 +1048,64 @@ fn prepare_opus_switches_speech_to_hifi_on_same_transport_with_fresh_ssrc_and_mi
     lo.mic.replace_source(Box::new(ToneAudioSource::new(Instant::now()).steady(440.0))).unwrap();
     lo.close();
 }
+
+/// A source given before the transport connects must not be dropped when the session is paused
+/// and resumed before connecting completes.
+#[test]
+fn source_given_before_transport_connects_survives_pause() {
+    for paused_before_connecting in [false, true] {
+        let mut lo = Loopback::open(None, MicOpus::SPEECH, false);
+        lo.cut.store(true, Ordering::Relaxed);
+        lo.mic.start(Box::new(ToneAudioSource::new(Instant::now()).steady(440.0))).unwrap();
+        wait(100);
+        if paused_before_connecting {
+            lo.mic.set_paused(true).unwrap();
+            wait(100);
+        }
+        lo.cut.store(false, Ordering::Relaxed);
+        lo.event(|e| *e == MicEvent::Connected);
+        if paused_before_connecting {
+            lo.mic.set_paused(false).unwrap();
+        }
+        wait(1_500);
+        let (got, stats) = (lo.got().len(), lo.stats(|_| true));
+        let events: Vec<_> = lo.close().into_iter().filter(|e| !matches!(e, MicEvent::Stats(_))).collect();
+        assert!(
+            got > 40,
+            "paused_before_connecting={paused_before_connecting}: {got} packets in 1.5 s (paused={}, encoded={}, sent={}, events={events:?})",
+            stats.paused,
+            stats.frames_encoded,
+            stats.frames_sent,
+        );
+    }
+}
+
+/// A source that takes 300 ms to exit after stop is requested.
+struct SlowToEnd(Arc<AtomicBool>);
+impl AudioSource for SlowToEnd {
+    fn run(&mut self, _sink: AudioFrameSink, control: &AudioControl) {
+        while !control.stopped() {
+            wait(1);
+        }
+        wait(300);
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Closing a session while paused must still join the stopped source's thread before returning.
+#[test]
+fn close_while_paused_waits_for_source_thread() {
+    for pause in [false, true] {
+        let ended = Arc::new(AtomicBool::new(false));
+        let mut lo = Loopback::open(None, MicOpus::SPEECH, false);
+        lo.mic.start(Box::new(SlowToEnd(ended.clone()))).unwrap();
+        lo.event(|e| *e == MicEvent::Connected);
+        wait(100);
+        if pause {
+            lo.mic.set_paused(true).unwrap();
+            wait(50);
+        }
+        lo.close();
+        assert!(ended.load(Ordering::Relaxed), "source thread had not finished on close (paused={pause})");
+    }
+}

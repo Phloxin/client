@@ -1086,6 +1086,11 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         if self.last_encoded.is_none_or(|at| now.saturating_duration_since(at) >= SUSTAIN_IDLE) {
             self.sustain(control, self.ladder.rung, 0);
         }
+        if !self.last_skipped {
+            // The last encoded picture before a still screen may have arrived inside the preview
+            // rate interval; offer it once the interval elapses.
+            self.preview_encoded();
+        }
         let target = control.target_bitrate();
         // Content slower than the share's rate has an idle turn between any two of its frames, and
         // that is no still screen: the loops' times under and over the target go on through it.
@@ -2170,6 +2175,31 @@ mod tests {
         preview.request(PreviewRequest { fps: 0, max_width: 320, max_height: 180 }).unwrap();
         assert!(pipeline.step(&sink, &control).unwrap());
         assert_eq!(offers.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn preview_receives_last_frame_after_screen_goes_still() {
+        // 7 pictures 5 ms apart, then nothing new: simulates a window switch or page turn.
+        let encoder = Previewing::default();
+        let offers = encoder.offers.clone();
+        let mut pipeline = VideoPipeline::new(Pictures { frames: 7, handed: 0, still: false }, encoder);
+        let preview = Preview::new(|_| {});
+        pipeline.attach_preview(preview.clone());
+        preview.request(PreviewRequest { fps: 5, max_width: 480, max_height: 270 }).unwrap();
+        let control = SourceControl::default();
+        control.set_target_bitrate(1_000_000);
+        let (sink, _frames, _) = frame_channel(64);
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(2) {
+            assert!(pipeline.step(&sink, &control).unwrap());
+        }
+        let offers = offers.lock().unwrap().clone();
+        assert_eq!(
+            offers.last(),
+            Some(&7),
+            "encoded {}, offered {offers:?}",
+            pipeline.encoder.encoded,
+        );
     }
 
     #[test]

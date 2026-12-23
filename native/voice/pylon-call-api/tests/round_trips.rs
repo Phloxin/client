@@ -157,3 +157,25 @@ fn settings_round_trip() {
         ..NativeSettings::default()
     });
 }
+
+#[test]
+fn clamp_bounds_sound_volume_and_sidebar_width() {
+    let mut settings = NativeSettings::default();
+    settings.sounds.volume = f32::NAN;
+    settings.interface.sidebar_width = f32::INFINITY;
+    settings.clamp();
+    assert_eq!(settings.sounds.volume, 0.5);
+    assert_eq!(settings.interface.sidebar_width, 240.0);
+
+    settings.sounds.volume = 3.0;
+    settings.interface.sidebar_width = 50.0;
+    settings.clamp();
+    assert_eq!(settings.sounds.volume, 1.0);
+    assert_eq!(settings.interface.sidebar_width, 180.0);
+
+    settings.sounds.volume = -1.0;
+    settings.interface.sidebar_width = 999.0;
+    settings.clamp();
+    assert_eq!(settings.sounds.volume, 0.0);
+    assert_eq!(settings.interface.sidebar_width, 550.0);
+}

@@ -8,10 +8,18 @@
 // Every frame is `{ "op": n, "data": ..., "nonce"?: "..." }`. A dispatch (op 3) adds `seq` and
 // `event`. A refused request is op 0, `{ op, code, message }`, echoing the request's nonce.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::ids::{Snowflake, StreamKey};
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
 
 /// The event socket's protocol version (`/ws?v=`). The server closes any other, or a missing
 /// one, with 4000.
@@ -300,13 +308,17 @@ pub enum ChannelType {
     PrivateThread,
 }
 
-/// A channel, as far as joining one needs.
+/// A channel, as far as joining and listing one needs.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Channel {
     pub id: Snowflake,
     pub name: String,
     #[serde(rename = "type")]
     pub channel_type: ChannelType,
+    #[serde(default)]
+    pub position: Option<u32>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub participant_ids: Vec<Snowflake>,
 }
 
 impl Channel {
@@ -316,11 +328,59 @@ impl Channel {
     }
 }
 
-/// A client, as far as naming one needs.
+/// A client, as far as naming and showing one needs.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Client {
     pub id: Snowflake,
     pub name: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+/// Effective presence status of a roster member.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceStatus {
+    Online,
+    Away,
+    DoNotDisturb,
+    #[default]
+    #[serde(other)]
+    Offline,
+}
+
+/// `PresenceUpdate` dispatch payload and element of `Ready.presences`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PresenceUpdate {
+    pub client_id: Snowflake,
+    #[serde(default)]
+    pub status: PresenceStatus,
+}
+
+/// `ClientKicked` dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ClientKicked {
+    pub client: Client,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `ClientBanned` dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ClientBanned {
+    pub client: Client,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `GET /server` response body.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ServerInfo {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
 }
 
 /// A live screen-share stream entry in `Ready.streams`.
@@ -380,9 +440,11 @@ pub struct Ready {
     pub clients: Vec<Client>,
     pub voice_states: Vec<VoiceState>,
     pub channels: Vec<Channel>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub presences: Vec<PresenceUpdate>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub streams: Vec<ReadyStream>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub rings: Vec<ReadyRing>,
 }
 
@@ -604,16 +666,22 @@ mod tests {
                 id: Snowflake::parse("10").unwrap(),
                 name: "general".into(),
                 channel_type: ChannelType::Thread,
+                position: Some(0),
+                participant_ids: Vec::new(),
             },
             Channel {
                 id: Snowflake::parse("20").unwrap(),
                 name: "Lobby".into(),
                 channel_type: ChannelType::Voice,
+                position: Some(1),
+                participant_ids: Vec::new(),
             },
             Channel {
                 id: Snowflake::parse("30").unwrap(),
                 name: "Alice".into(),
                 channel_type: ChannelType::Dm,
+                position: None,
+                participant_ids: vec![Snowflake::parse("1").unwrap()],
             },
         ];
         assert!(find_callable_channel(&channels, "10").is_none());
@@ -656,5 +724,63 @@ mod tests {
             serde_json::to_value(&moved).unwrap(),
             json!({ "channel_id": "55" })
         );
+    }
+
+    #[test]
+    fn ready_and_directory_dispatches_parse_optional_fields_and_nulls() {
+        let ready: Ready = serde_json::from_value(json!({
+            "clients": [
+                { "id": "1", "name": "alice", "avatar": "/files/avatars/1/a.png" },
+                { "id": "2", "name": "bob", "avatar": "" }
+            ],
+            "voice_states": [],
+            "channels": [
+                { "id": "10", "name": "Lobby", "type": "voice", "position": 2, "participant_ids": null },
+                { "id": "20", "name": "dm", "type": "dm", "participant_ids": ["1", "2"] }
+            ],
+            "presences": [
+                { "client_id": "1", "status": "online" },
+                { "client_id": "2", "status": "do_not_disturb" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            ready.clients[0].avatar.as_deref(),
+            Some("/files/avatars/1/a.png")
+        );
+        assert_eq!(ready.clients[1].avatar.as_deref(), Some(""));
+        assert_eq!(ready.channels[0].position, Some(2));
+        assert!(ready.channels[0].participant_ids.is_empty());
+        assert_eq!(ready.channels[1].position, None);
+        assert_eq!(ready.channels[1].participant_ids.len(), 2);
+        assert_eq!(ready.presences.len(), 2);
+        assert_eq!(ready.presences[0].status, PresenceStatus::Online);
+        assert_eq!(ready.presences[1].status, PresenceStatus::DoNotDisturb);
+
+        let kicked: ClientKicked = serde_json::from_value(json!({
+            "client": { "id": "2", "name": "bob" },
+            "reason": "afk"
+        }))
+        .unwrap();
+        assert_eq!(kicked.client.id.as_str(), "2");
+        assert_eq!(kicked.reason.as_deref(), Some("afk"));
+
+        let banned: ClientBanned = serde_json::from_value(json!({
+            "client": { "id": "2", "name": "bob" },
+            "expires_at": 1_800_000_000_000u64,
+            "reason": null
+        }))
+        .unwrap();
+        assert_eq!(banned.client.id.as_str(), "2");
+        assert_eq!(banned.expires_at, Some(1_800_000_000_000));
+        assert_eq!(banned.reason, None);
+
+        let info: ServerInfo = serde_json::from_value(json!({
+            "name": "Home",
+            "version": "1.2.3"
+        }))
+        .unwrap();
+        assert_eq!(info.name, "Home");
+        assert_eq!(info.version, "1.2.3");
     }
 }

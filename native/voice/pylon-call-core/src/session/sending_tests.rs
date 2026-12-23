@@ -183,6 +183,8 @@ impl State {
             }})
         };
         match what {
+            // Omitting `channel_id` updates mute/deafen flags without changing channel membership.
+            op::VOICE_STATE_UPDATE if data.get("channel_id").is_none() => {}
             op::VOICE_STATE_UPDATE => match data["channel_id"].as_str() {
                 None => {
                     self.log.push("op 5 out".into());
@@ -600,21 +602,12 @@ impl Call {
         let mut config = BusConfig::for_host("localhost");
         config.ws_url = servers.ws_url.clone();
         config.base_delay = Duration::from_millis(200);
-        let mut link = Link {
-            events: EventBus::start(tls.clone(), account.clone(), config),
-            proactive_refresh: None,
-            voice: None,
-            voice_heard: Heard::now(),
-            media: None,
-            mic: None,
-            device: None,
-            speaking: None,
-            commands: Commands::new(Some(received)),
-            interrupt: watch::channel(false).1,
-            stop_at: None,
-            nonces: 0,
-            declared: false,
-        };
+        let mut link = Link::new(
+            EventBus::start(tls.clone(), account.clone(), config),
+            None,
+            Directory::new("localhost"),
+            Commands::new(Some(received)),
+        );
         let told = Arc::new(Mutex::new(Vec::new()));
         let tells = told.clone();
         let software = |_: &DecodeAdapter| GpuAnswer {
@@ -634,13 +627,12 @@ impl Call {
                 feeds: None,
             },
         };
-        let ready = timeout(WAIT, link.ready()).await.unwrap().unwrap().unwrap();
+        let _ready = timeout(WAIT, link.ready()).await.unwrap().unwrap().unwrap();
         let args = args(more);
-        let channel = find_callable_channel(&ready.channels, &args.channel).unwrap();
+        let channel = link.directory.find_callable_channel(&args.channel).unwrap();
         let me = Snowflake::parse(ME).unwrap();
-        let entering = enter_with(
-            &mut link, &tls, account, &ready, &me, channel, &args, host, sides,
-        );
+        let setup = CallSetup::from_join(&args, host, sides);
+        let entering = enter_call(&mut link, &tls, account, &me, &channel, setup);
         let entered = timeout(WAIT, entering).await.unwrap().unwrap();
         let (voice, ticket) = entered.expect("the join was stopped");
         Self {
@@ -1130,7 +1122,7 @@ async fn a_dead_path_of_the_share_begins_no_outage_of_the_call_and_is_said_when_
     let dead = Event::IceState(IceState::Disconnected);
     let dead = SendingInput::Share(ShareInput::Engine(sender, Box::new(dead)));
     call.voice.send(|sending, cx| sending.input(dead, cx));
-    call.voice.settle_outage(&call.link);
+    call.voice.settle_outage(&mut call.link).unwrap();
     assert_eq!(call.voice.sending.out(), ["share"]);
     assert!(call.voice.outage.is_none(), "an outage began");
     assert_eq!(call.voice.pending().get(Timer::GiveUp), None);

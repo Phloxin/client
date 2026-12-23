@@ -24,8 +24,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     crash::{resolve_data_dir, unbiased_now_ms, wall_now_ms},
     heartbeat::{HeartbeatSnapshot, WorkerPhase, write_atomic},
-    program::Program,
+    program::{OnThirdFailure, Program},
 };
+
+/// Exit status returned by a worker in safe mode to request a fresh normal worker with video on
+/// without altering the crash history.
+pub const RESTART_NORMAL_EXIT_CODE: u8 = 75;
 
 const SESSION_HEARTBEAT_TIMEOUT_MS: u64 = 5_000;
 const WINDOW_HEARTBEAT_TIMEOUT_MS: u64 = 15_000;
@@ -33,11 +37,15 @@ const STARTUP_GRACE_MS: u64 = 12_000;
 const CRASH_WINDOW_MS: u64 = 60_000;
 const SUSPEND_WALL_JUMP_MS: u64 = 5_000;
 const SUSPEND_UNBIASED_MAX_MS: u64 = 2_000;
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// A look at the worker that comes this long after the one before was held up itself.
+const LATE_LOOK_MS: u64 = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RestartDecision {
     RestartFull,
     RestartAudioOnly { banner: String },
+    SayWhy { reason: String },
     Stop { reason: String },
 }
 
@@ -84,12 +92,16 @@ impl SupervisorPolicy {
                     "Recovered in audio-only safe mode after repeated crash ({reason})"
                 ),
             },
-            _ => RestartDecision::Stop {
-                reason: format!(
+            _ => {
+                let reason = format!(
                     "Stopping after 3 worker failures within 60 s (last: {reason}). Check {}.",
                     self.program.crash_log
-                ),
-            },
+                );
+                match self.program.on_third_failure {
+                    OnThirdFailure::Stop => RestartDecision::Stop { reason },
+                    OnThirdFailure::SayWhy => RestartDecision::SayWhy { reason },
+                }
+            }
         }
     }
 }
@@ -337,10 +349,38 @@ pub fn run_supervisor(
             worker.state_file,
             worker.audio_only,
             worker.banner,
+            worker.after_crashes,
         ));
         command
     });
     ExitCode::from(code)
+}
+
+/// Optional per-run supervisor log file (`logs/client-supervisor.log` for `OnThirdFailure::SayWhy`).
+struct SupervisorLog {
+    file: Option<fs::File>,
+}
+
+impl SupervisorLog {
+    fn open(program: Program, data_dir: &Path) -> Self {
+        if program.on_third_failure != OnThirdFailure::SayWhy {
+            return Self { file: None };
+        }
+        let path = data_dir.join("logs").join("client-supervisor.log");
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file = fs::File::create(path).ok();
+        Self { file }
+    }
+
+    fn line(&mut self, msg: &str) {
+        eprintln!("{msg}");
+        if let Some(file) = self.file.as_mut() {
+            let _ = writeln!(file, "{msg}");
+            let _ = file.flush();
+        }
+    }
 }
 
 /// What the next worker is started with.
@@ -349,6 +389,7 @@ struct WorkerStart<'a> {
     state_file: &'a Path,
     audio_only: bool,
     banner: Option<&'a str>,
+    after_crashes: Option<&'a str>,
 }
 
 /// Starts workers with `command` and restarts them as the policy says, until one ends the run.
@@ -358,7 +399,12 @@ fn supervise(
     data_dir: &Path,
     command: impl Fn(&WorkerStart<'_>) -> Command,
 ) -> u8 {
+    let mut log = SupervisorLog::open(program, data_dir);
     let state_file = active_call_path(program, data_dir);
+    // Remove any stale active-call file left behind by a previous power cut before spawning the
+    // first worker so a later crash never attempts to rejoin an old call.
+    let _ = fs::remove_file(&state_file);
+
     let heartbeat = HeartbeatFile::new(data_dir, std::process::id(), wall_now_ms());
     if let Err(why) = heartbeat.try_writing() {
         say_no_heartbeat(program, &why);
@@ -367,6 +413,8 @@ fn supervise(
     let mut policy = SupervisorPolicy::new(program);
     let mut audio_only = false;
     let mut banner: Option<String> = None;
+    let mut after_crashes: Option<String> = None;
+    let mut showing_after_crashes = false;
     let latest_refresh_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let code = loop {
@@ -376,17 +424,22 @@ fn supervise(
             state_file: &state_file,
             audio_only,
             banner: banner.as_deref(),
+            after_crashes: after_crashes.as_deref(),
         });
-        let current_token = latest_refresh_token
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let current_token = if showing_after_crashes {
+            None
+        } else {
+            latest_refresh_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        // Once the supervisor holds an in-memory refresh token, restarted workers receive it over
-        // the private stdin pipe and never inherit `PYLON_PASSWORD`.
-        if current_token.is_some() {
+        // Once the supervisor holds an in-memory refresh token (or is showing the final crash
+        // explanation), spawned workers never inherit `PYLON_PASSWORD`.
+        if current_token.is_some() || showing_after_crashes {
             cmd.env_remove(pylon_call_core::args::PASSWORD_VAR);
         }
         #[cfg(target_os = "windows")]
@@ -397,7 +450,10 @@ fn supervise(
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
-                eprintln!("{} supervisor: failed to spawn worker: {err}", program.name);
+                log.line(&format!(
+                    "{} supervisor: failed to spawn worker: {err}",
+                    program.name
+                ));
                 break 1;
             }
         };
@@ -425,27 +481,67 @@ fn supervise(
         }
         let reason = match end {
             WorkerEnd::Finished(code) => break code,
+            WorkerEnd::RestartNormal => {
+                log.line(&format!(
+                    "{} supervisor: worker requested normal restart with video enabled",
+                    program.name
+                ));
+                audio_only = false;
+                banner = None;
+                after_crashes = None;
+                showing_after_crashes = false;
+                continue;
+            }
             WorkerEnd::Failed(reason) => reason,
         };
+        if showing_after_crashes {
+            log.line(&format!(
+                "{} supervisor: final crash-notice worker failed ({reason}); exiting",
+                program.name
+            ));
+            break 1;
+        }
         match policy.on_worker_failure(unbiased_now_ms(), &reason, monitor.call_over()) {
             RestartDecision::RestartFull => {
-                eprintln!(
-                    "{} supervisor: {reason}; restarting full viewer",
+                log.line(&format!(
+                    "{} supervisor: {reason}; restarting full worker",
                     program.name
-                );
+                ));
                 audio_only = false;
                 banner = Some(format!("Rejoined call after crash ({reason})"));
+                after_crashes = None;
             }
             RestartDecision::RestartAudioOnly { banner: msg } => {
-                eprintln!(
+                log.line(&format!(
                     "{} supervisor: {reason}; restarting audio-only safe mode",
                     program.name
-                );
+                ));
                 audio_only = true;
                 banner = Some(msg);
+                after_crashes = None;
+            }
+            RestartDecision::SayWhy { reason: msg } => {
+                log.line(&format!(
+                    "{} supervisor: {msg}; launching final notice worker",
+                    program.name
+                ));
+                *latest_refresh_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                let _ = fs::remove_file(&state_file);
+                audio_only = true;
+                banner = None;
+                let log_dir = data_dir
+                    .join(program.crash_log)
+                    .parent()
+                    .unwrap_or(data_dir)
+                    .display()
+                    .to_string();
+                after_crashes = Some(format!("{msg} Logs: {log_dir}"));
+                showing_after_crashes = true;
             }
             RestartDecision::Stop { reason: msg } => {
-                eprintln!("{} supervisor: {msg}", program.name);
+                log.line(&format!("{} supervisor: {msg}", program.name));
                 break 1;
             }
         }
@@ -457,6 +553,8 @@ fn supervise(
 enum WorkerEnd {
     /// It ended by itself in a way that is no failure: the supervisor's own exit status.
     Finished(u8),
+    /// Worker asked for a fresh normal worker with video on (safe-mode "Turn video on").
+    RestartNormal,
     /// It died, or was killed as hung, for this reason.
     Failed(String),
 }
@@ -481,6 +579,10 @@ fn watch_worker(
             Ok(Some(status)) if status.success() => return WorkerEnd::Finished(0),
             // Exit code 2 = usage / unsupported platform (e.g. X11 refusal): do not loop.
             Ok(Some(status)) if status.code() == Some(2) => return WorkerEnd::Finished(2),
+            // Exit code 75 = start a fresh normal worker with video on (safe-mode recovery).
+            Ok(Some(status)) if status.code() == Some(i32::from(RESTART_NORMAL_EXIT_CODE)) => {
+                return WorkerEnd::RestartNormal;
+            }
             Ok(Some(status)) => return WorkerEnd::Failed(format!("worker exited with {status}")),
             Ok(None) => {}
             Err(err) => return WorkerEnd::Failed(format!("wait error: {err}")),
@@ -507,7 +609,14 @@ fn watch_worker(
                 return WorkerEnd::Failed(reason);
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let looked = unbiased_now_ms();
+        std::thread::sleep(LOOK_EVERY);
+        // Beats that grew old while this process stood still itself say nothing about the worker:
+        // both processes were stopped together.
+        let now = unbiased_now_ms();
+        if now.saturating_sub(looked) > LATE_LOOK_MS {
+            monitor.grant_grace(now);
+        }
     }
 }
 
@@ -525,8 +634,9 @@ fn build_worker_args(
     state_file: &Path,
     audio_only: bool,
     banner: Option<&str>,
+    after_crashes: Option<&str>,
 ) -> Vec<String> {
-    let mut out = Vec::with_capacity(raw_args.len() + 8);
+    let mut out = Vec::with_capacity(raw_args.len() + 10);
     out.push("--worker".into());
     let mut skip_next = false;
     for arg in raw_args {
@@ -535,8 +645,8 @@ fn build_worker_args(
             continue;
         }
         match arg.as_str() {
-            "--supervisor" | "--worker" | "--no-supervisor" => continue,
-            "--heartbeat-file" | "--state-file" | "--banner" => {
+            "--supervisor" | "--worker" | "--no-supervisor" | "--already-running" => continue,
+            "--heartbeat-file" | "--state-file" | "--banner" | "--after-crashes" => {
                 skip_next = true;
                 continue;
             }
@@ -553,6 +663,10 @@ fn build_worker_args(
     if let Some(b) = banner {
         out.push("--banner".into());
         out.push(b.to_string());
+    }
+    if let Some(reason) = after_crashes {
+        out.push("--after-crashes".into());
+        out.push(reason.to_string());
     }
     out
 }
@@ -1085,13 +1199,185 @@ mod tests {
         if let Some(sign) = does.strip_prefix("calls-until-") {
             call_until_the_supervisor_goes(sign, &pulse, Path::new(&dir));
         }
+        if does == "healthy" {
+            // A call thread and an interface thread that beat every second, as in a call.
+            let _writer =
+                HeartbeatWriter::start(Program::VIEWER, Arc::clone(&pulse), heartbeat.into())
+                    .unwrap();
+            for _ in 0..30 {
+                pulse.beat_session(unbiased_now_ms());
+                pulse.beat_window(unbiased_now_ms());
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            std::process::exit(0);
+        }
         if does == "refused" {
             pulse.ended("login refused: wrong password");
+        }
+        if does == "restart-75-then-finish" {
+            let count = before.lines().count() + 1;
+            let exit_code = match count {
+                // Two crashes put the supervisor in audio-only safe mode.
+                1 | 2 => 3,
+                // Safe-mode worker requests a normal video-on restart without changing crash count.
+                3 => i32::from(RESTART_NORMAL_EXIT_CODE),
+                // Next crash is still the 3rd within 60 s -> triggers SayWhy.
+                4 => 3,
+                // Final after-crashes worker closes cleanly.
+                _ => 0,
+            };
+            HeartbeatWriter::start(Program::CLIENT, pulse, heartbeat.into())
+                .unwrap()
+                .finish(Duration::from_secs(5));
+            std::process::exit(exit_code);
+        }
+        if does == "say-why-fails-too" {
+            HeartbeatWriter::start(Program::CLIENT, pulse, heartbeat.into())
+                .unwrap()
+                .finish(Duration::from_secs(5));
+            std::process::exit(3);
+        }
+        if does == "check-no-state-file" {
+            let state_exists = Path::new(&dir).join(Program::CLIENT.state_file).exists();
+            fs::write(
+                Path::new(&dir).join("saw-state-file"),
+                if state_exists { "yes" } else { "no" },
+            )
+            .unwrap();
+            HeartbeatWriter::start(Program::CLIENT, pulse, heartbeat.into())
+                .unwrap()
+                .finish(Duration::from_secs(5));
+            std::process::exit(0);
         }
         HeartbeatWriter::start(Program::VIEWER, pulse, heartbeat.into())
             .unwrap()
             .finish(Duration::from_secs(5));
         std::process::exit(if does == "finishes" { 0 } else { 3 });
+    }
+
+    #[test]
+    fn third_failure_with_say_why_launches_final_notice_worker_and_drops_prior_after_crashes_arg() {
+        let mut policy = SupervisorPolicy::new(Program::CLIENT);
+        assert_eq!(
+            policy.on_worker_failure(1_000, "crash-1", None),
+            RestartDecision::RestartFull
+        );
+        assert!(matches!(
+            policy.on_worker_failure(2_000, "crash-2", None),
+            RestartDecision::RestartAudioOnly { .. }
+        ));
+        assert!(matches!(
+            policy.on_worker_failure(3_000, "crash-3", None),
+            RestartDecision::SayWhy { .. }
+        ));
+
+        let args = build_worker_args(
+            &[
+                "--after-crashes".into(),
+                "stale reason".into(),
+                "--server".into(),
+                "example.com".into(),
+            ],
+            Path::new("/tmp/hb.json"),
+            Path::new("/tmp/state.json"),
+            true,
+            None,
+            Some("fresh reason"),
+        );
+        assert!(!args.iter().any(|a| a == "stale reason"), "{args:?}");
+        let after_count = args
+            .iter()
+            .filter(|a| a.as_str() == "--after-crashes")
+            .count();
+        assert_eq!(after_count, 1, "{args:?}");
+        assert!(args.iter().any(|a| a == "fresh reason"), "{args:?}");
+
+        // If the final notice worker also fails, the supervisor exits with 1 after 4 starts.
+        let dir = TestDir::new("say-why-fails");
+        let observed = Arc::new(Mutex::new(Vec::<(bool, bool)>::new()));
+        let obs = Arc::clone(&observed);
+        let code = supervise(Program::CLIENT, &dir.0, |worker| {
+            obs.lock()
+                .unwrap()
+                .push((worker.audio_only, worker.after_crashes.is_some()));
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "supervisor::tests::stand_in_worker_process"])
+                .env(
+                    STAND_IN,
+                    format!("say-why-fails-too|{}", worker.heartbeat_file.display()),
+                )
+                .env(STAND_IN_DIR, &dir.0);
+            command
+        });
+        assert_eq!(code, 1);
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![
+                (false, false), // initial worker (crash 1)
+                (false, false), // restart full (crash 2)
+                (true, false),  // safe mode (crash 3)
+                (true, true),   // final --after-crashes worker (fails too -> exit)
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_status_75_restarts_normal_worker_without_changing_crash_history() {
+        let dir = TestDir::new("exit-75");
+        let observed = Arc::new(Mutex::new(Vec::<(bool, bool)>::new()));
+        let obs = Arc::clone(&observed);
+        let code = supervise(Program::CLIENT, &dir.0, |worker| {
+            obs.lock()
+                .unwrap()
+                .push((worker.audio_only, worker.after_crashes.is_some()));
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "supervisor::tests::stand_in_worker_process"])
+                .env(
+                    STAND_IN,
+                    format!("restart-75-then-finish|{}", worker.heartbeat_file.display()),
+                )
+                .env(STAND_IN_DIR, &dir.0);
+            command
+        });
+        assert_eq!(code, 0);
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![
+                (false, false), // start 1 -> crash 1
+                (false, false), // start 2 -> crash 2
+                (true, false),  // start 3 (safe mode) -> exits 75
+                (false, false), // start 4 (fresh normal worker with video on) -> crash 3
+                (true, true),   // start 5 (final --after-crashes worker) -> exits 0
+            ]
+        );
+    }
+
+    #[test]
+    fn supervisor_removes_leftover_state_file_before_spawning_first_worker() {
+        let dir = TestDir::new("leftover-state");
+        let stale = dir.0.join(Program::CLIENT.state_file);
+        fs::write(&stale, b"{\"stale\":true}").unwrap();
+        assert!(stale.exists());
+
+        let code = supervise(Program::CLIENT, &dir.0, |worker| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "supervisor::tests::stand_in_worker_process"])
+                .env(
+                    STAND_IN,
+                    format!("check-no-state-file|{}", worker.heartbeat_file.display()),
+                )
+                .env(STAND_IN_DIR, &dir.0);
+            command
+        });
+        assert_eq!(code, 0);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("saw-state-file")).unwrap(),
+            "no"
+        );
+        assert!(!stale.exists());
     }
 
     /// Supervises stand-in workers that do `does`: the exit status and how many were started.
@@ -1254,5 +1540,54 @@ mod tests {
         let (ran_on, told) = kill_the_supervisor_of_a_call("its-process-ends");
         assert!(ran_on.is_some(), "the worker went on");
         assert_eq!(told, "Leave");
+    }
+
+    /// Stops the supervisor and its worker together for `stopped` (the same signal sequence as
+    /// stopping and resuming a foreground terminal job) after startup grace has elapsed, then
+    /// returns how many workers were started and whatever the supervisor wrote to stderr.
+    #[cfg(target_os = "linux")]
+    fn stop_and_continue_the_job(stopped: Duration) -> (usize, String) {
+        use std::{io::Read as _, os::unix::process::CommandExt as _};
+        let dir = TestDir::new(&format!("job-{}", stopped.as_millis()));
+        let mut supervisor = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supervisor::tests::stand_in_supervisor_process"])
+            .arg("--nocapture")
+            .env(STAND_IN_SUPERVISOR, "healthy")
+            .env(STAND_IN_DIR, &dir.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = -(supervisor.id() as i32);
+        // Wait past the 12 s startup grace so heartbeat timeouts are active.
+        std::thread::sleep(Duration::from_millis(13_300));
+        // SAFETY: signals are sent only to the process group created by this test.
+        unsafe { libc::kill(group, libc::SIGSTOP) };
+        std::thread::sleep(stopped);
+        // SAFETY: as above.
+        unsafe { libc::kill(group, libc::SIGCONT) };
+        std::thread::sleep(Duration::from_secs(3));
+        let starts = fs::read_to_string(dir.0.join("starts")).unwrap();
+        let starts = starts.lines().count();
+        // SAFETY: as above; terminates only this test's process group.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        supervisor.wait().unwrap();
+        let mut said = String::new();
+        let _ = supervisor.stderr.take().unwrap().read_to_string(&mut said);
+        (starts, said)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_job_that_was_stopped_with_its_supervisor_goes_on_with_the_same_worker() {
+        let (starts, said) = stop_and_continue_the_job(Duration::from_secs(7));
+        assert_eq!(
+            starts,
+            1,
+            "worker must not be restarted after both processes stopped together; supervisor said: {:?}",
+            said.trim()
+        );
     }
 }

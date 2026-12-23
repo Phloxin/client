@@ -27,6 +27,8 @@ pub use stage::{DecodeNotice, DecodePolicy, DecodeStage, DecodeStats, DecoderInf
 pub use surface::{HOST_SURFACES, Nv12Picture, Nv12Planes, Nv12PlanesRef, PRESENT_SURFACES, SINK_SURFACES, Surface, SurfaceHandle, UploadPool};
 #[cfg(target_os = "linux")]
 pub use surface::DmaBufPlaneHandle;
+#[cfg(all(target_os = "linux", feature = "decode"))]
+pub use crate::video::linux::va_vpp::{VaRgbFormat, VaRgbSurface, VaVppRgb};
 
 /// Bounds on a decoded picture's size: at most `side` pixels wide or tall, and at most `pixels` in
 /// area.

@@ -34,7 +34,7 @@ use pylon_media::{
         present::{DisplaySample, PresentationFeedback, PresentationFlags, PresentedFrame},
     },
 };
-use pylon_video_output::{BufferKey, Rect};
+use pylon_video_output::BufferKey;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use windows::{
     Win32::{
@@ -103,7 +103,7 @@ use crate::{
     TilePlacement, TileView, Unshown, VideoLayerConfig, VideoLayerError, VideoLayerStats,
     ViewCache,
     color::{ColorMatrix, ColorRange, ResolvedColor, resolve_color, yuv_to_rgb_rows},
-    layout::{PhysicalRect, clamp_source_crop, fit_picture, is_shrink, snap_physical},
+    dcomp_placement::{PlaceAction, TileVisualState, VisualUpdate},
     stats::AtomicStats,
 };
 
@@ -179,18 +179,55 @@ struct TileVisual {
     instance: u64,
     visual: IDCompositionVisual,
     clip: IDCompositionRectangleClip,
-    placement: Option<TilePlacement>,
-    last_phys: Option<PhysicalRect>,
-    content_size: Option<(u32, u32)>,
-    last_visible: Option<Rect>,
-    has_content: bool,
+    state: TileVisualState,
 }
 
 impl TileVisual {
     /// Whether the interface shows the tile.
     fn seen(&self) -> bool {
-        self.placement
-            .is_some_and(|p| p.visible && p.rect.width > 0.0 && p.rect.height > 0.0)
+        self.state.seen()
+    }
+}
+
+fn apply_visual_update(
+    visual: &IDCompositionVisual,
+    clip: &IDCompositionRectangleClip,
+    update: VisualUpdate,
+) -> windows::core::Result<()> {
+    match update {
+        VisualUpdate::Hide => {
+            // SAFETY: collapse clip to empty rectangle so hidden tile shows nothing.
+            unsafe {
+                let _ = clip.SetLeft2(0.0);
+                let _ = clip.SetTop2(0.0);
+                let _ = clip.SetRight2(0.0);
+                let _ = clip.SetBottom2(0.0);
+                let _ = visual.SetClip(clip);
+            }
+            Ok(())
+        }
+        VisualUpdate::Show {
+            crop, transform, ..
+        } => {
+            let matrix = Matrix3x2 {
+                M11: transform.scale_x,
+                M12: 0.0,
+                M21: 0.0,
+                M22: transform.scale_y,
+                M31: transform.translate_x,
+                M32: transform.translate_y,
+            };
+            // SAFETY: COM calls on owned visual and clip objects.
+            unsafe {
+                clip.SetLeft2(crop.x as f32)?;
+                clip.SetTop2(crop.y as f32)?;
+                clip.SetRight2((crop.x + crop.width) as f32)?;
+                clip.SetBottom2((crop.y + crop.height) as f32)?;
+                visual.SetClip(clip)?;
+                visual.SetTransform2(&matrix)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -201,7 +238,6 @@ struct Shared {
     tiles: BTreeMap<TileId, TileVisual>,
     sink_to_tile: HashMap<SinkId, TileId>,
     tile_to_sink: HashMap<TileId, SinkId>,
-    pending_shrink_commit: bool,
     /// Tiles made so far.
     instances: u64,
     /// Of the chains there were at the end, for after the composition is gone.
@@ -294,82 +330,13 @@ impl Shared {
                     instance: self.instances,
                     visual,
                     clip,
-                    placement: None,
-                    last_phys: None,
-                    content_size: None,
-                    last_visible: None,
-                    has_content: false,
+                    state: TileVisualState::default(),
                 }
             };
             self.instances += 1;
             self.tiles.insert(tile, tv);
         }
         Ok(self.tiles.get_mut(&tile).expect("tile just inserted"))
-    }
-
-    fn apply_tile_visual(&mut self, tile: TileId) -> windows::core::Result<bool> {
-        let Some(t) = self.tiles.get_mut(&tile) else {
-            return Ok(false);
-        };
-        let Some(p) = t.placement else {
-            return Ok(false);
-        };
-        if !t.seen() {
-            let zero_clip = t.last_phys.is_some();
-            // SAFETY: collapse clip to empty rectangle so hidden tile shows nothing.
-            unsafe {
-                let _ = t.clip.SetLeft2(0.0);
-                let _ = t.clip.SetTop2(0.0);
-                let _ = t.clip.SetRight2(0.0);
-                let _ = t.clip.SetBottom2(0.0);
-                let _ = t.visual.SetClip(&t.clip);
-            }
-            t.last_phys = None;
-            return Ok(zero_clip);
-        }
-
-        let container = snap_physical(p.rect, p.scale);
-        let Some((cw, ch)) = t.content_size else {
-            return Ok(false);
-        };
-        let vis = t.last_visible.unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: cw,
-            height: ch,
-        });
-        let (dst, raw_crop) = fit_picture(container, vis, p.fit);
-        if dst.width <= 0 || dst.height <= 0 {
-            return Ok(false);
-        }
-        let shrunk = t.has_content && is_shrink(t.last_phys, dst);
-        t.last_phys = Some(dst);
-        let Some(crop) = clamp_source_crop(raw_crop, cw, ch) else {
-            return Ok(false);
-        };
-
-        let sx = dst.width as f32 / crop.width as f32;
-        let sy = dst.height as f32 / crop.height as f32;
-        let tx = dst.x as f32 - (crop.x as f32) * sx;
-        let ty = dst.y as f32 - (crop.y as f32) * sy;
-        let matrix = Matrix3x2 {
-            M11: sx,
-            M12: 0.0,
-            M21: 0.0,
-            M22: sy,
-            M31: tx,
-            M32: ty,
-        };
-        // SAFETY: COM calls on owned visual and clip objects.
-        unsafe {
-            t.clip.SetLeft2(crop.x as f32)?;
-            t.clip.SetTop2(crop.y as f32)?;
-            t.clip.SetRight2((crop.x + crop.width) as f32)?;
-            t.clip.SetBottom2((crop.y + crop.height) as f32)?;
-            t.visual.SetClip(&t.clip)?;
-            t.visual.SetTransform2(&matrix)?;
-        }
-        Ok(shrunk)
     }
 
     fn remove_tile(&mut self, tile: TileId) {
@@ -566,7 +533,6 @@ impl WindowsVideoLayer {
                 tiles: BTreeMap::new(),
                 sink_to_tile: HashMap::new(),
                 tile_to_sink: HashMap::new(),
-                pending_shrink_commit: false,
                 instances: 0,
                 handles_to_close: Vec::new(),
             }))
@@ -647,58 +613,65 @@ impl PlatformLayer for WindowsVideoLayer {
         let Ok(tv) = s.ensure_tile(tile) else {
             return;
         };
-        if tv.placement == Some(placement) {
-            return;
-        }
-        let was_seen = tv.seen();
-        tv.placement = Some(placement);
-        let unhidden = tv.seen() && !was_seen;
-        match s.apply_tile_visual(tile) {
-            Ok(true) => {
-                // Shrinking: defer dcomp.Commit() until after GPUI's window.present() (Ruling 84).
-                s.pending_shrink_commit = true;
+        let result = tv.state.place(placement);
+        match result.action {
+            PlaceAction::Unchanged | PlaceAction::Deferred => {
+                // Shrinking or hiding leaves the live visual untouched until `commit_deferred()`
+                // runs after GPUI's `window.present()`, so immediate commits on other tiles cannot
+                // flush this shrink early.
             }
-            Ok(false) => {
-                // Growing / initial / move-only: commit immediately.
-                s.pending_shrink_commit = false;
-                s.commit();
-            }
-            Err(err) => {
-                self.stats
-                    .set_last_error(format!("tile visual update failed: {err}"));
+            PlaceAction::ApplyAndCommit(update) => {
+                // Growing, appearing, or move-only: update this tile's visual and commit now.
+                let applied = match update {
+                    Some(update) => apply_visual_update(&tv.visual, &tv.clip, update),
+                    None => Ok(()),
+                };
+                match applied {
+                    Ok(()) => s.commit(),
+                    Err(err) => {
+                        self.stats
+                            .set_last_error(format!("tile visual update failed: {err}"));
+                    }
+                }
             }
         }
         drop(s);
-        if unhidden {
+        if result.unhidden {
             let _ = self.tx.send(Msg::TilesChanged);
         }
     }
 
     fn tile_content_size(&self, tile: TileId) -> Option<(u32, u32)> {
         let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let t = s.tiles.get(&tile)?;
-        if !t.has_content {
-            return None;
-        }
-        let (w, h) = t
-            .last_visible
-            .map(|v| (v.width, v.height))
-            .or(t.content_size)?;
-        if w > 0 && h > 0 { Some((w, h)) } else { None }
+        s.tiles.get(&tile)?.state.tile_content_size()
     }
 
     fn set_client_inset(&self, _x: f32, _y: f32) {}
 
     fn commit_deferred(&self) {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.pending_shrink_commit {
-            return;
+        let mut any = false;
+        let mut first_err = None;
+        for tv in s.tiles.values_mut() {
+            if let Some(update) = tv.state.apply_deferred() {
+                if let Err(err) = apply_visual_update(&tv.visual, &tv.clip, update)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                any = true;
+            }
         }
-        s.pending_shrink_commit = false;
-        s.commit();
-        self.stats
-            .deferred_shrink_commits
-            .fetch_add(1, Ordering::Relaxed);
+        if let Some(err) = first_err {
+            self.stats
+                .set_last_error(format!("deferred tile visual update failed: {err}"));
+        }
+        if any {
+            s.commit();
+            self.stats
+                .deferred_shrink_commits
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn set_feedback(&self, feedback: Arc<dyn PresentationFeedback>) {
@@ -1191,10 +1164,9 @@ fn run_dcomp_loop(
                             }
                         };
                         if set_res.is_ok() {
-                            tv.content_size = Some(out_size);
-                            tv.last_visible = Some(vis);
-                            tv.has_content = true;
-                            let _ = s.apply_tile_visual(tile_id);
+                            if let Some(update) = tv.state.on_content_bound(out_size, vis) {
+                                let _ = apply_visual_update(&tv.visual, &tv.clip, update);
+                            }
                             s.commit();
                         }
                     }
@@ -1202,10 +1174,11 @@ fn run_dcomp_loop(
                     drop(s);
                     drop(old);
                 } else if let Some(tv) = s.tiles.get_mut(&tile_id)
-                    && tv.last_visible != Some(vis)
+                    && let Some(maybe_update) = tv.state.on_visible_rect_changed(vis)
                 {
-                    tv.last_visible = Some(vis);
-                    let _ = s.apply_tile_visual(tile_id);
+                    if let Some(update) = maybe_update {
+                        let _ = apply_visual_update(&tv.visual, &tv.clip, update);
+                    }
                     s.commit();
                 }
             }
@@ -1258,7 +1231,7 @@ fn run_dcomp_loop(
         unsafe {
             let _ = tv.visual.SetContent(None::<&IUnknown>);
         }
-        tv.has_content = false;
+        tv.state.on_content_detached();
     }
     let handles: Vec<SurfaceHandle> = chains.drain().filter_map(TileChain::into_handle).collect();
     s.handles_to_close.extend(handles);
@@ -1275,8 +1248,7 @@ fn handle_sink_removed(sink: SinkId, shared: &Arc<Mutex<Shared>>, chains: &mut P
             unsafe {
                 let _ = tv.visual.SetContent(None::<&IUnknown>);
             }
-            tv.has_content = false;
-            tv.content_size = None;
+            tv.state.on_content_detached();
         }
         s.commit();
         // Not before the visual has let go of its content.

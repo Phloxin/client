@@ -17,6 +17,8 @@ use std::{
 pub enum Timer {
     /// The outage has lasted too long: the stay ends.
     GiveUp,
+    /// Backend reported `channel_id: null`; waiting briefly for a voice close code before ending.
+    TakenOut,
     /// A request the node has left unanswered for the matcher's timeout.
     Request,
     /// A resume or a new session not taken up in time.
@@ -47,6 +49,8 @@ pub enum Timer {
     Lists,
     /// The uplink divided again, and what we send reported, while we send video.
     Uplink,
+    /// Periodic 1-second emission of connection quality stats (RTT and packet loss).
+    Quality,
 }
 
 /// What acting on a deadline needs of the session.
@@ -63,8 +67,9 @@ pub enum Needs {
 impl Timer {
     /// Every timer, in the order a turn acts on those that are due: what ends the stay or the
     /// session first.
-    pub const ALL: [Timer; 16] = [
+    pub const ALL: [Timer; 18] = [
         Timer::GiveUp,
+        Timer::TakenOut,
         Timer::Request,
         Timer::Handshake,
         Timer::Ticket,
@@ -80,6 +85,7 @@ impl Timer {
         Timer::Camera,
         Timer::Lists,
         Timer::Uplink,
+        Timer::Quality,
     ];
 
     fn index(self) -> usize {
@@ -95,6 +101,7 @@ impl Timer {
             Timer::SinkRetry => Needs::AttachedReady,
             Timer::Speaking => Needs::Attached,
             Timer::GiveUp
+            | Timer::TakenOut
             | Timer::Request
             | Timer::Handshake
             | Timer::Ticket
@@ -107,7 +114,8 @@ impl Timer {
             | Timer::Share
             | Timer::Camera
             | Timer::Lists
-            | Timer::Uplink => Needs::Nothing,
+            | Timer::Uplink
+            | Timer::Quality => Needs::Nothing,
         }
     }
 }

@@ -1,11 +1,18 @@
 // What stands between a GPUI window and the video layer under it: the window's handles the layer is
-// opened with, the layer's output for the call, and the see-through holes in the interface that
-// the layer's pictures show through.
+// opened with, the layer's output for the call, the active layer handle shared across recoveries,
+// and the see-through holes in the interface that the layer's pictures show through.
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 use gpui::{Bounds, IntoElement, Pixels, Window, canvas, fill, point, prelude::*, px, rgba, size};
-use pylon_call_core::CustomVideoOutput;
+use pylon_call_core::{
+    CustomVideoOutput, DecodeAdapter, GpuDevice, VideoDevice, VideoOutputBuilder,
+};
 use pylon_video_layer::{
     LogicalRect, ScaleFit, TileId, TilePlacement, VideoLayerConfig, VideoLayerHandle,
     fit_logical_contain,
@@ -56,6 +63,58 @@ pub fn output_on(layer: VideoLayerHandle) -> CustomVideoOutput {
     }
 }
 
+/// The video layer in use, or none while a lost one is being replaced: what the interface puts in
+/// is what the call's thread takes its video output from.
+pub struct CurrentLayer<L>(Arc<Mutex<Option<L>>>);
+
+impl<L> Clone for CurrentLayer<L> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<L: Clone> CurrentLayer<L> {
+    pub fn new(layer: Option<L>) -> Self {
+        Self(Arc::new(Mutex::new(layer)))
+    }
+
+    pub fn get(&self) -> Option<L> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set(&self, layer: Option<L>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = layer;
+    }
+}
+
+/// Gives the call core `output_of` the layer in use each time it asks.
+pub fn video_output_builder<L: Clone + Send + 'static>(
+    current: CurrentLayer<L>,
+    output_of: impl Fn(L) -> CustomVideoOutput + Send + 'static,
+) -> VideoOutputBuilder {
+    Box::new(move |_probe: &_, _adapter: &_| {
+        current
+            .get()
+            .map(&output_of)
+            .ok_or_else(|| "there is no video layer".to_string())
+    })
+}
+
+/// Installs `layer` as the current video layer before running `notify_restart` so the output
+/// builder serves the replacement layer as soon as the call restarts video.
+pub fn use_for_call<L: Clone>(current: &CurrentLayer<L>, layer: L, notify_restart: impl FnOnce()) {
+    current.set(Some(layer));
+    notify_restart();
+}
+
+/// What the call is told that a layer with `device`, opened for `adapter`, shows video from.
+pub fn video_device(device: Option<&GpuDevice>, adapter: DecodeAdapter) -> VideoDevice {
+    match device {
+        Some(device) if !device.is_cpu_only() => VideoDevice::Adapter(adapter),
+        _ => VideoDevice::SoftwareOnly,
+    }
+}
+
 /// The see-through holes in the window's background, where the video layer under it shows.
 pub type Holes = BTreeMap<TileId, Bounds<Pixels>>;
 
@@ -65,11 +124,13 @@ pub fn keep_holes_of(holes: &mut Holes, laid_out: &[TileId]) {
     holes.retain(|tile, _| laid_out.contains(tile));
 }
 
-/// The hole of a tile that is laid out: it fills its parent, puts the tile there in the layer, notes
-/// its place in `holes`, and paints black where the picture does not reach.
+/// The hole of a tile that is laid out: it fills its parent, puts the tile there in the layer
+/// with the requested `fit` (`Contain` for main/grid tiles, `Cover` for thumbnails), notes its
+/// place in `holes`, and paints black where the picture does not reach.
 pub fn hole_element(
     tile_id: TileId,
     z_order: i32,
+    fit: ScaleFit,
     layer: Option<VideoLayerHandle>,
     holes: Rc<RefCell<Holes>>,
 ) -> impl IntoElement {
@@ -94,13 +155,13 @@ pub fn hole_element(
                         scale,
                         visible: true,
                         z_order,
-                        fit: ScaleFit::Contain,
+                        fit,
                     },
                 );
             }
             // Only a picture the layer shows leaves a part of the tile unpainted.
             let content = layer.as_ref().and_then(|l| l.tile_content_size(tile_id));
-            for band in tile_letterbox_bands(bounds, content, scale) {
+            for band in tile_letterbox_bands_for_fit(bounds, content, scale, fit) {
                 window.paint_quad(fill(band, rgba(0x000000ff)));
             }
         },
@@ -109,6 +170,26 @@ pub fn hole_element(
     .left(px(0.0))
     .top(px(0.0))
     .size_full()
+}
+
+/// Computes opaque black bands around a tile hole for either `Contain` or `Cover` scaling.
+///
+/// Until the first frame arrives (`content` is `None` or zero-sized), the entire tile is filled
+/// black so nothing bleeds through. Once frames arrive, `Cover` fills the entire hole with zero
+/// bands, while `Contain` paints letterbox/pillarbox margins.
+pub fn tile_letterbox_bands_for_fit(
+    bounds: Bounds<Pixels>,
+    content: Option<(u32, u32)>,
+    scale: f32,
+    fit: ScaleFit,
+) -> Vec<Bounds<Pixels>> {
+    let Some((cw, ch)) = content.filter(|&(w, h)| w > 0 && h > 0) else {
+        return vec![bounds];
+    };
+    if fit == ScaleFit::Cover {
+        return Vec::new();
+    }
+    tile_letterbox_bands(bounds, Some((cw, ch)), scale)
 }
 
 pub fn tile_letterbox_bands(
@@ -191,6 +272,11 @@ pub fn complement_rects(area: Bounds<Pixels>, holes: &[Bounds<Pixels>]) -> Vec<B
 
 #[cfg(test)]
 mod tests {
+    use pylon_call_core::{
+        CallCommand, DecodeProbe, DecodedFrame, FrameOutput, SinkId, SurfaceLayout,
+    };
+    use tokio::sync::mpsc::unbounded_channel;
+
     use super::*;
 
     fn square(at: f32) -> Bounds<Pixels> {
@@ -264,5 +350,78 @@ mod tests {
             size: size(px(1280.0), px(720.0)),
         };
         assert!(tile_letterbox_bands(exact, Some((1920, 1080)), 1.0).is_empty());
+    }
+
+    #[test]
+    fn cover_fit_fills_entire_tile_once_first_frame_arrives() {
+        let thumb = Bounds {
+            origin: point(px(16.0), px(400.0)),
+            size: size(px(200.0), px(112.0)),
+        };
+        // No picture yet -> whole thumbnail is painted opaque black.
+        assert_eq!(
+            tile_letterbox_bands_for_fit(thumb, None, 1.0, ScaleFit::Cover),
+            vec![thumb]
+        );
+        // Any non-zero frame size with Cover leaves zero letterbox bands.
+        assert!(
+            tile_letterbox_bands_for_fit(thumb, Some((1280, 960)), 1.0, ScaleFit::Cover).is_empty()
+        );
+        assert!(
+            tile_letterbox_bands_for_fit(thumb, Some((1080, 1920)), 1.5, ScaleFit::Cover)
+                .is_empty()
+        );
+    }
+
+    /// An output of `layer`, told by its layout.
+    fn output_of(layer: SurfaceLayout) -> CustomVideoOutput {
+        struct Nothing;
+        impl FrameOutput<DecodedFrame> for Nothing {
+            fn present(&mut self, _frame: pylon_media::video::present::PresentedFrame) {}
+            fn sink_removed(&mut self, _sink: SinkId) {}
+        }
+        CustomVideoOutput {
+            output: Box::new(Nothing),
+            device: None,
+            layout: layer,
+            on_feedback: None,
+        }
+    }
+
+    #[test]
+    fn after_a_recovery_the_call_is_told_and_gets_the_output_of_the_new_layer() {
+        let (first, second) = (SurfaceLayout::Linear, SurfaceLayout::DriverDefault);
+        let current = CurrentLayer::new(Some(first));
+        let mut builder = video_output_builder(current.clone(), output_of);
+        let mut ask = || {
+            let probe = DecodeProbe {
+                decode: Vec::new(),
+                surfaces: true,
+            };
+            builder(&probe, &DecodeAdapter::System).map(|output| output.layout)
+        };
+        assert_eq!(ask(), Ok(first));
+
+        let (commands, mut told) = unbounded_channel();
+        use_for_call(&current, second, || {
+            let _ = commands.send(CallCommand::RestartVideo);
+        });
+        assert_eq!(ask(), Ok(second));
+        assert!(matches!(told.try_recv(), Ok(CallCommand::RestartVideo)));
+
+        // While a lost layer has no successor there is no output, rather than a dead one.
+        current.set(None);
+        assert!(ask().is_err());
+    }
+
+    #[test]
+    fn a_layer_without_a_gpu_has_video_decoded_in_software() {
+        let adapter = || DecodeAdapter::Named("/dev/dri/renderD129".into());
+        let cpu = GpuDevice::software_only();
+        assert_eq!(
+            video_device(Some(&cpu), adapter()),
+            VideoDevice::SoftwareOnly
+        );
+        assert_eq!(video_device(None, adapter()), VideoDevice::SoftwareOnly);
     }
 }

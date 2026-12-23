@@ -39,6 +39,11 @@ const NAMED_KEYS: &[&str] = &[
     "MediaStop",
     "MediaNextTrack",
     "MediaPreviousTrack",
+    // Mouse side buttons and single modifier keys (Windows raw input).
+    "XButton1",
+    "XButton2",
+    "Ctrl",
+    "Alt",
     // The rest.
     "Backspace",
     "CapsLock",
@@ -83,6 +88,14 @@ impl KeyName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn is_mouse_button(&self) -> bool {
+        matches!(self.0.as_str(), "XButton1" | "XButton2")
+    }
+
+    pub fn is_standalone_modifier(&self) -> bool {
+        matches!(self.0.as_str(), "Ctrl" | "Alt")
+    }
 }
 
 /// A key with its modifiers, written "Ctrl+Shift+F9": the modifiers in the order AltGr or Ctrl,
@@ -122,6 +135,11 @@ impl KeyCombo {
             if std::mem::replace(modifier, true) {
                 return None;
             }
+        }
+        if combo.key.is_standalone_modifier()
+            && (combo.ctrl || combo.alt || combo.alt_gr || combo.shift || combo.meta)
+        {
+            return None;
         }
         Some(combo)
     }

@@ -1,4 +1,6 @@
 pub mod color;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod dcomp_placement;
 pub mod layout;
 pub mod recovery;
 pub mod stats;

@@ -7,18 +7,23 @@ publish = false
 [dependencies]
 gpui = { path = "../vendor/gpui/crates/gpui", default-features = false, features = ["font-kit", "wayland"] }
 pylon-call-core = { path = "../../voice/pylon-call-core" }
+pylon-media = { path = "../../media-engine/pylon-media", features = ["audio", "decode"] }
 pylon-video-layer = { path = "../pylon-video-layer" }
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "inhibit"] }
+futures-lite = "2"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_System_Power",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
 ] }

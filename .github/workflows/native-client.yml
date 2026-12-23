@@ -76,8 +76,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             nasm meson ninja-build pkg-config patchelf cmake \
+            dbus desktop-file-utils \
             libva-dev libdrm-dev libegl-dev libclang-dev libpipewire-0.3-dev \
             libxkbcommon-dev libfontconfig1-dev libfreetype-dev libwayland-dev libvulkan-dev
+
+      - name: Validate Linux desktop entry
+        if: runner.os == 'Linux'
+        run: desktop-file-validate native/client/pylon-client/assets/linux/app.pylon.client.native.desktop
 
       - name: Read the runner's distribution (Linux)
         id: os-release

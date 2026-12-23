@@ -542,12 +542,18 @@ impl Worker {
         self.picture_lost(why, now);
     }
 
-    /// A picture is lost: nothing but a key picture follows, asked for now.
+    /// A picture is lost: nothing but a key picture follows, asked for now unless a request is
+    /// already in flight within `KEY_FRAME_INTERVAL`.
     fn picture_lost(&mut self, why: &'static str, now: Instant) {
         VideoCounters::add(&self.counters.frames_dropped_incomplete, 1);
-        self.need_key = true;
+        let waiting = std::mem::replace(&mut self.need_key, true);
         self.log_dropped(why);
-        self.ask_key_frame(true, now);
+        // Another loss before the answer to a recent request: queuing a second request now would
+        // send a redundant one after the key picture arrives. If none comes, `ask_again` retries.
+        match self.asked.filter(|at| waiting && now.saturating_duration_since(*at) < KEY_FRAME_INTERVAL) {
+            Some(asked) => (self.ask_wait, self.ask_at) = (KEY_FRAME_INTERVAL, asked + KEY_FRAME_INTERVAL),
+            None => self.ask_key_frame(true, now),
+        }
     }
 
     /// Opens one layer frame and adds it to its picture.
@@ -728,7 +734,7 @@ impl Worker {
             // all. Past the wait for a missing one its end is lost: a late resend may still finish
             // it, so it is kept, and a key frame asked for.
             if !self.asked_since_the_last_packet() {
-                return self.last_packet.map(|came| came + self.buffer.single_wait());
+                return self.last_packet.map(|came| came + self.buffer.single_wait().max(KEY_FRAME_INTERVAL));
             }
             return Some(self.ask_at);
         }

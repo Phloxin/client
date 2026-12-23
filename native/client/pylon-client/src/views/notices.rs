@@ -1,0 +1,340 @@
+// Top-of-window priority banner (`Changed::BANNER`) and floating stage notices (`Changed::OVERLAY`).
+
+use std::{rc::Rc, time::Instant};
+
+use gpui::{
+    AnyElement, App, Context, CursorStyle, Entity, FontWeight, MouseButton, SharedString, Window,
+    deferred, div, prelude::*, px,
+};
+use pylon_client_state::{
+    Action, Banner, BannerAction, BannerKind, Changed, MAX_NOTICES, TimedNotice,
+};
+use pylon_ui::{
+    Icon, theme,
+    widgets::{Button, ButtonSize, ButtonVariant},
+};
+
+use crate::app::{ClientApp, ModelChanged};
+
+type VoidFn = Rc<dyn Fn(&mut Window, &mut App)>;
+type DismissFn = Rc<dyn Fn(u64, &mut Window, &mut App)>;
+
+pub struct BannerView {
+    app: Entity<ClientApp>,
+}
+
+impl BannerView {
+    pub fn new(app: Entity<ClientApp>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&app, |_this, _app, ev: &ModelChanged, cx| {
+            if ev.0.intersects(Changed::BANNER) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self { app }
+    }
+}
+
+impl Render for BannerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(banner) = self.app.read(cx).model().active_banner(Instant::now()) else {
+            return div().into_any_element();
+        };
+
+        let app_turn_on = self.app.clone();
+        let on_turn_video_on: VoidFn = Rc::new(move |_, cx| {
+            app_turn_on.update(cx, |app, cx| app.trigger_turn_video_on(cx));
+        });
+        let app_retry = self.app.clone();
+        let on_retry_video: VoidFn = Rc::new(move |_, cx| {
+            app_retry.update(cx, |app, cx| app.act(Action::RetryVideo, cx));
+        });
+
+        render_banner(banner, on_turn_video_on, on_retry_video)
+    }
+}
+
+fn render_banner(banner: Banner, on_turn_video_on: VoidFn, on_retry_video: VoidFn) -> AnyElement {
+    let (bg, icon, icon_color) = match banner.kind {
+        BannerKind::UpdateRequired | BannerKind::SessionEnded | BannerKind::AfterCrashes => {
+            (theme::danger_tint(), Icon::AlertTriangle, theme::danger())
+        }
+        BannerKind::SafeMode | BannerKind::VideoOff => {
+            (theme::surface(), Icon::AlertTriangle, theme::warning())
+        }
+        BannerKind::VideoRestarting | BannerKind::EventReconnecting => {
+            (theme::surface(), Icon::AlertTriangle, theme::warning())
+        }
+        BannerKind::VideoSoftware => (theme::surface(), Icon::AlertTriangle, theme::info()),
+        BannerKind::RejoinedAfterCrash => (theme::success_tint(), Icon::Check, theme::success()),
+    };
+
+    let action_el = banner.action.map(|act| {
+        let (id, label, handler) = match act {
+            BannerAction::TurnVideoOn => {
+                ("banner-turn-video-on", "Turn video on", on_turn_video_on)
+            }
+            BannerAction::RetryVideo => ("banner-retry-video", "Retry", on_retry_video),
+        };
+        div()
+            .id(SharedString::from(format!("{id}-wrap")))
+            .debug_selector(move || id.to_string())
+            .child(
+                Button::new(id, label)
+                    .variant(ButtonVariant::Primary)
+                    .size(ButtonSize::Sm)
+                    .on_click(move |window, cx| handler(window, cx)),
+            )
+    });
+
+    div()
+        .flex_none()
+        .w_full()
+        .bg(theme::canvas())
+        .child(
+            div()
+                .id("top-banner")
+                .flex_none()
+                .w_full()
+                .px(px(theme::SPACE_4))
+                .py(px(theme::SPACE_2))
+                .bg(bg)
+                .border_b_1()
+                .border_color(theme::border())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::SPACE_3))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::SPACE_2))
+                        .child(icon.render(px(16.0), icon_color))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_SM))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text())
+                                .child(banner.text),
+                        ),
+                )
+                .children(action_el),
+        )
+        .into_any_element()
+}
+
+pub struct NoticesView {
+    app: Entity<ClientApp>,
+}
+
+impl NoticesView {
+    pub fn new(app: Entity<ClientApp>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&app, |_this, _app, ev: &ModelChanged, cx| {
+            if ev.0.intersects(Changed::OVERLAY) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self { app }
+    }
+}
+
+impl Render for NoticesView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let notices = self.app.read(cx).model().ui.notices.clone();
+        if notices.is_empty() {
+            return div().into_any_element();
+        }
+
+        let app = self.app.clone();
+        let on_dismiss: DismissFn = Rc::new(move |id, _, cx| {
+            app.update(cx, |app, cx| app.act(Action::DismissNotice(id), cx));
+        });
+
+        render_notices(&notices, on_dismiss)
+    }
+}
+
+fn render_notices(notices: &[TimedNotice], on_dismiss: DismissFn) -> AnyElement {
+    let skip = notices.len().saturating_sub(MAX_NOTICES);
+    let items: Vec<AnyElement> = notices
+        .iter()
+        .skip(skip)
+        .map(|n| {
+            let id = n.id;
+            let on_dismiss = on_dismiss.clone();
+            let toast_id = SharedString::from(format!("notice-toast-{id}"));
+            let dbg_toast_id = toast_id.clone();
+            div()
+                .id(toast_id)
+                .debug_selector(move || dbg_toast_id.to_string())
+                .max_w(px(340.0))
+                .px(px(theme::SPACE_3))
+                .py(px(theme::SPACE_2))
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::canvas())
+                .border_1()
+                .border_color(theme::border_light())
+                .hover(|s| s.border_color(theme::primary()))
+                .shadow(theme::floating_shadows())
+                .cursor(CursorStyle::PointingHand)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::SPACE_2))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(theme::TEXT_SM))
+                        .text_color(theme::text())
+                        .child(n.text.clone()),
+                )
+                .child(Icon::X.render(px(14.0), theme::text_3()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    on_dismiss(id, window, cx);
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    deferred(
+        div()
+            .absolute()
+            .right(px(theme::SPACE_4))
+            .bottom(px(theme::SPACE_4))
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_2))
+            .children(items),
+    )
+    .with_priority(10)
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::size;
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    struct BannerHarness {
+        banner: Banner,
+        turn_video_on_clicks: Rc<Cell<u32>>,
+        retry_video_clicks: Rc<Cell<u32>>,
+    }
+
+    impl Render for BannerHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let turn = self.turn_video_on_clicks.clone();
+            let retry = self.retry_video_clicks.clone();
+            div().size_full().child(render_banner(
+                self.banner.clone(),
+                Rc::new(move |_, _| turn.set(turn.get() + 1)),
+                Rc::new(move |_, _| retry.set(retry.get() + 1)),
+            ))
+        }
+    }
+
+    struct NoticesHarness {
+        notices: Vec<TimedNotice>,
+        dismissed: Rc<RefCell<Vec<u64>>>,
+    }
+
+    impl Render for NoticesHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let dismissed = self.dismissed.clone();
+            div().size_full().child(render_notices(
+                &self.notices,
+                Rc::new(move |id, _, _| dismissed.borrow_mut().push(id)),
+            ))
+        }
+    }
+
+    #[gpui::test]
+    fn banner_retry_and_turn_video_on_buttons_fire_expected_handlers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let turn_clicks = Rc::new(Cell::new(0));
+        let retry_clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, _cx| {
+            window.resize(size(px(1000.0), px(200.0)));
+            BannerHarness {
+                banner: Banner {
+                    kind: BannerKind::VideoOff,
+                    text: "Video is off (audio continues)".into(),
+                    action: Some(BannerAction::RetryVideo),
+                },
+                turn_video_on_clicks: turn_clicks.clone(),
+                retry_video_clicks: retry_clicks.clone(),
+            }
+        });
+        cx.run_until_parked();
+        let retry_bounds = cx
+            .debug_bounds("banner-retry-video")
+            .expect("retry button bounds");
+        cx.simulate_click(retry_bounds.center(), Default::default());
+        assert_eq!(retry_clicks.get(), 1);
+        assert_eq!(turn_clicks.get(), 0);
+
+        let turn_clicks2 = Rc::new(Cell::new(0));
+        let retry_clicks2 = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, _cx| {
+            window.resize(size(px(1000.0), px(200.0)));
+            BannerHarness {
+                banner: Banner {
+                    kind: BannerKind::SafeMode,
+                    text: "Audio only: Pylon crashed twice".into(),
+                    action: Some(BannerAction::TurnVideoOn),
+                },
+                turn_video_on_clicks: turn_clicks2.clone(),
+                retry_video_clicks: retry_clicks2.clone(),
+            }
+        });
+        cx.run_until_parked();
+        let turn_bounds = cx
+            .debug_bounds("banner-turn-video-on")
+            .expect("turn video on button bounds");
+        cx.simulate_click(turn_bounds.center(), Default::default());
+        assert_eq!(turn_clicks2.get(), 1);
+        assert_eq!(retry_clicks2.get(), 0);
+    }
+
+    #[gpui::test]
+    fn notices_cap_at_three_and_click_dismisses_target_notice(cx: &mut gpui::TestAppContext) {
+        let now = Instant::now();
+        let dismissed = Rc::new(RefCell::new(Vec::new()));
+        let notices = (1..=4)
+            .map(|id| TimedNotice {
+                id,
+                text: format!("Notice {id}"),
+                expires_at: now + Duration::from_secs(5),
+            })
+            .collect();
+
+        let (_, cx) = cx.add_window_view(|window, _cx| {
+            window.resize(size(px(800.0), px(600.0)));
+            NoticesHarness {
+                notices,
+                dismissed: dismissed.clone(),
+            }
+        });
+        cx.run_until_parked();
+
+        // Oldest notice (1) is omitted so at most 3 render.
+        assert!(cx.debug_bounds("notice-toast-1").is_none());
+        assert!(cx.debug_bounds("notice-toast-2").is_some());
+        let b3 = cx.debug_bounds("notice-toast-3").expect("notice 3 bounds");
+        assert!(cx.debug_bounds("notice-toast-4").is_some());
+
+        cx.simulate_click(b3.center(), Default::default());
+        assert_eq!(*dismissed.borrow(), vec![3]);
+    }
+}

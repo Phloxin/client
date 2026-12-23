@@ -729,8 +729,14 @@ impl Session {
     /// packets after it start a new timeline: a new encoder, the next timestamp by its capture
     /// time, the marker as on the first packet.
     fn stop_source(&mut self) -> Option<JoinHandle<Box<dyn AudioSource>>> {
-        let SourceState::Running(running) = std::mem::replace(&mut self.source, SourceState::None) else {
-            return None;
+        let running = match std::mem::replace(&mut self.source, SourceState::None) {
+            SourceState::Running(running) => running,
+            // Preserve waiting or already-stopped sources so a pause before connect or a close
+            // while paused does not drop them.
+            other => {
+                self.source = other;
+                return None;
+            }
         };
         running.control.stop();
         self.stats.frames_dropped_capture += running.dropped.load(Ordering::Relaxed);

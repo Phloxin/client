@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pylon Native
+Comment=Voice and video calls on Pylon
+Exec=pylon-client
+Icon=app.pylon.client.native
+StartupWMClass=app.pylon.client.native
+Terminal=false
+Categories=Network;AudioVideo;

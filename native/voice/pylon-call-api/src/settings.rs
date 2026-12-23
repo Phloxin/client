@@ -268,6 +268,12 @@ impl Default for SoundSettings {
     }
 }
 
+impl SoundSettings {
+    pub fn clamp(&mut self) {
+        self.volume = clamp_finite(self.volume, 0.0, 1.0, 0.5);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InterfaceSettings {
@@ -285,6 +291,12 @@ impl Default for InterfaceSettings {
             sidebar_width: 240.0,
             call_bar_expanded: false,
         }
+    }
+}
+
+impl InterfaceSettings {
+    pub fn clamp(&mut self) {
+        self.sidebar_width = clamp_finite(self.sidebar_width, 180.0, 550.0, 240.0);
     }
 }
 
@@ -361,6 +373,8 @@ impl Default for NativeSettings {
 impl NativeSettings {
     pub fn clamp(&mut self) {
         self.audio.clamp();
+        self.sounds.clamp();
+        self.interface.clamp();
         for server in self.per_server.values_mut() {
             for ov in server.peers.values_mut() {
                 ov.clamp();

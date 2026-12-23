@@ -26,6 +26,7 @@ use std::{
     time::Instant,
 };
 
+use pylon_call_api::{RemoteVideo, TileKey, VideoSource, WatchState};
 use pylon_media::{
     AudioSinkParams, ICE_RESTART_LIMIT, PlayedClocks, RecvEvent, RecvParams, RecvSession,
     SenderReports, SinkE2ee, SinkId, SourceBinding, VideoSinkParams,
@@ -56,7 +57,7 @@ use crate::{
     path::{Change, Death, Flow, PathLoss, PathWatch, restart_settled},
     preview::is_preview,
     report::{Reporter, SinkInfo},
-    sinks::{Landed, Retry, Sinks, Step},
+    sinks::{Grant, Landed, Retry, Sinks, Step, source_tile_key},
     transports::{TransportBudget, TransportSlot},
     view_roles::{
         LayerCapabilities, ViewRole, apply_sink_config, sink_config_changes,
@@ -66,6 +67,9 @@ use crate::{
 };
 
 pub(crate) type SharedVideoOutputBuilder = Arc<Mutex<VideoOutputBuilder>>;
+
+/// Callback receiving the whole list of remote video sources on every change.
+pub(crate) type SourcesSink = Arc<dyn Fn(Vec<RemoteVideo>) + Send + Sync>;
 
 /// The id the next receiving session's first sink gets. A host tells sinks apart by id alone, so
 /// one session's numbering goes on where the session before it stopped.
@@ -189,9 +193,18 @@ pub struct Media {
     media_ready: bool,
     /// Per-sink view roles assigned by the host (`Focused` / `Grid` / `Thumbnail` / `Hidden`).
     view_roles: HashMap<SinkId, ViewRole>,
+    /// Per-tile view roles assigned by the host, applied immediately as sinks are created or
+    /// replaced.
+    tile_view_roles: HashMap<TileKey, ViewRole>,
     /// Whether the host explicitly manages view roles; when `false` (CLI `--watch`), video sinks
     /// default to `ViewRole::Focused` once `media_ready` is true.
     view_roles_explicit: bool,
+    /// Video tiles whose sink or decoder failed until re-watched or replaced.
+    failed_tiles: HashMap<TileKey, String>,
+    /// Optional sink receiving the full remote video list on every change.
+    on_sources: Option<SourcesSink>,
+    /// Last emitted remote video list for change deduplication.
+    last_sources: Vec<RemoteVideo>,
     /// Video sink nodes that need a `RequestKeyFrame`: they recovered from E2EE decrypt drops, or
     /// their decoder is a new one.
     recovery_key_frames: Vec<LocalId>,
@@ -208,6 +221,10 @@ pub struct Media {
     member_names: HashMap<Snowflake, String>,
     /// Current deafened state (re-applied when a new session opens `Reporter`).
     deafened: bool,
+    /// Current stream audio bus gain (re-applied when a new session opens `Reporter`).
+    stream_bus_gain: f32,
+    /// Ramp duration associated with `stream_bus_gain`.
+    stream_bus_ramp: std::time::Duration,
     /// Current master output volume (0..=2).
     master_volume: f32,
     /// Per-peer `(gain, muted)` overrides applied to live and future microphone sinks.
@@ -225,6 +242,8 @@ pub struct Media {
 /// capabilities, active config, and decrypt recovery tracking.
 struct Watched {
     node: LocalId,
+    tile: TileKey,
+    codec_name: String,
     rtp_parameters: Value,
     actions: Vec<(Instant, Action)>,
     caps: LayerCapabilities,
@@ -305,6 +324,11 @@ fn audio_views<'a>(
 }
 
 impl Media {
+    #[cfg(test)]
+    pub fn receiving(&self) -> usize {
+        self.sinks.receiving()
+    }
+
     pub fn new(me: Snowflake, dump: Option<PathBuf>, feeder: Option<Feeder>) -> Self {
         Self {
             me,
@@ -333,7 +357,11 @@ impl Media {
             role_requests: HashMap::new(),
             media_ready: false,
             view_roles: HashMap::new(),
+            tile_view_roles: HashMap::new(),
             view_roles_explicit: false,
+            failed_tiles: HashMap::new(),
+            on_sources: None,
+            last_sources: Vec::new(),
             recovery_key_frames: Vec::new(),
             threads: Vec::new(),
             watch_requests: Vec::new(),
@@ -341,6 +369,8 @@ impl Media {
             ui_events: None,
             member_names: HashMap::new(),
             deafened: false,
+            stream_bus_gain: 1.0,
+            stream_bus_ramp: std::time::Duration::ZERO,
             master_volume: 1.0,
             peer_overrides: HashMap::new(),
             stream_overrides: HashMap::new(),
@@ -361,6 +391,22 @@ impl Media {
         self.ui_events = ui_events;
         self.member_names = member_names;
         self.deafened = deafened;
+        self
+    }
+
+    /// Updates the display name used when announcing new tiles for `client`.
+    pub fn name_member(&mut self, client: Snowflake, name: String) {
+        self.member_names.insert(client, name);
+    }
+
+    pub fn with_sources_sink(mut self, sink: Option<SourcesSink>) -> Self {
+        self.on_sources = sink;
+        self
+    }
+
+    pub fn with_stream_bus(mut self, gain: f32, ramp: std::time::Duration) -> Self {
+        self.stream_bus_gain = gain;
+        self.stream_bus_ramp = ramp;
         self
     }
 
@@ -405,6 +451,8 @@ impl Media {
     }
 
     pub fn set_stream_bus(&mut self, gain: f32, ramp: std::time::Duration) {
+        self.stream_bus_gain = gain;
+        self.stream_bus_ramp = ramp;
         if let Some(reporter) = &self.reporter {
             reporter.set_stream_bus(gain, ramp);
         }
@@ -438,7 +486,10 @@ impl Media {
     /// Diagnostic: other members' video sources of `watch.kinds` are received too.
     pub fn with_watch(mut self, watch: WatchVideo) -> Self {
         let streams = self.sinks.watched_streams();
-        self.sinks = Sinks::watching(watch.kinds.clone()).with_watched_streams(streams);
+        let tiles = self.sinks.watched_tiles();
+        self.sinks = Sinks::watching(watch.kinds.clone())
+            .with_watched_streams(streams)
+            .with_watched_tiles(tiles);
         self.watch = watch;
         self
     }
@@ -465,21 +516,47 @@ impl Media {
         self
     }
 
+    /// Restores explicit tile watch intent and per-tile view roles across a session rebuild.
+    pub fn with_tile_watch_state(
+        mut self,
+        watched_tiles: BTreeSet<TileKey>,
+        tile_view_roles: HashMap<TileKey, ViewRole>,
+    ) -> Self {
+        self.sinks = self.sinks.with_watched_tiles(watched_tiles);
+        self.tile_view_roles = tile_view_roles;
+        self
+    }
+
     /// Current explicit stream watch intent (preserved across reconnects and codec swaps).
     pub fn watched_streams(&self) -> BTreeSet<StreamKey> {
         self.sinks.watched_streams()
+    }
+
+    /// Current explicit tile watch intent (preserved across reconnects and codec swaps).
+    pub fn watched_tiles(&self) -> BTreeSet<TileKey> {
+        self.sinks.watched_tiles()
     }
 
     /// Explicitly starts watching a remote screen share by stream key (`op 9`).
     pub fn watch_stream(&mut self, key: StreamKey, matcher: &mut RequestMatcher) {
         let steps = self.sinks.watch_stream(key, &self.me);
         self.take(steps, matcher);
+        self.emit_sources();
     }
 
     /// Stops explicitly watching a remote screen share (`op 10` and closes its sinks).
     pub fn stop_watching_stream(&mut self, key: &StreamKey, matcher: &mut RequestMatcher) {
         let steps = self.sinks.stop_watching_stream(key);
         self.take(steps, matcher);
+        self.emit_sources();
+    }
+
+    /// Starts or stops watching a remote tile (screen share or camera) by `TileKey`.
+    pub fn watch_tile(&mut self, tile: TileKey, on: bool, matcher: &mut RequestMatcher) {
+        self.failed_tiles.remove(&tile);
+        let steps = self.sinks.watch_tile(tile, on, &self.me);
+        self.take(steps, matcher);
+        self.emit_sources();
     }
 
     /// Updates E2EE `media_ready` gating and applies view-role `ConfigureSink` updates to all
@@ -504,6 +581,18 @@ impl Media {
         self.apply_all_view_roles(matcher);
     }
 
+    /// Assigns per-tile view roles keyed by `TileKey` so newly created or replaced sinks receive
+    /// their role immediately.
+    pub fn set_tile_view_roles(
+        &mut self,
+        roles: HashMap<TileKey, ViewRole>,
+        matcher: &mut RequestMatcher,
+    ) {
+        self.tile_view_roles = roles;
+        self.view_roles_explicit = true;
+        self.apply_all_view_roles(matcher);
+    }
+
     fn desired_view_role(&self, sink: SinkId) -> ViewRole {
         if !self.media_ready {
             return ViewRole::Hidden;
@@ -511,10 +600,70 @@ impl Media {
         if !self.view_roles_explicit {
             return ViewRole::Focused;
         }
+        if let Some(watched) = self.videos.get(&sink)
+            && let Some(&role) = self.tile_view_roles.get(&watched.tile)
+        {
+            return role;
+        }
         self.view_roles
             .get(&sink)
             .copied()
             .unwrap_or(ViewRole::Hidden)
+    }
+
+    /// Builds the current authoritative list of remote video sources in the channel.
+    pub fn remote_videos(&self) -> Vec<RemoteVideo> {
+        let mut by_tile: std::collections::BTreeMap<TileKey, RemoteVideo> =
+            std::collections::BTreeMap::new();
+        for (node, source) in self.sinks.known_videos() {
+            let Some(tile) = source_tile_key(source) else {
+                continue;
+            };
+            let sink = self.sinks.sink_id(node).filter(|id| {
+                self.videos.contains_key(id) && !self.failed_tiles.contains_key(&tile)
+            });
+            let codec = sink
+                .and_then(|id| self.videos.get(&id))
+                .map(|w| w.codec_name.clone())
+                .or_else(|| source.codec.map(|c| format!("{c:?}")));
+            let watch = if let Some(reason) = self.failed_tiles.get(&tile) {
+                WatchState::Failed(reason.clone())
+            } else if sink.is_some() {
+                WatchState::Yes
+            } else if let Some(Grant::Refused(reason)) = source
+                .stream_key
+                .as_ref()
+                .and_then(|k| self.sinks.grant_state(k))
+            {
+                WatchState::Refused(reason.clone())
+            } else if self.sinks.wants(source, &self.me) {
+                WatchState::Asked
+            } else {
+                WatchState::No
+            };
+            by_tile.insert(
+                tile.clone(),
+                RemoteVideo {
+                    tile,
+                    stream: source.stream_key.clone(),
+                    paused: source.paused,
+                    watch,
+                    sink,
+                    codec,
+                },
+            );
+        }
+        by_tile.into_values().collect()
+    }
+
+    fn emit_sources(&mut self) {
+        let next = self.remote_videos();
+        if next != self.last_sources {
+            self.last_sources = next.clone();
+            if let Some(sink) = &self.on_sources {
+                sink(next);
+            }
+        }
     }
 
     fn apply_all_view_roles(&mut self, matcher: &mut RequestMatcher) {
@@ -565,8 +714,10 @@ impl Media {
         self.layer_requests.clear();
         self.recovery_key_frames.clear();
         self.watch_requests.clear();
+        self.failed_tiles.clear();
         let steps = self.sinks.clear_channel();
         self.take(steps, matcher);
+        self.emit_sources();
     }
 
     /// Every video sink's pictures come from `feeds`, when a test has them.
@@ -761,6 +912,13 @@ impl Media {
         std::mem::take(&mut self.watch_requests)
     }
 
+    /// Re-asks every stream watch grant still waiting for a backend answer after an event socket
+    /// reconnect.
+    pub fn ask_watches_again(&mut self, matcher: &mut RequestMatcher) {
+        let steps = self.sinks.unanswered();
+        self.take(steps, matcher);
+    }
+
     /// The backend granted us a watch of the stream `key` (op 13): its sources' sinks are asked
     /// of the node, or the grant is given back when nothing of the stream is wanted any more.
     pub fn watch_granted(&mut self, key: &StreamKey, matcher: &mut RequestMatcher) {
@@ -768,6 +926,7 @@ impl Media {
         emit(json!({ "event": "stream_watch_granted", "stream_key": key }));
         let steps = self.sinks.granted(key);
         self.take(steps, matcher);
+        self.emit_sources();
     }
 
     /// The backend refused us a watch of the stream `key` (op 0): said, and its sources get no
@@ -780,7 +939,13 @@ impl Media {
             "code": code,
             "message": message,
         }));
-        self.sinks.refused(key);
+        let reason = if message.is_empty() {
+            code.to_string()
+        } else {
+            message.to_string()
+        };
+        self.sinks.refused(key, reason);
+        self.emit_sources();
     }
 
     /// The Transport answer: opens the receiving session on it and connects the transport.
@@ -806,9 +971,11 @@ impl Media {
             router_rtp_capabilities,
             transport: dial::media_via(parameters, self.media_via),
             e2ee: true,
-            // Receive video whenever auto-watch kinds, explicit streams, or decoders are enabled.
-            video: !self.watch.kinds.is_empty()
+            // Receive video whenever video reception is enabled, explicit watches exist, or
+            // decoders were probed.
+            video: self.watch.receives()
                 || !self.sinks.watched_streams().is_empty()
+                || !self.sinks.watched_tiles().is_empty()
                 || self.decodes.is_some(),
         };
         let (mut session, opened, events, packets) =
@@ -835,9 +1002,10 @@ impl Media {
             self.stream_overrides.clone(),
         )?;
         reporter.set_master_volume(self.master_volume);
-        if self.deafened {
-            reporter.set_deafened(true);
-        }
+        // The handed-over playback retains its previous deafen and stream-bus state across session
+        // rebuilds, so both values are always restated on the new reporter.
+        reporter.set_deafened(self.deafened);
+        reporter.set_stream_bus(self.stream_bus_gain, self.stream_bus_ramp);
         let talking = reporter.take_talking();
         self.reporter = Some(reporter);
         let (inputs, events) = forward_media(events, notices, talking)?;
@@ -869,7 +1037,7 @@ impl Media {
         &mut self,
         reports: SenderReports,
     ) -> Result<Option<mpsc::Receiver<WatchNotice>>, String> {
-        if self.watch.kinds.is_empty() {
+        if !self.watch.receives() {
             return Ok(None);
         }
         let Some(decodes) = self.decodes.clone() else {
@@ -1029,6 +1197,7 @@ impl Media {
             // view role is visible (`Focused` / `Grid` / `Thumbnail`).
             self.sinks.added_paused(source, node, sink);
             self.apply_view_role(sink, matcher);
+            self.emit_sources();
         } else {
             let resume = matcher.request_synced(Request::ConfigureSink {
                 node,
@@ -1185,10 +1354,20 @@ impl Media {
             .collect();
         actions.sort_by_key(|(at, _)| *at);
         let caps = sink_layer_capabilities(rtp_parameters);
+        let tile = source_tile_key(source).unwrap_or(TileKey {
+            client: source.owner.clone(),
+            source: match source.kind {
+                SourceType::Stream | SourceType::StreamAudio => VideoSource::Screen,
+                _ => VideoSource::Camera,
+            },
+        });
+        self.failed_tiles.remove(&tile);
         self.videos.insert(
             added.id,
             Watched {
                 node,
+                tile,
+                codec_name: added.codec.name().to_string(),
                 rtp_parameters: rtp_parameters.clone(),
                 actions,
                 caps,
@@ -1285,6 +1464,7 @@ impl Media {
             let steps = self.sinks.ensure();
             self.take(steps, matcher);
         }
+        self.emit_sources();
     }
 
     /// Receives `before`, a video sink taken out of the receiving session, under a new id. What
@@ -1463,37 +1643,57 @@ impl Media {
             let steps = self.sinks.add(source, &self.me);
             self.take(steps, matcher);
         }
+        self.emit_sources();
     }
 
     pub fn sources_removed(&mut self, sources: &[Source], matcher: &mut RequestMatcher) {
         for source in sources {
+            if let Some(tile) = source_tile_key(source) {
+                self.failed_tiles.remove(&tile);
+            }
             let steps = self.sinks.remove(&source.node);
             self.take(steps, matcher);
         }
+        self.emit_sources();
     }
 
     pub fn source_replaced(&mut self, old: &NodeId, new: &Source, matcher: &mut RequestMatcher) {
+        if let Some(tile) = source_tile_key(new) {
+            self.failed_tiles.remove(&tile);
+        }
         let steps = self.sinks.replace(old, new, &self.me);
         self.take(steps, matcher);
+        self.emit_sources();
+    }
+
+    pub fn source_updated(&mut self, source: &Source) {
+        self.sinks.source_updated(source);
+        self.emit_sources();
     }
 
     pub fn members_left(&mut self, clients: &[Snowflake], matcher: &mut RequestMatcher) {
         for client in clients {
+            self.failed_tiles.retain(|tile, _| &tile.client != client);
             let steps = self.sinks.member_left(client);
             self.take(steps, matcher);
         }
+        self.emit_sources();
     }
 
-    /// After a snapshot: a wanted source without a sink gets one.
+    /// After a snapshot or a resume: a wanted source without a sink gets one, and desired view
+    /// roles chosen while the voice socket was detached are applied to the node.
     pub fn ensure(&mut self, matcher: &mut RequestMatcher) {
         let steps = self.sinks.ensure();
         self.take(steps, matcher);
+        self.apply_all_view_roles(matcher);
+        self.emit_sources();
     }
 
     /// Closed: our nodes the node closed.
     pub fn closed(&mut self, nodes: &[LocalId], matcher: &mut RequestMatcher) {
         let steps = self.sinks.closed(nodes);
         self.take(steps, matcher);
+        self.emit_sources();
     }
 
     // ─── Keys and events ─────────────────────────────────────────
@@ -1631,7 +1831,7 @@ impl Media {
                     emit(
                         json!({ "event": "video_sink_failed", "sink": sink, "reason": reason, "message": message }),
                     );
-                    self.take_down_video(sink);
+                    self.take_down_video(sink, message);
                 }
                 None
             }
@@ -1698,7 +1898,7 @@ impl Media {
                 if is_preview(sink) {
                     return Some(PreviewNews::Failed(sink));
                 }
-                self.take_down_video(sink);
+                self.take_down_video(sink, message);
             }
         }
         None
@@ -1707,9 +1907,10 @@ impl Media {
     /// A watched sink whose decoding failed leaves the receiving session and makes no more timed
     /// requests; its node stays, so that it is not made again, its row stays in the totals, and it
     /// stays known as a video sink until its source goes.
-    fn take_down_video(&mut self, sink: SinkId) {
+    fn take_down_video(&mut self, sink: SinkId, reason: String) {
         if let Some(watched) = self.videos.get_mut(&sink) {
             watched.actions.clear();
+            self.failed_tiles.insert(watched.tile.clone(), reason);
         }
         if let Some(session) = &mut self.session
             && let Err(error) = session.remove_sink(sink)
@@ -1717,6 +1918,7 @@ impl Media {
             debug!(sink = sink.0, "remove_sink: {error}");
         }
         self.say_gone(sink);
+        self.emit_sources();
         pylon_media::memory::reclaim_unused_heap();
     }
 
@@ -1795,6 +1997,8 @@ impl Media {
         self.videos.clear();
         self.layer_requests.clear();
         self.role_requests.clear();
+        self.failed_tiles.clear();
+        self.emit_sources();
         // The session's end ended every sink's tap and pictures: their threads finish now.
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -1853,7 +2057,8 @@ fn video_kind(kind: SourceType) -> VideoKind {
 pub(crate) fn decode_adapter(watch: &WatchVideo, device: Option<&VideoDevice>) -> DecodeAdapter {
     match device {
         Some(VideoDevice::Adapter(adapter)) => adapter.clone(),
-        Some(VideoDevice::SoftwareOnly) | None => watch
+        Some(VideoDevice::SoftwareOnly) => DecodeAdapter::System,
+        None => watch
             .decode_adapter
             .clone()
             .map_or(DecodeAdapter::System, DecodeAdapter::Named),
@@ -1941,6 +2146,7 @@ pub(crate) mod tests {
         time::Duration,
     };
 
+    use pylon_call_api::{TileKey, VideoSource};
     use pylon_media::{
         LayerSpan, ReceivedFrame, RecvCodec,
         video::{decode::SurfaceLayout, present::Follow, watch::follow_of},
@@ -2131,6 +2337,11 @@ pub(crate) mod tests {
             SinkId(2),
             Watched {
                 node: LocalId(2),
+                tile: TileKey {
+                    client: Snowflake::parse("7").unwrap(),
+                    source: VideoSource::Screen,
+                },
+                codec_name: "H264".into(),
                 rtp_parameters: Value::Null,
                 actions: vec![(Instant::now(), Action::KeyFrame)],
                 caps: LayerCapabilities::default(),
@@ -2152,7 +2363,7 @@ pub(crate) mod tests {
             views
         };
         assert_eq!(views(&media), [(1, 7), (3, 8)]);
-        media.take_down_video(SinkId(2));
+        media.take_down_video(SinkId(2), "failed".into());
         assert_eq!(views(&media), [(1, 7), (3, 8)]);
         assert!(media.videos[&SinkId(2)].actions.is_empty());
         assert_eq!(
@@ -2199,6 +2410,11 @@ pub(crate) mod tests {
             SinkId(2),
             Watched {
                 node: LocalId(2),
+                tile: TileKey {
+                    client: Snowflake::parse("7").unwrap(),
+                    source: VideoSource::Screen,
+                },
+                codec_name: "H264".into(),
                 rtp_parameters: Value::Null,
                 actions: vec![(Instant::now(), Action::KeyFrame)],
                 caps: LayerCapabilities::default(),
@@ -2230,6 +2446,11 @@ pub(crate) mod tests {
             SinkId(5),
             Watched {
                 node: LocalId(15),
+                tile: TileKey {
+                    client: Snowflake::parse("2").unwrap(),
+                    source: VideoSource::Screen,
+                },
+                codec_name: "H264".into(),
                 rtp_parameters: Value::Null,
                 actions: Vec::new(),
                 caps: LayerCapabilities {
@@ -2297,6 +2518,11 @@ pub(crate) mod tests {
             SinkId(7),
             Watched {
                 node: LocalId(27),
+                tile: TileKey {
+                    client: Snowflake::parse("7").unwrap(),
+                    source: VideoSource::Screen,
+                },
+                codec_name: "H264".into(),
                 rtp_parameters: Value::Null,
                 actions: Vec::new(),
                 caps: LayerCapabilities::default(),
@@ -2975,5 +3201,484 @@ pub(crate) mod tests {
         assert_eq!(paused(&rig, &share), Some(true));
         assert_eq!(added(&host.said()).last(), rig.sink(&share).as_ref());
         rig.close();
+    }
+
+    /// Encodes `frames` 20 ms 440 Hz mono Opus frames for feeding into an in-memory playback.
+    fn encode_opus_tone(frames: usize) -> Vec<Vec<u8>> {
+        let mut err = 0;
+        let enc = unsafe {
+            opusic_sys::opus_encoder_create(48_000, 1, opusic_sys::OPUS_APPLICATION_VOIP, &mut err)
+        };
+        assert_eq!(err, 0);
+        let mut packets = Vec::with_capacity(frames);
+        for n in 0..frames {
+            let pcm: Vec<f32> = (n * 960..(n + 1) * 960)
+                .map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.4)
+                .collect();
+            let mut out = vec![0u8; 1500];
+            let len = unsafe {
+                opusic_sys::opus_encode_float(enc, pcm.as_ptr(), 960, out.as_mut_ptr(), 1500)
+            };
+            assert!(len > 0);
+            out.truncate(len as usize);
+            packets.push(out);
+        }
+        unsafe { opusic_sys::opus_encoder_destroy(enc) };
+        packets
+    }
+
+    /// Opens a receive transport on `media` using a local silent UDP socket so `Reporter` starts
+    /// with the handed-over `Feeder`, then closes `media` and returns that `Feeder`.
+    fn open_and_close_with_feeder(mut media: Media) -> Feeder {
+        let router = include_str!("../testdata/router-rtp-capabilities-dev-node.json");
+        media.set_router_capabilities(serde_json::from_str(router).unwrap());
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let params = node_transport(udp.local_addr().unwrap().port());
+        let mut matcher = RequestMatcher::default();
+        let mut budget = TransportBudget::new();
+        media.start(&mut matcher, &mut budget).unwrap();
+        let Request::CreateTransport { new_transport, .. } = matcher.take_outgoing().remove(0)
+        else {
+            unreachable!()
+        };
+        matcher.handle(&ServerMessage::Transport {
+            transport: new_transport,
+            parameters: params,
+        });
+        let settled = matcher.take_settled().remove(0);
+        media
+            .settled(&settled, &mut matcher, &mut budget, &HashMap::new())
+            .unwrap();
+        // Give the reporter thread a brief window to drain its initial control messages.
+        std::thread::sleep(Duration::from_millis(40));
+        media.close().expect("handed-over playback feeder")
+    }
+
+    /// Feeds 10 Opus tone packets into `sink` on `feeder` and pulls 150 ms of output from `side`,
+    /// returning the peak sample magnitude.
+    fn pull_peak_after_feeding(
+        feeder: &mut Feeder,
+        side: &mut pylon_voice_audio::AudioSide,
+        sink: u64,
+    ) -> f32 {
+        side.output_state()
+            .note(&pylon_voice_audio::StreamEvent::Opened {
+                device_id: "speaker".into(),
+            });
+        let packets = encode_opus_tone(10);
+        let t0 = Instant::now();
+        for (i, data) in packets.into_iter().enumerate() {
+            feeder.packet(&pylon_media::ReceivedAudio {
+                sink: SinkId(sink),
+                seq: i as u16,
+                extended_seq: 1000 + i as u64,
+                timestamp: (i * 960) as u32,
+                marker: false,
+                audio_level: None,
+                arrival: t0 + Duration::from_millis(i as u64 * 20),
+                data,
+            });
+        }
+        let mut out = vec![0.0f32; 960];
+        let mut peak = 0.0f32;
+        for step in 0..15 {
+            let now = t0 + Duration::from_millis(300 + step * 10);
+            out.fill(0.0);
+            side.pull(&mut out, now + Duration::from_millis(20), now);
+            for &s in &out {
+                peak = peak.max(s.abs());
+            }
+        }
+        peak
+    }
+
+    #[test]
+    fn view_role_chosen_while_voice_socket_is_detached_reaches_node_on_resume() {
+        let mut matcher = RequestMatcher::default();
+        let mut media = Media::new(Snowflake::parse("1").unwrap(), None, None);
+        media.videos.insert(
+            SinkId(5),
+            Watched {
+                node: LocalId(15),
+                tile: TileKey {
+                    client: Snowflake::parse("2").unwrap(),
+                    source: VideoSource::Screen,
+                },
+                codec_name: "H264".into(),
+                rtp_parameters: Value::Null,
+                actions: Vec::new(),
+                caps: LayerCapabilities {
+                    max_spatial: 1,
+                    max_temporal: 0,
+                },
+                current_config: SinkConfig {
+                    paused: Some(true),
+                    priority: None,
+                    layers: None,
+                },
+                last_decrypt_drops: 0,
+                last_frames_received: 0,
+                needs_decrypt_recovery_kf: false,
+            },
+        );
+        media.set_media_ready(true, &mut matcher);
+        media.set_view_roles(HashMap::from([(SinkId(5), ViewRole::Hidden)]), &mut matcher);
+        matcher.take_outgoing();
+
+        matcher.detach("cut");
+        media.set_view_roles(
+            HashMap::from([(SinkId(5), ViewRole::Focused)]),
+            &mut matcher,
+        );
+        matcher.resume().unwrap();
+        media.ensure(&mut matcher);
+        let sent = matcher.take_outgoing();
+        assert!(
+            sent.iter()
+                .any(|request| matches!(request, Request::ConfigureSink { .. })),
+            "expected ConfigureSink after resume for role chosen while detached, got {sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn undeafening_before_new_session_transport_restores_microphone_playback() {
+        let (feeder, mut pull) = pylon_voice_audio::playback(
+            pylon_voice_audio::PlayoutConfig::default(),
+            1.0,
+            HashMap::new(),
+        );
+        let me = Snowflake::parse("1").unwrap();
+
+        // Session 1 opens while deafened: Feeder becomes deafened.
+        let mut first = Media::new(me.clone(), None, Some(feeder));
+        first.set_deafened(true);
+        let feeder = open_and_close_with_feeder(first);
+
+        // Session 2 is created with undeafened state before its transport opens.
+        let mut second = Media::new(me, None, Some(feeder));
+        second.set_deafened(false);
+        let mut feeder = open_and_close_with_feeder(second);
+
+        feeder.add(1, 200).unwrap();
+        let peak = pull_peak_after_feeding(&mut feeder, &mut pull, 1);
+        assert!(
+            peak > 0.01,
+            "microphone playback stayed silent after undeafening before new session transport (peak={peak})"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_bus_gain_release_between_sessions_restores_stream_playback() {
+        let (feeder, mut pull) = pylon_voice_audio::playback(
+            pylon_voice_audio::PlayoutConfig::default(),
+            1.0,
+            HashMap::new(),
+        );
+        pull.output_state()
+            .note(&pylon_voice_audio::StreamEvent::Opened {
+                device_id: "speaker".into(),
+            });
+        let me = Snowflake::parse("1").unwrap();
+
+        // Session 1 ducks the stream bus to silence.
+        let router = include_str!("../testdata/router-rtp-capabilities-dev-node.json");
+        let mut first = Media::new(me.clone(), None, Some(feeder));
+        first.set_router_capabilities(serde_json::from_str(router).unwrap());
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let params = node_transport(udp.local_addr().unwrap().port());
+        let mut matcher = RequestMatcher::default();
+        let mut budget = TransportBudget::new();
+        first.start(&mut matcher, &mut budget).unwrap();
+        let Request::CreateTransport { new_transport, .. } = matcher.take_outgoing().remove(0)
+        else {
+            unreachable!()
+        };
+        matcher.handle(&ServerMessage::Transport {
+            transport: new_transport,
+            parameters: params,
+        });
+        let settled = matcher.take_settled().remove(0);
+        first
+            .settled(&settled, &mut matcher, &mut budget, &HashMap::new())
+            .unwrap();
+        first.set_stream_bus(0.0, Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(40));
+        // Advance the mixer past the 10 ms minimum ramp so the stream bus reaches 0.0.
+        let mut scratch = vec![0.0f32; 960];
+        let now = Instant::now();
+        for step in 0..4 {
+            let t = now + Duration::from_millis(step * 10);
+            pull.pull(&mut scratch, t + Duration::from_millis(20), t);
+        }
+        let feeder = first.close().expect("handed-over playback feeder");
+
+        // Between sessions, attenuation release restores the stream bus to 1.0 before the new
+        // transport opens.
+        let mut second = Media::new(me, None, Some(feeder));
+        second.set_stream_bus(1.0, Duration::ZERO);
+        let mut feeder = open_and_close_with_feeder(second);
+
+        feeder.add_stream_audio(2, 200, 1.0, false).unwrap();
+        let peak = pull_peak_after_feeding(&mut feeder, &mut pull, 2);
+        assert!(
+            peak > 0.01,
+            "stream audio remained ducked after release fired between sessions (peak={peak})"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_demand_watch_decodes_share_and_camera_without_auto_watching_and_sends_stop_watching()
+     {
+        let host = Host::default();
+        let sources_log: Arc<Mutex<Vec<Vec<RemoteVideo>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sources_sink: SourcesSink = {
+            let log = Arc::clone(&sources_log);
+            Arc::new(move |list| log.lock().unwrap().push(list))
+        };
+        let me = Snowflake::parse("1").unwrap();
+        let names = [("7", "Ana"), ("8", "Ben")]
+            .map(|(id, name)| (Snowflake::parse(id).unwrap(), name.to_string()))
+            .into();
+        let feeds = Feeds::default();
+        let said = host.said.clone();
+        // Video receiving is enabled with NO auto-watched kinds.
+        let mut media = Media::new(me, None, None)
+            .with_watch(WatchVideo {
+                receive: true,
+                kinds: Vec::new(),
+                decode_adapter: Some("no such adapter".into()),
+                ..WatchVideo::default()
+            })
+            .with_decoding(Some(pylon_media::video::decode::probe_software()))
+            .with_sources_sink(Some(sources_sink))
+            .with_hooks(
+                Some(host.builder()),
+                Some(Arc::new(move |event| said.lock().unwrap().push(event))),
+                names,
+                false,
+            );
+        media.feeds = Some(feeds.clone());
+        let router = include_str!("../testdata/router-rtp-capabilities-dev-node.json");
+        media.set_router_capabilities(serde_json::from_str(router).unwrap());
+        let mut matcher = RequestMatcher::default();
+        let mut budget = TransportBudget::new();
+        media.start(&mut matcher, &mut budget).unwrap();
+        let mut rig = Rig {
+            host: host.clone(),
+            media,
+            matcher,
+            budget,
+            inputs: unbounded_channel().1,
+            feeds,
+            next_ssrc: 1000,
+            node: std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        };
+        rig.answer();
+        rig.inputs = rig
+            .media
+            .take_events()
+            .expect("receiving session must open for on-demand video");
+        rig.media.set_media_ready(true, &mut rig.matcher);
+
+        let [_mic, cam, share] = channel();
+        let share_tile = TileKey {
+            client: share.owner.clone(),
+            source: VideoSource::Screen,
+        };
+        let cam_tile = TileKey {
+            client: cam.owner.clone(),
+            source: VideoSource::Camera,
+        };
+
+        // Pre-watch camera BEFORE its source appears: intent must be retained.
+        rig.media
+            .watch_tile(cam_tile.clone(), true, &mut rig.matcher);
+
+        // Announce share only: must NOT be watched unasked (no op 9, no sink).
+        rig.media
+            .sources_added(std::slice::from_ref(&share), &mut rig.matcher);
+        assert!(
+            rig.media.take_watch_requests().is_empty(),
+            "share must not be watched unasked when kinds is empty"
+        );
+        rig.answer();
+        assert_eq!(rig.sink(&share), None);
+        assert!(
+            sources_log
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|list| list.iter().any(|rv| {
+                    rv.tile == share_tile && rv.watch == WatchState::No && rv.sink.is_none()
+                })),
+            "unwatched share must still appear in Sources with WatchState::No"
+        );
+
+        // Explicitly watch the share: sends op 9, decodes a picture, updates Sources to Yes.
+        rig.media
+            .watch_tile(share_tile.clone(), true, &mut rig.matcher);
+        let reqs = rig.media.take_watch_requests();
+        assert_eq!(
+            reqs,
+            vec![WatchRequest::Watch(share.stream_key.clone().unwrap())]
+        );
+        rig.media
+            .watch_granted(share.stream_key.as_ref().unwrap(), &mut rig.matcher);
+        rig.answer();
+        let share_sink = rig
+            .sink(&share)
+            .expect("explicitly watched share gets a sink");
+        rig.feed(share_sink, 5);
+        assert!(
+            rig.reached(1, 0),
+            "explicitly watched share must decode and present pictures"
+        );
+        assert!(
+            sources_log
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|list| list.iter().any(|rv| {
+                    rv.tile == share_tile
+                        && rv.watch == WatchState::Yes
+                        && rv.sink == Some(share_sink)
+                })),
+            "watched share must report WatchState::Yes and its SinkId"
+        );
+
+        // Unwatch the share: removes sink and emits op 10 (StopWatching).
+        rig.media
+            .watch_tile(share_tile.clone(), false, &mut rig.matcher);
+        let stop_reqs = rig.media.take_watch_requests();
+        assert_eq!(
+            stop_reqs,
+            vec![WatchRequest::StopWatching(
+                share.stream_key.clone().unwrap()
+            )]
+        );
+        assert_eq!(rig.sink(&share), None);
+
+        // Now announce the pre-watched camera: retained watch intent creates its sink immediately.
+        rig.media
+            .sources_added(std::slice::from_ref(&cam), &mut rig.matcher);
+        rig.answer();
+        let cam_sink = rig
+            .sink(&cam)
+            .expect("camera with retained watch intent gets a sink as soon as it appears");
+        let before = rig.host.pictures(1);
+        rig.feed(cam_sink, 5);
+        assert!(
+            rig.reached(1, before),
+            "on-demand camera must decode and present pictures"
+        );
+        // Unwatch camera removes its sink cleanly.
+        rig.media.watch_tile(cam_tile, false, &mut rig.matcher);
+        assert_eq!(rig.sink(&cam), None);
+        rig.close();
+    }
+
+    #[tokio::test]
+    async fn tile_view_role_set_before_sink_creation_applies_immediately_and_survives_replacement()
+    {
+        let host = Host::default();
+        let mut rig = Rig::new(&host);
+        let [_, cam, share] = channel();
+        let cam_tile = TileKey {
+            client: cam.owner.clone(),
+            source: VideoSource::Camera,
+        };
+        let share_tile = TileKey {
+            client: share.owner.clone(),
+            source: VideoSource::Screen,
+        };
+        rig.media.set_media_ready(true, &mut rig.matcher);
+        // Assign tile view roles BEFORE either sink exists.
+        rig.media.set_tile_view_roles(
+            HashMap::from([
+                (cam_tile.clone(), ViewRole::Focused),
+                (share_tile.clone(), ViewRole::Thumbnail),
+            ]),
+            &mut rig.matcher,
+        );
+        rig.answer();
+
+        rig.join(&[cam.clone(), share.clone()]);
+        let cam_sink = rig.sink(&cam).unwrap();
+        let share_sink = rig.sink(&share).unwrap();
+        assert_eq!(rig.media.desired_view_role(cam_sink), ViewRole::Focused);
+        assert_eq!(rig.media.desired_view_role(share_sink), ViewRole::Thumbnail);
+        assert_eq!(
+            rig.media.videos[&cam_sink].current_config.paused,
+            Some(false)
+        );
+        assert_eq!(
+            rig.media.videos[&share_sink].current_config.paused,
+            Some(false)
+        );
+
+        // Replace the camera source (codec swap): the new sink immediately picks up Focused.
+        let mut cam_replaced = cam.clone();
+        cam_replaced.node = serde_json::from_value(json!("a:99")).unwrap();
+        rig.media
+            .source_replaced(&cam.node, &cam_replaced, &mut rig.matcher);
+        rig.answer();
+        let cam_sink_v2 = rig.sink(&cam_replaced).unwrap();
+        assert_ne!(cam_sink_v2, cam_sink);
+        assert_eq!(rig.media.desired_view_role(cam_sink_v2), ViewRole::Focused);
+        assert_eq!(
+            rig.media.videos[&cam_sink_v2].current_config.paused,
+            Some(false)
+        );
+        rig.close();
+    }
+
+    #[tokio::test]
+    async fn watch_refusal_surfaces_reason_and_explicit_retry_asks_again_without_spurious_unwatch()
+    {
+        let mut media =
+            Media::new(Snowflake::parse("100").unwrap(), None, None).with_watch(WatchVideo {
+                receive: true,
+                ..WatchVideo::default()
+            });
+        let mut matcher = RequestMatcher::default();
+        let [_, _, share] = channel();
+        let share_key = share.stream_key.clone().unwrap();
+        let tile = TileKey {
+            client: share.owner.clone(),
+            source: VideoSource::Screen,
+        };
+        media.sources_added(std::slice::from_ref(&share), &mut matcher);
+
+        // Request watch -> Asked.
+        media.watch_tile(tile.clone(), true, &mut matcher);
+        assert_eq!(
+            media.take_watch_requests(),
+            vec![WatchRequest::Watch(share_key.clone())]
+        );
+        let before = media.remote_videos();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].watch, WatchState::Asked);
+
+        // Backend refuses op 9 -> WatchState::Refused(reason).
+        media.watch_refused(&share_key, "stream_full", "viewer limit reached");
+        let refused = media.remote_videos();
+        assert_eq!(
+            refused[0].watch,
+            WatchState::Refused("viewer limit reached".into())
+        );
+
+        // Retrying an explicit watch clears Refused and sends op 9 again.
+        media.watch_tile(tile.clone(), true, &mut matcher);
+        assert_eq!(
+            media.take_watch_requests(),
+            vec![WatchRequest::Watch(share_key.clone())]
+        );
+        assert_eq!(media.remote_videos()[0].watch, WatchState::Asked);
+
+        // Refused again, then unwatching must not emit op 10 for a never-granted watch.
+        media.watch_refused(&share_key, "stream_full", "viewer limit reached");
+        media.watch_tile(tile, false, &mut matcher);
+        assert_eq!(media.take_watch_requests(), vec![]);
+        assert_eq!(media.remote_videos()[0].watch, WatchState::No);
     }
 }

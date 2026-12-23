@@ -40,6 +40,9 @@ pub const REFRESH_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Per-request HTTP timeout for login, refresh, and authenticated REST calls.
 pub const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Upper bound for `POST /auth/logout` before tokens are cleared locally regardless.
+pub const LOGOUT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Timing parameters for `AccountSession`, overridable in tests.
 #[derive(Debug, Clone, Copy)]
 pub struct AuthTiming {
@@ -407,6 +410,7 @@ impl AccountSession {
                 client: Mutex::new(Some(Client {
                     id: pylon_voice_signal::Snowflake::from(1u64),
                     name: "test".into(),
+                    avatar: None,
                 })),
                 generation: AtomicU64::new(1),
                 in_flight: Arc::new(Mutex::new(None)),
@@ -496,6 +500,43 @@ impl AccountSession {
         self.inner.generation.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.inner.tokens.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
+    }
+
+    /// Revokes the active server session via `POST /auth/logout` within `LOGOUT_TIMEOUT` (2 s),
+    /// then unconditionally clears in-memory tokens.
+    pub async fn logout(&self) {
+        self.logout_with_timeout(LOGOUT_TIMEOUT).await;
+    }
+
+    pub(crate) async fn logout_with_timeout(&self, timeout: Duration) {
+        if let Some(token) = self.current_access_token() {
+            let url = format!("{}/auth/logout", self.inner.api_base);
+            let request = self
+                .inner
+                .http
+                .post(&url)
+                .header(API_VERSION_HEADER, API_VERSION.to_string())
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+                .timeout(timeout)
+                .send();
+            match tokio::time::timeout(timeout, request).await {
+                Ok(Ok(response)) => {
+                    if !response.status().is_success() {
+                        warn!(
+                            status = %response.status(),
+                            "POST /auth/logout returned non-success"
+                        );
+                    }
+                }
+                Ok(Err(err)) => {
+                    warn!(%err, "POST /auth/logout request failed");
+                }
+                Err(_) => {
+                    warn!(?timeout, "POST /auth/logout timed out");
+                }
+            }
+        }
+        self.clear();
     }
 
     /// Computes how long until the proactive refresh should run, or `None` if no refresh token /
@@ -1240,5 +1281,80 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert!(matches!(recorded[0], SessionNotice::UpdateRequired(_)));
         assert!(matches!(recorded[1], SessionNotice::SessionExpired(_)));
+    }
+
+    #[tokio::test]
+    async fn logout_posts_auth_logout_with_bearer_token_and_clears_tokens() {
+        let saw_auth = Arc::new(Mutex::new(None::<String>));
+        let saw_auth_c = Arc::clone(&saw_auth);
+        let base = spawn_http_mock(move |method, path, headers, _body| {
+            if method == "POST" && path == "/auth/logout" {
+                let auth_header = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.clone());
+                *saw_auth_c.lock().unwrap() = auth_header;
+                (204, json!(null))
+            } else {
+                (404, json!({}))
+            }
+        })
+        .await;
+
+        let tls = net::tls_config();
+        let session = AccountSession::seeded_for_test(
+            &tls,
+            base,
+            "at-logout-1".into(),
+            Some(unix_now_ms() + 900_000),
+            Some("rt-logout-1".into()),
+            Some(unix_now_ms()),
+            AuthTiming::default(),
+        );
+        assert!(session.is_authenticated());
+        session.logout().await;
+        assert!(!session.is_authenticated());
+        assert!(session.current_access_token().is_none());
+        assert!(session.current_refresh_token().is_none());
+        assert_eq!(
+            saw_auth.lock().unwrap().as_deref(),
+            Some("Bearer at-logout-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_times_out_within_budget_and_still_clears_tokens() {
+        // Accepts TCP connections and never replies.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let _accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let tls = net::tls_config();
+        let session = AccountSession::seeded_for_test(
+            &tls,
+            format!("http://{addr}"),
+            "at-hung".into(),
+            Some(unix_now_ms() + 900_000),
+            Some("rt-hung".into()),
+            Some(unix_now_ms()),
+            AuthTiming::default(),
+        );
+        let started = std::time::Instant::now();
+        session
+            .logout_with_timeout(Duration::from_millis(200))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "logout exceeded timeout budget: {:?}",
+            started.elapsed()
+        );
+        assert!(!session.is_authenticated());
+        assert!(session.current_access_token().is_none());
+        assert!(session.current_refresh_token().is_none());
     }
 }

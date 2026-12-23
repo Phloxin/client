@@ -141,6 +141,12 @@ impl CameraSource {
         } else {
             self.keys.decide(began)
         };
+        if key {
+            // A layer that sat out this key frame due to backlog must emit a key frame when it returns.
+            for (layer, _) in self.layers.iter_mut().zip(active).filter(|(_, rate)| rate.is_none()) {
+                layer.running = false;
+            }
+        }
         // Capture times never go back; both layers have the same one.
         let capture_time = self.sent_last.map_or(picture.capture_time, |last| picture.capture_time.max(last + SENT_STEP));
 
@@ -429,6 +435,53 @@ mod tests {
         // because layer 1 kept its encoder state intact across the skipped picture.
         bench.control.set_layer_queued_bytes([0, 0]);
         assert_eq!(bench.one(), DELTAS);
+    }
+
+    #[test]
+    fn layer_that_sat_out_requested_key_frame_emits_one_on_return() {
+        let mut bench = Bench::new(BOTH, 8);
+        assert_eq!(bench.one(), KEYS);
+        // The large layer is backlogged while a key frame is requested; only the small layer encodes it.
+        bench.control.set_layer_queued_bytes([0, 1_000_000]);
+        bench.control.want_key_frame();
+        bench.spaced();
+        assert_eq!(bench.one(), [(0, true)]);
+        bench.control.set_layer_queued_bytes([0, 0]);
+        let mut large = Vec::new();
+        for _ in 0..90 {
+            bench.spaced();
+            large.extend(bench.one().into_iter().filter(|(layer, _)| *layer == 1).map(|(_, key)| key));
+        }
+        assert!(large.contains(&true), "no key frame on the large layer in {} pictures after draining backlog", large.len());
+    }
+
+    /// A dropped large frame triggers a key frame request; if the large layer is backlogged when
+    /// that request is served by the small layer, the large layer must still emit a key frame once
+    /// its backlog clears.
+    #[test]
+    fn dropped_large_frame_is_repaired_after_layer_drains_backlog() {
+        // Room for the first pair and the small frame of the second.
+        let mut bench = Bench::new(BOTH, 3);
+        let pool = PicturePool::new();
+        let step = |bench: &mut Bench, seed: u32| {
+            bench.feeder.give(noise(&pool, seed));
+            assert!(bench.source.step(&bench.sink, &bench.control).unwrap());
+        };
+        step(&mut bench, 1);
+        step(&mut bench, 1);
+        let mut large: Vec<EncodedFrame> = bench.frames.try_iter().filter(|f| f.layer == 1).collect();
+        assert_eq!(large.len(), 1, "the second large frame was dropped");
+        bench.control.set_layer_queued_bytes([0, 1_000_000]);
+        bench.spaced();
+        step(&mut bench, 2);
+        bench.control.set_layer_queued_bytes([0, 0]);
+        for _ in 0..30 {
+            bench.spaced();
+            let _ = bench.frames.try_iter().count();
+            step(&mut bench, 2);
+            large.extend(bench.frames.try_iter().filter(|f| f.layer == 1));
+        }
+        assert!(large[1..].iter().any(|f| f.key), "no key frame repaired the dropped large frame after backlog drained");
     }
 
     #[test]

@@ -61,6 +61,9 @@ pub(crate) struct Framer {
     next_time: Instant,
     /// Samples per channel put on the timeline so far.
     total: u64,
+    /// Duration of the last chunk delivered by the OS: the next chunk will not arrive before at
+    /// least this much audio has been captured.
+    chunk: Duration,
     /// The frame being filled.
     pending: Vec<f32>,
     /// The next frame finished starts a new timeline.
@@ -81,6 +84,7 @@ impl Framer {
             frame,
             next_time: start,
             total: 0,
+            chunk: Duration::ZERO,
             pending: Vec::with_capacity(frame * CHANNELS),
             restarted: false,
             finished: Vec::new(),
@@ -94,7 +98,8 @@ impl Framer {
     pub(crate) fn push(&mut self, chunk: &[f32], t: Instant) {
         let len = chunk.len() / CHANNELS;
         let chunk = &chunk[..len * CHANNELS];
-        let end = t + duration_of(len as u64);
+        self.chunk = duration_of(len as u64);
+        let end = t + self.chunk;
         if t >= self.next_time {
             let gap = t - self.next_time;
             if gap > MAX_GAP {
@@ -142,10 +147,10 @@ impl Framer {
         self.measure();
     }
 
-    /// When the frame being filled is finished with zeros if nothing arrives before: its end, as
-    /// the timeline has it, and `QUIET_LAG`.
+    /// When the frame being filled is finished with zeros if nothing arrives before: the later of
+    /// the frame's end and the expected arrival of a chunk matching the last one, plus `QUIET_LAG`.
     pub(crate) fn quiet_deadline(&self) -> Instant {
-        self.next_time + duration_of(self.rest_of_frame()) + QUIET_LAG
+        self.next_time + duration_of(self.rest_of_frame()).max(self.chunk) + QUIET_LAG
     }
 
     /// How long to wait for the OS at `now`: until the quiet deadline, at most `longest`.
@@ -532,5 +537,46 @@ mod tests {
             let step = pair[1].capture_time - pair[0].capture_time;
             assert!(step.abs_diff(10 * MS) < Duration::from_micros(1), "{step:?}");
         }
+    }
+
+    /// Simulates a continuous target delivered `quantum` samples at a time, each chunk arriving
+    /// `after` its last sample was captured. Returns `(samples_delivered, zeros_inserted,
+    /// samples_lost)`.
+    fn played_continuous(quantum: usize, after: Duration) -> (usize, usize, usize) {
+        let t0 = Instant::now() + Duration::from_secs(10);
+        let mut framer = Framer::new(t0, 960);
+        let (mut now, mut framed) = (t0, Vec::new());
+        let chunks = 5 * 48_000 / quantum;
+        for n in 0..chunks {
+            let t = t0 + duration_of((n * quantum) as u64);
+            let arrives = t + duration_of(quantum as u64) + after;
+            while now + framer.wait(now, 10 * MS) < arrives {
+                now += framer.wait(now, 10 * MS);
+                framer.tick(now);
+                framed.extend(std::iter::from_fn(|| framer.pop(now)));
+            }
+            now = arrives;
+            framer.push(&chunk(quantum, 1.0), t);
+            framed.extend(std::iter::from_fn(|| framer.pop(now)));
+        }
+        let samples: Vec<f32> = framed.iter().flat_map(|f| f.samples.iter().step_by(CHANNELS).copied()).collect();
+        // Leading zeros before the first chunk arrives are expected.
+        let samples = &samples[samples.iter().position(|s| *s != 0.0).unwrap()..];
+        let zeros = samples.iter().filter(|s| **s == 0.0).count();
+        let left = framer.pending.len() / CHANNELS;
+        (chunks * quantum, zeros, (chunks * quantum).saturating_sub(samples.len() - zeros + left))
+    }
+
+    #[test]
+    fn continuous_audio_framed_without_zeros_across_pipewire_quanta() {
+        let mut holes = Vec::new();
+        for quantum in [256, 480, 512, 1024, 1115, 2048] {
+            let (delivered, zeros, lost) = played_continuous(quantum, MS);
+            // Up to one frame of the very first large chunk may be trimmed by initial silence.
+            if zeros > 0 || lost > 960 {
+                holes.push((quantum, delivered, zeros, lost));
+            }
+        }
+        assert!(holes.is_empty(), "quanta with inserted zeros or lost samples: {holes:?}");
     }
 }

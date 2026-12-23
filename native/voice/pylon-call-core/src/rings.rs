@@ -107,7 +107,19 @@ impl RingTracker {
             }
             next.insert(ring.channel_id.clone(), ring);
         }
-        self.incoming = next;
+        // Rings absent from the authoritative Ready ended while no session was attached.
+        for (_, ring) in std::mem::replace(&mut self.incoming, next) {
+            if self.incoming.contains_key(&ring.channel_id) {
+                continue;
+            }
+            notes.push(RingNotification::Ended(RingEndedInfo {
+                channel_id: ring.channel_id,
+                caller_id: ring.caller_id,
+                deadline_ms: ring.deadline_ms,
+                reason: "gone".into(),
+                missed: false,
+            }));
+        }
         notes
     }
 
@@ -382,5 +394,32 @@ mod tests {
             RingNotification::OutgoingChanged { channel_id: None, recipients } if recipients.is_empty()
         ));
         assert!(!tracker.has_active());
+    }
+
+    #[test]
+    fn a_ring_that_ended_while_the_event_session_was_lost_is_told_to_have_ended() {
+        let mut rings = RingTracker::new();
+        let ring = ReadyRing {
+            channel_id: id("600"),
+            caller_id: id("200"),
+            deadline: 30_000,
+        };
+        assert!(matches!(
+            rings.on_ringing(&ring, 1_000, None),
+            Some(RingNotification::Incoming(_))
+        ));
+        // Fresh Ready omits the ring because the caller hung up while disconnected.
+        let mut told = rings.apply_ready(&[], 5_000, None);
+        for second in 6..60 {
+            told.extend(rings.tick_expire(&BTreeSet::new(), second * 1_000));
+        }
+        assert!(
+            told.iter().any(|note| matches!(
+                note,
+                RingNotification::Ended(info)
+                    if info.channel_id == id("600") && info.reason == "gone" && !info.missed
+            )),
+            "expected Ended(reason = \"gone\", missed = false), got {told:?}"
+        );
     }
 }

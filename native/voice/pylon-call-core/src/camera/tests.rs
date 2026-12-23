@@ -2091,3 +2091,54 @@ fn whatever_happened_a_camera_with_everything_working_again_is_live_or_said_to_b
     }
     assert!(lives > 500, "hardly a camera was left: {lives}");
 }
+
+#[test]
+fn a_camera_that_gives_no_picture_does_not_take_the_one_chosen_in_its_place_with_it() {
+    let mut world = World::paused();
+    // Resuming opens a device that never reports ready.
+    world.media.opens = [None, None].into();
+    world.pause(false);
+    world.settle();
+    let pass = |world: &mut World, seconds| {
+        for _ in 0..seconds {
+            world.now += SECOND;
+            world.engine(Event::Stats(Stats::default()));
+            if world.camera.deadline().is_some_and(|at| world.now >= at) {
+                world.tick();
+            }
+        }
+    };
+    // After 7 s the user picks another camera, which needs 4 s to open.
+    pass(&mut world, 7);
+    world.device("b");
+    pass(&mut world, 3);
+    assert!(
+        world.camera.run.is_some(),
+        "ended 3 s after replacement camera b was chosen, before its 10 s open limit"
+    );
+    pass(&mut world, 1);
+    world.camera_says(
+        true,
+        DeviceNews::Ready {
+            width: 1280,
+            height: 720,
+        },
+    );
+    world.settle();
+    assert!(world.is_live());
+    assert!(world.log.contains(&"replace source".into()));
+
+    // If neither camera ever answers, the camera still ends when the replacement's limit elapses.
+    let mut world = World::paused();
+    world.media.opens = [None, None].into();
+    world.pause(false);
+    world.settle();
+    pass(&mut world, 7);
+    world.device("b");
+    pass(&mut world, 9);
+    assert!(world.camera.run.is_some());
+    pass(&mut world, 1);
+    world.settle();
+    assert!(world.camera.run.is_none());
+    world.assert_clean("neither camera");
+}

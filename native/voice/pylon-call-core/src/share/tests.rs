@@ -2935,3 +2935,48 @@ fn whatever_happened_a_share_with_everything_working_again_is_live_or_said_to_be
         }
     }
 }
+
+#[test]
+fn a_source_that_ends_with_what_is_shared_does_not_cost_the_next_one_the_hardware_encoder() {
+    let mut world = World::live(options());
+    world.media.captures_run = false;
+    world.start(desktop(options()));
+    // The engine reports the source failure before the capture reports Ended.
+    world.source_fails("the source ended");
+    world.capture(CaptureNews::Ended);
+    let id = world
+        .share
+        .run
+        .as_ref()
+        .unwrap()
+        .next
+        .as_ref()
+        .unwrap()
+        .capture
+        .id;
+    world.take_log();
+    world.with(|share, cx| share.input(ready(id, "t"), cx));
+    world.settle();
+    let log = world.take_log();
+    assert!(
+        log.contains(&"build H264High 1920x1080@60 hw".into()),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn another_choice_while_the_followed_window_opens_leaves_no_capture_behind() {
+    let mut world = World::on(Platform::Windows);
+    world.media.captures_run = false;
+    // A window closes before its capture gives a first frame; a replacement window is followed.
+    world.start(window(7, options()));
+    world.capture(CaptureNews::Ended);
+    let look = world.now;
+    world.with(|share, cx| share.followed(look, Some("window:8:0".into()), cx));
+    // The user picks another window before the followed capture becomes ready.
+    world.start(window(9, options()));
+    assert_eq!(world.media.captures.len(), 1, "only window 9's capture");
+    world.stop();
+    world.settle();
+    world.assert_clean("after the stop");
+}

@@ -1,0 +1,1249 @@
+use std::rc::Rc;
+
+use gpui::{
+    Anchor, App, Bounds, Context, CursorStyle, DispatchPhase, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollDelta, ScrollEvent, SharedString, Window, anchored, canvas, deferred, div, point,
+    prelude::*, px,
+};
+
+use crate::icons::Icon;
+use crate::theme;
+use crate::widgets::slider::SliderModel;
+
+/// One row inside a `ContextMenu`.
+#[derive(Clone, Debug)]
+pub enum MenuEntry {
+    Item {
+        id: String,
+        label: String,
+        icon: Option<Icon>,
+        checked: Option<bool>,
+        danger: bool,
+        disabled: bool,
+        shortcut: Option<String>,
+    },
+    Separator,
+    Submenu {
+        id: String,
+        label: String,
+        icon: Option<Icon>,
+        disabled: bool,
+        items: Vec<MenuEntry>,
+    },
+    Slider {
+        id: String,
+        label: String,
+        model: SliderModel,
+        unit: String,
+    },
+}
+
+impl MenuEntry {
+    pub fn item(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::Item {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            checked: None,
+            danger: false,
+            disabled: false,
+            shortcut: None,
+        }
+    }
+
+    pub fn is_focusable(&self) -> bool {
+        match self {
+            Self::Item { disabled, .. } | Self::Submenu { disabled, .. } => !disabled,
+            Self::Separator | Self::Slider { .. } => false,
+        }
+    }
+}
+
+/// Plain-Rust model for an anchored context menu with one level of submenu, embedded slider
+/// rows, subject lifetime tracking, and keyboard navigation skipping separators and disabled items.
+#[derive(Clone, Debug, Default)]
+pub struct ContextMenuModel {
+    pub open: bool,
+    pub subject_id: Option<String>,
+    pub entries: Vec<MenuEntry>,
+    pub highlighted: Option<usize>,
+    pub open_submenu: Option<usize>,
+    pub submenu_highlighted: Option<usize>,
+}
+
+impl ContextMenuModel {
+    pub fn new(entries: Vec<MenuEntry>) -> Self {
+        Self {
+            open: false,
+            subject_id: None,
+            entries,
+            highlighted: None,
+            open_submenu: None,
+            submenu_highlighted: None,
+        }
+    }
+
+    pub fn open(&mut self, subject_id: Option<String>, entries: Vec<MenuEntry>) {
+        self.entries = entries;
+        self.subject_id = subject_id;
+        self.open = true;
+        self.open_submenu = None;
+        self.submenu_highlighted = None;
+        self.highlighted = first_focusable(&self.entries);
+    }
+
+    pub fn dismiss(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.open = false;
+        self.open_submenu = None;
+        self.submenu_highlighted = None;
+        self.highlighted = None;
+        true
+    }
+
+    /// Closes the menu if its subject is no longer present (for instance, a member left).
+    pub fn sync_subject_exists(&mut self, exists: bool) -> bool {
+        if self.open && self.subject_id.is_some() && !exists {
+            return self.dismiss();
+        }
+        false
+    }
+
+    fn active_submenu_items(&self) -> Option<&[MenuEntry]> {
+        let idx = self.open_submenu?;
+        match self.entries.get(idx)? {
+            MenuEntry::Submenu { items, .. } => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn move_next(&mut self) -> bool {
+        if let Some(sub_items) = self.active_submenu_items() {
+            let next = next_focusable(sub_items, self.submenu_highlighted);
+            let changed = self.submenu_highlighted != next;
+            self.submenu_highlighted = next;
+            return changed;
+        }
+        let next = next_focusable(&self.entries, self.highlighted);
+        let changed = self.highlighted != next;
+        self.highlighted = next;
+        changed
+    }
+
+    pub fn move_prev(&mut self) -> bool {
+        if let Some(sub_items) = self.active_submenu_items() {
+            let prev = prev_focusable(sub_items, self.submenu_highlighted);
+            let changed = self.submenu_highlighted != prev;
+            self.submenu_highlighted = prev;
+            return changed;
+        }
+        let prev = prev_focusable(&self.entries, self.highlighted);
+        let changed = self.highlighted != prev;
+        self.highlighted = prev;
+        changed
+    }
+
+    pub fn move_home(&mut self) -> bool {
+        if let Some(sub_items) = self.active_submenu_items() {
+            let first = first_focusable(sub_items);
+            let changed = self.submenu_highlighted != first;
+            self.submenu_highlighted = first;
+            return changed;
+        }
+        let first = first_focusable(&self.entries);
+        let changed = self.highlighted != first;
+        self.highlighted = first;
+        changed
+    }
+
+    pub fn move_end(&mut self) -> bool {
+        if let Some(sub_items) = self.active_submenu_items() {
+            let last = last_focusable(sub_items);
+            let changed = self.submenu_highlighted != last;
+            self.submenu_highlighted = last;
+            return changed;
+        }
+        let last = last_focusable(&self.entries);
+        let changed = self.highlighted != last;
+        self.highlighted = last;
+        changed
+    }
+
+    pub fn open_current_submenu(&mut self) -> bool {
+        let Some(idx) = self.highlighted else {
+            return false;
+        };
+        if let Some(MenuEntry::Submenu {
+            disabled: false,
+            items,
+            ..
+        }) = self.entries.get(idx)
+        {
+            self.open_submenu = Some(idx);
+            self.submenu_highlighted = first_focusable(items);
+            return true;
+        }
+        false
+    }
+
+    pub fn close_submenu(&mut self) -> bool {
+        if self.open_submenu.take().is_some() {
+            self.submenu_highlighted = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Activates the currently highlighted item or opens a highlighted submenu.
+    /// Returns the chosen item's ID when an action fires (and closes the menu).
+    pub fn activate(&mut self) -> Option<String> {
+        if let Some(sub_idx) = self.submenu_highlighted
+            && let Some(sub_items) = self.active_submenu_items()
+            && let Some(MenuEntry::Item {
+                id,
+                disabled: false,
+                ..
+            }) = sub_items.get(sub_idx)
+        {
+            let chosen = id.clone();
+            self.dismiss();
+            return Some(chosen);
+        }
+
+        let idx = self.highlighted?;
+        match self.entries.get(idx)? {
+            MenuEntry::Item {
+                id,
+                disabled: false,
+                ..
+            } => {
+                let chosen = id.clone();
+                self.dismiss();
+                Some(chosen)
+            }
+            MenuEntry::Submenu {
+                disabled: false, ..
+            } => {
+                self.open_current_submenu();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn slider_mut(&mut self, id: &str) -> Option<&mut SliderModel> {
+        self.entries.iter_mut().find_map(|entry| match entry {
+            MenuEntry::Slider { id: eid, model, .. } if eid == id => Some(model),
+            _ => None,
+        })
+    }
+}
+
+fn first_focusable(entries: &[MenuEntry]) -> Option<usize> {
+    entries.iter().position(MenuEntry::is_focusable)
+}
+
+fn last_focusable(entries: &[MenuEntry]) -> Option<usize> {
+    entries.iter().rposition(MenuEntry::is_focusable)
+}
+
+fn next_focusable(entries: &[MenuEntry], current: Option<usize>) -> Option<usize> {
+    if entries.is_empty() {
+        return None;
+    }
+    let len = entries.len();
+    let start = current.map_or(0, |i| (i + 1) % len);
+    for step in 0..len {
+        let ix = (start + step) % len;
+        if entries[ix].is_focusable() {
+            return Some(ix);
+        }
+    }
+    None
+}
+
+fn prev_focusable(entries: &[MenuEntry], current: Option<usize>) -> Option<usize> {
+    if entries.is_empty() {
+        return None;
+    }
+    let len = entries.len();
+    let start = current.map_or(len - 1, |i| (i + len - 1) % len);
+    for step in 0..len {
+        let ix = (start + len - step) % len;
+        if entries[ix].is_focusable() {
+            return Some(ix);
+        }
+    }
+    None
+}
+
+struct ItemRowSpec<'a> {
+    ix: usize,
+    id: &'a str,
+    label: &'a str,
+    icon: Option<Icon>,
+    checked: Option<bool>,
+    danger: bool,
+    disabled: bool,
+    shortcut: Option<&'a str>,
+    highlighted: bool,
+    is_submenu_item: bool,
+}
+
+/// Anchor placement for a context menu.
+#[derive(Clone, Copy, Debug)]
+pub enum MenuAnchor {
+    Point(Point<Pixels>),
+    Target(Bounds<Pixels>),
+}
+
+type ActionCallback = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+type SliderCallback = Rc<dyn Fn(&str, f32, bool, &mut Window, &mut App)>;
+type DismissCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Floating context menu widget with edge flipping, 1-level submenu, embedded slider rows,
+/// outside-click swallowing, and Escape focus restoration.
+pub struct ContextMenu {
+    pub focus_handle: FocusHandle,
+    pub model: ContextMenuModel,
+    anchor: MenuAnchor,
+    return_focus: Option<FocusHandle>,
+    submenu_row_bounds: Option<Bounds<Pixels>>,
+    dragging_slider: Option<(String, Bounds<Pixels>)>,
+    on_action: Option<ActionCallback>,
+    on_slider: Option<SliderCallback>,
+    on_dismiss: Option<DismissCallback>,
+}
+
+impl ContextMenu {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            model: ContextMenuModel::default(),
+            anchor: MenuAnchor::Point(point(px(0.0), px(0.0))),
+            return_focus: None,
+            submenu_row_bounds: None,
+            dragging_slider: None,
+            on_action: None,
+            on_slider: None,
+            on_dismiss: None,
+        }
+    }
+
+    pub fn on_action(mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
+        self.on_action = Some(Rc::new(cb));
+        self
+    }
+
+    /// Invoked as `cb(slider_id, value, committed, window, cx)` when an embedded slider changes.
+    pub fn on_slider(
+        mut self,
+        cb: impl Fn(&str, f32, bool, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_slider = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_dismiss(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_dismiss = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.model.open
+    }
+
+    pub fn open_at(
+        &mut self,
+        anchor: MenuAnchor,
+        subject_id: Option<String>,
+        entries: Vec<MenuEntry>,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.anchor = anchor;
+        self.return_focus = return_focus;
+        self.submenu_row_bounds = None;
+        self.dragging_slider = None;
+        self.model.open(subject_id, entries);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn dismiss(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.model.dismiss() {
+            return false;
+        }
+        self.dragging_slider = None;
+        if restore_focus && let Some(ref fh) = self.return_focus {
+            window.focus(fh, cx);
+        }
+        if let Some(cb) = &self.on_dismiss {
+            let cb = cb.clone();
+            cb(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn sync_subject_exists(
+        &mut self,
+        exists: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.model.sync_subject_exists(exists) {
+            self.dragging_slider = None;
+            if let Some(cb) = &self.on_dismiss {
+                let cb = cb.clone();
+                cb(window, cx);
+            }
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn fire_action(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = &self.on_action {
+            let cb = cb.clone();
+            cb(id, window, cx);
+        }
+    }
+
+    fn fire_slider(
+        &self,
+        id: &str,
+        value: f32,
+        committed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cb) = &self.on_slider {
+            let cb = cb.clone();
+            cb(id, value, committed, window, cx);
+        }
+    }
+
+    fn render_item_row(&self, spec: ItemRowSpec<'_>, cx: &mut Context<Self>) -> impl IntoElement {
+        let ItemRowSpec {
+            ix,
+            id,
+            label,
+            icon: ic,
+            checked,
+            danger,
+            disabled,
+            shortcut,
+            highlighted,
+            is_submenu_item,
+        } = spec;
+        let fg = if disabled {
+            theme::text_muted()
+        } else if danger {
+            theme::danger()
+        } else if highlighted {
+            theme::text()
+        } else {
+            theme::text_2()
+        };
+        let bg = if highlighted && !disabled {
+            if danger {
+                theme::danger_tint()
+            } else {
+                theme::row_hover()
+            }
+        } else {
+            gpui::rgba(0x00000000)
+        };
+
+        let id_owned = id.to_string();
+        let mut row = div()
+            .id((
+                if is_submenu_item {
+                    "pylon-submenu-item"
+                } else {
+                    "pylon-menu-item"
+                },
+                ix,
+            ))
+            .w_full()
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .cursor(if disabled {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::PointingHand
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .children(ic.map(|icon| icon.render(px(theme::MENU_ICON_SIZE), fg)))
+                    .child(
+                        div()
+                            .text_size(px(theme::MENU_TEXT_SIZE))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(SharedString::from(label.to_string())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(shortcut.map(|sc| {
+                        div()
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::text_3())
+                            .child(SharedString::from(sc.to_string()))
+                    }))
+                    .children(
+                        checked
+                            .filter(|c| *c)
+                            .map(|_| Icon::Check.render(px(14.0), theme::primary())),
+                    ),
+            );
+
+        if !disabled {
+            row = row
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    if *hovered {
+                        if is_submenu_item {
+                            this.model.submenu_highlighted = Some(ix);
+                        } else {
+                            this.model.highlighted = Some(ix);
+                            this.model.open_submenu = None;
+                            this.model.submenu_highlighted = None;
+                        }
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.model.dismiss();
+                        if let Some(ref fh) = this.return_focus {
+                            window.focus(fh, cx);
+                        }
+                        this.fire_action(&id_owned, window, cx);
+                        cx.notify();
+                    }),
+                );
+        }
+        row
+    }
+}
+
+impl Focusable for ContextMenu {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ContextMenu {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.model.open {
+            return div().into_any_element();
+        }
+
+        let entity = cx.entity();
+        let dragging_slider = self.dragging_slider.clone();
+
+        let entries = self.model.entries.clone();
+        let highlighted = self.model.highlighted;
+        let open_submenu = self.model.open_submenu;
+        let submenu_highlighted = self.model.submenu_highlighted;
+
+        let mut rows = Vec::with_capacity(entries.len());
+        for (ix, entry) in entries.iter().enumerate() {
+            match entry {
+                MenuEntry::Separator => {
+                    rows.push(
+                        div()
+                            .w_full()
+                            .h(px(1.0))
+                            .my(px(4.0))
+                            .bg(theme::hairline())
+                            .into_any_element(),
+                    );
+                }
+                MenuEntry::Item {
+                    id,
+                    label,
+                    icon,
+                    checked,
+                    danger,
+                    disabled,
+                    shortcut,
+                } => {
+                    rows.push(
+                        self.render_item_row(
+                            ItemRowSpec {
+                                ix,
+                                id,
+                                label,
+                                icon: *icon,
+                                checked: *checked,
+                                danger: *danger,
+                                disabled: *disabled,
+                                shortcut: shortcut.as_deref(),
+                                highlighted: highlighted == Some(ix),
+                                is_submenu_item: false,
+                            },
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                MenuEntry::Submenu {
+                    label,
+                    icon,
+                    disabled,
+                    ..
+                } => {
+                    let is_hl = highlighted == Some(ix) || open_submenu == Some(ix);
+                    let fg = if *disabled {
+                        theme::text_muted()
+                    } else if is_hl {
+                        theme::text()
+                    } else {
+                        theme::text_2()
+                    };
+                    let row_entity = entity.clone();
+                    let is_open_sub = open_submenu == Some(ix);
+                    let measure = is_open_sub.then(|| {
+                        canvas(
+                            move |bounds, _window, cx| {
+                                row_entity.update(cx, |this, _| {
+                                    this.submenu_row_bounds = Some(bounds);
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full()
+                    });
+
+                    let mut row = div()
+                        .id(("pylon-menu-sub", ix))
+                        .relative()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(if is_hl && !disabled {
+                            theme::row_hover()
+                        } else {
+                            gpui::rgba(0x00000000)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor(if *disabled {
+                            CursorStyle::Arrow
+                        } else {
+                            CursorStyle::PointingHand
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .children(icon.map(|ic| ic.render(px(theme::MENU_ICON_SIZE), fg)))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::MENU_TEXT_SIZE))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(SharedString::from(label.clone())),
+                                ),
+                        )
+                        .child(Icon::ChevronRight.render(px(14.0), theme::text_2()))
+                        .children(measure);
+
+                    if !disabled {
+                        row = row
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                if *hovered {
+                                    this.model.highlighted = Some(ix);
+                                    this.model.open_current_submenu();
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.model.highlighted = Some(ix);
+                                    this.model.open_current_submenu();
+                                    cx.notify();
+                                }),
+                            );
+                    }
+                    rows.push(row.into_any_element());
+                }
+                MenuEntry::Slider {
+                    id,
+                    label: _,
+                    model,
+                    unit,
+                } => {
+                    let slider_id = id.clone();
+                    let slider_id_wheel = id.clone();
+                    let slider_id_mute = id.clone();
+                    let frac = model.fraction();
+                    let tick_frac = model.tick.map(|t| model.fraction_for(t));
+                    let muted = model.is_at_min();
+                    let track_w = 132.0_f32;
+                    let fill_w = (track_w * frac).clamp(0.0, track_w);
+                    let thumb_x = (fill_w - 6.0).clamp(0.0, track_w - 12.0);
+                    let readout = format!("{}{}", model.value.round() as i32, unit);
+                    let bounds_slot = Rc::new(std::cell::Cell::new(Bounds::default()));
+                    let bounds_write = bounds_slot.clone();
+                    let bounds_read = bounds_slot.clone();
+
+                    let track = div()
+                        .id(("pylon-menu-slider-track", ix))
+                        .relative()
+                        .flex_1()
+                        .min_w(px(track_w))
+                        .h(px(20.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .right(px(0.0))
+                                .top(px(8.0))
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(theme::surface()),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(8.0))
+                                .w(px(fill_w))
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(theme::primary()),
+                        )
+                        .children(tick_frac.map(|tf| {
+                            div()
+                                .absolute()
+                                .left(px((track_w * tf - 1.0).clamp(0.0, track_w - 2.0)))
+                                .top(px(5.0))
+                                .w(px(2.0))
+                                .h(px(10.0))
+                                .rounded_full()
+                                .bg(theme::text_3())
+                        }))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(thumb_x))
+                                .top(px(4.0))
+                                .size(px(12.0))
+                                .rounded_full()
+                                .bg(theme::primary())
+                                .shadow(theme::shadow_1()),
+                        )
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    bounds_write.set(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                let b = bounds_read.get();
+                                if e.click_count >= 2 {
+                                    if let Some(sm) = this.model.slider_mut(&slider_id)
+                                        && sm.reset_to_default()
+                                    {
+                                        let v = sm.value;
+                                        this.fire_slider(&slider_id, v, true, window, cx);
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                this.dragging_slider = Some((slider_id.clone(), b));
+                                let w = f32::from(b.size.width).max(1.0);
+                                let f = ((f32::from(e.position.x) - f32::from(b.origin.x)) / w)
+                                    .clamp(0.0, 1.0);
+                                if let Some(sm) = this.model.slider_mut(&slider_id)
+                                    && sm.set_from_fraction(f)
+                                {
+                                    let v = sm.value;
+                                    this.fire_slider(&slider_id, v, false, window, cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .on_scroll(cx.listener(move |this, e: &ScrollEvent, window, cx| {
+                            cx.stop_propagation();
+                            let dy = match e.delta {
+                                ScrollDelta::Lines(pt) => pt.y,
+                                ScrollDelta::Pixels(pt) => f32::from(pt.y) / 24.0,
+                            };
+                            let notches = if dy > 0.0 {
+                                dy.ceil() as i32
+                            } else if dy < 0.0 {
+                                dy.floor() as i32
+                            } else {
+                                0
+                            };
+                            if let Some(sm) = this.model.slider_mut(&slider_id_wheel)
+                                && sm.wheel_steps(notches)
+                            {
+                                let v = sm.value;
+                                this.fire_slider(&slider_id_wheel, v, true, window, cx);
+                                cx.notify();
+                            }
+                        }));
+
+                    let row = div()
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(("pylon-menu-slider-mute", ix))
+                                .size(px(28.0))
+                                .flex_none()
+                                .rounded(px(theme::RADIUS_SM))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(theme::row_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(sm) = this.model.slider_mut(&slider_id_mute) {
+                                            let target =
+                                                if sm.is_at_min() { sm.reset } else { sm.min };
+                                            if sm.set_value(target) {
+                                                let v = sm.value;
+                                                this.fire_slider(
+                                                    &slider_id_mute,
+                                                    v,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }
+                                        }
+                                    }),
+                                )
+                                .child(if muted { Icon::VolumeOff } else { Icon::Volume }.render(
+                                    px(16.0),
+                                    if muted {
+                                        theme::danger()
+                                    } else {
+                                        theme::text_2()
+                                    },
+                                )),
+                        )
+                        .child(track)
+                        .child(
+                            div()
+                                .w(px(38.0))
+                                .flex_none()
+                                .text_right()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_features(theme::tabular_nums())
+                                .text_color(theme::text_2())
+                                .child(SharedString::from(readout)),
+                        );
+
+                    rows.push(row.into_any_element());
+                }
+            }
+        }
+
+        let drag_capture = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                if let Some((sid, bounds)) = dragging_slider.clone() {
+                    let move_entity = entity.clone();
+                    let sid_move = sid.clone();
+                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            move_entity.update(cx, |this, cx| {
+                                let w = f32::from(bounds.size.width).max(1.0);
+                                let f = ((f32::from(e.position.x) - f32::from(bounds.origin.x))
+                                    / w)
+                                    .clamp(0.0, 1.0);
+                                if let Some(sm) = this.model.slider_mut(&sid_move)
+                                    && sm.set_from_fraction(f)
+                                {
+                                    let v = sm.value;
+                                    this.fire_slider(&sid_move, v, false, window, cx);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                    let up_entity = entity.clone();
+                    let sid_up = sid;
+                    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                            up_entity.update(cx, |this, cx| {
+                                this.dragging_slider = None;
+                                if let Some(sm) = this.model.slider_mut(&sid_up) {
+                                    let v = sm.value;
+                                    this.fire_slider(&sid_up, v, true, window, cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+
+        let menu_box = div()
+            .id(("pylon-context-menu", cx.entity_id().as_u64()))
+            .track_focus(&self.focus_handle)
+            .w(px(theme::MENU_WIDTH))
+            .p(px(theme::MENU_PADDING))
+            .rounded(px(theme::MENU_RADIUS))
+            .bg(theme::canvas())
+            .border_1()
+            .border_color(theme::border_light())
+            .shadow(theme::floating_shadows())
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                match e.keystroke.key.as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        if !this.model.close_submenu() {
+                            this.dismiss(true, window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    "down" => {
+                        cx.stop_propagation();
+                        this.model.move_next();
+                        cx.notify();
+                    }
+                    "up" => {
+                        cx.stop_propagation();
+                        this.model.move_prev();
+                        cx.notify();
+                    }
+                    "home" => {
+                        cx.stop_propagation();
+                        this.model.move_home();
+                        cx.notify();
+                    }
+                    "end" => {
+                        cx.stop_propagation();
+                        this.model.move_end();
+                        cx.notify();
+                    }
+                    "right" => {
+                        cx.stop_propagation();
+                        if this.model.open_current_submenu() {
+                            cx.notify();
+                        }
+                    }
+                    "left" => {
+                        cx.stop_propagation();
+                        if this.model.close_submenu() {
+                            cx.notify();
+                        }
+                    }
+                    "enter" | "space" | " " => {
+                        cx.stop_propagation();
+                        if let Some(chosen) = this.model.activate() {
+                            if let Some(ref fh) = this.return_focus {
+                                window.focus(fh, cx);
+                            }
+                            this.fire_action(&chosen, window, cx);
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
+            .children(rows)
+            .child(drag_capture);
+
+        let anchored_menu = match self.anchor {
+            MenuAnchor::Point(pt) => anchored()
+                .anchor(Anchor::TopLeft)
+                .position(pt)
+                .snap_to_window_with_margin(px(8.0))
+                .child(menu_box),
+            MenuAnchor::Target(bounds) => anchored()
+                .anchor(Anchor::TopLeft)
+                .attach(bounds, Anchor::BottomLeft)
+                .offset(point(px(0.0), px(4.0)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(menu_box),
+        };
+
+        let submenu_layer = open_submenu.and_then(|sub_ix| {
+            let MenuEntry::Submenu { items, .. } = entries.get(sub_ix)? else {
+                return None;
+            };
+            let target = self.submenu_row_bounds?;
+            let sub_id = cx.entity_id().as_u64();
+            let sub_rows: Vec<_> = items
+                .iter()
+                .enumerate()
+                .map(|(ix, entry)| match entry {
+                    MenuEntry::Separator => div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(4.0))
+                        .bg(theme::hairline())
+                        .into_any_element(),
+                    MenuEntry::Item {
+                        id,
+                        label,
+                        icon,
+                        checked,
+                        danger,
+                        disabled,
+                        shortcut,
+                    } => self
+                        .render_item_row(
+                            ItemRowSpec {
+                                ix,
+                                id,
+                                label,
+                                icon: *icon,
+                                checked: *checked,
+                                danger: *danger,
+                                disabled: *disabled,
+                                shortcut: shortcut.as_deref(),
+                                highlighted: submenu_highlighted == Some(ix),
+                                is_submenu_item: true,
+                            },
+                            cx,
+                        )
+                        .into_any_element(),
+                    _ => div().into_any_element(),
+                })
+                .collect();
+
+            let panel = div()
+                .id(("pylon-context-submenu", sub_id))
+                .w(px(theme::MENU_WIDTH))
+                .p(px(theme::MENU_PADDING))
+                .rounded(px(theme::MENU_RADIUS))
+                .bg(theme::canvas())
+                .border_1()
+                .border_color(theme::border_light())
+                .shadow(theme::floating_shadows())
+                .occlude()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .children(sub_rows);
+
+            Some(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .attach(target, Anchor::TopRight)
+                    .offset(point(px(4.0), px(-4.0)))
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(panel),
+            )
+        });
+
+        // Transparent full-window backdrop swallows outside presses so clicking outside closes the
+        // menu without activating anything behind it.
+        let backdrop = div()
+            .id(("pylon-menu-backdrop", cx.entity_id().as_u64()))
+            .absolute()
+            .inset_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.dismiss(true, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.dismiss(true, window, cx);
+                }),
+            )
+            .child(anchored_menu)
+            .children(submenu_layer);
+
+        deferred(backdrop).with_priority(30).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn sample_entries() -> Vec<MenuEntry> {
+        vec![
+            MenuEntry::Slider {
+                id: "vol".into(),
+                label: "User volume".into(),
+                model: SliderModel::new(0.0, 200.0, 1.0, 100.0, 100.0).with_tick(100.0),
+                unit: "%".into(),
+            },
+            MenuEntry::Separator,
+            MenuEntry::item("call", "Call"),
+            MenuEntry::Item {
+                id: "disabled".into(),
+                label: "Disabled".into(),
+                icon: None,
+                checked: None,
+                danger: false,
+                disabled: true,
+                shortcut: None,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Submenu {
+                id: "quality".into(),
+                label: "Stream settings".into(),
+                icon: Some(Icon::AdjustmentsHorizontal),
+                disabled: false,
+                items: vec![
+                    MenuEntry::item("fps-30", "30 fps"),
+                    MenuEntry::Separator,
+                    MenuEntry::item("fps-60", "60 fps"),
+                ],
+            },
+        ]
+    }
+
+    #[test]
+    fn keyboard_navigation_skips_separators_sliders_and_disabled_items() {
+        let mut m = ContextMenuModel::default();
+        m.open(Some("user-1".into()), sample_entries());
+        assert_eq!(m.highlighted, Some(2)); // "call"
+
+        assert!(m.move_next());
+        assert_eq!(m.highlighted, Some(5)); // submenu, skipping disabled + separator
+
+        assert!(m.open_current_submenu());
+        assert_eq!(m.submenu_highlighted, Some(0)); // "fps-30"
+        assert!(m.move_next());
+        assert_eq!(m.submenu_highlighted, Some(2)); // "fps-60", skipping separator
+        assert_eq!(m.activate().as_deref(), Some("fps-60"));
+        assert!(!m.open);
+    }
+
+    #[test]
+    fn menu_closes_when_subject_disappears() {
+        let mut m = ContextMenuModel::default();
+        m.open(Some("peer-9".into()), sample_entries());
+        assert!(!m.sync_subject_exists(true));
+        assert!(m.open);
+        assert!(m.sync_subject_exists(false));
+        assert!(!m.open);
+    }
+
+    #[gpui::test]
+    fn gpui_context_menu_keyboard_nav_and_escape_restores_focus(cx: &mut gpui::TestAppContext) {
+        let actions = Rc::new(RefCell::new(Vec::<String>::new()));
+        let actions_cb = actions.clone();
+        let owner_focus = cx.update(|cx| cx.focus_handle());
+
+        let (menu, cx) = cx.add_window_view(|_window, cx| {
+            ContextMenu::new(cx).on_action(move |id, _, _| {
+                actions_cb.borrow_mut().push(id.to_string());
+            })
+        });
+
+        // Open, navigate into submenu, press Enter to fire "fps-60".
+        cx.update(|window, cx| {
+            menu.update(cx, |m, cx| {
+                m.open_at(
+                    MenuAnchor::Point(point(px(20.0), px(20.0))),
+                    None,
+                    sample_entries(),
+                    Some(owner_focus.clone()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("down right down enter");
+        assert!(!menu.read_with(cx, |m, _| m.is_open()));
+        assert_eq!(actions.borrow().as_slice(), &["fps-60".to_string()]);
+
+        // Reopen and hit Escape -> closes without firing and restores owner focus.
+        cx.update(|window, cx| {
+            menu.update(cx, |m, cx| {
+                m.open_at(
+                    MenuAnchor::Point(point(px(20.0), px(20.0))),
+                    None,
+                    sample_entries(),
+                    Some(owner_focus.clone()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        assert!(!menu.read_with(cx, |m, _| m.is_open()));
+        assert_eq!(actions.borrow().len(), 1);
+    }
+}

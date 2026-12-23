@@ -132,6 +132,12 @@ enum Step {
 pub struct Mic {
     input: MicInput,
     profile: Profile,
+    /// The profile the session is currently encoding in; reconciled with `profile` once live.
+    encodes: Profile,
+    /// Profile active before an in-flight `CreateSource { replaces }` swap, for rollback on error.
+    previous_profile: Option<Profile>,
+    /// Failure reason recorded when a profile swap fails without tearing down the session.
+    profile_error: Option<String>,
     step: Step,
     /// The sending key as last given, and whether media may flow.
     key: Option<SendingKey>,
@@ -176,6 +182,9 @@ impl Mic {
         Self {
             input,
             profile,
+            encodes: profile,
+            previous_profile: None,
+            profile_error: None,
             step: Step::Waiting,
             key: None,
             media_ready: false,
@@ -206,6 +215,16 @@ impl Mic {
         self.router_capabilities = Some(capabilities);
     }
 
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    /// Takes a non-fatal microphone profile swap error recorded during `switch_profile` or its
+    /// `CreateSource { replaces }` answer, if any.
+    pub fn take_profile_error(&mut self) -> Option<String> {
+        self.profile_error.take()
+    }
+
     fn opus_for(profile: Profile) -> MicOpus {
         match profile {
             Profile::Speech => MicOpus::SPEECH,
@@ -221,26 +240,48 @@ impl Mic {
         new_source: Option<SharedSource>,
         matcher: &mut RequestMatcher,
     ) -> Result<(), String> {
-        if self.profile == profile {
-            return Ok(());
-        }
         self.profile = profile;
         if let (Some(source), MicInput::Captured { source: slot, .. }) =
             (new_source, &mut self.input)
         {
             *slot = source;
         }
+        self.follow_profile(matcher)
+    }
+
+    /// Reconciles the encoded microphone profile with the desired `self.profile` once the source
+    /// is live. If a source creation is already in flight, `source_made` invokes this again.
+    fn follow_profile(&mut self, matcher: &mut RequestMatcher) -> Result<(), String> {
         let Step::Live { transport, source } = self.step else {
             return Ok(());
         };
+        if self.encodes == self.profile {
+            return Ok(());
+        }
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
-        let rtp_parameters = session
-            .prepare_opus(Self::opus_for(profile))
-            .map_err(|error| format!("microphone profile switch failed: {error}"))?;
+        let previous = self.encodes;
+        let rtp_parameters = match session.prepare_opus(Self::opus_for(self.profile)) {
+            Ok(params) => params,
+            Err(error) => {
+                self.profile = previous;
+                let msg = format!("microphone profile switch failed: {error}");
+                self.profile_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        self.previous_profile = Some(previous);
+        self.encodes = self.profile;
         self.rtp_parameters = Some(rtp_parameters);
-        self.create_source_with_replaces(transport, Some(source), matcher)
+        if let Err(err) = self.create_source_with_replaces(transport, Some(source), matcher) {
+            self.encodes = previous;
+            self.profile = previous;
+            self.previous_profile = None;
+            self.profile_error = Some(err.clone());
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// The session's events, once, after it opened.
@@ -379,9 +420,35 @@ impl Mic {
                 replaces,
             } if t == ticket => {
                 let Outcome::Answered(ServerMessage::Source { node, .. }) = &settled.outcome else {
+                    if let Some(old_source) = replaces {
+                        // A profile swap refusal keeps the previous live microphone source intact
+                        // and reports the failure via a notice instead of tearing down the call.
+                        let previous = self.previous_profile.take().unwrap_or(Profile::Speech);
+                        self.encodes = previous;
+                        self.profile = previous;
+                        self.step = Step::Live {
+                            transport,
+                            source: old_source,
+                        };
+                        let reason = match &settled.outcome {
+                            Outcome::Failed(err) => err.to_string(),
+                            other => format!("CreateSource failed: {other:?}"),
+                        };
+                        warn!(%reason, "microphone profile swap refused; keeping current source");
+                        self.profile_error = Some(reason);
+                        return Ok(true);
+                    }
                     return Err(format!("CreateSource failed: {:?}", settled.outcome));
                 };
-                self.source_made(transport, *node, replaces.is_some(), matcher)?;
+                self.previous_profile = None;
+                if let Err(err) = self.source_made(transport, *node, replaces.is_some(), matcher) {
+                    if replaces.is_some() {
+                        warn!(%err, "replacement microphone source did not start");
+                        self.profile_error = Some(err);
+                        return Ok(true);
+                    }
+                    return Err(err);
+                }
             }
             _ => return Ok(false),
         }
@@ -412,6 +479,7 @@ impl Mic {
             .registered
             .take()
             .ok_or("no key for the microphone: none was registered")?;
+        self.encodes = self.profile;
         // The key now, which a key change since may have replaced (the call carries the kid onto
         // it). If it was withdrawn meanwhile, or we are muted, the session opens paused, as an open
         // one pauses then: it is paused before its source can start, so nothing is sealed under
@@ -560,7 +628,7 @@ impl Mic {
         emit(line);
         // As `syncSpeaking(true)` after a publish: the state goes out at once, whatever it is.
         self.speak(matcher, epoch, true);
-        Ok(())
+        self.follow_profile(matcher)
     }
 
     /// Whether nothing of it is sent for being muted: its session was told so, or will open so.
@@ -1426,6 +1494,137 @@ mod tests {
             }
             other => panic!("expected CreateSource replacement, got {other:?}"),
         }
+        mic.close(&mut Call::new(42));
+    }
+
+    fn source_being_created(
+        matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
+    ) -> (Mic, LocalId) {
+        let mut mic = Mic::new(beeps());
+        mic.set_router_capabilities(router_capabilities());
+        mic.sending_key(Some(key(3)));
+        mic.media_ready(true);
+        mic.begin(matcher, budget, || registered(3)).unwrap();
+        let made = transport_answer(matcher, transport_parameters());
+        assert_eq!(mic.settled(&made, matcher, budget), Ok(true));
+        let Request::ConnectTransport { transport, .. } = matcher.take_outgoing()[0].clone() else {
+            unreachable!()
+        };
+        let connected: ServerMessage =
+            serde_json::from_value(json!({ "TransportConnected": { "transport": transport.0 } }))
+                .unwrap();
+        matcher.handle(&connected);
+        let settled = matcher.take_settled().remove(0);
+        assert_eq!(mic.settled(&settled, matcher, budget), Ok(true));
+        let node = take_create_source_bitrate(matcher)
+            .expect("initial microphone CreateSource")
+            .0;
+        (mic, node)
+    }
+
+    fn take_create_source_bitrate(matcher: &mut RequestMatcher) -> Option<(LocalId, Value)> {
+        matcher
+            .take_outgoing()
+            .into_iter()
+            .find_map(|request| match request {
+                Request::CreateSource {
+                    new_node,
+                    rtp_parameters,
+                    ..
+                } => Some((
+                    new_node,
+                    rtp_parameters["encodings"][0]["maxBitrate"].clone(),
+                )),
+                _ => None,
+            })
+    }
+
+    fn answer_source_created(
+        mic: &mut Mic,
+        node: LocalId,
+        matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
+    ) {
+        let created: ServerMessage = serde_json::from_value(json!({ "Source": {
+            "node": node.0,
+            "kind": { "type": "Microphone" }
+        }}))
+        .unwrap();
+        matcher.handle(&created);
+        let settled = matcher.take_settled().remove(0);
+        assert_eq!(mic.settled(&settled, matcher, budget), Ok(true));
+    }
+
+    #[test]
+    fn profile_chosen_while_source_is_being_created_is_applied_once_live() {
+        let (mut matcher, mut budget) = (ready_matcher(), TransportBudget::new());
+        let (mut mic, node) = source_being_created(&mut matcher, &mut budget);
+        mic.switch_profile(Profile::HiFi, None, &mut matcher)
+            .unwrap();
+        answer_source_created(&mut mic, node, &mut matcher, &mut budget);
+        let sent = take_create_source_bitrate(&mut matcher);
+        // Choosing the same profile again while live also does nothing if already marked set.
+        mic.switch_profile(Profile::HiFi, None, &mut matcher)
+            .unwrap();
+        let again = take_create_source_bitrate(&mut matcher);
+        mic.close(&mut Call::new(42));
+        assert_eq!(mic.profile, Profile::HiFi);
+        assert!(
+            sent.is_some() || again.is_some(),
+            "Hi-Fi was selected while opening, yet the node only ever received the Speech source"
+        );
+    }
+
+    #[test]
+    fn profile_switched_and_reverted_within_one_round_trip_ends_on_last_choice() {
+        let (mut matcher, mut budget) = (ready_matcher(), TransportBudget::new());
+        let (mut mic, node) = source_being_created(&mut matcher, &mut budget);
+        answer_source_created(&mut mic, node, &mut matcher, &mut budget);
+        matcher.take_outgoing();
+        mic.switch_profile(Profile::HiFi, None, &mut matcher)
+            .unwrap();
+        let (hifi_node, bitrate) = take_create_source_bitrate(&mut matcher).unwrap();
+        assert_eq!(bitrate, 128_000);
+        mic.switch_profile(Profile::Speech, None, &mut matcher)
+            .unwrap();
+        answer_source_created(&mut mic, hifi_node, &mut matcher, &mut budget);
+        let reverted = take_create_source_bitrate(&mut matcher);
+        mic.close(&mut Call::new(42));
+        assert_eq!(mic.profile, Profile::Speech);
+        assert!(
+            reverted.is_some(),
+            "Speech was selected while Hi-Fi source was opening, yet the node kept Hi-Fi"
+        );
+    }
+
+    #[test]
+    fn refused_profile_replacement_keeps_live_source_and_records_error() {
+        let (mut matcher, mut budget) = (ready_matcher(), TransportBudget::new());
+        let (mut mic, node) = source_being_created(&mut matcher, &mut budget);
+        answer_source_created(&mut mic, node, &mut matcher, &mut budget);
+        matcher.take_outgoing();
+        mic.switch_profile(Profile::HiFi, None, &mut matcher)
+            .unwrap();
+        let (hifi_node, _) = take_create_source_bitrate(&mut matcher).unwrap();
+        let refused: ServerMessage = serde_json::from_value(json!({
+            "Error": {
+                "object": { "Source": hifi_node.0 },
+                "code": "InvalidArgument",
+                "message": "stereo rejected"
+            }
+        }))
+        .unwrap();
+        matcher.handle(&refused);
+        let settled = matcher.take_settled().remove(0);
+        // Refusing a profile swap must not return Err (must not tear down the session).
+        assert_eq!(mic.settled(&settled, &mut matcher, &mut budget), Ok(true));
+        assert!(mic.is_live());
+        assert_eq!(mic.profile(), Profile::Speech);
+        let err = mic
+            .take_profile_error()
+            .expect("expected profile swap error");
+        assert!(err.contains("stereo rejected"), "unexpected error: {err}");
         mic.close(&mut Call::new(42));
     }
 }

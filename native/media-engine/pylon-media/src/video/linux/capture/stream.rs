@@ -23,6 +23,7 @@ use pw::spa::{
 };
 
 use super::{BufferId, CaptureEvent, CaptureInfo, Events, Held, Raw, Shared, ToLoop, egl, fourcc_text};
+use crate::VideoCodec;
 use crate::video::{DmaBufFrame, DmaBufObject, DmaBufPlane, EncoderConfig, VaapiEncoder, timing::CaptureClock};
 
 /// What the portal said, for `capture_ready`.
@@ -158,7 +159,7 @@ fn format_pods(modifiers: &[(u32, Vec<u64>)], memory_only: bool, max_fps: Option
     Ok(pods)
 }
 
-/// Buffers of the kinds `dmabuf` allows, and a header for the corrupted flag.
+/// Buffers of the kinds `dmabuf` allows, a header for the corrupted flag, and video crop metadata.
 fn buffer_pods(dmabuf: bool) -> Result<Vec<Vec<u8>>, String> {
     let types = if dmabuf {
         1 << spa_sys::SPA_DATA_DmaBuf
@@ -172,15 +173,19 @@ fn buffer_pods(dmabuf: bool) -> Result<Vec<Vec<u8>>, String> {
         id: ParamType::Buffers.as_raw(),
         properties: vec![property(spa_sys::SPA_PARAM_BUFFERS_dataType, types)],
     })?;
-    let header = serialize(Object {
-        type_: SpaTypes::ObjectParamMeta.as_raw(),
-        id: ParamType::Meta.as_raw(),
-        properties: vec![
-            property(spa_sys::SPA_PARAM_META_type, Value::Id(Id(spa_sys::SPA_META_Header))),
-            property(spa_sys::SPA_PARAM_META_size, Value::Int(size_of::<spa_sys::spa_meta_header>() as i32)),
-        ],
-    })?;
-    Ok(vec![buffers, header])
+    let meta = |kind: u32, size: usize| {
+        serialize(Object {
+            type_: SpaTypes::ObjectParamMeta.as_raw(),
+            id: ParamType::Meta.as_raw(),
+            properties: vec![
+                property(spa_sys::SPA_PARAM_META_type, Value::Id(Id(kind))),
+                property(spa_sys::SPA_PARAM_META_size, Value::Int(size as i32)),
+            ],
+        })
+    };
+    let header = meta(spa_sys::SPA_META_Header, size_of::<spa_sys::spa_meta_header>())?;
+    let crop = meta(spa_sys::SPA_META_VideoCrop, size_of::<spa_sys::spa_meta_region>())?;
+    Ok(vec![buffers, header, crop])
 }
 
 fn pods(bytes: &[Vec<u8>]) -> Result<Vec<&Pod>, String> {
@@ -220,7 +225,6 @@ struct Local {
     verified: bool,
     /// The encoder the import check uses, kept for the next check.
     checker: Option<VaapiEncoder>,
-    memory_only: bool,
     ready: bool,
     streaming: bool,
     connected_at: Instant,
@@ -306,6 +310,29 @@ unsafe fn usable(buffer: *mut pw::sys::pw_buffer) -> Option<&'static spa_sys::sp
     }
 }
 
+/// `format` narrowed to the `SPA_META_VideoCrop` region when a compositor places a smaller window
+/// at the top left of a larger stream.
+///
+/// # Safety
+/// `buffer` is a usable buffer.
+unsafe fn cropped(buffer: *mut pw::sys::pw_buffer, format: Negotiated) -> Negotiated {
+    // SAFETY: as for `usable`.
+    unsafe {
+        let spa = (*buffer).buffer;
+        let metas = if (*spa).metas.is_null() { &[][..] } else { std::slice::from_raw_parts((*spa).metas, (*spa).n_metas as usize) };
+        let crop = metas
+            .iter()
+            .find(|meta| meta.type_ == spa_sys::SPA_META_VideoCrop && !meta.data.is_null() && meta.size as usize >= size_of::<spa_sys::spa_meta_region>())
+            .map(|meta| (*(meta.data as *const spa_sys::spa_meta_region)).region);
+        match crop {
+            Some(crop) if (crop.position.x, crop.position.y) == (0, 0) && crop.size.width > 0 && crop.size.height > 0 => {
+                Negotiated { width: format.width.min(crop.size.width), height: format.height.min(crop.size.height), ..format }
+            }
+            _ => format,
+        }
+    }
+}
+
 /// The DMA-BUF frame in `buffer`, its file descriptors duplicated.
 ///
 /// # Safety
@@ -375,17 +402,68 @@ unsafe fn memory_frame(data: &spa_sys::spa_data, format: Negotiated) -> Option<R
     }
 }
 
+/// Opens an encoder for DMA-BUF import probing, falling back to AV1 when the driver has no H264
+/// encode config.
+fn open_import_checker<T, E>(mut open: impl FnMut(VideoCodec) -> Result<T, E>) -> Result<T, E> {
+    open(VideoCodec::H264).or_else(|_| open(VideoCodec::Av1))
+}
+
 /// Imports one frame without encoding it, to find out whether the compositor's buffers work.
 /// The encoder is made once and kept in `checker` for later checks.
 fn check_import(checker: &mut Option<VaapiEncoder>, frame: &DmaBufFrame) -> Result<(), String> {
     let encoder = match checker {
         Some(encoder) => encoder,
-        None => checker.insert(
-            VaapiEncoder::new(EncoderConfig { width: 4096, height: 4096, fps: 60, start_bitrate: 1_000_000, filler: false })
-                .map_err(|e| e.to_string())?,
-        ),
+        None => {
+            // The codec does not matter to an import, but a driver may encode only one of the two.
+            let config = EncoderConfig { width: 4096, height: 4096, fps: 60, start_bitrate: 1_000_000, filler: false };
+            let made = open_import_checker(|codec| VaapiEncoder::with_codec(config, codec));
+            checker.insert(made.map_err(|e| e.to_string())?)
+        }
     };
     encoder.try_import(frame).map_err(|e| e.to_string())
+}
+
+/// Verifies DMA-BUF import for a negotiated format; on failure requests memory buffers once and
+/// drops further unchecked DMA-BUF frames while PipeWire renegotiates.
+fn verify_dmabuf_import(
+    verified: &mut bool,
+    shared: &Shared,
+    frame: &DmaBufFrame,
+    format: Negotiated,
+    check: impl FnOnce() -> Result<(), String>,
+) -> bool {
+    if *verified {
+        return true;
+    }
+    // Memory was already requested: drop unchecked DMA-BUF frames while renegotiation completes.
+    if shared.memory.load(Ordering::SeqCst) {
+        return false;
+    }
+    let began = Instant::now();
+    match check() {
+        Ok(()) => {
+            tracing::info!(
+                ms = began.elapsed().as_millis() as u64,
+                planes = frame.planes.len(),
+                objects = frame.objects.len(),
+                "the compositor's DMA-BUFs import"
+            );
+            *verified = true;
+            true
+        }
+        Err(message) => {
+            tracing::error!(
+                %message,
+                planes = frame.planes.len(),
+                objects = frame.objects.len(),
+                format = %fourcc_text(format.fourcc),
+                modifier = ?format.modifier.map(|m| format!("{m:#018x}")),
+                "THE COMPOSITOR'S DMA-BUFS DO NOT IMPORT, falling back to memory buffers"
+            );
+            shared.ask_for_memory();
+            false
+        }
+    }
 }
 
 /// Runs the stream until it ends or the capture is stopped. An error before frames flowed is
@@ -416,7 +494,6 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
         generation: 0,
         verified: false,
         checker: None,
-        memory_only: modifiers.is_empty(),
         ready: false,
         streaming: false,
         connected_at: Instant::now(),
@@ -626,41 +703,20 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
                                 continue;
                             }
                         };
-                        if !l5.borrow().verified {
-                            let began = Instant::now();
-                            let checked = check_import(&mut l5.borrow_mut().checker, &frame);
-                            match checked {
-                                Ok(()) => {
-                                    tracing::info!(
-                                        ms = began.elapsed().as_millis() as u64,
-                                        planes = frame.planes.len(),
-                                        objects = frame.objects.len(),
-                                        "the compositor's DMA-BUFs import"
-                                    );
-                                    l5.borrow_mut().verified = true;
-                                }
-                                Err(message) => {
-                                    tracing::error!(
-                                        %message,
-                                        planes = frame.planes.len(),
-                                        objects = frame.objects.len(),
-                                        format = %fourcc_text(format.fourcc),
-                                        modifier = ?format.modifier.map(|m| format!("{m:#018x}")),
-                                        "THE COMPOSITOR'S DMA-BUFS DO NOT IMPORT, falling back to memory buffers"
-                                    );
-                                    l5.borrow_mut().memory_only = true;
-                                    s3.memory.store(true, Ordering::SeqCst);
-                                    queue();
-                                    s3.send(ToLoop::Memory);
-                                    continue;
-                                }
-                            }
+                        let ok = {
+                            let mut l = l5.borrow_mut();
+                            let Local { verified, checker, .. } = &mut *l;
+                            verify_dmabuf_import(verified, &s3, &frame, format, || check_import(checker, &frame))
+                        };
+                        if !ok {
+                            queue();
+                            continue;
                         }
                         Held { buffer: Some(id), raw: Raw::DmaBuf(frame), arrived }
                     } else if data.type_ == spa_sys::SPA_DATA_MemFd || data.type_ == spa_sys::SPA_DATA_MemPtr {
                         // Held, not copied: only the frame the pipeline takes is copied.
                         // SAFETY: a mapped memory plane of a usable buffer.
-                        let Some(raw) = (unsafe { memory_frame(data, format) }) else {
+                        let Some(raw) = (unsafe { memory_frame(data, cropped(buffer, format)) }) else {
                             queue();
                             continue;
                         };
@@ -927,6 +983,123 @@ mod tests {
         // SAFETY: every pointer in the buffer is to a local that outlives the call.
         let usable = unsafe { usable(&mut buffer) };
         assert!(usable.is_some_and(|data| std::ptr::eq(data, datas)));
+    }
+
+    /// Metadata types requested in `buffer_pods`.
+    fn metas_asked_for(dmabuf: bool) -> Vec<u32> {
+        use pw::spa::pod::deserialize::PodDeserializer;
+        buffer_pods(dmabuf)
+            .unwrap()
+            .iter()
+            .filter_map(|bytes| match PodDeserializer::deserialize_any_from(bytes).unwrap().1 {
+                Value::Object(object) if object.id == ParamType::Meta.as_raw() => {
+                    object.properties.iter().find(|p| p.key == spa_sys::SPA_PARAM_META_type).map(|p| match p.value {
+                        Value::Id(Id(kind)) => kind,
+                        ref other => panic!("{other:?}"),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Compositors whose stream is larger than the shared window report the window bounds via
+    /// `SPA_META_VideoCrop`, which is only attached when requested in `buffer_pods`.
+    #[test]
+    fn buffer_pods_request_video_crop_metadata() {
+        assert!(metas_asked_for(true).contains(&spa_sys::SPA_META_VideoCrop), "asked for {:?}", metas_asked_for(true));
+        assert!(metas_asked_for(false).contains(&spa_sys::SPA_META_VideoCrop), "asked for {:?}", metas_asked_for(false));
+    }
+
+    /// An 8x6 window at (0, 0) inside a 16x12 stream must be cropped to the window bounds on the
+    /// memory capture path.
+    #[test]
+    fn memory_capture_applies_video_crop_region() {
+        const WINDOW: u8 = 200;
+        let (stream, window) = ((16u32, 12u32), (8u32, 6u32));
+        let stride = stream.0 as usize * 4;
+        let mut bytes = vec![0u8; stride * stream.1 as usize];
+        for y in 0..window.1 as usize {
+            bytes[y * stride..][..window.0 as usize * 4].fill(WINDOW);
+        }
+        // SAFETY: all zeros is valid for these plain C structures.
+        let (mut data, mut buffer): (spa_sys::spa_data, pw::sys::pw_buffer) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+        let mut chunk = spa_sys::spa_chunk { offset: 0, size: bytes.len() as u32, stride: stride as i32, flags: 0 };
+        data.type_ = spa_sys::SPA_DATA_MemPtr;
+        data.chunk = &mut chunk;
+        data.data = bytes.as_mut_ptr().cast();
+        data.maxsize = bytes.len() as u32;
+        let mut crop = spa_sys::spa_meta_region {
+            region: spa_sys::spa_region {
+                position: spa_sys::spa_point { x: 0, y: 0 },
+                size: spa_sys::spa_rectangle { width: window.0, height: window.1 },
+            },
+        };
+        let mut meta = spa_sys::spa_meta {
+            type_: spa_sys::SPA_META_VideoCrop,
+            size: size_of::<spa_sys::spa_meta_region>() as u32,
+            data: (&raw mut crop).cast(),
+        };
+        let mut spa = spa_sys::spa_buffer { n_metas: 1, n_datas: 1, metas: &mut meta, datas: &mut data };
+        buffer.buffer = &mut spa;
+        let format = Negotiated { width: stream.0, height: stream.1, fourcc: u32::from_le_bytes(*b"XR24"), modifier: None };
+        // SAFETY: every pointer in the buffer is to a local that outlives the calls.
+        let raw = unsafe {
+            let data = usable(&mut buffer).unwrap();
+            memory_frame(data, cropped(&mut buffer, format)).unwrap()
+        };
+        let Raw::Memory { width, height, stride, data, .. } = raw else { panic!("expected memory frame") };
+        // SAFETY: inside `bytes`, as `memory_frame` checked.
+        let shown = (0..height as usize)
+            .flat_map(|y| unsafe { std::slice::from_raw_parts((data + y * stride) as *const u8, width as usize * 4) })
+            .filter(|&&b| b == WINDOW)
+            .count();
+        let share = 100 * shown / (width as usize * height as usize * 4);
+        assert_eq!((width, height, share), (window.0, window.1, 100), "size and percent of picture occupied by the cropped window");
+    }
+
+    /// After a failed DMA-BUF import requests memory buffers, further unchecked DMA-BUF frames
+    /// arriving before renegotiation completes must be dropped without sending duplicate requests.
+    #[test]
+    fn failed_dmabuf_import_requests_memory_buffers_only_once() {
+        let shared = Shared::default();
+        let format = Negotiated { width: 1280, height: 720, fourcc: u32::from_le_bytes(*b"XR24"), modifier: Some(0) };
+        let frame = DmaBufFrame {
+            width: format.width,
+            height: format.height,
+            fourcc: format.fourcc,
+            objects: Vec::new(),
+            planes: Vec::new(),
+            capture_time: Instant::now(),
+        };
+        let mut verified = false;
+        let mut checks = 0usize;
+        for _ in 0..3 {
+            let ok = verify_dmabuf_import(&mut verified, &shared, &frame, format, || {
+                checks += 1;
+                Err("import unsupported".into())
+            });
+            assert!(!ok);
+        }
+        assert_eq!(checks, 1, "import check should not re-run after memory fallback was requested");
+        assert_eq!(*shared.sent.lock().unwrap(), vec![ToLoop::Memory], "memory fallback should be requested once");
+    }
+
+    /// Drivers without H264 encode support (such as free-codec-only Mesa builds with AV1) must fall
+    /// back to AV1 when opening the DMA-BUF import checker instead of forcing memory capture.
+    #[test]
+    fn import_checker_falls_back_to_av1_when_h264_unavailable() {
+        let mut tried = Vec::new();
+        let chosen = open_import_checker(|codec| {
+            tried.push(codec);
+            match codec {
+                VideoCodec::H264 => Err("no H264 encode config"),
+                VideoCodec::Av1 => Ok(codec),
+                _ => Err("unexpected codec"),
+            }
+        });
+        assert_eq!(chosen, Ok(VideoCodec::Av1));
+        assert_eq!(tried, vec![VideoCodec::H264, VideoCodec::Av1]);
     }
 
     /// As a plain number PipeWire requires the producer to match the exact combined mask rather

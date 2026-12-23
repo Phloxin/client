@@ -59,6 +59,12 @@ pub enum ClientCommand {
     /// The system woke from sleep (GPUI's `App::on_system_wake`).
     SystemWake,
 
+    /// Fetch a client's avatar image bytes through the authenticated session.
+    FetchAvatar {
+        client: ClientId,
+        source: String,
+    },
+
     /// A whole section; the core applies what differs.
     SetAudio(AudioSettings),
     /// A whole section; the core applies what differs.

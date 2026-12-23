@@ -13,8 +13,9 @@ use std::{
 use pylon_voice_signal::{
     CloseAction, CloseCode, Snowflake, Socket, StreamKey, classify_close,
     events::{
-        self, CallRingEnded, Channel, Client, EventFrame, Identified, Ready, ReadyRing,
-        ReadyStream, StreamEnded, StreamStarted, StreamViewersUpdated, VoiceState, op,
+        self, CallRingEnded, Channel, Client, ClientBanned, ClientKicked, EventFrame, Identified,
+        PresenceStatus, PresenceUpdate, Ready, ReadyRing, ReadyStream, StreamEnded, StreamStarted,
+        StreamViewersUpdated, VoiceState, op,
     },
 };
 use tokio::sync::{
@@ -40,7 +41,8 @@ pub const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
 
 /// Wall-vs-monotonic clock drift threshold treated as a system sleep/wake event.
 const SUSPEND_WALL_JUMP_MS: u64 = 5_000;
-const SUSPEND_MONO_MAX_MS: u64 = 2_000;
+/// How often the clocks are compared while nothing else happens on the socket.
+const SUSPEND_LOOK_EVERY: Duration = Duration::from_secs(2);
 
 /// Configuration for `EventBus`, overridable in tests.
 #[derive(Clone, Debug)]
@@ -73,6 +75,7 @@ impl BusConfig {
 pub struct BusSnapshot {
     pub channels: HashMap<Snowflake, Channel>,
     pub clients: HashMap<Snowflake, Client>,
+    pub presences: HashMap<Snowflake, PresenceStatus>,
     pub voice_states: HashMap<Snowflake, VoiceState>,
     pub streams: HashMap<StreamKey, ReadyStream>,
     pub rings: HashMap<Snowflake, ReadyRing>,
@@ -92,6 +95,11 @@ impl BusSnapshot {
                 .iter()
                 .cloned()
                 .map(|c| (c.id.clone(), c))
+                .collect(),
+            presences: ready
+                .presences
+                .iter()
+                .map(|p| (p.client_id.clone(), p.status))
                 .collect(),
             voice_states: ready
                 .voice_states
@@ -116,70 +124,113 @@ impl BusSnapshot {
 
     /// Applies an incremental `op 3` dispatch onto the snapshot.
     pub fn apply_dispatch(&mut self, event: &str, data: &serde_json::Value) {
+        let _ = self.apply_dispatch_changed(event, data);
+    }
+
+    /// Applies an incremental `op 3` dispatch onto the snapshot and returns `true` when any
+    /// directory-visible field (channels, clients, presences, voice states, streams) changed.
+    pub(crate) fn apply_dispatch_changed(&mut self, event: &str, data: &serde_json::Value) -> bool {
         match event {
             "ChannelCreated" | "ChannelUpdated" => {
                 if let Ok(ch) = serde_json::from_value::<Channel>(data.clone()) {
-                    self.channels.insert(ch.id.clone(), ch);
+                    let prev = self.channels.insert(ch.id.clone(), ch.clone());
+                    return prev.as_ref() != Some(&ch);
                 }
             }
             "ChannelDeleted" => {
                 if let Some(id) = data["id"].as_str().or_else(|| data.as_str())
                     && let Some(sf) = Snowflake::parse(id)
                 {
-                    self.channels.remove(&sf);
+                    let removed_ch = self.channels.remove(&sf).is_some();
                     self.rings.remove(&sf);
+                    let streams_before = self.streams.len();
                     self.streams.retain(|_, s| s.channel_id != sf);
+                    return removed_ch || self.streams.len() != streams_before;
                 }
             }
             "NewUser" | "ClientModified" => {
                 if let Ok(client) = serde_json::from_value::<Client>(data.clone()) {
-                    self.clients.insert(client.id.clone(), client);
+                    let prev = self.clients.insert(client.id.clone(), client.clone());
+                    return prev.as_ref() != Some(&client);
+                }
+            }
+            "PresenceUpdate" => {
+                if let Ok(update) = serde_json::from_value::<PresenceUpdate>(data.clone()) {
+                    let prev = self.presences.insert(update.client_id, update.status);
+                    return prev != Some(update.status);
                 }
             }
             "ClientRemoved" => {
                 if let Some(id) = data["id"].as_str()
                     && let Some(sf) = Snowflake::parse(id)
                 {
-                    self.clients.remove(&sf);
-                    self.voice_states.remove(&sf);
+                    let removed_client = self.clients.remove(&sf).is_some();
+                    let removed_presence = self.presences.remove(&sf).is_some();
+                    let removed_voice = self.voice_states.remove(&sf).is_some();
+                    return removed_client || removed_presence || removed_voice;
+                }
+            }
+            "ClientKicked" => {
+                // Kicking disconnects the client without removing them from the server roster.
+                if let Ok(kicked) = serde_json::from_value::<ClientKicked>(data.clone()) {
+                    let id = kicked.client.id.clone();
+                    let removed_voice = self.voice_states.remove(&id).is_some();
+                    let prev_presence = self.presences.insert(id, PresenceStatus::Offline);
+                    return removed_voice || prev_presence != Some(PresenceStatus::Offline);
+                }
+            }
+            "ClientBanned" => {
+                if let Ok(banned) = serde_json::from_value::<ClientBanned>(data.clone()) {
+                    let id = banned.client.id;
+                    let removed_client = self.clients.remove(&id).is_some();
+                    let removed_presence = self.presences.remove(&id).is_some();
+                    let removed_voice = self.voice_states.remove(&id).is_some();
+                    return removed_client || removed_presence || removed_voice;
                 }
             }
             "VoiceStateUpdate" => {
                 if let Ok(vs) = serde_json::from_value::<VoiceState>(data.clone()) {
                     if vs.channel_id.is_some() {
-                        self.voice_states.insert(vs.client_id.clone(), vs);
-                    } else {
-                        self.voice_states.remove(&vs.client_id);
+                        let prev = self.voice_states.insert(vs.client_id.clone(), vs.clone());
+                        return prev.as_ref() != Some(&vs);
                     }
+                    return self.voice_states.remove(&vs.client_id).is_some();
                 }
             }
             "StreamStarted" => {
                 if let Ok(st) = serde_json::from_value::<StreamStarted>(data.clone()) {
+                    let mut inserted = false;
                     self.streams
                         .entry(st.stream_key.clone())
-                        .or_insert(ReadyStream {
-                            stream_key: st.stream_key,
-                            owner: st.owner,
-                            channel_id: st.channel_id,
-                            viewers: Vec::new(),
+                        .or_insert_with(|| {
+                            inserted = true;
+                            ReadyStream {
+                                stream_key: st.stream_key,
+                                owner: st.owner,
+                                channel_id: st.channel_id,
+                                viewers: Vec::new(),
+                            }
                         });
+                    return inserted;
                 }
             }
             "StreamViewersUpdated" => {
                 if let Ok(upd) = serde_json::from_value::<StreamViewersUpdated>(data.clone())
                     && let Some(stream) = self.streams.get_mut(&upd.stream_key)
                 {
+                    let before = stream.viewers.clone();
                     for add in upd.added {
                         if !stream.viewers.contains(&add) {
                             stream.viewers.push(add);
                         }
                     }
                     stream.viewers.retain(|v| !upd.removed.contains(v));
+                    return stream.viewers != before;
                 }
             }
             "StreamEnded" => {
                 if let Ok(ended) = serde_json::from_value::<StreamEnded>(data.clone()) {
-                    self.streams.remove(&ended.stream_key);
+                    return self.streams.remove(&ended.stream_key).is_some();
                 }
             }
             "CallRinging" => {
@@ -194,6 +245,7 @@ impl BusSnapshot {
             }
             _ => {}
         }
+        false
     }
 }
 
@@ -347,7 +399,7 @@ impl BusState {
             .as_millis() as u64;
         self.last_wall_ms = now_wall;
         self.last_mono = now_mono;
-        d_wall >= SUSPEND_WALL_JUMP_MS && d_mono <= SUSPEND_MONO_MAX_MS
+        d_wall.saturating_sub(d_mono) >= SUSPEND_WALL_JUMP_MS
     }
 }
 
@@ -455,7 +507,11 @@ async fn run_bus(
         };
 
         let mut ev_sock = EventSocket::start(socket);
-        let resume = state.session_id.as_ref().zip(state.last_seq);
+        // Replay starts at the requested cursor, so ask for the sequence after the last received.
+        let resume = state
+            .session_id
+            .as_ref()
+            .zip(state.last_seq.map(|seq| seq + 1));
         let identify = events::identify_with_resume(&token, Some(&config.client_version), resume);
         if let Err(err) = ev_sock.send(identify).await {
             let delay = backoff_delay(
@@ -571,6 +627,7 @@ async fn drive_connected(
                     let _ = done.send(res);
                 }
             },
+            () = tokio::time::sleep(SUSPEND_LOOK_EVERY) => {}
             () = handshake_sleep => {
                 warn!("event socket handshake/Ready timed out");
                 ev_sock.close(Duration::ZERO).await;
@@ -1041,9 +1098,9 @@ mod tests {
         assert_eq!(ids.len(), 3);
         assert!(ids[0]["data"].get("resume").is_none());
         assert_eq!(ids[1]["data"]["resume"]["session_id"], "1001");
-        assert_eq!(ids[1]["data"]["resume"]["seq"], 2);
+        assert_eq!(ids[1]["data"]["resume"]["seq"], 3);
         assert_eq!(ids[2]["data"]["resume"]["session_id"], "1001");
-        assert_eq!(ids[2]["data"]["resume"]["seq"], 3);
+        assert_eq!(ids[2]["data"]["resume"]["seq"], 4);
 
         bus.close(Duration::from_millis(100)).await;
     }
@@ -1227,5 +1284,134 @@ mod tests {
             "expected refreshed token on reconnect/wake, got {toks:?}"
         );
         bus.close(Duration::from_millis(100)).await;
+    }
+
+    #[test]
+    fn a_sleep_of_an_hour_is_seen_whatever_the_bus_did_before_it() {
+        let seen: Vec<(u64, bool)> = [0, 1, 3, 10, 60]
+            .map(|quiet| {
+                let mut state = BusState::new();
+                let q = Duration::from_secs(quiet);
+                state.last_mono = StdInstant::now().checked_sub(q).unwrap();
+                state.last_wall_ms = wall_now_ms() - 3_600_000 - q.as_millis() as u64;
+                (quiet, state.detect_suspend_jump())
+            })
+            .into();
+        assert!(
+            seen.iter().all(|(_, detected)| *detected),
+            "(quiet seconds before sleep, detected): {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_requests_replay_starting_at_next_seq_after_last_received() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resume_seq = Arc::new(Mutex::new(None::<u64>));
+        let resume_seq_c = Arc::clone(&resume_seq);
+
+        tokio::spawn(async move {
+            let (s1, _) = listener.accept().await.unwrap();
+            let mut ws1 = accept_async(MaybeTlsStream::Plain(s1)).await.unwrap();
+            let _ = ws1.next().await;
+            ws1.send(Message::text(
+                json!({ "op": op::IDENTIFIED, "data": { "session_id": "4001", "resumed": false, "heartbeat_interval_ms": 10_000 } }).to_string(),
+            ))
+            .await
+            .unwrap();
+            ws1.send(Message::text(
+                json!({
+                    "op": op::DISPATCH, "seq": 1, "event": "Ready",
+                    "data": { "clients": [], "voice_states": [], "channels": [] }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws1.send(Message::text(
+                json!({
+                    "op": op::DISPATCH, "seq": 2, "event": "StreamStarted",
+                    "data": { "stream_key": "k1", "owner": "1", "channel_id": "10" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            drop(ws1);
+
+            let (s2, _) = listener.accept().await.unwrap();
+            let mut ws2 = accept_async(MaybeTlsStream::Plain(s2)).await.unwrap();
+            if let Some(Ok(Message::Text(t))) = ws2.next().await {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                *resume_seq_c.lock().unwrap() = v["data"]["resume"]["seq"].as_u64();
+            }
+            ws2.send(Message::text(
+                json!({ "op": op::IDENTIFIED, "data": { "session_id": "4001", "resumed": true, "heartbeat_interval_ms": 10_000 } }).to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws2.next().await;
+        });
+
+        let tls = net::tls_config();
+        let session = AccountSession::seeded_for_test(
+            &tls,
+            "http://127.0.0.1:1".into(),
+            "at-1".into(),
+            Some(wall_now_ms() + 900_000),
+            Some("rt-1".into()),
+            Some(wall_now_ms()),
+            AuthTiming::default(),
+        );
+        let mut bus = EventBus::start(tls, session, fast_config(format!("ws://{addr}/ws?v=1")));
+        assert!(matches!(
+            next(&mut bus).await,
+            Some(BusEvent::Connected { resumed: false, .. })
+        ));
+        assert!(matches!(next(&mut bus).await, Some(BusEvent::Ready { .. })));
+        assert!(matches!(next(&mut bus).await, Some(BusEvent::Frame(_))));
+        loop {
+            if matches!(
+                next(&mut bus).await,
+                Some(BusEvent::Connected { resumed: true, .. })
+            ) {
+                break;
+            }
+        }
+        assert_eq!(*resume_seq.lock().unwrap(), Some(3));
+        bus.close(Duration::from_millis(100)).await;
+    }
+
+    #[test]
+    fn client_banned_and_kicked_update_bus_snapshot() {
+        let ready: Ready = serde_json::from_value(json!({
+            "clients": [
+                { "id": "1", "name": "alice" },
+                { "id": "2", "name": "bob" }
+            ],
+            "voice_states": [
+                { "client_id": "1", "channel_id": "10", "self_mute": false, "self_deaf": false, "server_mute": false, "server_deaf": false, "connected": true },
+                { "client_id": "2", "channel_id": "10", "self_mute": false, "self_deaf": false, "server_mute": false, "server_deaf": false, "connected": true }
+            ],
+            "channels": [{ "id": "10", "name": "Lobby", "type": "voice" }]
+        }))
+        .unwrap();
+        let mut snap = BusSnapshot::from_ready(&ready);
+        let alice = Snowflake::parse("1").unwrap();
+        let bob = Snowflake::parse("2").unwrap();
+
+        snap.apply_dispatch(
+            "ClientKicked",
+            &json!({ "client": { "id": "1", "name": "alice" }, "reason": "bye" }),
+        );
+        assert!(snap.clients.contains_key(&alice));
+        assert!(!snap.voice_states.contains_key(&alice));
+
+        snap.apply_dispatch(
+            "ClientBanned",
+            &json!({ "client": { "id": "2", "name": "bob" }, "expires_at": null, "reason": "spam" }),
+        );
+        assert!(!snap.clients.contains_key(&bob));
+        assert!(!snap.voice_states.contains_key(&bob));
     }
 }

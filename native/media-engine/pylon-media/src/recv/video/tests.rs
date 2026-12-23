@@ -850,8 +850,8 @@ fn a_frame_without_its_end_in_any_codec_asks_past_the_wait_for_a_packet_then_aft
         driven.packet(0, 1, 0, false, &begin);
         driven.packet(10, 2, 0, false, &more);
         driven.look(10);
-        // 91 ms at a 1 ms round trip, from the last packet that came.
-        assert_eq!(driven.wait_until(4000), vec![101, 351, 851, 1851, 2851, 3851], "{codec}");
+        // First request waits at least KEY_FRAME_INTERVAL (250 ms) after the last packet, then 250 ms, 500 ms, 1 s.
+        assert_eq!(driven.wait_until(4000), vec![260, 510, 1010, 2010, 3010], "{codec}");
         // Its end comes after all: the frame is whole, and what is asked for then is what it needs.
         driven.packet(4100, 3, 0, true, &end);
         driven.look(4100);
@@ -869,7 +869,7 @@ fn a_picture_whose_lost_end_is_resent_late_goes_out_and_nothing_is_asked_for_aft
     driven.packet(20, 2, 3000, false, &delta[0]);
     driven.packet(20, 3, 3000, false, &delta[1]);
     driven.look(20);
-    assert_eq!(driven.wait_until(400), vec![111, 361]);
+    assert_eq!(driven.wait_until(400), vec![270]);
     driven.packet(400, 4, 3000, true, &delta[2]);
     driven.look(400);
     assert_eq!(driven.pictures().iter().map(|f| (f.rtp_time, f.key)).collect::<Vec<_>>(), vec![(0, true), (3000, false)]);
@@ -947,4 +947,85 @@ fn pictures_dropped_while_a_key_picture_is_waited_for_ask_at_most_every_250_ms()
         asked.extend(std::iter::repeat_n(50 * n, driven.asked()));
     }
     assert_eq!(asked, vec![0, 250, 500, 750]);
+}
+
+/// A 60 fps VP9 stream of 14-packet pictures where the network pauses for `stall_ms` after `cut`
+/// packets of picture 6 and then delivers every packet without loss. Returns `(key_frame_requests,
+/// pictures_out, packets_lost)`.
+fn stalled_path(rtt: Duration, stall_ms: u64, cut: usize) -> (usize, usize, u64) {
+    let mut driven = Driven::new(64, rtt, Box::new(Vp9Depacketizer::default()));
+    let (mut seq, mut asked) = (1000, 0);
+    let mut late = 0;
+    for n in 0..40u64 {
+        let packets = packetize(&vec![n as u8; 14 * 1000], &Layout::chromium(n as u16, 0, 0, n == 0, false), 1100);
+        let count = packets.len();
+        for (k, payload) in packets.iter().enumerate() {
+            // Spread over the picture's interval, as a pacer sends them.
+            let sent = n * 1000 / 60 + (k * 14 / count) as u64;
+            if n == 6 && k == cut {
+                late = sent + stall_ms;
+            }
+            let came = sent.max(late);
+            asked += driven.wait_until(came).len();
+            driven.packet(came, seq, 1500 * n as u32, k + 1 == count, payload);
+            driven.look(came);
+            asked += driven.asked();
+            seq += 1;
+        }
+    }
+    asked += driven.wait_until(3000).len();
+    let lost = driven.count(&driven.worker.counters.packets_lost);
+    (asked, driven.pictures().len(), lost)
+}
+
+#[test]
+fn path_pause_without_packet_loss_does_not_request_key_frame() {
+    let mut wrong = Vec::new();
+    for rtt in [1u64, 10, 20, 30] {
+        for stall in [60u64, 90, 100, 120, 150, 200, 240, 300] {
+            let mut asked_in = 0;
+            for cut in 0..14 {
+                let (asked, pictures, lost) = stalled_path(Duration::from_millis(rtt), stall, cut);
+                assert_eq!((pictures, lost), (40, 0));
+                asked_in += usize::from(asked > 0);
+            }
+            if asked_in > 0 && stall <= 240 {
+                wrong.push((rtt, stall, asked_in));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "pauses <= 240 ms without packet loss requested key frames: {wrong:?}");
+}
+
+#[test]
+fn real_worker_does_not_request_key_frame_during_lossless_130_ms_pause() {
+    let mut rig = Rig::with(8, Duration::from_millis(10), Box::new(Vp9Depacketizer::default()));
+    rig.vp9_picture(0, true, &[0], &[]);
+    rig.wait_for(|| rig.count(&rig.counters.frames_received) == 1);
+    let sealed = rig.sealer.encrypt(Codec::Vp9, &Source::webcam(), &[9; 5000]).unwrap();
+    let packets = packetize(&sealed, &Layout::chromium(2, 0, 0, false, false), 1100);
+    let count = packets.len();
+    for (k, payload) in packets.into_iter().enumerate() {
+        if k == 2 {
+            std::thread::sleep(Duration::from_millis(130));
+        }
+        rig.send_marked(rig.seq, 3000, k + 1 == count, payload);
+        rig.seq += 1;
+    }
+    rig.wait_for(|| rig.count(&rig.counters.frames_received) == 2);
+    let asked = rig.asked().0;
+    assert_eq!(asked, 0, "lossless 130 ms pause should not trigger a key frame request");
+}
+
+#[test]
+fn two_losses_without_key_picture_still_retry_after_250_ms() {
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(OneFramePerPacket));
+    let picture = |n: u64| [&[0, if n == 0 { KEY | END } else { END }][..], &plain(n as u8, 0)].concat();
+    // Pictures 1 and 3 never arrive; the screen goes still after 4.
+    for (seq, ms) in [(0u64, 0u64), (2, 20), (4, 40)] {
+        driven.packet(ms, 1000 + seq, 1500 * seq as u32, false, &picture(seq));
+        driven.look(ms);
+    }
+    let asked = driven.wait_until(1500);
+    assert_eq!(asked, vec![111, 361, 861]);
 }

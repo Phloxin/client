@@ -264,6 +264,7 @@ pub fn stated_set(capture: bool, decodes: Option<&DecodeProbe>) -> VideoSet {
 pub fn watched(mut watch: WatchVideo, decodes: Option<&DecodeProbe>) -> WatchVideo {
     let set = stated_set(watch.capture.is_some(), decodes);
     if set == VideoSet::Decoded(Vec::new()) {
+        watch.receive = false;
         watch.kinds.clear();
     }
     watch
@@ -459,6 +460,7 @@ mod tests {
         use pylon_media::{RecvCodec, video::decode::CodecSupport};
         use pylon_voice_signal::SourceType;
         let watch = WatchVideo {
+            receive: true,
             kinds: vec![SourceType::Webcam, SourceType::Stream],
             ..WatchVideo::default()
         };
@@ -466,8 +468,14 @@ mod tests {
             decode: Vec::new(),
             surfaces: true,
         };
-        assert!(watched(watch.clone(), Some(&nothing)).kinds.is_empty());
-        assert!(watched(watch.clone(), None).kinds.is_empty());
+        assert!(!watched(watch.clone(), Some(&nothing)).receives());
+        assert!(!watched(watch.clone(), None).receives());
+        // On-demand receiving (receive: true, kinds empty) also clears when nothing is decoded.
+        let on_demand = WatchVideo {
+            receive: true,
+            ..WatchVideo::default()
+        };
+        assert!(!watched(on_demand.clone(), Some(&nothing)).receives());
         // A capture states Chromium's set, so it still receives what it watches.
         let capture = WatchVideo {
             capture: Some("captures".into()),
@@ -483,6 +491,7 @@ mod tests {
             surfaces: true,
         };
         assert_eq!(watched(watch.clone(), Some(&vp9)), watch);
+        assert_eq!(watched(on_demand.clone(), Some(&vp9)), on_demand);
     }
 
     #[test]

@@ -157,3 +157,6 @@ the_first_software_picture_after_hardware_gave_way_waits_for_no_free  # under 2 
 a_stage_is_stopped_without_waiting_for_its_decoders_free  # under 2 s
 a_sink_that_begins_while_another_ones_decoder_is_freed_for_longer_than_a_decode_may_take_decodes_in_hardware  # under 2 s
 a_sink_that_begins_while_a_decoders_free_hangs_decodes_in_software  # under 2 s
+
+# native/client: pylon-client-host, waits past startup grace and holds a SIGSTOPped process group
+a_job_that_was_stopped_with_its_supervisor_goes_on_with_the_same_worker  # 23.3 s

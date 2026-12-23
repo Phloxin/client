@@ -28,7 +28,7 @@ pub struct DataDir {
 pub enum OnThirdFailure {
     /// The supervisor prints why and ends.
     Stop,
-    /// The reason is shown in a window. The supervisor does not do this yet: it stops.
+    /// The reason is shown in one last sign-in window (`--after-crashes`).
     SayWhy,
 }
 

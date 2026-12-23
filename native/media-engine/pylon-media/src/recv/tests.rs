@@ -2286,3 +2286,51 @@ fn video_sink_stats_reads_live_counters_before_a_stats_tick() {
     assert!(lo.session.video_sink_stats(sink.id).is_none(), "removed sink has no counters");
     lo.close();
 }
+
+#[test]
+fn two_losses_within_key_frame_interval_send_one_request() {
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let sink = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), Some(SinkE2ee { sender: 21, source: webcam() }));
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(sink.frames);
+    let units = clip(BASELINE);
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let pace = Duration::from_millis(16);
+    for (n, unit) in units[..12].iter().enumerate() {
+        let sealed = sealer.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap();
+        for (k, packet) in stream.frame(&sealed).into_iter().enumerate() {
+            // The first packets of pictures 5 and 7 are never sent, so the node cannot resend them.
+            if !((n == 5 || n == 7) && k == 0) {
+                lo.send_video(&stream, packet, false);
+            }
+        }
+        std::thread::sleep(pace);
+    }
+    // The sender answers the first request immediately with a key picture and continues.
+    let began = Instant::now();
+    while lo.feedback().key_frames == 0 {
+        assert!(began.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let first = Instant::now();
+    stream.frames = 30;
+    lo.send_units(&mut stream, &units[30..], &mut |unit| sealer.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap(), pace);
+    let mut extra_at = Vec::new();
+    let mut seen = 1;
+    while first.elapsed() < Duration::from_millis(1500) {
+        let now = lo.feedback().key_frames;
+        if now > seen {
+            extra_at.push(first.elapsed().as_millis());
+            seen = now;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let got = collector.pictures();
+    let after: Vec<usize> = got.iter().skip(5).map(|f| units.iter().position(|u| opened(u) == f.data).unwrap()).collect();
+    assert_eq!(after, (30..60).collect::<Vec<_>>());
+    lo.close();
+    assert_eq!(seen, 1, "extra key frame requests at {extra_at:?} ms after the key picture answered the first");
+}

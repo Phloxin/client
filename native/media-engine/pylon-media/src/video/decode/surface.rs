@@ -348,6 +348,15 @@ impl Surface {
         }
     }
 
+    /// Underlying libva `VASurfaceID` for a VA-backed surface (valid while this lease lives).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn va_surface_id(&self) -> Option<u32> {
+        match self.backing {
+            Backing::Va { .. } => Some(self.id),
+            _ => None,
+        }
+    }
+
     /// The surface's picture read back into memory (for checks: it waits for the GPU).
     pub fn download(&self) -> Result<Nv12Picture, Error> {
         match self.backing {

@@ -436,6 +436,7 @@ impl Share {
         if change {
             self.start_next(&target, options, true, cx);
         } else {
+            self.drop_next(cx);
             if let Some(run) = self.run.take() {
                 cx.media.drop_capture(run.capture.id);
             }
@@ -849,6 +850,10 @@ impl Share {
             run.fell = false;
             run.software = false;
             run.choice = EncoderChoice::Hardware;
+            if let Some(next) = &mut run.next {
+                let built = next.source.as_ref().map(|source| source.plan.choice);
+                next.choice = built.unwrap_or(EncoderChoice::Hardware);
+            }
         }
         if run.next.is_some() {
             return;

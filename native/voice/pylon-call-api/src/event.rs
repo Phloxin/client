@@ -42,6 +42,12 @@ pub enum ClientEvent {
         to: Option<ChannelId>,
         by: ChangedBy,
     },
+    /// Result of fetching a client's avatar image (`None` when the fetch failed or was empty).
+    Avatar {
+        client: ClientId,
+        source: String,
+        bytes: Option<Arc<[u8]>>,
+    },
     Notice(Notice),
     VideoOutputLost(String),
     Heartbeat,
@@ -112,6 +118,7 @@ pub enum ChannelKind {
 pub struct ClientInfo {
     pub name: String,
     pub presence: Presence,
+    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

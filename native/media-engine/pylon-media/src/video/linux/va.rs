@@ -274,24 +274,18 @@ const VA_RT_FORMAT_YUV420: u32 = 1;
 #[cfg(feature = "encode")]
 const VA_ATTRIB_NOT_SUPPORTED: u32 = 0x8000_0000;
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode", feature = "decode"))]
 #[repr(C)]
-struct VaConfigAttrib {
-    kind: i32,
-    value: u32,
+pub(crate) struct VaConfigAttrib {
+    pub(crate) kind: i32,
+    pub(crate) value: u32,
 }
 
 #[cfg(any(feature = "encode", feature = "decode"))]
 #[link(name = "va")]
 unsafe extern "C" {
     fn vaQueryVendorString(display: *mut c_void) -> *const c_char;
-}
-
-#[cfg(feature = "encode")]
-#[link(name = "va")]
-unsafe extern "C" {
-    fn vaGetConfigAttributes(display: *mut c_void, profile: i32, entrypoint: i32, list: *mut VaConfigAttrib, count: i32) -> i32;
-    fn vaCreateConfig(
+    pub(crate) fn vaCreateConfig(
         display: *mut c_void,
         profile: i32,
         entrypoint: i32,
@@ -299,16 +293,22 @@ unsafe extern "C" {
         count: i32,
         config: *mut u32,
     ) -> i32;
-    fn vaDestroyConfig(display: *mut c_void, config: u32) -> i32;
+    pub(crate) fn vaDestroyConfig(display: *mut c_void, config: u32) -> i32;
+}
+
+#[cfg(feature = "encode")]
+#[link(name = "va")]
+unsafe extern "C" {
+    fn vaGetConfigAttributes(display: *mut c_void, profile: i32, entrypoint: i32, list: *mut VaConfigAttrib, count: i32) -> i32;
 }
 
 #[cfg(feature = "decode")]
 #[link(name = "va")]
 unsafe extern "C" {
-    fn vaMaxNumProfiles(display: *mut std::ffi::c_void) -> i32;
-    fn vaQueryConfigProfiles(display: *mut std::ffi::c_void, profiles: *mut i32, count: *mut i32) -> i32;
-    fn vaMaxNumEntrypoints(display: *mut std::ffi::c_void) -> i32;
-    fn vaQueryConfigEntrypoints(display: *mut std::ffi::c_void, profile: i32, entrypoints: *mut i32, count: *mut i32) -> i32;
+    pub(crate) fn vaMaxNumProfiles(display: *mut std::ffi::c_void) -> i32;
+    pub(crate) fn vaQueryConfigProfiles(display: *mut std::ffi::c_void, profiles: *mut i32, count: *mut i32) -> i32;
+    pub(crate) fn vaMaxNumEntrypoints(display: *mut std::ffi::c_void) -> i32;
+    pub(crate) fn vaQueryConfigEntrypoints(display: *mut std::ffi::c_void, profile: i32, entrypoints: *mut i32, count: *mut i32) -> i32;
 }
 
 /// The VA profiles the driver of the VA display of `va` decodes (a VLD entrypoint), as va.h numbers

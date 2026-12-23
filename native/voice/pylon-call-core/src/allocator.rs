@@ -93,6 +93,8 @@ pub const UPLINK_RISE_FAST_AFTER: Duration = Duration::from_secs(3);
 /// A fall by this percentage or more soon after a rise is taken as the rise's doing, and the uplink
 /// then stays at least this much under where it failed.
 pub const FAILED_RISE_PERCENT: u64 = 10;
+/// How long after a rise last went on a fall is still taken for its doing.
+pub const RISE_BLAMED_FOR: Duration = Duration::from_secs(15);
 /// The rise is only taken back while the link still carries this part of what it did before; with
 /// less, the link itself has narrowed. Estimators fall by 15 % of what arrives.
 pub const FAILED_RISE_LEAST_PERCENT: u64 = 70;
@@ -560,6 +562,7 @@ impl Allocator {
         let began = match self
             .rise
             .take_if(|rise| to <= kept || !recent(rise.last, now))
+            .filter(|rise| now.saturating_duration_since(rise.last) <= RISE_BLAMED_FOR)
         {
             Some(rise) => rise.began.min(failed_at),
             None if at_ceiling => failed_at,
@@ -1530,5 +1533,41 @@ mod tests {
             slow_ratio < 1.35 && fast_ratio > 1.7,
             "expected cautious then fast growth, got slow={slow_ratio:.2} fast={fast_ratio:.2}"
         );
+    }
+
+    #[test]
+    fn a_link_that_narrows_ten_minutes_after_the_last_rise_is_followed_at_the_next_report() {
+        for links in [&[(1_700_000, 10)][..], &[(4 * MBPS, 1), (2_900_000, 9)]] {
+            let mut rig = Rig::new(senders(Some(true), true));
+            rig.run(2_400_000, ms(20_000));
+            rig.run(20 * MBPS, ms(20_000));
+            assert!(rig.allocator.uplink_bps().unwrap() > 12_400_000);
+            // Ten minutes on the wide link with no further rise.
+            rig.run(20 * MBPS, Duration::from_secs(600));
+            for &(link, seconds) in links {
+                for _ in 0..seconds {
+                    let rest = link - 128_000;
+                    let s = rig.caps.share_video_bps.unwrap() + 160_000;
+                    let c =
+                        rig.caps.camera_small_bps.unwrap() + rig.caps.camera_large_bps.unwrap_or(0);
+                    let of_share = if s + c > rest {
+                        s * rest / (s + c)
+                    } else {
+                        rest - c
+                    };
+                    let of_camera = if s + c > rest {
+                        rest - of_share
+                    } else {
+                        rest - s
+                    };
+                    rig.estimate(Sender::Share, of_share);
+                    rig.estimate(Sender::Camera, of_camera);
+                    rig.tick_for(TICK_INTERVAL);
+                    rig.tick_for(TICK_INTERVAL);
+                    let uplink = rig.allocator.uplink_bps().unwrap();
+                    assert!(uplink <= link, "{uplink} on a link of {link}");
+                }
+            }
+        }
     }
 }

@@ -339,9 +339,14 @@ fn count(text: &str, flag: &str) -> Result<u32, String> {
 /// Received video (`--watch`, `--decode-adapter`) and its diagnostics (`--capture-video`,
 /// `--key-frame-at`, `--layers-at`): other members' video sources received, decoded and presented
 /// to an output that only counts, their packets written as they came, and timed requests to the
-/// node. Nothing is shown. Empty `kinds`: no video is received.
+/// node. `receive` enables decode probing, video capabilities, and the receiving/decoding pipeline
+/// independently of `kinds` (which lists source types watched automatically without an explicit
+/// `Watch` command).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WatchVideo {
+    /// Whether this call can receive and decode video (including explicit on-demand watches).
+    pub receive: bool,
+    /// Video source kinds watched automatically whenever they appear (CLI `--watch` / viewer).
     pub kinds: Vec<SourceType>,
     /// The GPU the pictures are decoded on, when not the system's: on Linux a render node's path,
     /// on Windows an adapter's index in DXGI's order or its vendor (intel, nvidia, amd).
@@ -352,6 +357,13 @@ pub struct WatchVideo {
     pub key_frames_at: Vec<Duration>,
     /// Preferred layers asked of the node for each watched sink, this long after it was added.
     pub layers_at: Vec<(Duration, SinkLayers)>,
+}
+
+impl WatchVideo {
+    /// Whether received video capabilities and decoders are enabled.
+    pub fn receives(&self) -> bool {
+        self.receive || !self.kinds.is_empty()
+    }
 }
 
 /// `<ms>`: a time after a sink was added.
@@ -628,6 +640,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 if !watch.kinds.contains(&kind) {
                     watch.kinds.push(kind);
                 }
+                watch.receive = !watch.kinds.is_empty();
             }
             "--decode-adapter" => watch.decode_adapter = Some(value()?),
             "--capture-video" => watch.capture = Some(PathBuf::from(value()?)),
@@ -781,6 +794,7 @@ mod tests {
         assert_eq!(
             join.watch,
             WatchVideo {
+                receive: true,
                 kinds: vec![SourceType::Webcam, SourceType::Stream],
                 decode_adapter: None,
                 capture: Some(PathBuf::from("/tmp/v")),
