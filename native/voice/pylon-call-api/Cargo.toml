@@ -1,0 +1,17 @@
+[package]
+name = "pylon-call-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# What passes between the call core and a call client's interface, as types and traits only: the
+# commands, the events, the state the interface draws from and the data of `settings.json`. No I/O,
+# nothing async and no media crate, so that an interface can be written and tested without the
+# call core.
+[dependencies]
+pylon-voice-signal = { path = "../pylon-voice-signal" }
+pylon-video-output = { path = "../../media-engine/pylon-video-output" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

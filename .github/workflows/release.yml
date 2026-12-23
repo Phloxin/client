@@ -130,7 +130,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: native/media-engine/ffmpeg-win
-          key: ffmpeg-win-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch') }}
+          key: ffmpeg-win-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/amf-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
 
       - name: Setup MSYS2 for FFmpeg (Windows, FFmpeg not cached)
         if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -148,6 +148,7 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-libvpl
             mingw-w64-ucrt-x86_64-ffnvcodec-headers
+            mingw-w64-ucrt-x86_64-amf-headers
 
       - name: Build the media engine's FFmpeg (Windows, FFmpeg not cached)
         if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -199,7 +200,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: native/media-engine/ffmpeg-linux
-          key: ffmpeg-linux-${{ steps.os-release.outputs.id }}-${{ hashFiles('native/media-engine/linux/ffmpeg-build.sh', 'native/media-engine/ffmpeg-vaapi-rate-change.patch') }}
+          key: ffmpeg-linux-${{ steps.os-release.outputs.id }}-${{ hashFiles('native/media-engine/linux/ffmpeg-build.sh', 'native/media-engine/ffmpeg-vaapi-rate-change.patch', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
 
       - name: Build the media engine's FFmpeg (Linux, FFmpeg not cached)
         if: runner.os == 'Linux' && steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'

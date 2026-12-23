@@ -2,24 +2,35 @@
 // D3D11 texture on the shared device, the way a capture hands one over.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
 use ::windows::Win32::Graphics::{
-    Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT},
+    Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        ID3D11Texture2D,
+    },
     Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
 };
 
-use super::{D3d11Frame, device::Device};
+use super::{D3d11Frame, Hold, device::Device};
 use crate::{
     Error,
-    source::{SourceControl, frame_time, wait_until},
+    source::{SourceControl, wait_until},
     video::{
         FrameProducer, Produced,
         pattern::{PatternDrawing, PatternKind, Redraw, check_pattern},
     },
 };
+
+/// One reusable texture in the producer's ring, paired with a weak handle to the token held by
+/// the last `D3d11Frame` handed out from this slot so `UpdateSubresource` never overwrites a
+/// texture still referenced by the pipeline.
+struct TextureSlot {
+    texture: ID3D11Texture2D,
+    in_use: Weak<()>,
+}
 
 /// The test pattern as D3D11 textures: a screen-like picture (or the stress one), a frame counter
 /// and a clock, and a full change of the picture every 10 seconds. `still`: the first frame,
@@ -33,6 +44,12 @@ pub struct PatternProducer {
     /// The picture, `height` lines of `width * 4` bytes.
     picture: Vec<u8>,
     device: Arc<Device>,
+    /// Two-slot texture ring reused via `UpdateSubresource` so `VideoPipeline` can keep `last`
+    /// while the next frame is uploaded without per-frame GPU allocations.
+    textures: [Option<TextureSlot>; 2],
+    /// Whether each ring slot needs `self.picture` uploaded before it is handed out.
+    dirty: [bool; 2],
+    next_slot: usize,
     /// The frame clock: frame `n` is captured at `frame_time(start, first + n, fps)`.
     start: Option<(Instant, u64)>,
     frame: u64,
@@ -54,6 +71,9 @@ impl PatternProducer {
             drawing,
             picture: vec![0; width as usize * height as usize * 4],
             device,
+            textures: [None, None],
+            dirty: [true, true],
+            next_slot: 0,
             start: None,
             frame: 0,
             shown: None,
@@ -66,8 +86,8 @@ impl PatternProducer {
         self.drawing.flash_from(epoch);
     }
 
-    /// Uploads the picture into a new texture.
-    fn upload(&self, capture_time: Instant) -> Result<D3d11Frame, Error> {
+    /// Allocates a new default-usage texture populated with `self.picture`.
+    fn create_texture(&self) -> Result<ID3D11Texture2D, Error> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: self.width,
             Height: self.height,
@@ -85,8 +105,43 @@ impl PatternProducer {
         // SAFETY: the description and the picture live through the call, which copies the picture.
         unsafe { self.device.device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }
             .map_err(|e| Error::Media(format!("pattern texture: {e}")))?;
-        let texture = texture.ok_or_else(|| Error::Media("pattern texture: none made".into()))?;
-        Ok(D3d11Frame { texture, width: self.width, height: self.height, capture_time, hold: None })
+        texture.ok_or_else(|| Error::Media("pattern texture: none made".into()))
+    }
+
+    /// Uploads the picture into the next available ring texture, or a fresh one if both ring slots
+    /// are still held by callers.
+    fn upload(&mut self, capture_time: Instant) -> Result<D3d11Frame, Error> {
+        let idx = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % self.textures.len();
+        let token = Arc::new(());
+        let reusable = matches!(&self.textures[idx], Some(slot) if slot.in_use.strong_count() == 0);
+        let texture = if reusable {
+            let slot = self.textures[idx].as_mut().expect("checked reusable");
+            if self.dirty[idx] {
+                let device = &self.device;
+                let picture = &self.picture;
+                let row_pitch = self.width * 4;
+                device.with_context(|context| {
+                    // SAFETY: `slot.texture` is a `width`x`height` default-usage BGRA texture
+                    // on this device with no live `D3d11Frame` referencing it, and
+                    // `picture` holds `height` tightly packed rows of `width * 4` bytes.
+                    unsafe {
+                        context.UpdateSubresource(&slot.texture, 0, None, picture.as_ptr().cast(), row_pitch, 0);
+                    }
+                });
+                self.dirty[idx] = false;
+            }
+            slot.in_use = Arc::downgrade(&token);
+            slot.texture.clone()
+        } else {
+            let texture = self.create_texture()?;
+            if self.textures[idx].is_none() {
+                self.textures[idx] = Some(TextureSlot { texture: texture.clone(), in_use: Arc::downgrade(&token) });
+                self.dirty[idx] = false;
+            }
+            texture
+        };
+        Ok(D3d11Frame { texture, width: self.width, height: self.height, capture_time, hold: Some(Hold(Box::new(token))) })
     }
 }
 
@@ -94,16 +149,22 @@ impl FrameProducer for PatternProducer {
     type Frame = D3d11Frame;
     // On its own clock: it waits for its next frame whatever `until` says.
     fn next_frame(&mut self, control: &SourceControl, _until: Instant) -> Result<Produced<D3d11Frame>, Error> {
-        let (start, first) = *self.start.get_or_insert_with(|| self.drawing.frame_clock(Instant::now()));
-        let at = frame_time(start, first + self.frame, self.fps);
+        let now = Instant::now();
+        let (start, first) = *self.start.get_or_insert_with(|| self.drawing.frame_clock(now));
+        let (frame, at) = self.drawing.advance_slot(start, first, self.frame, now);
+        self.frame = frame;
         if !wait_until(at, control) {
             return Ok(Produced::End);
         }
         let stride = self.width as usize * 4;
-        match self.drawing.redraw(self.still, self.frame, at, self.shown) {
+        let what = self.drawing.redraw(self.still, self.frame, at, self.shown);
+        match what {
             Redraw::All => self.drawing.draw(self.frame, at, &mut self.picture, stride),
             Redraw::Flash => self.drawing.draw_flash(at, &mut self.picture, stride),
             Redraw::Nothing => {}
+        }
+        if what != Redraw::Nothing {
+            self.dirty = [true, true];
         }
         self.shown = self.drawing.flash_lit(at);
         self.frame += 1;

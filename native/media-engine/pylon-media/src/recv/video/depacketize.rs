@@ -5,6 +5,10 @@ use std::{fmt, time::Instant};
 
 use super::{RecvCodec, av1, h26x, vp9};
 
+/// A frame larger than this is not one: no sender's picture comes near it, and a frame never ended
+/// must not grow without end.
+pub(super) const LONGEST_FRAME: usize = 16 << 20;
+
 /// One RTP packet of a video sink, as the packet buffer hands it on: in sequence order, each
 /// sequence number once, retransmissions already in their place.
 #[derive(Clone, Copy, Debug)]
@@ -86,6 +90,8 @@ pub trait Depacketizer: Send {
     /// Packets before the next one pushed are missing for good: whatever is partly built is
     /// dropped, and frames are emitted again from the next frame's start.
     fn gap(&mut self);
+    /// Whether a frame has begun whose end did not come yet.
+    fn unfinished(&self) -> bool;
 }
 
 /// The depacketizer for a sink's codec.
@@ -109,4 +115,8 @@ impl Depacketizer for Refused {
     }
 
     fn gap(&mut self) {}
+
+    fn unfinished(&self) -> bool {
+        false
+    }
 }

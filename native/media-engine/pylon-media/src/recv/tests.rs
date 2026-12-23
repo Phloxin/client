@@ -1447,13 +1447,17 @@ fn after_a_loss_an_idr_picture_sent_without_its_parameter_sets_opens_with_the_re
                 lo.send_video(&stream, packet, false);
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // Past the repair window before the key picture: at these 100 pictures a second more would
+        // wait behind the gap than a sink's queue and backlog take (sized for 60 a second), and all
+        // would come at once when it is given up: the last one is then dropped as behind unless the
+        // collector's thread runs in the middle of that, which on a loaded machine it does not.
+        std::thread::sleep(Duration::from_millis(if n == 29 { 700 } else { 10 }));
     }
     // Picture 30 handed out as the sender's whole access unit was, its sets in front.
     let got = collector.pictures();
     assert_eq!(which(&got, &units, &stream, RecvCodec::H264), [(0..25).collect::<Vec<_>>(), (30..60).collect()].concat());
     let stats = lo.video_stats(|v| v.frames_received == 55);
-    assert_eq!((stats.packets_lost, stats.key_frames), (1, 2));
+    assert_eq!((stats.packets_lost, stats.key_frames, stats.frames_dropped_behind), (1, 2, 0));
     lo.close();
 }
 
@@ -2027,6 +2031,40 @@ fn removing_a_video_sink_ends_its_pictures_and_frees_its_numbers() {
     // Its mid, SSRC and RTX SSRC are free again.
     let again = lo.session.add_video_sink(VideoSinkParams { rtp_parameters: video_consumer(PT_BASELINE, "4", 5000, 5001), e2ee: None }).unwrap();
     assert_ne!(again.id, sink.id);
+    lo.close();
+}
+
+#[test]
+fn a_sink_received_again_under_its_old_ssrc_still_opens_its_pictures_after_the_sequence_numbers_wrapped() {
+    // The node's consumer stays as it is while the session drops its sink and adds it again: its
+    // packets go on under the same SSRC, their sequence numbers past a wrap the new sink never saw.
+    // The packets' own encryption counts the wraps, so one that began to count again would open none.
+    let mut lo = Loopback::open_video(caps_video(), true);
+    let e2ee = || Some(SinkE2ee { sender: 21, source: webcam() });
+    let first = lo.consume_video(video_consumer(PT_BASELINE, "4", 5000, 5001), e2ee());
+    lo.session.set_key(21, 1, 0, video_key(21)).unwrap();
+    lo.connected();
+    settle();
+    let collector = Collector::new(first.frames);
+    let units = clip(BASELINE);
+    let mut sealer = sealer_of(21, 0);
+    let mut stream = VideoStream::new(5000, PT_BASELINE);
+    let pace = Duration::from_millis(17);
+    let mut seal = |unit: &[u8]| sealer.encrypt(Codec::H264, &pylon_e2ee::Source::webcam(), unit).unwrap();
+    assert!(stream.seq <= u64::from(u16::MAX));
+    lo.send_units(&mut stream, &units[..40], &mut seal, pace);
+    assert!(stream.seq > u64::from(u16::MAX) + 1, "the sequence numbers wrapped: {}", stream.seq);
+    assert_eq!(collector.pictures().len(), 40);
+    lo.session.remove_sink(first.id).unwrap();
+    let again = lo.session.add_video_sink(VideoSinkParams { rtp_parameters: video_consumer(PT_BASELINE, "4", 5000, 5001), e2ee: e2ee() }).unwrap();
+    settle();
+    let collector = Collector::new(again.frames);
+    lo.send_units(&mut stream, &units[..10], &mut seal, pace);
+    let got: Vec<(u32, Vec<u8>)> = collector.pictures().into_iter().map(|frame| (frame.rtp_time, frame.data)).collect();
+    let want: Vec<(u32, Vec<u8>)> = units[..10].iter().enumerate().map(|(n, unit)| (stream.rtp_time(40 + n as u32), opened(unit))).collect();
+    assert!(got == want, "pictures at {:?}, not {:?}", got.iter().map(|(at, _)| *at).collect::<Vec<_>>(), want.iter().map(|(at, _)| *at).collect::<Vec<_>>());
+    let stats = lo.video_stats(|v| v.sink == again.id && v.frames_received == 10);
+    assert_eq!((stats.packets_lost, stats.decrypt_drops), (0, DecryptDrops::default()));
     lo.close();
 }
 

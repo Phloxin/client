@@ -1,8 +1,8 @@
 // What this machine decodes, as the host's `hello` says it: for each codec whether the GPU's
 // driver decodes it and whether this build has a software decoder for it, and whether a picture can
 // be put into a surface of the kind every picture goes out in and handed out here. The GPU is asked
-// on a device of the probe's own (a VA display on Linux, a D3D11 device on the default adapter on
-// Windows), which it lets go; no decoder is opened.
+// on a device of the probe's own (a VA display on Linux, or a CUDA device on an NVIDIA GPU there; a
+// D3D11 device on the default adapter on Windows), which it lets go; no decoder is opened.
 
 use super::{
     DecodeAdapter, SurfaceLayout,
@@ -36,26 +36,26 @@ pub struct CodecSupport {
 /// The codecs asked about, in the order they are listed.
 const CODECS: [RecvCodec; 5] = [RecvCodec::H264, RecvCodec::H264High, RecvCodec::Vp9, RecvCodec::Av1, RecvCodec::H265];
 
-/// What this machine decodes, and whether it makes surfaces in `layout`. Touches the GPU once (a
-/// VA display on Linux, a D3D11 device on Windows) and opens no decoder. A machine without the
-/// device, or whose driver lacks a codec, gets an answer that says so, never an error.
+/// What this machine decodes on the device `GpuDevice::open` opens, and whether it makes surfaces
+/// in `layout` that another process can import. Touches the GPU once (a VA display on Linux, a D3D11
+/// device on Windows) and opens no decoder. A machine without the device, or whose driver lacks a
+/// codec, gets an answer that says so, never an error.
 pub fn probe(layout: SurfaceLayout) -> DecodeProbe {
+    #[cfg(target_os = "linux")]
+    {
+        probe_on(crate::video::linux::va::RENDER_NODE, layout)
+    }
+    #[cfg(not(target_os = "linux"))]
     probe_with(layout, &DecodeAdapter::System)
 }
 
-/// As `probe`, on the GPU `adapter` names. A name that names no GPU gets the answer of a machine
-/// without one.
+/// As `probe`, on the device `GpuDevice::open_on` opens for `adapter`, whose pictures stay in this
+/// process: on an NVIDIA GPU under Linux that is NVDEC. A name that names no GPU gets the answer of a
+/// machine without one.
 pub fn probe_with(layout: SurfaceLayout, adapter: &DecodeAdapter) -> DecodeProbe {
     #[cfg(target_os = "linux")]
     {
-        match super::device::render_node(adapter) {
-            Ok(node) => probe_on(&node, layout),
-            Err(e) => {
-                let probe = answer(|_| false, false);
-                tracing::warn!(error = %e, ?probe, "decode probe: no such render node");
-                probe
-            }
-        }
+        probe_device(|| super::GpuDevice::open_on(layout, adapter).map_err(|e| format!("{e:?}")), layout)
     }
     #[cfg(target_os = "windows")]
     {
@@ -69,8 +69,7 @@ pub fn probe_with(layout: SurfaceLayout, adapter: &DecodeAdapter) -> DecodeProbe
     }
 }
 
-/// Answer describing software-only decoding with CPU NV12 surfaces (for `nvidia-vaapi-driver`
-/// under Linux per Ruling 82, and `wl_shm` fallbacks).
+/// Answer describing software-only decoding with CPU NV12 surfaces, shown through `wl_shm`.
 pub fn probe_software() -> DecodeProbe {
     answer(|_| false, true)
 }
@@ -89,23 +88,32 @@ fn answer(hardware: impl Fn(RecvCodec) -> bool, surfaces: bool) -> DecodeProbe {
 /// The probe on the VA display of the render node `node`.
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_on(node: &std::ffi::CStr, layout: SurfaceLayout) -> DecodeProbe {
+    probe_device(|| super::GpuDevice::on_node(node, layout).map_err(|e| e.to_string()), layout)
+}
+
+/// The probe on the device `open` opens.
+#[cfg(target_os = "linux")]
+fn probe_device(open: impl FnOnce() -> Result<super::GpuDevice, String>, layout: SurfaceLayout) -> DecodeProbe {
     use std::time::Instant;
 
     use super::{
-        GpuDevice,
         decoder::{decodes_through_vaapi, va_profile},
+        device::Kind,
     };
     use crate::video::linux::va;
 
     let began = Instant::now();
-    let device = match GpuDevice::on_node(node, layout) {
+    let device = match open() {
         Ok(device) => device,
-        Err(e) => {
+        Err(error) => {
             let probe = answer(|_| false, false);
-            tracing::info!(error = %e, ?probe, ms = ms(began.elapsed()), "decode probe: no VA display, so no hardware decoding and no surfaces");
+            tracing::info!(error, ?probe, ms = ms(began.elapsed()), "decode probe: no device, so no hardware decoding and no surfaces");
             return probe;
         }
     };
+    if let Kind::Nvdec(nvdec) = device.kind() {
+        return probe_nvdec(nvdec);
+    }
     let opened = Instant::now();
     let profiles = device.va().map(va::decode_profiles).unwrap_or_default();
     let asked = Instant::now();
@@ -130,6 +138,22 @@ pub(crate) fn probe_on(node: &std::ffi::CStr, layout: SurfaceLayout) -> DecodePr
         close_ms = ms(closed - made),
         "decode probe"
     );
+    probe
+}
+
+/// The probe of NVDEC: that a CUDA device can be made says that NVIDIA's driver is there and lists
+/// the GPU. Whether the GPU decodes a codec only a decoder finds out, and where it does not the
+/// sink's first picture goes to software at once. The surfaces are pictures in memory, which can
+/// always be made.
+#[cfg(target_os = "linux")]
+fn probe_nvdec(nvdec: &crate::video::linux::nvdec::NvdecDevice) -> DecodeProbe {
+    let began = std::time::Instant::now();
+    let cuda = nvdec.cuda();
+    if let Err(error) = &cuda {
+        tracing::warn!(error, "decode probe: NVDEC cannot be had, so no hardware decoding");
+    }
+    let probe = answer(|codec| cuda.is_ok() && super::decoder::decodes_through_nvdec(codec), true);
+    tracing::info!(?probe, ms = ms(began.elapsed()), "decode probe: NVDEC");
     probe
 }
 

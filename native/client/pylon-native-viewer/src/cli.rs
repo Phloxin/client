@@ -32,7 +32,8 @@ Test-source options:
   --width <u32>           frame width (default 1280)
   --height <u32>          frame height (default 720)
   --text-pattern          draw high-contrast code/text legibility pattern
-  --clip <ivf>            decode a VP9 IVF clip through the real DecodeStage
+  --clip <ivf>            not implemented, ends with an error: nothing here reads IVF files or feeds
+                          the decode stage, the test source makes finished pictures
   --for <seconds>         exit after N seconds
 
 Shared viewer & test-hook options:
@@ -44,6 +45,7 @@ Shared viewer & test-hook options:
   --test-hold-lock-at <secs>:<ms>    inject M20 D3D11 lock hold at <secs> for <ms>
   --test-fail-dmabuf-at <secs>       inject Linux DMA-BUF refusal at <secs>
   --test-panic-at <secs>             trigger an uncaught main-thread panic at <secs>
+  --test-remove-tile-at <secs>       end the last tile's stream at <secs>
   --test-force-tier <1|2|3>          force Windows Tier 1 (NV12), Tier 2 (VP), or Tier 3 (HLSL)
   --block-ui-at <secs>:<ms>          sleep on GPUI main thread at <secs> for <ms>
   --resize-wobble <start>:<stop>     programmatically resize window between start and stop secs
@@ -62,6 +64,7 @@ pub struct TestHooks {
     pub hold_lock_at: Option<(Duration, u64)>,
     pub fail_dmabuf_at: Option<Duration>,
     pub panic_at: Option<Duration>,
+    pub remove_tile_at: Option<Duration>,
     pub force_tier: Option<PresentTier>,
     pub block_ui_at: Option<(Duration, u64)>,
     pub resize_wobble: Option<(f64, f64)>,
@@ -124,7 +127,6 @@ pub struct TestSourceOpts {
     pub width: u32,
     pub height: u32,
     pub text_pattern: bool,
-    pub clip: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -264,7 +266,6 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, Str
     let mut width: u32 = 1280;
     let mut height: u32 = 720;
     let mut text_pattern = false;
-    let mut clip: Option<PathBuf> = None;
 
     while let Some(flag) = iter.next() {
         let mut next_val = || {
@@ -299,6 +300,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, Str
             }
             "--test-panic-at" => {
                 common.hooks.panic_at = Some(parse_secs(&next_val()?, "--test-panic-at")?);
+            }
+            "--test-remove-tile-at" => {
+                common.hooks.remove_tile_at =
+                    Some(parse_secs(&next_val()?, "--test-remove-tile-at")?);
             }
             "--test-force-tier" => {
                 let tier = match next_val()?.as_str() {
@@ -392,7 +397,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, Str
                     .ok_or_else(|| "--height must be even in [64, 4096]".to_string())?;
             }
             "--text-pattern" if !is_join => text_pattern = true,
-            "--clip" if !is_join => clip = Some(PathBuf::from(next_val()?)),
+            "--clip" if !is_join => {
+                return Err(
+                    "--clip is not implemented: nothing here reads IVF files or feeds the decode \
+                     stage"
+                        .into(),
+                );
+            }
             other => return Err(format!("unknown or invalid flag {other:?}")),
         }
     }
@@ -424,7 +435,6 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, Str
             width,
             height,
             text_pattern,
-            clip,
         })
     };
 
@@ -536,6 +546,16 @@ mod tests {
         let err = parse(s("join --user alice --channel c --password secret")).unwrap_err();
         assert!(err.contains("PYLON_PASSWORD"));
         assert!(!err.contains("secret"));
+    }
+
+    #[test]
+    fn a_clip_is_refused_with_what_is_missing_and_the_help_says_so_too() {
+        let err = parse(s("test-source --clip some.ivf")).unwrap_err();
+        let help = USAGE.split("--clip").nth(1).unwrap();
+        for text in [err.as_str(), help] {
+            assert!(text.contains("not implemented"), "{text}");
+            assert!(text.contains("decode stage"), "{text}");
+        }
     }
 
     #[test]

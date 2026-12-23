@@ -71,31 +71,19 @@ pub fn snap_physical(rect: LogicalRect, scale: f32) -> PhysicalRect {
     }
 }
 
-/// Snaps a logical rectangle's edges to physical-pixel-aligned logical coordinates, then expands by
-/// `underlap_logical` pixels on each edge so Wayland subsurfaces extend under opaque GPUI chrome
-/// and cannot expose a sub-pixel seam at fractional scales.
-pub fn snap_logical_with_underlap(
-    rect: LogicalRect,
-    scale: f32,
-    inset_x: f32,
-    inset_y: f32,
-    underlap_logical: i32,
-) -> PhysicalRect {
+/// `snap_physical` in logical pixels.
+fn snap_logical(rect: LogicalRect, scale: f32) -> LogicalRect {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
         1.0
     };
-    let snap_edge = |v: f32| (v * scale).round() / scale;
-    let x0 = snap_edge(rect.x + inset_x).floor() as i32 - underlap_logical;
-    let y0 = snap_edge(rect.y + inset_y).floor() as i32 - underlap_logical;
-    let x1 = snap_edge(rect.x + rect.width + inset_x).ceil() as i32 + underlap_logical;
-    let y1 = snap_edge(rect.y + rect.height + inset_y).ceil() as i32 + underlap_logical;
-    PhysicalRect {
-        x: x0,
-        y: y0,
-        width: (x1 - x0).max(0),
-        height: (y1 - y0).max(0),
+    let snapped = snap_physical(rect, scale);
+    LogicalRect {
+        x: snapped.x as f32 / scale,
+        y: snapped.y as f32 / scale,
+        width: snapped.width as f32 / scale,
+        height: snapped.height as f32 / scale,
     }
 }
 
@@ -233,6 +221,41 @@ pub fn fit_logical_contain(container: LogicalRect, content: (u32, u32), scale: f
     }
 }
 
+/// Where the picture of a Wayland tile goes: the rectangle, in whole logical pixels of the window's
+/// surface, that its subsurface is both placed at and scaled to, and the part of the picture shown.
+///
+/// It is the hole the interface leaves for the picture (`fit_logical_contain`; all of the tile for
+/// `Cover`), its edges moved outward to whole pixels and `underlap_logical` further, under the
+/// opaque edges around it: so nothing of the hole is left uncovered at a fractional scale.
+pub fn video_destination(
+    tile: LogicalRect,
+    scale: f32,
+    inset: (f32, f32),
+    visible: Rect,
+    fit: ScaleFit,
+    underlap_logical: i32,
+) -> (PhysicalRect, SourceCrop) {
+    let hole = match fit {
+        ScaleFit::Contain => fit_logical_contain(tile, (visible.width, visible.height), scale),
+        ScaleFit::Cover => snap_logical(tile, scale),
+    };
+    // An edge on a whole pixel but for the rounding of `f32` is on it.
+    const ROUNDING: f32 = 1.0 / 256.0;
+    let (x, y) = (hole.x + inset.0, hole.y + inset.1);
+    let x0 = (x + ROUNDING).floor() as i32 - underlap_logical;
+    let y0 = (y + ROUNDING).floor() as i32 - underlap_logical;
+    let x1 = (x + hole.width - ROUNDING).ceil() as i32 + underlap_logical;
+    let y1 = (y + hole.height - ROUNDING).ceil() as i32 + underlap_logical;
+    let destination = PhysicalRect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0),
+        height: (y1 - y0).max(0),
+    };
+    let (_, crop) = fit_picture(destination, visible, fit);
+    (destination, crop)
+}
+
 /// Returns true when moving from `prev` to `next` shrinks either dimension of a visible tile.
 pub fn is_shrink(prev: Option<PhysicalRect>, next: PhysicalRect) -> bool {
     let Some(prev) = prev else {
@@ -272,26 +295,6 @@ mod tests {
         assert_eq!(p.x, (10.3_f32 * 1.5).round() as i32);
         assert_eq!(p.x + p.width, (110.7_f32 * 1.5).round() as i32);
         assert_eq!(p.y + p.height, (70.7_f32 * 1.5).round() as i32);
-    }
-
-    #[test]
-    fn snap_logical_with_underlap_applies_client_inset_and_one_pixel_underlap() {
-        let rect = LogicalRect {
-            x: 100.0,
-            y: 50.0,
-            width: 400.0,
-            height: 300.0,
-        };
-        let snapped = snap_logical_with_underlap(rect, 1.5, 12.0, 24.0, 1);
-        assert_eq!(
-            snapped,
-            PhysicalRect {
-                x: 111,
-                y: 73,
-                width: 402,
-                height: 302
-            }
-        );
     }
 
     #[test]
@@ -476,5 +479,116 @@ mod tests {
         assert!(fitted_tall.y > tall.y);
         assert!(fitted_tall.y + fitted_tall.height < tall.y + tall.height);
         assert!((fitted_tall.width - tall.width).abs() <= 1.0 / 1.5);
+    }
+
+    const SCALES: [f32; 6] = [1.0, 1.25, 1.5, 1.67, 1.75, 2.0];
+    const PICTURES: [(u32, u32); 6] = [
+        (1920, 1080),
+        (1080, 1920),
+        (640, 480),
+        (3440, 1440),
+        (1279, 719),
+        (64, 64),
+    ];
+
+    /// Tiles of many places and sizes, their edges on whole pixels and between them.
+    fn tiles() -> impl Iterator<Item = LogicalRect> {
+        (0..40u32).flat_map(|n| {
+            (0..40u32).map(move |m| LogicalRect {
+                x: 10.0 + n as f32 * 7.31,
+                y: 54.0 + m as f32 * 3.17,
+                width: 121.0 + n as f32 * 40.0 + (m % 4) as f32 * 0.25,
+                height: 91.0 + m as f32 * 23.0 + (n % 5) as f32 * 0.2,
+            })
+        })
+    }
+
+    fn whole(width: u32, height: u32) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    fn holds(outer: PhysicalRect, x: f32, y: f32, width: f32, height: f32) -> bool {
+        outer.x as f32 <= x
+            && outer.y as f32 <= y
+            && (outer.x + outer.width) as f32 >= x + width
+            && (outer.y + outer.height) as f32 >= y + height
+    }
+
+    #[test]
+    fn a_destination_covers_its_hole_and_reaches_past_the_tile_by_the_underlap_at_most() {
+        for scale in SCALES {
+            for tile in tiles() {
+                let all = snap_logical(tile, scale);
+                for (w, h) in PICTURES {
+                    for (inset, fit) in [
+                        ((0.0, 0.0), ScaleFit::Contain),
+                        ((12.0, 24.0), ScaleFit::Contain),
+                        ((12.0, 24.0), ScaleFit::Cover),
+                    ] {
+                        let (dst, _) = video_destination(tile, scale, inset, whole(w, h), fit, 1);
+                        let hole = match fit {
+                            ScaleFit::Contain => fit_logical_contain(tile, (w, h), scale),
+                            ScaleFit::Cover => all,
+                        };
+                        let case = format!("{tile:?} at {scale}, {w}x{h}, {inset:?}: {dst:?}");
+                        let (x, y) = (hole.x + inset.0, hole.y + inset.1);
+                        assert!(holds(dst, x, y, hole.width, hole.height), "{case}");
+
+                        // The tile outward to whole pixels, and one more.
+                        let (x, y) = (all.x + inset.0, all.y + inset.1);
+                        let reach = [
+                            x - dst.x as f32,
+                            y - dst.y as f32,
+                            (dst.x + dst.width) as f32 - (x + all.width),
+                            (dst.y + dst.height) as f32 - (y + all.height),
+                        ];
+                        assert!(reach.iter().all(|&r| r < 2.0), "{case} {reach:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_destination_on_whole_pixels_is_moved_by_the_inset_and_reaches_one_pixel_further() {
+        let tile = LogicalRect {
+            x: 100.0,
+            y: 50.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        for scale in [1.0, 1.5, 2.0] {
+            for fit in [ScaleFit::Contain, ScaleFit::Cover] {
+                let (dst, crop) =
+                    video_destination(tile, scale, (12.0, 24.0), whole(640, 480), fit, 1);
+                let expected = PhysicalRect {
+                    x: 111,
+                    y: 73,
+                    width: 402,
+                    height: 302,
+                };
+                assert_eq!(dst, expected);
+                assert!(crop.width > 638.0 && crop.height > 478.0, "{crop:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_fitted_in_physical_pixels_is_exactly_the_hole_left_for_it() {
+        for scale in SCALES {
+            for tile in tiles() {
+                for (w, h) in PICTURES {
+                    let physical = snap_physical(tile, scale);
+                    let (dst, _) = fit_picture(physical, whole(w, h), ScaleFit::Contain);
+                    let hole = fit_logical_contain(tile, (w, h), scale);
+                    assert_eq!(snap_physical(hole, scale), dst, "{tile:?} at {scale}");
+                }
+            }
+        }
     }
 }

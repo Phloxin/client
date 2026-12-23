@@ -26,6 +26,7 @@
 
 mod audio;
 mod chain;
+pub mod cue;
 mod playback;
 mod reference;
 mod revival;
@@ -45,7 +46,9 @@ pub use playback::{
     AudioSide, CallbackCounts, Feeder, FeederCounts, MAX_PACKET, MAX_STREAMS, OutputState, Report,
     StreamKind, playback,
 };
-pub use pylon_voice_capture::{NoiseSuppression, Profile, Settings, StageState, StageStates};
+pub use pylon_voice_capture::{
+    InputMode, NoiseSuppression, Profile, Settings, StageState, StageStates,
+};
 pub use pylon_voice_playout::{PlayoutConfig, PlayoutStats};
 pub use reference::EchoReference;
 pub use revival::{ReopenNote, ReopenState, Way, retry_delay};

@@ -4,13 +4,22 @@
 // For 1.5 s the size changes every 3 frames, then it stays at the last one. Writes the stream and
 // one CSV line per frame: frame,ms,input,bytes,key,encode_ms.
 
+#[cfg(target_os = "linux")]
 use std::{collections::HashMap, io::Write, time::Instant};
 
+#[cfg(target_os = "linux")]
 use pylon_media::{
     SourceControl,
     video::{EncoderConfig, FrameEncoder, FrameProducer, PatternKind, PatternProducer, Produced, VaapiEncoder},
 };
 
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("resize_encode runs on Linux only: it drives the VA-API encoder");
+    std::process::exit(2);
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     let args: HashMap<String, String> = std::env::args()
         .skip(1)

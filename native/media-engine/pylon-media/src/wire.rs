@@ -14,11 +14,27 @@ use crate::{
 
 /// The mid of the first stream. The stream after each codec change takes the next number.
 pub(crate) const MID: &str = "0";
-/// The mid of the stream's audio, apart from the video streams' numbers, the same across codec
+/// The mid of the stream's first audio, apart from the video streams' numbers, the same across codec
 /// changes.
 pub(crate) const AUDIO_MID: &str = "a0";
 
+/// The mid of the audio after `before` others on the transport.
+pub(crate) fn audio_mid(before: u32) -> String {
+    format!("a{before}")
+}
+
+/// Whether a mid is an audio's: the video streams' are numbers.
+pub(crate) fn is_audio_mid(mid: &str) -> bool {
+    mid.starts_with('a')
+}
+
+/// A camera's two simulcast layers, the lowest first, as the node counts them: the rid, and the
+/// ceiling signalled for it in bits per second.
+pub(crate) const LAYERS: [(&str, u64); 2] = [("r0", 300_000), ("r1", 2_500_000)];
+
 const URI_MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
+const URI_RID: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
+const URI_REPAIRED_RID: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
 const URI_ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
 const URI_TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 const URI_AUDIO_LEVEL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
@@ -32,6 +48,10 @@ pub(crate) struct Wire {
     pub mid_id: u8,
     pub abs_send_time_id: u8,
     pub twcc_id: u8,
+    /// The ids of the rid extensions, which simulcast layers carry, `None` for one the router does
+    /// not list: a layer is known by its SSRC then.
+    pub rid_id: Option<u8>,
+    pub repaired_rid_id: Option<u8>,
     pub format: Format,
     codec_parameters: Value,
     rtcp_feedback: Value,
@@ -146,6 +166,8 @@ impl Wire {
             mid_id: ext_id(URI_MID)?,
             abs_send_time_id: ext_id(URI_ABS_SEND_TIME)?,
             twcc_id: ext_id(URI_TWCC)?,
+            rid_id: video_ext_id(extensions, URI_RID),
+            repaired_rid_id: video_ext_id(extensions, URI_REPAIRED_RID),
             format,
             codec_parameters: parameters.clone(),
             rtcp_feedback: entry["rtcpFeedback"].clone(),
@@ -185,6 +207,27 @@ impl Wire {
             "rtcp": { "cname": cname, "reducedSize": true },
         })
     }
+
+    /// The same for a stream sent in simulcast layers, or one of them alone: `encodings` (rid, SSRC,
+    /// RTX SSRC), the lowest first, which is how the node numbers its spatial layers.
+    pub fn layered_rtp_parameters(&self, mid: &str, encodings: impl Iterator<Item = (&'static str, u32, u32)>, cname: &str) -> Value {
+        let encodings: Vec<Value> = encodings
+            .map(|(rid, ssrc, rtx_ssrc)| {
+                let mut encoding = json!({ "rid": rid, "ssrc": ssrc, "rtx": { "ssrc": rtx_ssrc } });
+                if let Some((_, ceiling)) = LAYERS.iter().find(|(layer, _)| *layer == rid) {
+                    encoding["maxBitrate"] = json!(ceiling);
+                }
+                encoding
+            })
+            .collect();
+        let mut parameters = self.rtp_parameters(mid, 0, 0, cname);
+        parameters["encodings"] = Value::Array(encodings);
+        if let Some(extensions) = parameters["headerExtensions"].as_array_mut() {
+            let rids = [(URI_RID, self.rid_id), (URI_REPAIRED_RID, self.repaired_rid_id)];
+            extensions.extend(rids.into_iter().filter_map(|(uri, id)| id.map(|id| json!({ "uri": uri, "id": id, "encrypt": false, "parameters": {} }))));
+        }
+        parameters
+    }
 }
 
 /// What the engine and the audio's signalled RTP parameters must agree on: the router's Opus entry
@@ -221,6 +264,11 @@ fn router_opus(caps: &Value) -> Result<(&Value, u8, &[Value]), Error> {
         .as_array()
         .ok_or_else(|| Error::invalid("router capabilities have no headerExtensions"))?;
     Ok((entry, pt, extensions))
+}
+
+/// The payload type of the router's 48 kHz stereo Opus, if it has one.
+pub(crate) fn opus_payload_type(caps: &Value) -> Option<u8> {
+    router_opus(caps).ok().map(|(_, pt, _)| pt)
 }
 
 /// The id the router gives `uri` for audio, if it lists it with a one-byte id.
@@ -281,14 +329,19 @@ impl AudioWire {
         Ok(())
     }
 
-    /// The RTP parameters a client sends in `CreateSource` for the audio.
+    /// The RTP parameters a client sends in `CreateSource` for the transport's first audio.
     pub fn rtp_parameters(&self, ssrc: u32, cname: &str) -> Value {
+        self.rtp_parameters_on(AUDIO_MID, ssrc, cname)
+    }
+
+    /// The same for an audio on `mid`.
+    pub fn rtp_parameters_on(&self, mid: &str, ssrc: u32, cname: &str) -> Value {
         let extensions: Vec<Value> = [(URI_MID, self.mid_id), (URI_ABS_SEND_TIME, self.abs_send_time_id), (URI_TWCC, self.twcc_id)]
             .into_iter()
             .filter_map(|(uri, id)| id.map(|id| json!({ "uri": uri, "id": id, "encrypt": false, "parameters": {} })))
             .collect();
         json!({
-            "mid": AUDIO_MID,
+            "mid": mid,
             "codecs": [
                 {
                     "mimeType": "audio/opus",

@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc::UnboundedReceiver, time::Instant};
 use tracing::{debug, info, warn};
 
-use pylon_voice_audio::Speaking;
+use pylon_voice_audio::{Profile, Speaking};
 
 use crate::{
     args::{Tone, TonePattern},
@@ -49,6 +49,7 @@ use crate::{
     emit,
     media::{forward, path_line},
     path::{Flow, PathLoss, PathWatch, restart_settled},
+    transports::{TransportBudget, TransportSlot},
 };
 
 /// The microphone's binding in the frame AAD.
@@ -116,8 +117,12 @@ enum Step {
     Creating(Ticket),
     /// ConnectTransport sent for the transport `id`.
     Connecting { transport: LocalId, ticket: Ticket },
-    /// CreateSource sent.
-    Sourcing { transport: LocalId, ticket: Ticket },
+    /// CreateSource sent. `replaces`: the previous source node if swapping Speech ↔ Hi-Fi.
+    Sourcing {
+        transport: LocalId,
+        ticket: Ticket,
+        replaces: Option<LocalId>,
+    },
     /// The node has the source: media flows.
     Live { transport: LocalId, source: LocalId },
     /// Leaving.
@@ -126,6 +131,7 @@ enum Step {
 
 pub struct Mic {
     input: MicInput,
+    profile: Profile,
     step: Step,
     /// The sending key as last given, and whether media may flow.
     key: Option<SendingKey>,
@@ -144,7 +150,9 @@ pub struct Mic {
     /// flags are looked at past it: a deadline taken from the clock afresh each time would never
     /// be due.
     next_change: Option<Instant>,
-    /// The session is paused for want of a key.
+    /// Nothing of it may be heard: we are muted, or deafened.
+    muted: bool,
+    /// The session was last told to pause: for want of a key, or muted.
     paused: bool,
     /// Leaving: the session is paused for good, and nothing is reported as spoken.
     leaving: bool,
@@ -159,9 +167,15 @@ pub struct Mic {
 }
 
 impl Mic {
+    #[cfg(test)]
     pub fn new(input: MicInput) -> Self {
+        Self::with_profile(input, Profile::Speech)
+    }
+
+    pub fn with_profile(input: MicInput, profile: Profile) -> Self {
         Self {
             input,
+            profile,
             step: Step::Waiting,
             key: None,
             media_ready: false,
@@ -172,6 +186,7 @@ impl Mic {
             events: None,
             epoch: None,
             next_change: None,
+            muted: false,
             paused: false,
             leaving: false,
             path: PathWatch::default(),
@@ -189,6 +204,43 @@ impl Mic {
 
     pub fn set_router_capabilities(&mut self, capabilities: Value) {
         self.router_capabilities = Some(capabilities);
+    }
+
+    fn opus_for(profile: Profile) -> MicOpus {
+        match profile {
+            Profile::Speech => MicOpus::SPEECH,
+            Profile::HiFi => MicOpus::HIFI,
+        }
+    }
+
+    /// Switches between Speech (mono 96k DTX) and Hi-Fi (stereo 128k no-DTX) on the existing
+    /// send transport using `CreateSource { replaces }` without tearing down the transport.
+    pub fn switch_profile(
+        &mut self,
+        profile: Profile,
+        new_source: Option<SharedSource>,
+        matcher: &mut RequestMatcher,
+    ) -> Result<(), String> {
+        if self.profile == profile {
+            return Ok(());
+        }
+        self.profile = profile;
+        if let (Some(source), MicInput::Captured { source: slot, .. }) =
+            (new_source, &mut self.input)
+        {
+            *slot = source;
+        }
+        let Step::Live { transport, source } = self.step else {
+            return Ok(());
+        };
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        let rtp_parameters = session
+            .prepare_opus(Self::opus_for(profile))
+            .map_err(|error| format!("microphone profile switch failed: {error}"))?;
+        self.rtp_parameters = Some(rtp_parameters);
+        self.create_source_with_replaces(transport, Some(source), matcher)
     }
 
     /// The session's events, once, after it opened.
@@ -209,19 +261,35 @@ impl Mic {
                     warn!("the microphone's key not applied: {error}");
                 }
                 info!(epoch = key.epoch, "microphone key set");
-                if self.paused && !self.leaving {
-                    self.paused = false;
-                    let _ = session.set_paused(false);
-                    info!("microphone sending again");
-                }
             }
-            None if !self.paused => {
-                self.paused = true;
-                let _ = session.set_paused(true);
-                info!("no sending key: microphone paused");
-            }
-            None => {}
+            None => info!("no sending key"),
         }
+        self.settle_pause();
+    }
+
+    /// Muted, the session sends nothing, whatever its input makes; one not open yet opens so.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.settle_pause();
+    }
+
+    /// Pauses the session or lets it send, as the key and the mute say.
+    fn settle_pause(&mut self) {
+        let pause = self.key.is_none() || self.muted;
+        let Some(session) = &self.session else {
+            return;
+        };
+        if pause == self.paused || self.leaving {
+            return;
+        }
+        self.paused = pause;
+        let _ = session.set_paused(pause);
+        info!(
+            paused = pause,
+            muted = self.muted,
+            keyed = self.key.is_some(),
+            "microphone"
+        );
     }
 
     pub fn media_ready(&mut self, ready: bool) {
@@ -235,6 +303,7 @@ impl Mic {
     pub fn begin(
         &mut self,
         matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
         register: impl FnOnce() -> Result<EngineKey, EngineKeyError>,
     ) -> Result<(), String> {
         if self.step != Step::Waiting
@@ -255,6 +324,9 @@ impl Mic {
                 direction: Direction::Send,
             })
             .map_err(|error| format!("CreateTransport: {error}"))?;
+        budget
+            .begin_create(TransportSlot::Mic, ticket)
+            .map_err(|error| error.to_string())?;
         info!("keyed and media ready: asking for the send transport");
         self.step = Step::Creating(ticket);
         Ok(())
@@ -266,6 +338,7 @@ impl Mic {
         &mut self,
         settled: &Settled,
         matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
     ) -> Result<bool, String> {
         let ticket = settled.ticket;
         if self.path.is_restart(ticket) {
@@ -279,7 +352,12 @@ impl Mic {
             return Ok(true);
         }
         match self.step {
-            Step::Creating(t) if t == ticket => self.transport_made(&settled.outcome, matcher)?,
+            Step::Creating(t) if t == ticket => {
+                if let Err(err) = self.transport_made(&settled.outcome, matcher, budget) {
+                    budget.create_failed(TransportSlot::Mic);
+                    return Err(err);
+                }
+            }
             Step::Connecting {
                 transport,
                 ticket: t,
@@ -298,11 +376,12 @@ impl Mic {
             Step::Sourcing {
                 transport,
                 ticket: t,
+                replaces,
             } if t == ticket => {
                 let Outcome::Answered(ServerMessage::Source { node, .. }) = &settled.outcome else {
                     return Err(format!("CreateSource failed: {:?}", settled.outcome));
                 };
-                self.source_made(transport, *node, matcher)?;
+                self.source_made(transport, *node, replaces.is_some(), matcher)?;
             }
             _ => return Ok(false),
         }
@@ -315,6 +394,7 @@ impl Mic {
         &mut self,
         outcome: &Outcome,
         matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
     ) -> Result<(), String> {
         let Outcome::Answered(ServerMessage::Transport {
             transport,
@@ -323,6 +403,7 @@ impl Mic {
         else {
             return Err(format!("CreateTransport (send) failed: {outcome:?}"));
         };
+        budget.mark_created(TransportSlot::Mic, *transport);
         let router_rtp_capabilities = self
             .router_capabilities
             .clone()
@@ -332,10 +413,10 @@ impl Mic {
             .take()
             .ok_or("no key for the microphone: none was registered")?;
         // The key now, which a key change since may have replaced (the call carries the kid onto
-        // it). If it was withdrawn meanwhile, the session opens paused, as an open one pauses when
-        // its key goes: it is paused before its source can start, so nothing is ever sealed under
-        // the key it opened with, and it sends once a key comes.
-        let withdrawn = self.key.is_none();
+        // it). If it was withdrawn meanwhile, or we are muted, the session opens paused, as an open
+        // one pauses then: it is paused before its source can start, so nothing is sealed under
+        // the key it opened with before a key is there and we are heard.
+        let pause = self.key.is_none() || self.muted;
         let key = self.key.clone().unwrap_or(registered.key);
         let e2ee = E2eeParams {
             format: key.format,
@@ -352,15 +433,19 @@ impl Mic {
             router_rtp_capabilities,
             transport: dial::media_via(parameters, self.media_via),
             e2ee: Some(e2ee),
-            opus: MicOpus::SPEECH,
+            opus: Self::opus_for(self.profile),
         })
         .map_err(|error| format!("the microphone session did not open: {error}"))?;
-        if withdrawn {
+        if pause {
             session
                 .set_paused(true)
                 .map_err(|error| format!("the microphone session did not pause: {error}"))?;
             self.paused = true;
-            info!("no sending key: microphone session opened paused");
+            info!(
+                muted = self.muted,
+                keyed = self.key.is_some(),
+                "microphone session opened paused"
+            );
         }
         self.events = Some(forward(events)?);
         self.session = Some(session);
@@ -388,6 +473,15 @@ impl Mic {
         transport: LocalId,
         matcher: &mut RequestMatcher,
     ) -> Result<(), String> {
+        self.create_source_with_replaces(transport, None, matcher)
+    }
+
+    fn create_source_with_replaces(
+        &mut self,
+        transport: LocalId,
+        replaces: Option<LocalId>,
+        matcher: &mut RequestMatcher,
+    ) -> Result<(), String> {
         let rtp_parameters = self
             .rtp_parameters
             .clone()
@@ -397,11 +491,15 @@ impl Mic {
                 transport,
                 kind: SourceType::Microphone,
                 rtp_parameters,
-                replaces: None,
+                replaces,
                 stream_key: None,
             })
             .map_err(|error| format!("CreateSource: {error}"))?;
-        self.step = Step::Sourcing { transport, ticket };
+        self.step = Step::Sourcing {
+            transport,
+            ticket,
+            replaces,
+        };
         Ok(())
     }
 
@@ -411,6 +509,7 @@ impl Mic {
         &mut self,
         transport: LocalId,
         source: LocalId,
+        replaced: bool,
         matcher: &mut RequestMatcher,
     ) -> Result<(), String> {
         let epoch = Instant::now();
@@ -425,9 +524,15 @@ impl Mic {
             MicInput::Captured { source, .. } => Box::new(source.clone()),
         };
         let session = self.session.as_mut().ok_or("no microphone session")?;
-        session
-            .start(started)
-            .map_err(|error| format!("the microphone's source did not start: {error}"))?;
+        if replaced {
+            session.replace_source(started).map_err(|error| {
+                format!("the replacement microphone source did not start: {error}")
+            })?;
+        } else {
+            session
+                .start(started)
+                .map_err(|error| format!("the microphone's source did not start: {error}"))?;
+        }
         self.start_clock(epoch);
         self.step = Step::Live { transport, source };
         let ssrc = self
@@ -458,10 +563,26 @@ impl Mic {
         Ok(())
     }
 
+    /// Whether nothing of it is sent for being muted: its session was told so, or will open so.
+    #[cfg(test)]
+    pub fn held(&self) -> bool {
+        self.muted && (self.paused || self.session.is_none())
+    }
+
+    /// Whether the node has its source, and the source is started.
+    #[cfg(test)]
+    pub fn is_live(&self) -> bool {
+        matches!(self.step, Step::Live { .. })
+    }
+
     /// Whether the microphone is sent now: live, its transport's path up, not paused for want of
-    /// a key, not leaving.
+    /// a key, not muted, not leaving.
     fn sending(&self) -> bool {
-        matches!(self.step, Step::Live { .. }) && self.path.is_up() && !self.paused && !self.leaving
+        matches!(self.step, Step::Live { .. })
+            && self.path.is_up()
+            && !self.paused
+            && !self.muted
+            && !self.leaving
     }
 
     /// The flags to report now: the microphone while it is sent and the tone sounds, or while the
@@ -655,7 +776,11 @@ impl Mic {
 
     /// Closes the source and the send transport on the node. Returns the CloseTransport's
     /// ticket, to wait for.
-    pub fn shutdown(&mut self, matcher: &mut RequestMatcher) -> Option<Ticket> {
+    pub fn shutdown(
+        &mut self,
+        matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
+    ) -> Option<Ticket> {
         self.path.stop();
         let step = std::mem::replace(&mut self.step, Step::Closing);
         let transport = match step {
@@ -669,10 +794,12 @@ impl Mic {
             Step::Connecting { transport, .. } | Step::Sourcing { transport, .. } => transport,
             Step::Waiting | Step::Creating(_) | Step::Closing => return None,
         };
-        matcher
+        let ticket = matcher
             .request(Request::CloseTransport { transport })
             .inspect_err(|error| debug!("CloseTransport not sent: {error}"))
-            .ok()
+            .ok();
+        budget.begin_close(TransportSlot::Mic, ticket);
+        ticket
     }
 
     /// Stops the session and waits for its threads; its kid goes back to the call.
@@ -825,31 +952,38 @@ mod tests {
     fn the_send_transport_waits_for_a_ready_session_a_key_and_media_ready() {
         let mut mic = Mic::new(beeps());
         let mut matcher = RequestMatcher::default();
+        let mut budget = TransportBudget::new();
         mic.sending_key(Some(key(0)));
         mic.media_ready(true);
         // The session is not ready yet.
-        mic.begin(&mut matcher, || registered(0)).unwrap();
+        mic.begin(&mut matcher, &mut budget, || registered(0))
+            .unwrap();
         assert!(matcher.take_outgoing().is_empty());
 
         let mut matcher = ready_matcher();
         let mut mic = Mic::new(beeps());
-        mic.begin(&mut matcher, || registered(0)).unwrap();
+        mic.begin(&mut matcher, &mut budget, || registered(0))
+            .unwrap();
         mic.sending_key(Some(key(0)));
-        mic.begin(&mut matcher, || registered(0)).unwrap();
+        mic.begin(&mut matcher, &mut budget, || registered(0))
+            .unwrap();
         assert!(
             matcher.take_outgoing().is_empty(),
             "keyed but media not ready"
         );
         mic.media_ready(true);
         mic.sending_key(None);
-        mic.begin(&mut matcher, || registered(0)).unwrap();
+        mic.begin(&mut matcher, &mut budget, || registered(0))
+            .unwrap();
         assert!(matcher.take_outgoing().is_empty(), "media ready but no key");
         mic.sending_key(Some(key(1)));
-        mic.begin(&mut matcher, || registered(1)).unwrap();
-        mic.begin(&mut matcher, || panic!("registered once"))
+        mic.begin(&mut matcher, &mut budget, || registered(1))
+            .unwrap();
+        mic.begin(&mut matcher, &mut budget, || panic!("registered once"))
             .unwrap();
         let sent = matcher.take_outgoing();
         assert_eq!(sent.len(), 1);
+        assert_eq!(budget.active_count(), 1);
         assert!(matches!(
             sent[0],
             Request::CreateTransport {
@@ -863,10 +997,12 @@ mod tests {
     #[test]
     fn a_refused_send_transport_ends_the_session() {
         let mut matcher = ready_matcher();
+        let mut budget = TransportBudget::new();
         let mut mic = Mic::new(beeps());
         mic.sending_key(Some(key(0)));
         mic.media_ready(true);
-        mic.begin(&mut matcher, || registered(0)).unwrap();
+        mic.begin(&mut matcher, &mut budget, || registered(0))
+            .unwrap();
         let Request::CreateTransport { new_transport, .. } = matcher.take_outgoing()[0].clone()
         else {
             unreachable!()
@@ -877,7 +1013,8 @@ mod tests {
         .unwrap();
         matcher.handle(&refusal);
         let settled = matcher.take_settled();
-        assert!(mic.settled(&settled[0], &mut matcher).is_err());
+        assert!(mic.settled(&settled[0], &mut matcher, &mut budget).is_err());
+        assert_eq!(budget.active_count(), 0);
     }
 
     #[test]
@@ -885,11 +1022,12 @@ mod tests {
         // The member has no sending key (it never joined), whatever the mic was told: no engine
         // key, no transport, no session.
         let mut matcher = ready_matcher();
+        let mut budget = TransportBudget::new();
         let mut mic = Mic::new(beeps());
         mic.set_router_capabilities(json!({}));
         mic.sending_key(Some(key(0)));
         mic.media_ready(true);
-        let ended = mic.begin(&mut matcher, not_keyed);
+        let ended = mic.begin(&mut matcher, &mut budget, not_keyed);
         assert!(ended.unwrap_err().contains("no key"));
         assert!(matcher.take_outgoing().is_empty());
         assert!(mic.session.is_none());
@@ -898,15 +1036,17 @@ mod tests {
     #[test]
     fn a_key_withdrawn_while_the_transport_is_made_opens_the_session_paused() {
         let mut matcher = ready_matcher();
+        let mut budget = TransportBudget::new();
         let mut mic = Mic::new(beeps());
         mic.set_router_capabilities(router_capabilities());
         mic.sending_key(Some(key(3)));
         mic.media_ready(true);
-        mic.begin(&mut matcher, || registered(3)).unwrap();
+        mic.begin(&mut matcher, &mut budget, || registered(3))
+            .unwrap();
         // The key goes while the node makes the transport.
         mic.sending_key(None);
         let answer = transport_answer(&mut matcher, transport_parameters());
-        assert_eq!(mic.settled(&answer, &mut matcher), Ok(true));
+        assert_eq!(mic.settled(&answer, &mut matcher, &mut budget), Ok(true));
         assert!(mic.session.is_some());
         assert!(mic.paused);
         assert!(matches!(mic.step, Step::Connecting { .. }));
@@ -923,17 +1063,72 @@ mod tests {
     #[test]
     fn a_key_kept_while_the_transport_is_made_opens_the_session_sending() {
         let mut matcher = ready_matcher();
+        let mut budget = TransportBudget::new();
         let mut mic = Mic::new(beeps());
         mic.set_router_capabilities(router_capabilities());
         mic.sending_key(Some(key(3)));
         mic.media_ready(true);
-        mic.begin(&mut matcher, || registered(3)).unwrap();
+        mic.begin(&mut matcher, &mut budget, || registered(3))
+            .unwrap();
         mic.sending_key(Some(key(4)));
         let answer = transport_answer(&mut matcher, transport_parameters());
-        assert_eq!(mic.settled(&answer, &mut matcher), Ok(true));
+        assert_eq!(mic.settled(&answer, &mut matcher, &mut budget), Ok(true));
         assert!(mic.session.is_some());
         assert!(!mic.paused);
         mic.close(&mut Call::new(42));
+    }
+
+    #[test]
+    fn muted_before_its_transport_comes_it_opens_paused_and_only_the_unmute_lets_it_send() {
+        let mut matcher = ready_matcher();
+        let mut budget = TransportBudget::new();
+        let mut mic = Mic::new(steady());
+        mic.set_router_capabilities(router_capabilities());
+        mic.set_muted(true);
+        mic.sending_key(Some(key(3)));
+        mic.media_ready(true);
+        mic.begin(&mut matcher, &mut budget, || registered(3))
+            .unwrap();
+        let answer = transport_answer(&mut matcher, transport_parameters());
+        assert_eq!(mic.settled(&answer, &mut matcher, &mut budget), Ok(true));
+        assert!(mic.session.is_some());
+        assert!(mic.paused);
+        // A new key, or one gone and come back, is no unmute.
+        for change in [Some(key(4)), None, Some(key(5))] {
+            mic.sending_key(change);
+            assert!(mic.paused);
+        }
+        mic.set_muted(false);
+        assert!(!mic.paused);
+        // Nor is an unmute a key.
+        mic.set_muted(true);
+        mic.sending_key(None);
+        mic.set_muted(false);
+        assert!(mic.paused);
+        mic.sending_key(Some(key(6)));
+        assert!(!mic.paused);
+        mic.close(&mut Call::new(42));
+    }
+
+    #[test]
+    fn muted_it_is_reported_as_not_speaking_whatever_its_input_makes() {
+        let mut matcher = ready_matcher();
+        let mut mic = Mic::new(steady());
+        let epoch = Instant::now();
+        mic.step = Step::Live {
+            transport: LocalId(1),
+            source: LocalId(2),
+        };
+        mic.epoch = Some(epoch);
+        mic.event(MicEvent::Connected).unwrap();
+        mic.speak(&mut matcher, epoch, true);
+        assert_eq!(speaking(&mut matcher), vec![1]);
+        mic.set_muted(true);
+        mic.speak(&mut matcher, epoch, false);
+        assert_eq!(speaking(&mut matcher), vec![0]);
+        mic.set_muted(false);
+        mic.speak(&mut matcher, epoch, false);
+        assert_eq!(speaking(&mut matcher), vec![1]);
     }
 
     fn speaking(matcher: &mut RequestMatcher) -> Vec<u32> {
@@ -1053,6 +1248,7 @@ mod tests {
     #[test]
     fn leaving_pauses_and_reports_not_speaking_before_anything_closes() {
         let mut matcher = ready_matcher();
+        let mut budget = TransportBudget::new();
         let mut mic = Mic::new(steady());
         mic.step = Step::Live {
             transport: LocalId(7),
@@ -1063,7 +1259,7 @@ mod tests {
         mic.speak(&mut matcher, Instant::now(), true);
         assert_eq!(speaking(&mut matcher), vec![1]);
         mic.silence(&mut matcher);
-        assert!(mic.shutdown(&mut matcher).is_some());
+        assert!(mic.shutdown(&mut matcher, &mut budget).is_some());
         let sent = matcher.take_outgoing();
         assert!(matches!(sent[0], Request::SetSpeaking { flags } if flags.0 == 0));
         assert!(matches!(sent[1], Request::Close { node } if node == LocalId(9)));
@@ -1079,8 +1275,9 @@ mod tests {
     #[test]
     fn leaving_closes_the_source_then_the_send_transport() {
         let mut matcher = ready_matcher();
+        let mut budget = TransportBudget::new();
         let mut mic = Mic::new(beeps());
-        assert_eq!(mic.shutdown(&mut matcher), None);
+        assert_eq!(mic.shutdown(&mut matcher, &mut budget), None);
         assert!(matcher.take_outgoing().is_empty());
 
         let mut mic = Mic::new(beeps());
@@ -1088,7 +1285,7 @@ mod tests {
             transport: LocalId(7),
             source: LocalId(9),
         };
-        assert!(mic.shutdown(&mut matcher).is_some());
+        assert!(mic.shutdown(&mut matcher, &mut budget).is_some());
         let sent = matcher.take_outgoing();
         assert!(matches!(sent[0], Request::Close { node } if node == LocalId(9)));
         assert!(
@@ -1165,5 +1362,70 @@ mod tests {
         steady.start_clock(t0);
         steady.event(MicEvent::Connected).unwrap();
         assert_eq!(steady.deadline(), None);
+    }
+
+    #[test]
+    fn switching_profile_speech_to_hifi_replaces_source_on_existing_transport() {
+        let mut matcher = ready_matcher();
+        let mut budget = TransportBudget::new();
+        let mut mic = Mic::new(beeps());
+        mic.set_router_capabilities(router_capabilities());
+        mic.sending_key(Some(key(3)));
+        mic.media_ready(true);
+        mic.begin(&mut matcher, &mut budget, || registered(3))
+            .unwrap();
+        let answer = transport_answer(&mut matcher, transport_parameters());
+        assert_eq!(mic.settled(&answer, &mut matcher, &mut budget), Ok(true));
+        let Request::ConnectTransport { transport, .. } = matcher.take_outgoing()[0].clone() else {
+            unreachable!()
+        };
+        let connected: ServerMessage =
+            serde_json::from_value(json!({ "TransportConnected": { "transport": transport.0 } }))
+                .unwrap();
+        matcher.handle(&connected);
+        let settled = matcher.take_settled().remove(0);
+        assert_eq!(mic.settled(&settled, &mut matcher, &mut budget), Ok(true));
+        let Request::CreateSource {
+            new_node, replaces, ..
+        } = matcher.take_outgoing()[0].clone()
+        else {
+            unreachable!()
+        };
+        assert_eq!(replaces, None);
+        let created: ServerMessage = serde_json::from_value(json!({ "Source": {
+            "node": new_node.0,
+            "kind": { "type": "Microphone" }
+        }}))
+        .unwrap();
+        matcher.handle(&created);
+        let settled = matcher.take_settled().remove(0);
+        assert_eq!(mic.settled(&settled, &mut matcher, &mut budget), Ok(true));
+        matcher.take_outgoing();
+
+        // Switch Speech -> HiFi: reuses the SAME send transport and sets `replaces: Some(new_node)`.
+        mic.switch_profile(Profile::HiFi, None, &mut matcher)
+            .unwrap();
+        let out = matcher.take_outgoing();
+        assert_eq!(out.len(), 1);
+        assert_eq!(budget.active_count(), 1);
+        match &out[0] {
+            Request::CreateSource {
+                transport: t2,
+                kind,
+                rtp_parameters,
+                replaces: rep,
+                ..
+            } => {
+                assert_eq!(*t2, transport);
+                assert_eq!(*kind, SourceType::Microphone);
+                assert_eq!(*rep, Some(new_node));
+                let fmtp = &rtp_parameters["codecs"][0]["parameters"];
+                assert_eq!(fmtp["sprop-stereo"], 1);
+                assert_eq!(fmtp["usedtx"], 0);
+                assert_eq!(rtp_parameters["encodings"][0]["maxBitrate"], 128_000);
+            }
+            other => panic!("expected CreateSource replacement, got {other:?}"),
+        }
+        mic.close(&mut Call::new(42));
     }
 }

@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "audio": {
+    "input_device": "usb-mic",
+    "output_device": "headphones",
+    "echo_reference": "loopback",
+    "master_volume": 1.5,
+    "input_mode": "push_to_talk",
+    "profile": "hifi",
+    "echo_cancellation": true,
+    "noise_suppression": "standard",
+    "gain_control": true,
+    "gate": true,
+    "gate_threshold": 35.0,
+    "mic_gain_db": -6.0,
+    "attenuation": {
+      "enabled": true,
+      "amount": 65.0,
+      "others": false,
+      "self_speaking": true
+    }
+  },
+  "video": {
+    "decode_adapter": "/dev/dri/renderD128",
+    "software_only": true,
+    "share_fps": 45,
+    "share_max_bitrate_kbps": 25000,
+    "share_prefer_motion": true,
+    "camera_device": "camera-1"
+  },
+  "per_server": {
+    "host-a.example": {
+      "peers": {
+        "100": {
+          "gain": 1.75,
+          "muted": false
+        }
+      },
+      "streams": {
+        "200": {
+          "gain": 0.5,
+          "muted": false
+        }
+      }
+    },
+    "host-b.example": {
+      "peers": {
+        "100": {
+          "gain": 0.25,
+          "muted": true
+        }
+      },
+      "streams": {}
+    }
+  }
+}

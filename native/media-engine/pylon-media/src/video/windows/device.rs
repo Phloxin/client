@@ -1,8 +1,9 @@
 // The video pipeline's D3D11 devices.
 //
 // The encoder's: one device the pattern producer or the capture, the video processor and the
-// encoder share, on an adapter whose vendor has an encoder here: Intel's Quick Sync or NVIDIA's
-// NVENC. For a capture it is the adapter that drives the captured monitor.
+// encoder share, on an adapter whose vendor has an encoder here: Intel's Quick Sync, NVIDIA's NVENC
+// or, when it is switched on, AMD's AMF. For a capture it is the adapter that drives the captured
+// monitor. A share in a call can be encoded on the CPU, so for it any adapter will do.
 //
 // The decoder's: one device on the system's default adapter, whatever its vendor. Electron's GPU
 // process composites on the default adapter, and a texture shared with it must be opened there. A
@@ -37,6 +38,8 @@ use ::windows::{
     },
     core::{GUID, PCWSTR},
 };
+#[cfg(feature = "encode")]
+use ::windows::Win32::Graphics::Direct3D11::{D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2};
 use ::windows::{
     Win32::{
         Foundation::HMODULE,
@@ -68,29 +71,96 @@ const ADAPTER_VARIABLE: &str = "PYLON_MEDIA_ADAPTER";
 pub(crate) enum Vendor {
     Intel,
     Nvidia,
+    Amd,
 }
 
 #[cfg(feature = "encode")]
 impl Vendor {
-    fn of(id: u32) -> Option<Vendor> {
+    /// The vendor with the PCI id `id`, `None` without an encoder that is used here. AMD's counts
+    /// only as far as `amf` lets it.
+    fn of(id: u32, amf: Amf) -> Option<Vendor> {
         match id {
             0x8086 => Some(Vendor::Intel),
             0x10de => Some(Vendor::Nvidia),
+            0x1002 if amf != Amf::Off => Some(Vendor::Amd),
             _ => None,
         }
     }
 }
 
+/// What AMD's encoder may be used for.
+#[cfg(feature = "encode")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amf {
+    /// An AMD adapter counts as one without an encoder.
+    Off,
+    H264,
+    /// AV1 as well. RDNA 3 may code 1080 lines as 1082, which nobody has seen on a card yet.
+    Av1,
+}
+
+#[cfg(feature = "encode")]
+impl Amf {
+    /// Off until it has run on a card: no machine with one was there to try it on, and the encoder on
+    /// the CPU is known to work.
+    const DEFAULT: Amf = Amf::Off;
+
+    /// From the variable's text, `None` when it is none of `off`, `h264` and `av1`.
+    fn from_text(text: Option<&str>) -> Option<Amf> {
+        match text {
+            None => Some(Amf::DEFAULT),
+            Some("off") => Some(Amf::Off),
+            Some("h264") => Some(Amf::H264),
+            Some("av1") => Some(Amf::Av1),
+            Some(_) => None,
+        }
+    }
+
+    /// `PYLON_MEDIA_AMF`, read once.
+    pub(crate) fn get() -> Amf {
+        static ASKED: std::sync::OnceLock<Amf> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| {
+            let text = std::env::var("PYLON_MEDIA_AMF").ok();
+            let asked = Amf::from_text(text.as_deref()).unwrap_or_else(|| {
+                tracing::warn!(value = ?text, default = ?Amf::DEFAULT, "PYLON_MEDIA_AMF is off, h264 or av1");
+                Amf::DEFAULT
+            });
+            if text.is_some() {
+                tracing::info!(?asked, "AMD's encoder");
+            }
+            asked
+        })
+    }
+}
+
+/// Which adapters will do for the encoder's device.
+#[cfg(feature = "encode")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// One with an encoder here: any other is an error.
+    Encoder,
+    /// Any, because the pictures can be read back and encoded on the CPU. One with an encoder is
+    /// taken first where there is a choice.
+    AnyAdapter,
+}
+
 /// The encoder's D3D11 device, with FFmpeg's D3D11VA device context on it.
 #[cfg(feature = "encode")]
 pub(crate) struct Device {
-    /// FFmpeg's device context, which holds a reference to `device`.
-    pub(crate) ffmpeg: Buffer,
+    /// FFmpeg's device context, which holds a reference to `device`. `None` on an adapter without
+    /// video support, which only `Need::AnyAdapter` lets through.
+    ffmpeg: Option<Buffer>,
     pub(crate) device: ID3D11Device,
     pub(crate) context: ID3D11DeviceContext,
-    pub(crate) vendor: Vendor,
+    /// The lock FFmpeg takes around the context too.
+    lock: Arc<TimedContextLock>,
+    /// Whose encoder there is on the adapter, `None` for none.
+    pub(crate) vendor: Option<Vendor>,
+    vendor_id: u32,
     /// The adapter as messages name it: its index and description.
     pub(crate) adapter: String,
+    /// Whether the adapter shares system memory with the CPU (`D3D11_FEATURE_D3D11_OPTIONS2`).
+    pub(crate) unified_memory: bool,
 }
 
 // SAFETY: a D3D11 device is free threaded, its immediate context is serialized by the device's
@@ -159,9 +229,16 @@ fn drives(adapter: &IDXGIAdapter1, monitor: isize) -> bool {
 
 /// The adapter `which` names (an index, `intel` or `nvidia`), else the one that drives `monitor`
 /// when one is given (the captured screen), else the first hardware adapter whose
-/// vendor has an encoder here.
+/// vendor has an encoder here. `need` says whether one without an encoder will do.
 #[cfg(feature = "encode")]
-fn choose(adapters: Vec<Adapter>, which: Option<&str>, monitor: Option<isize>) -> Result<(Adapter, Vendor), Error> {
+fn choose(adapters: Vec<Adapter>, which: Option<&str>, monitor: Option<isize>, need: Need, amf: Amf) -> Result<(Adapter, Option<Vendor>), Error> {
+    let with_vendor = |found: Adapter, role: &str| {
+        let vendor = Vendor::of(found.vendor_id, amf);
+        if vendor.is_none() && need == Need::Encoder {
+            return Err(Error::Media(format!("{} {role}(vendor {:#06x}) has no encoder here", found.name(), found.vendor_id)));
+        }
+        Ok((found, vendor))
+    };
     #[cfg(not(feature = "capture"))]
     let _ = monitor;
     #[cfg(feature = "capture")]
@@ -172,36 +249,43 @@ fn choose(adapters: Vec<Adapter>, which: Option<&str>, monitor: Option<isize>) -
             .into_iter()
             .find(|a| drives(&a.adapter, monitor))
             .ok_or_else(|| Error::Media(format!("no adapter drives the monitor {monitor:#x}")))?;
-        return match Vendor::of(found.vendor_id) {
-            Some(vendor) => Ok((found, vendor)),
-            None => Err(Error::Media(format!("{} drives the captured monitor and (vendor {:#06x}) has no encoder here", found.name(), found.vendor_id))),
+        return with_vendor(found, "drives the captured monitor and ");
+    }
+    if let Some(which) = which {
+        let wanted = match which.to_ascii_lowercase().as_str() {
+            "intel" => Some(0x8086),
+            "nvidia" => Some(0x10de),
+            _ => None,
         };
-    }
-    let found = match which {
-        Some(which) => {
-            let wanted = match which.to_ascii_lowercase().as_str() {
-                "intel" => Some(0x8086),
-                "nvidia" => Some(0x10de),
-                _ => None,
-            };
-            let index: Option<u32> = which.parse().ok();
-            if wanted.is_none() && index.is_none() {
-                return Err(Error::invalid(format!("{ADAPTER_VARIABLE}={which}: an index, intel or nvidia")));
-            }
-            adapters
-                .into_iter()
-                .find(|a| Some(a.vendor_id) == wanted || Some(a.index) == index)
-                .ok_or_else(|| Error::Media(format!("{ADAPTER_VARIABLE}={which} names no adapter")))?
+        let index: Option<u32> = which.parse().ok();
+        if wanted.is_none() && index.is_none() {
+            return Err(Error::invalid(format!("{ADAPTER_VARIABLE}={which}: an index, intel or nvidia")));
         }
-        None => adapters
+        let found = adapters
             .into_iter()
-            .find(|a| !a.software && Vendor::of(a.vendor_id).is_some())
-            .ok_or_else(|| Error::Media("no hardware adapter with an encoder here (Intel or NVIDIA)".into()))?,
-    };
-    match Vendor::of(found.vendor_id) {
-        Some(vendor) => Ok((found, vendor)),
-        None => Err(Error::Media(format!("{} (vendor {:#06x}) has no encoder here", found.name(), found.vendor_id))),
+            .find(|a| Some(a.vendor_id) == wanted || Some(a.index) == index)
+            .ok_or_else(|| Error::Media(format!("{ADAPTER_VARIABLE}={which} names no adapter")))?;
+        return with_vendor(found, "");
     }
+    let encodes = |a: &Adapter| !a.software && Vendor::of(a.vendor_id, amf).is_some();
+    let at = adapters.iter().position(encodes).or_else(|| {
+        // The system's software adapter comes last, for a machine without a GPU.
+        let any = || adapters.iter().position(|a| !a.software).or((!adapters.is_empty()).then_some(0));
+        (need == Need::AnyAdapter).then(any).flatten()
+    });
+    let found = at.and_then(|at| adapters.into_iter().nth(at));
+    with_vendor(found.ok_or_else(|| Error::Media("no hardware adapter with an encoder here (Intel or NVIDIA)".into()))?, "")
+}
+
+/// The vendors whose encoders this machine's adapters have, of the adapter `PYLON_MEDIA_ADAPTER`
+/// names alone when it is set. No device is opened.
+#[cfg(feature = "encode")]
+pub(crate) fn encoding_vendors() -> Result<Vec<Vendor>, Error> {
+    let (listed, amf) = (adapters()?, Amf::get());
+    if let Ok(which) = std::env::var(ADAPTER_VARIABLE) {
+        return Ok(choose(listed, Some(&which), None, Need::AnyAdapter, amf)?.1.into_iter().collect());
+    }
+    Ok(listed.iter().filter(|a| !a.software).filter_map(|a| Vendor::of(a.vendor_id, amf)).collect())
 }
 
 /// Re-entrant mutex backing FFmpeg's `AVD3D11VADeviceContext::{lock, unlock}` callbacks so Rust
@@ -290,7 +374,7 @@ unsafe extern "C" fn free_timed_lock(hwdev: *mut ff::AVHWDeviceContext) {
     if hwdev.is_null() {
         return;
     }
-    // SAFETY: initialized in `make()` with an `Arc::into_raw` pointer in `hwctx->lock_ctx`.
+    // SAFETY: initialized in `ffmpeg_device()` with an `Arc::into_raw` pointer in `hwctx->lock_ctx`.
     unsafe {
         let hw = (*hwdev).hwctx as *mut ff::AVD3D11VADeviceContext;
         if !hw.is_null() && !(*hw).lock_ctx.is_null() {
@@ -302,20 +386,18 @@ unsafe extern "C" fn free_timed_lock(hwdev: *mut ff::AVHWDeviceContext) {
     }
 }
 
-/// A device just made, with FFmpeg's D3D11VA device context on it.
+/// A device just made.
 struct Made {
-    /// FFmpeg's device context, which holds a reference to `device`.
-    ffmpeg: Buffer,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    lock: Arc<TimedContextLock>,
     level: D3D_FEATURE_LEVEL,
 }
 
-/// Makes a D3D11 device on `adapter` (`name` in errors) with video support and multithread
-/// protection, and FFmpeg's D3D11VA device context on it. `prepare` is handed the device first.
-fn make(adapter: &IDXGIAdapter1, name: &str, prepare: impl FnOnce(&ID3D11Device)) -> Result<Made, Error> {
-    // SAFETY: COM calls on owned interfaces; FFmpeg's context takes its own reference.
+/// Makes a D3D11 device on `adapter` (`name` in errors) with `video` support or without, and with
+/// multithread protection. `prepare` is handed the device first.
+fn make(adapter: &IDXGIAdapter1, name: &str, video: bool, prepare: impl FnOnce(&ID3D11Device)) -> Result<Made, Error> {
+    let flags = if video { D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT } else { D3D11_CREATE_DEVICE_BGRA_SUPPORT };
+    // SAFETY: COM calls on owned interfaces.
     unsafe {
         let mut device: Option<ID3D11Device> = None;
         let mut level = D3D_FEATURE_LEVEL::default();
@@ -323,7 +405,7 @@ fn make(adapter: &IDXGIAdapter1, name: &str, prepare: impl FnOnce(&ID3D11Device)
             adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            flags,
             Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
             D3D11_SDK_VERSION,
             Some(&mut device),
@@ -337,14 +419,21 @@ fn make(adapter: &IDXGIAdapter1, name: &str, prepare: impl FnOnce(&ID3D11Device)
         let multithread: ID3D11Multithread = device.cast().map_err(|e| Error::Media(format!("{name}: ID3D11Multithread: {e}")))?;
         let _ = multithread.SetMultithreadProtected(true);
         let context = device.GetImmediateContext().map_err(|e| Error::Media(format!("{name}: immediate context: {e}")))?;
+        Ok(Made { device, context, level })
+    }
+}
 
+/// FFmpeg's D3D11VA device context on `device`, which must support video (`name` in errors), with
+/// `lock` as the lock FFmpeg takes around the immediate context.
+fn ffmpeg_device(device: &ID3D11Device, lock: &Arc<TimedContextLock>, name: &str) -> Result<Buffer, Error> {
+    // SAFETY: FFmpeg's context is filled in before it is initialised and takes its own references.
+    unsafe {
         let ffmpeg = Buffer(ff::av_hwdevice_ctx_alloc(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA));
         if ffmpeg.0.is_null() {
             return Err(Error::Media("av_hwdevice_ctx_alloc failed".into()));
         }
         let dev_ctx = (*ffmpeg.0).data as *mut ff::AVHWDeviceContext;
         let hw = (*dev_ctx).hwctx as *mut ff::AVD3D11VADeviceContext;
-        let lock = TimedContextLock::new();
         (*hw).lock_ctx = Arc::into_raw(lock.clone()) as *mut std::ffi::c_void;
         (*hw).lock = Some(timed_lock_cb);
         (*hw).unlock = Some(timed_unlock_cb);
@@ -352,15 +441,16 @@ fn make(adapter: &IDXGIAdapter1, name: &str, prepare: impl FnOnce(&ID3D11Device)
         // FFmpeg's context takes this reference and releases it when it goes.
         (*hw).device = device.clone().into_raw() as *mut _;
         check(ff::av_hwdevice_ctx_init(ffmpeg.0), &format!("FFmpeg's D3D11VA device on {name}"))?;
-        Ok(Made { ffmpeg, device, context, lock, level })
+        Ok(ffmpeg)
     }
 }
 
 /// Runs `f` with `context` under the lock of FFmpeg's device context `ffmpeg` (the one its own
 /// D3D11 code, its decoders' included, takes around the immediate context). FFmpeg's default lock
 /// is a Windows mutex, which the thread holding it may take again.
+#[cfg(feature = "decode")]
 fn locked<R>(ffmpeg: &Buffer, context: &ID3D11DeviceContext, f: impl FnOnce(&ID3D11DeviceContext) -> R) -> R {
-    // SAFETY: FFmpeg's device context is initialised (`make`), which set its lock functions.
+    // SAFETY: FFmpeg's device context is initialised (`ffmpeg_device`), which set its lock functions.
     let hw = unsafe { &*((*((*ffmpeg.0).data as *mut ff::AVHWDeviceContext)).hwctx as *const ff::AVD3D11VADeviceContext) };
     struct Unlock(Option<unsafe extern "C" fn(*mut std::ffi::c_void)>, *mut std::ffi::c_void);
     impl Drop for Unlock {
@@ -379,30 +469,118 @@ fn locked<R>(ffmpeg: &Buffer, context: &ID3D11DeviceContext, f: impl FnOnce(&ID3
     f(context)
 }
 
+#[cfg(feature = "capture")]
+thread_local! {
+    /// What `Device::open_for` needs on this thread.
+    static NEEDED: std::cell::Cell<Need> = const { std::cell::Cell::new(Need::Encoder) };
+}
+
+/// Runs `f`, in which `Device::open_for` on this thread takes what `need` says. The capture's thread
+/// opens its device deep inside its start; this is how whoever makes that thread says for whom.
+#[cfg(feature = "capture")]
+pub(crate) fn needing<R>(need: Need, f: impl FnOnce() -> R) -> R {
+    struct Back(Need);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NEEDED.set(self.0);
+        }
+    }
+    let _back = Back(NEEDED.replace(need));
+    f()
+}
+
 #[cfg(feature = "encode")]
 impl Device {
     /// Runs `f` with the immediate context under FFmpeg's lock of the device (the one its own
     /// D3D11 code takes around the context), for a call that does not wait for the GPU.
     pub(crate) fn with_context<R>(&self, f: impl FnOnce(&ID3D11DeviceContext) -> R) -> R {
-        locked(&self.ffmpeg, &self.context, f)
+        struct Unlock<'a>(&'a TimedContextLock);
+        impl Drop for Unlock<'_> {
+            fn drop(&mut self) {
+                self.0.unlock();
+            }
+        }
+        self.lock.lock();
+        let _unlock = Unlock(&self.lock);
+        f(&self.context)
+    }
+
+    /// FFmpeg's device context, an error on an adapter without video support.
+    pub(super) fn ffmpeg(&self) -> Result<&Buffer, Error> {
+        self.ffmpeg.as_ref().ok_or_else(|| Error::Media(format!("{} has no video support", self.adapter)))
+    }
+
+    /// The error for an encoder asked for on an adapter that has none.
+    pub(super) fn no_encoder(&self) -> Error {
+        Error::Media(format!("{} (vendor {:#06x}) has no encoder here", self.adapter, self.vendor_id))
+    }
+
+    /// `why`, or that the device is gone when it is: a driver reset, update or crash.
+    pub(super) fn lost_or(&self, why: String) -> Error {
+        // SAFETY: a plain COM call on the device.
+        let lost = unsafe { self.device.GetDeviceRemovedReason() }.err();
+        Error::Media(lost.map_or(why, |e| format!("the GPU device on {} was removed: {e}", self.adapter)))
     }
 
     /// The device on the chosen adapter, with video support and multithread protection.
     pub(crate) fn open() -> Result<Arc<Device>, Error> {
-        Self::open_for(None)
+        Self::open_on(std::env::var(ADAPTER_VARIABLE).ok().as_deref(), None, Need::Encoder)
+    }
+
+    /// As `open`, for pictures that may be encoded on the CPU: an adapter without an encoder is no
+    /// error.
+    pub(super) fn open_any() -> Result<Arc<Device>, Error> {
+        Self::open_on(std::env::var(ADAPTER_VARIABLE).ok().as_deref(), None, Need::AnyAdapter)
     }
 
     /// As `open`, but on the adapter that drives `monitor` (an `HMONITOR` as a number) when one
-    /// is given and `PYLON_MEDIA_ADAPTER` is not set.
+    /// is given and `PYLON_MEDIA_ADAPTER` is not set. Inside `needing` it takes what that says.
+    #[cfg(feature = "capture")]
     pub(crate) fn open_for(monitor: Option<isize>) -> Result<Arc<Device>, Error> {
-        let which = std::env::var(ADAPTER_VARIABLE).ok();
-        let (adapter, vendor) = choose(adapters()?, which.as_deref(), monitor)?;
-        let name = adapter.name();
-        // The GPU's priority for the capture's device.
-        let Made { ffmpeg, device, context, lock: _, level } = make(&adapter.adapter, &name, crate::priority::gpu)?;
-        tracing::info!(adapter = %name, ?vendor, level = format!("{:#x}", level.0), "D3D11 device");
-        Ok(Arc::new(Device { ffmpeg, device, context, vendor, adapter: name }))
+        Self::open_on(std::env::var(ADAPTER_VARIABLE).ok().as_deref(), monitor, NEEDED.get())
     }
+
+    fn open_on(which: Option<&str>, monitor: Option<isize>, need: Need) -> Result<Arc<Device>, Error> {
+        let (adapter, vendor) = choose(adapters()?, which, monitor, need, Amf::get())?;
+        let name = adapter.name();
+        let lock = TimedContextLock::new();
+        // The GPU's priority for the capture's device.
+        let with_video = make(&adapter.adapter, &name, true, crate::priority::gpu);
+        let (made, ffmpeg) = match with_video.and_then(|made| ffmpeg_device(&made.device, &lock, &name).map(|ffmpeg| (made, Some(ffmpeg)))) {
+            Err(error) if need == Need::AnyAdapter => {
+                tracing::info!(%error, adapter = %name, "no video support on this adapter, pictures are read back as they were captured");
+                (make(&adapter.adapter, &name, false, crate::priority::gpu)?, None)
+            }
+            made => made?,
+        };
+        let Made { device, context, level } = made;
+        let unified_memory = unified_memory(&device);
+        tracing::info!(adapter = %name, ?vendor, unified_memory, level = format!("{:#x}", level.0), "D3D11 device");
+        Ok(Arc::new(Device { ffmpeg, device, context, lock, vendor, vendor_id: adapter.vendor_id, adapter: name, unified_memory }))
+    }
+
+    /// The device on Windows' own software adapter, which draws on the CPU: for tests that must not
+    /// touch the machine's GPU.
+    #[cfg(test)]
+    pub(crate) fn open_software() -> Arc<Device> {
+        let index = adapters().unwrap().into_iter().find(|a| a.software).expect("Windows' software adapter").index;
+        Self::open_on(Some(&index.to_string()), None, Need::AnyAdapter).unwrap()
+    }
+}
+
+/// Whether `device`'s adapter has a unified memory architecture shared with the CPU.
+#[cfg(feature = "encode")]
+fn unified_memory(device: &ID3D11Device) -> bool {
+    let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+    // SAFETY: `options` matches `D3D11_FEATURE_D3D11_OPTIONS2` and lives through the call.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D11_FEATURE_D3D11_OPTIONS2,
+            (&mut options as *mut D3D11_FEATURE_DATA_D3D11_OPTIONS2).cast(),
+            std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32,
+        )
+    };
+    ok.is_ok() && options.UnifiedMemoryArchitecture.as_bool()
 }
 
 /// Process-wide monotonic identifier assigned to each opened `DefaultDevice`.
@@ -473,6 +651,13 @@ pub(crate) struct DefaultDevice {
     /// The id of the next shareable texture made on the device: ids are never used twice on it, so
     /// a texture of a pool made after a size change never takes the id of one still held.
     next_texture: AtomicU32,
+    /// How long the next pool copy finds this device's context lock held by another thread, in ms.
+    #[cfg(test)]
+    hold_copy_lock_ms: AtomicU64,
+    /// How long the next pool upload's unmap-and-copy finds this device's context lock held by
+    /// another thread, in ms.
+    #[cfg(test)]
+    hold_upload_lock_ms: AtomicU64,
 }
 
 // SAFETY: as for the encoder's device: a D3D11 device is free threaded, its immediate context is
@@ -618,13 +803,14 @@ impl DefaultDevice {
         })
     }
 
-    /// As `submit`, but fails cleanly if FFmpeg's context lock is held past `timeout` (M20).
-    pub(crate) fn submit_timeout<E: From<Error>>(
+    /// As `submit`, returning `Ok(None)` if FFmpeg's context lock is not acquired within
+    /// `timeout`.
+    pub(crate) fn try_submit_timeout<E: From<Error>>(
         &self,
         timeout: Duration,
         f: impl FnOnce(&ID3D11DeviceContext) -> Result<(), E>,
-    ) -> Result<u64, E> {
-        let Some(result) = self.try_with_context(timeout, |context| {
+    ) -> Result<Option<u64>, E> {
+        self.try_with_context(timeout, |context| -> Result<u64, E> {
             f(context)?;
             let value = self.fence.last.fetch_add(1, Ordering::AcqRel) + 1;
             // SAFETY: the fence and the context are the device's own; Flush submits queued work.
@@ -633,10 +819,75 @@ impl DefaultDevice {
                 context.Flush();
             }
             Ok(value)
-        }) else {
-            return Err(E::from(self.lost_or(format!("the D3D11 context lock was busy for {} ms", timeout.as_millis()))));
-        };
-        result
+        })
+        .transpose()
+    }
+
+    /// As `submit`, returning an error if FFmpeg's context lock is held past `timeout`.
+    pub(crate) fn submit_timeout<E: From<Error>>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&ID3D11DeviceContext) -> Result<(), E>,
+    ) -> Result<u64, E> {
+        self.try_submit_timeout(timeout, f)?
+            .ok_or_else(|| E::from(self.lost_or(format!("the D3D11 context lock was busy for {} ms", timeout.as_millis()))))
+    }
+
+    /// Has the next pool copy on this device find its context lock held by another thread for `ms`
+    /// milliseconds.
+    #[cfg(test)]
+    pub(crate) fn hold_next_copy_lock(&self, ms: u64) {
+        self.hold_copy_lock_ms.store(ms, Ordering::Release);
+    }
+
+    /// Pending duration for `hold_next_copy_lock` (0 once taken).
+    #[cfg(test)]
+    pub(crate) fn copy_lock_hold_pending(&self) -> u64 {
+        self.hold_copy_lock_ms.load(Ordering::Acquire)
+    }
+
+    /// Has the next pool upload's unmap-and-copy on this device find its context lock held by
+    /// another thread for `ms` milliseconds.
+    #[cfg(test)]
+    pub(crate) fn hold_next_upload_lock(&self, ms: u64) {
+        self.hold_upload_lock_ms.store(ms, Ordering::Release);
+    }
+
+    /// Pending duration for `hold_next_upload_lock` (0 once taken).
+    #[cfg(test)]
+    pub(crate) fn upload_lock_hold_pending(&self) -> u64 {
+        self.hold_upload_lock_ms.load(Ordering::Acquire)
+    }
+
+    /// Has another thread take this device's context lock for `hold_copy_lock_ms`, once; returns
+    /// once the lock is held.
+    #[cfg(test)]
+    pub(crate) fn hold_copy_lock_as_told(self: &Arc<Self>) {
+        self.hold_lock_from(&self.hold_copy_lock_ms);
+    }
+
+    /// Has another thread take this device's context lock for `hold_upload_lock_ms`, once; returns
+    /// once the lock is held.
+    #[cfg(test)]
+    pub(crate) fn hold_upload_lock_as_told(self: &Arc<Self>) {
+        self.hold_lock_from(&self.hold_upload_lock_ms);
+    }
+
+    #[cfg(test)]
+    fn hold_lock_from(self: &Arc<Self>, slot: &AtomicU64) {
+        let ms = slot.swap(0, Ordering::AcqRel);
+        if ms == 0 {
+            return;
+        }
+        let device = self.clone();
+        let (taken_tx, taken) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            device.try_with_context(Duration::from_secs(2), |_| {
+                let _ = taken_tx.send(());
+                std::thread::sleep(Duration::from_millis(ms));
+            })
+        });
+        taken.recv().expect("the context lock was taken");
     }
 
     /// Waits on `event`, without polling, until the GPU has done the work `submit` gave `value`
@@ -754,7 +1005,9 @@ pub(crate) fn open_decoding(pick: Option<crate::video::decode::AdapterPick>, sam
         }
     };
     let name = adapter.name();
-    let Made { ffmpeg, device, context, lock, level } = make(&adapter.adapter, &name, |_| ())?;
+    let Made { device, context, level } = make(&adapter.adapter, &name, true, |_| ())?;
+    let lock = TimedContextLock::new();
+    let ffmpeg = ffmpeg_device(&device, &lock, &name)?;
     let fence =
         Fence::new(&device, &context).map_err(|e| Error::Media(format!("{name}: no D3D11 fence (Windows 10 1703 and a WDDM 2 driver): {e}")))?;
     let keyed_mutex = if same_device_direct { false } else { keyed_mutex_wanted() };
@@ -772,6 +1025,10 @@ pub(crate) fn open_decoding(pick: Option<crate::video::decode::AdapterPick>, sam
         nv12_sharing,
         fence,
         next_texture: AtomicU32::new(0),
+        #[cfg(test)]
+        hold_copy_lock_ms: AtomicU64::new(0),
+        #[cfg(test)]
+        hold_upload_lock_ms: AtomicU64::new(0),
     };
     tracing::info!(
         device_id = opened.device_id,
@@ -815,5 +1072,80 @@ mod tests {
             ok
         });
         assert!(acquired.join().unwrap(), "other thread must acquire after release");
+    }
+}
+
+#[cfg(all(test, feature = "encode"))]
+mod encoder_tests {
+    use super::*;
+
+    /// The index of Windows' own software adapter, which has no encoder on any machine.
+    fn software() -> u32 {
+        adapters().unwrap().into_iter().find(|a| a.software).expect("Windows' software adapter").index
+    }
+
+    #[test]
+    fn an_adapter_without_an_encoder_is_taken_only_where_the_cpu_can_encode() {
+        let index = software().to_string();
+        let choose = |need| choose(adapters().unwrap(), Some(&index), None, need, Amf::Off);
+        let error = choose(Need::Encoder).err().expect("no encoder").to_string();
+        assert!(error.ends_with("(vendor 0x1414) has no encoder here"), "{error}");
+        let (adapter, vendor) = choose(Need::AnyAdapter).unwrap();
+        assert!(adapter.software && vendor.is_none());
+    }
+
+    #[test]
+    fn a_machine_with_no_other_adapter_gets_the_software_one_where_the_cpu_can_encode() {
+        let only = || adapters().unwrap().into_iter().filter(|a| a.software).collect::<Vec<_>>();
+        let error = choose(only(), None, None, Need::Encoder, Amf::Av1).err().expect("no encoder").to_string();
+        assert!(error.contains("no hardware adapter with an encoder here"), "{error}");
+        assert!(choose(only(), None, None, Need::AnyAdapter, Amf::Av1).unwrap().1.is_none());
+        assert!(choose(Vec::new(), None, None, Need::AnyAdapter, Amf::Av1).is_err());
+    }
+
+    #[test]
+    fn an_adapter_with_an_encoder_goes_before_one_without() {
+        // The software adapter twice, the second standing in for a card by its vendor's id.
+        let list = |vendor_id| {
+            let two = adapters().unwrap().into_iter().chain(adapters().unwrap()).filter(|a| a.software).take(2);
+            let mut two: Vec<_> = two.enumerate().map(|(index, a)| Adapter { index: index as u32, ..a }).collect();
+            two[0].vendor_id = 0x5143;
+            two[1].vendor_id = vendor_id;
+            two.iter_mut().for_each(|a| a.software = false);
+            two
+        };
+        for (vendor_id, amf, wanted) in [
+            (0x8086, Amf::Off, (1, Some(Vendor::Intel))),
+            (0x10de, Amf::Off, (1, Some(Vendor::Nvidia))),
+            (0x1002, Amf::H264, (1, Some(Vendor::Amd))),
+            // AMD's encoder is switched off: the first adapter, as if neither had one.
+            (0x1002, Amf::Off, (0, None)),
+        ] {
+            let (adapter, vendor) = choose(list(vendor_id), None, None, Need::AnyAdapter, amf).unwrap();
+            assert_eq!((adapter.index, vendor), wanted, "{vendor_id:#x} {amf:?}");
+        }
+        assert!(choose(list(0x1002), None, None, Need::Encoder, Amf::Off).is_err());
+    }
+
+    #[test]
+    fn amds_encoder_is_used_only_as_far_as_the_variable_says() {
+        assert_eq!(Amf::from_text(None), Some(Amf::Off));
+        assert_eq!(Amf::from_text(Some("off")), Some(Amf::Off));
+        assert_eq!(Amf::from_text(Some("h264")), Some(Amf::H264));
+        assert_eq!(Amf::from_text(Some("av1")), Some(Amf::Av1));
+        assert_eq!(Amf::from_text(Some("on")), None);
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn what_a_thread_needs_of_an_adapter_holds_inside_the_call_only() {
+        assert_eq!(NEEDED.get(), Need::Encoder);
+        needing(Need::AnyAdapter, || {
+            assert_eq!(NEEDED.get(), Need::AnyAdapter);
+            needing(Need::Encoder, || assert_eq!(NEEDED.get(), Need::Encoder));
+            assert_eq!(NEEDED.get(), Need::AnyAdapter);
+            assert_eq!(std::thread::spawn(|| NEEDED.get()).join().unwrap(), Need::Encoder);
+        });
+        assert_eq!(NEEDED.get(), Need::Encoder);
     }
 }

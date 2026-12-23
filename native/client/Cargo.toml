@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["pylon-video-layer", "pylon-native-viewer"]
+members = [
+    "pylon-client",
+    "pylon-client-host",
+    "pylon-client-state",
+    "pylon-global-keys",
+    "pylon-native-viewer",
+    "pylon-ui",
+    "pylon-video-layer",
+]
 exclude = ["vendor/gpui"]
 
 [profile.dev.build-override]

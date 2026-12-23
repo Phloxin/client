@@ -1,6 +1,7 @@
 // The PipeWire side: a video stream on the portal's remote, DMA-BUFs first in the
 // formats the video processor takes with the modifiers the GPU imports, memory buffers when
-// that cannot be agreed or the compositor's DMA-BUFs do not import.
+// that cannot be agreed or the compositor's DMA-BUFs do not import. Memory buffers alone when the
+// pictures are for an encoder on the CPU.
 
 use std::{
     cell::RefCell,
@@ -8,7 +9,7 @@ use std::{
     io::Cursor,
     os::fd::{BorrowedFd, OwnedFd},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -119,6 +120,27 @@ fn format_pod(format: VideoFormat, modifiers: Option<&[u64]>, max_fps: Option<u3
     serialize(Object { type_: SpaTypes::ObjectParamFormat.as_raw(), id: ParamType::EnumFormat.as_raw(), properties })
 }
 
+/// The DMA-BUF modifiers to offer for each format, as `ask` (EGL) has them: none, which leaves
+/// memory buffers alone, when the pictures are wanted in memory or the GPU does not say.
+fn offered_modifiers(in_memory: bool, ask: impl FnOnce(&[u32]) -> Result<Vec<(u32, Vec<u64>)>, String>) -> Vec<(u32, Vec<u64>)> {
+    if in_memory {
+        tracing::info!("pictures are wanted in memory, offering memory buffers only");
+        return Vec::new();
+    }
+    match ask(&FORMATS.map(|(_, c)| u32::from_le_bytes(*c))) {
+        Ok(modifiers) => {
+            for (fourcc, list) in &modifiers {
+                tracing::info!(format = %fourcc_text(*fourcc), count = list.len(), "DMA-BUF modifiers offered");
+            }
+            modifiers
+        }
+        Err(message) => {
+            tracing::warn!(%message, "no DMA-BUF modifiers, offering memory buffers only");
+            Vec::new()
+        }
+    }
+}
+
 /// Every EnumFormat to offer: DMA-BUF ones first, then memory ones (as OBS orders them).
 fn format_pods(modifiers: &[(u32, Vec<u64>)], memory_only: bool, max_fps: Option<u32>) -> Result<Vec<Vec<u8>>, String> {
     let mut pods = Vec::new();
@@ -143,10 +165,12 @@ fn buffer_pods(dmabuf: bool) -> Result<Vec<Vec<u8>>, String> {
     } else {
         (1 << spa_sys::SPA_DATA_MemFd) | (1 << spa_sys::SPA_DATA_MemPtr)
     };
+    // Stated as flags, any of which will do: a plain number would have to match the producer's mask exactly.
+    let types = Value::Choice(ChoiceValue::Int(Choice(ChoiceFlags::empty(), ChoiceEnum::Flags { default: types, flags: Vec::new() })));
     let buffers = serialize(Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
-        properties: vec![property(spa_sys::SPA_PARAM_BUFFERS_dataType, Value::Int(types))],
+        properties: vec![property(spa_sys::SPA_PARAM_BUFFERS_dataType, types)],
     })?;
     let header = serialize(Object {
         type_: SpaTypes::ObjectParamMeta.as_raw(),
@@ -367,18 +391,8 @@ fn check_import(checker: &mut Option<VaapiEncoder>, frame: &DmaBufFrame) -> Resu
 /// Runs the stream until it ends or the capture is stopped. An error before frames flowed is
 /// the capture failing.
 pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<Shared>, events: Events) -> Result<(), String> {
-    let modifiers = match egl::modifiers(&FORMATS.map(|(_, c)| u32::from_le_bytes(*c))) {
-        Ok(modifiers) => {
-            for (fourcc, list) in &modifiers {
-                tracing::info!(format = %fourcc_text(*fourcc), count = list.len(), "DMA-BUF modifiers offered");
-            }
-            modifiers
-        }
-        Err(message) => {
-            tracing::warn!(%message, "no DMA-BUF modifiers, offering memory buffers only");
-            Vec::new()
-        }
-    };
+    let in_memory = shared.memory.load(Ordering::SeqCst);
+    let modifiers = offered_modifiers(in_memory, egl::modifiers);
     let formats = format_pods(&modifiers, modifiers.is_empty(), context.max_fps)?;
 
     pw::init();
@@ -635,6 +649,7 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
                                         "THE COMPOSITOR'S DMA-BUFS DO NOT IMPORT, falling back to memory buffers"
                                     );
                                     l5.borrow_mut().memory_only = true;
+                                    s3.memory.store(true, Ordering::SeqCst);
                                     queue();
                                     s3.send(ToLoop::Memory);
                                     continue;
@@ -674,15 +689,12 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
                     let replaced = match s3.state.lock() {
                         Ok(mut state) => {
                             state.untimed = untimed;
-                            state.delivered += 1;
-                            let replaced = state.pending.replace(held);
-                            state.dropped += u64::from(replaced.is_some());
-                            replaced
+                            state.offer(held)
                         }
                         Err(_) => None,
                     };
                     s3.changed.notify_all();
-                    if let Some(old) = replaced.and_then(|old| old.buffer)
+                    if let Some(old) = replaced
                         && is_live(&l5.borrow().live, old)
                     {
                         // SAFETY: a live buffer this stream dequeued and still held.
@@ -726,6 +738,11 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
         })
     };
 
+    // Asked for after the formats were chosen and before there was a channel to say so.
+    if !in_memory && shared.memory.load(Ordering::SeqCst) {
+        shared.send(ToLoop::Memory);
+    }
+
     // Stop and the time limits, looked at a few times a second.
     let timer = {
         let local = local.clone();
@@ -733,7 +750,7 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
         let end = end.clone();
         let ready = ready.clone();
         mainloop.loop_().add_timer(move |_| {
-            if shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if shared.stop.load(Ordering::Relaxed) {
                 end(CaptureEvent::Ended);
                 return;
             }
@@ -779,7 +796,7 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
         state.pending = None;
     }
     let _ = stream.disconnect();
-    let stopped = shared.stop.load(std::sync::atomic::Ordering::Relaxed);
+    let stopped = shared.stop.load(Ordering::Relaxed);
     match over {
         Some(CaptureEvent::Failed(message)) => Err(message),
         Some(CaptureEvent::Ended) if !stopped => {
@@ -880,6 +897,23 @@ mod tests {
         assert!(!is_live(&live, BufferId { address: 0x2000, generation: 9 }));
     }
 
+    /// Whether each EnumFormat in `pods` names modifiers, which makes it an offer of DMA-BUFs.
+    fn with_modifiers(bytes: &[Vec<u8>]) -> Vec<bool> {
+        pods(bytes).unwrap().iter().map(|pod| pod.as_object().unwrap().find_prop(Id(spa_sys::SPA_FORMAT_VIDEO_modifier)).is_some()).collect()
+    }
+
+    #[test]
+    fn without_egl_or_with_memory_asked_for_only_memory_buffers_are_offered() {
+        let offers = |modifiers: Vec<(u32, Vec<u64>)>| with_modifiers(&format_pods(&modifiers, modifiers.is_empty(), Some(60)).unwrap());
+        let gpu = |fourccs: &[u32]| Ok(fourccs.iter().map(|&fourcc| (fourcc, vec![7, egl::DRM_FORMAT_MOD_INVALID])).collect());
+        // The four formats as DMA-BUFs, then as memory.
+        assert_eq!(offers(offered_modifiers(false, gpu)), [[true; 4], [false; 4]].concat());
+        // No libEGL on the machine.
+        assert_eq!(offers(offered_modifiers(false, egl::tests::modifiers_without_the_library)), [false; 4]);
+        // Asked for memory, the GPU is not even asked.
+        assert_eq!(offers(offered_modifiers(true, |_| panic!("asked"))), [false; 4]);
+    }
+
     #[test]
     fn a_buffer_without_a_metas_array_is_judged_by_its_data_alone() {
         // SAFETY: all zeros is a valid spa_data and pw_buffer, plain C data.
@@ -893,5 +927,32 @@ mod tests {
         // SAFETY: every pointer in the buffer is to a local that outlives the call.
         let usable = unsafe { usable(&mut buffer) };
         assert!(usable.is_some_and(|data| std::ptr::eq(data, datas)));
+    }
+
+    /// As a plain number PipeWire requires the producer to match the exact combined mask rather
+    /// than accepting any listed memory kind.
+    #[test]
+    fn buffer_data_types_are_stated_as_flags_for_memory_and_dmabuf() {
+        use pw::spa::pod::deserialize::PodDeserializer;
+
+        let cases = [
+            (false, (1 << spa_sys::SPA_DATA_MemFd) | (1 << spa_sys::SPA_DATA_MemPtr)),
+            (true, 1 << spa_sys::SPA_DATA_DmaBuf),
+        ];
+        for (dmabuf, expected) in cases {
+            let bytes = buffer_pods(dmabuf).unwrap();
+            let (_, Value::Object(object)) = PodDeserializer::deserialize_any_from(&bytes[0]).unwrap() else {
+                panic!("buffer pod is not an object");
+            };
+            let kinds = object
+                .properties
+                .iter()
+                .find(|p| p.key == spa_sys::SPA_PARAM_BUFFERS_dataType)
+                .map(|p| &p.value);
+            let Some(Value::Choice(ChoiceValue::Int(Choice(_, ChoiceEnum::Flags { default, .. })))) = kinds else {
+                panic!("dmabuf={dmabuf}: expected ChoiceEnum::Flags, got {kinds:?}");
+            };
+            assert_eq!(*default, expected, "dmabuf={dmabuf}");
+        }
     }
 }

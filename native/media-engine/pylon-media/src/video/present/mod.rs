@@ -244,20 +244,29 @@ impl<P: FramePayload> PresenterLoop<P> {
             .name("pylon-media present".into())
             .spawn(move || {
                 let _ended = ended_tx;
+                let mut sync = sync;
+                let mut core = Core::with_glass(epoch, MAX_QUEUED, thread_glass);
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(
                         output,
-                        sync,
-                        Core::with_glass(epoch, MAX_QUEUED, thread_glass),
+                        &mut sync,
+                        &mut core,
                         commands_rx,
                         wait,
-                        thread_abandoned,
+                        &thread_abandoned,
                         #[cfg(test)]
                         thread_probe,
                     )
                 }));
                 if res.is_err() {
                     tracing::error!("presenter thread panicked");
+                    // The sound goes on without its pictures: nothing else would ever let it go.
+                    // Before the panic is told, and before the waiting pictures' leases are given
+                    // back, whose drop may block.
+                    if !thread_abandoned.load(Ordering::Acquire) {
+                        core.release_all_holds(&mut sync);
+                    }
+                    drop(core);
                     thread_panicked.store(true, Ordering::Release);
                 }
             })
@@ -498,11 +507,11 @@ fn drain_inputs<P: FramePayload>(
 
 fn run<P: FramePayload>(
     mut output: Box<dyn PayloadOutput<P>>,
-    mut sync: SyncInputs,
-    mut core: Core<P>,
+    sync: &mut SyncInputs,
+    core: &mut Core<P>,
     commands: Receiver<Command<P>>,
     wait: waiter::Wait,
-    abandoned: Arc<AtomicBool>,
+    abandoned: &AtomicBool,
     #[cfg(test)] probe: Arc<ThreadProbe>,
 ) {
     let mut inputs: Vec<(SinkId, Receiver<P>)> = Vec::new();
@@ -518,18 +527,18 @@ fn run<P: FramePayload>(
                     let now = Instant::now();
                     if let Some((_, existing)) = inputs.iter_mut().find(|(id, _)| *id == sink) {
                         *existing = pictures;
-                        core.set_follow(sink, follow, &mut sync);
+                        core.set_follow(sink, follow, sync);
                     } else {
                         inputs.push((sink, pictures));
                         core.add_sink(sink, follow, now);
                     }
                 }
                 Ok(Command::SetFollow { sink, follow }) => {
-                    core.set_follow(sink, follow, &mut sync);
+                    core.set_follow(sink, follow, sync);
                 }
                 Ok(Command::RemoveSink { sink, done }) => {
                     inputs.retain(|(id, _)| *id != sink);
-                    core.remove_sink(sink, &mut sync);
+                    core.remove_sink(sink, sync);
                     if abandoned.load(Ordering::Acquire) {
                         return;
                     }
@@ -537,30 +546,30 @@ fn run<P: FramePayload>(
                     let _ = done.send(());
                 }
                 Ok(Command::Stats { reply }) => {
-                    if !drain_inputs(&mut inputs, &mut core, &mut sync, output.as_mut(), &mut out, &abandoned) {
+                    if !drain_inputs(&mut inputs, core, sync, output.as_mut(), &mut out, abandoned) {
                         return;
                     }
                     let now = Instant::now();
-                    core.poll(&mut sync, now, &mut out);
-                    if !deliver(output.as_mut(), &mut out, &abandoned) {
+                    core.poll(sync, now, &mut out);
+                    if !deliver(output.as_mut(), &mut out, abandoned) {
                         return;
                     }
                     let _ = reply.send(core.stats(now));
                 }
                 Ok(Command::SinkStats { sink, reply }) => {
-                    if !drain_inputs(&mut inputs, &mut core, &mut sync, output.as_mut(), &mut out, &abandoned) {
+                    if !drain_inputs(&mut inputs, core, sync, output.as_mut(), &mut out, abandoned) {
                         return;
                     }
                     let now = Instant::now();
-                    core.poll(&mut sync, now, &mut out);
-                    if !deliver(output.as_mut(), &mut out, &abandoned) {
+                    core.poll(sync, now, &mut out);
+                    if !deliver(output.as_mut(), &mut out, abandoned) {
                         return;
                     }
                     let _ = reply.send(core.sink_stats(sink, now));
                 }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
                     if !abandoned.load(Ordering::Acquire) {
-                        core.release_all_holds(&mut sync);
+                        core.release_all_holds(sync);
                     }
                     return;
                 }
@@ -568,11 +577,11 @@ fn run<P: FramePayload>(
             }
         }
 
-        if !drain_inputs(&mut inputs, &mut core, &mut sync, output.as_mut(), &mut out, &abandoned) {
+        if !drain_inputs(&mut inputs, core, sync, output.as_mut(), &mut out, abandoned) {
             return;
         }
-        core.poll(&mut sync, Instant::now(), &mut out);
-        if !deliver(output.as_mut(), &mut out, &abandoned) {
+        core.poll(sync, Instant::now(), &mut out);
+        if !deliver(output.as_mut(), &mut out, abandoned) {
             return;
         }
 

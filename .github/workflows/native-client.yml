@@ -90,7 +90,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: native/media-engine/ffmpeg-linux
-          key: ffmpeg-linux-${{ steps.os-release.outputs.id }}-${{ hashFiles('native/media-engine/linux/ffmpeg-build.sh', 'native/media-engine/ffmpeg-vaapi-rate-change.patch') }}
+          key: ffmpeg-linux-${{ steps.os-release.outputs.id }}-${{ hashFiles('native/media-engine/linux/ffmpeg-build.sh', 'native/media-engine/ffmpeg-vaapi-rate-change.patch', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
 
       - name: Build the media engine's FFmpeg (Linux, FFmpeg not cached)
         if: runner.os == 'Linux' && steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
@@ -111,7 +111,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: native/media-engine/ffmpeg-win
-          key: ffmpeg-win-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch') }}
+          key: ffmpeg-win-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/amf-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
 
       - name: Setup MSYS2 for FFmpeg (Windows, FFmpeg not cached)
         if: runner.os == 'Windows' && steps.ffmpeg-cache-win.outputs.cache-hit != 'true'
@@ -128,6 +128,7 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-libvpl
             mingw-w64-ucrt-x86_64-ffnvcodec-headers
+            mingw-w64-ucrt-x86_64-amf-headers
 
       - name: Build the media engine's FFmpeg (Windows, FFmpeg not cached)
         if: runner.os == 'Windows' && steps.ffmpeg-cache-win.outputs.cache-hit != 'true'
@@ -158,11 +159,20 @@ jobs:
         run: |
           set -euo pipefail
           # Never pass --ignored: GPU tests are kept behind #[ignore].
-          (cd native/audio-capture-core && cargo test --locked)
-          (cd native/media-engine && cargo test --locked -p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count)
-          (cd native/voice && cargo test --locked --workspace)
-          (cd native/client && cargo test --locked --workspace)
-          (cd native/media-engine && cargo build --release --locked -p pylon-media --features audio,decode -p pylon-video-output -p pylon-video-count)
+          # Every workspace is tested even after one has failed, so that one run shows every
+          # failure; the release builds need them all to have passed.
+          failed=0
+          (cd native/audio-capture-core && cargo test --locked --no-fail-fast) || failed=1
+          (cd native/media-engine && cargo test --locked --no-fail-fast -p pylon-media --features audio,decode,encode,capture -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count) || failed=1
+          # The sidecar without `encode` and `capture`: what such a build refuses.
+          (cd native/media-engine && cargo test --locked --no-fail-fast -p pylon-media-host --features pylon-media-host/video --bins) || failed=1
+          (cd native/voice && cargo test --locked --no-fail-fast --workspace --all-targets) || failed=1
+          (cd native/client && cargo test --locked --no-fail-fast --workspace) || failed=1
+          if [ "$failed" != 0 ]; then
+            echo "tests failed (above): the release builds are not run" >&2
+            exit 1
+          fi
+          (cd native/media-engine && cargo build --release --locked -p pylon-media --features audio,decode,encode,capture -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count)
           (cd native/voice && cargo build --release --locked -p pylon-voice-cli --bins)
           (cd native/client && cargo build --release --locked --workspace)
 
@@ -185,12 +195,27 @@ jobs:
               Pop-Location
             }
           }
+          # Every workspace is tested even after one has failed, so that one run shows every
+          # failure; the release builds need them all to have passed.
+          $failures = [System.Collections.Generic.List[string]]::new()
+          function Test-Workspace([string]$Dir, [string[]]$CargoArgs) {
+            try { Run-Checked $Dir $CargoArgs } catch { Write-Host "$_"; $failures.Add("$_") }
+          }
           # Never pass --ignored: GPU tests are kept behind #[ignore].
-          Run-Checked 'native/audio-capture-core' @('test', '--locked')
-          Run-Checked 'native/media-engine' @('test', '--locked', '-p', 'pylon-media', '--features', 'audio,decode', '-p', 'pylon-media-host', '--features', 'pylon-media-host/video', '-p', 'pylon-video-output', '-p', 'pylon-video-count')
-          Run-Checked 'native/voice' @('test', '--locked', '--workspace')
-          Run-Checked 'native/client' @('test', '--locked', '--workspace')
-          Run-Checked 'native/media-engine' @('build', '--release', '--locked', '-p', 'pylon-media', '--features', 'audio,decode', '-p', 'pylon-video-output', '-p', 'pylon-video-count')
+          Test-Workspace 'native/audio-capture-core' @('test', '--locked', '--no-fail-fast')
+          # The media engine as it is shipped. Of pylon-media's examples only two are built: the others
+          # use the VA-API encoder, which exists on Linux alone.
+          $engine = @('-p', 'pylon-media', '--features', 'audio,decode,encode,capture', '-p', 'pylon-media-host', '--features', 'pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video', '-p', 'pylon-video-output', '-p', 'pylon-video-count')
+          $targets = @('--all-targets')
+          Test-Workspace 'native/media-engine' (@('test', '--locked', '--no-fail-fast') + $engine + $targets)
+          # The sidecar without `encode` and `capture`: what such a build refuses.
+          Test-Workspace 'native/media-engine' @('test', '--locked', '--no-fail-fast', '-p', 'pylon-media-host', '--features', 'pylon-media-host/video', '--bins')
+          Test-Workspace 'native/voice' @('test', '--locked', '--no-fail-fast', '--workspace', '--all-targets')
+          Test-Workspace 'native/client' @('test', '--locked', '--no-fail-fast', '--workspace')
+          if ($failures.Count -gt 0) {
+            throw "the release builds are not run, tests failed:`n$($failures -join "`n")"
+          }
+          Run-Checked 'native/media-engine' (@('build', '--release', '--locked') + $engine)
           Run-Checked 'native/voice' @('build', '--release', '--locked', '-p', 'pylon-voice-cli', '--bins')
           Run-Checked 'native/client' @('build', '--release', '--locked', '--workspace')
 

@@ -1,0 +1,1258 @@
+// Lightweight self-re-exec crash supervisor.
+//
+// Runs BEFORE GPUI, FFmpeg, audio, or graphics drivers are initialized so the parent process stays
+// immune to GPU/decoder crashes. Tracks two suspend-aware heartbeats (5 s call thread, 15 s
+// interface thread; `heartbeat.rs` is the worker's side) and implements the 3-strike poison-stream
+// breaker:
+//   crash 1 within 60 s -> restart full (audio + video)
+//   crash 2 within 60 s -> restart audio-only (`--no-video`, safe mode)
+//   crash 3 within 60 s -> stop and explain why.
+// A worker whose call is over for good is never restarted, however it ends.
+
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitCode, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    crash::{resolve_data_dir, unbiased_now_ms, wall_now_ms},
+    heartbeat::{HeartbeatSnapshot, WorkerPhase, write_atomic},
+    program::Program,
+};
+
+const SESSION_HEARTBEAT_TIMEOUT_MS: u64 = 5_000;
+const WINDOW_HEARTBEAT_TIMEOUT_MS: u64 = 15_000;
+const STARTUP_GRACE_MS: u64 = 12_000;
+const CRASH_WINDOW_MS: u64 = 60_000;
+const SUSPEND_WALL_JUMP_MS: u64 = 5_000;
+const SUSPEND_UNBIASED_MAX_MS: u64 = 2_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RestartDecision {
+    RestartFull,
+    RestartAudioOnly { banner: String },
+    Stop { reason: String },
+}
+
+/// Pure policy state machine governing the 3-strike poison-stream loop breaker.
+#[derive(Debug)]
+struct SupervisorPolicy {
+    program: Program,
+    crash_times_ms: VecDeque<u64>,
+}
+
+impl SupervisorPolicy {
+    fn new(program: Program) -> Self {
+        Self {
+            program,
+            crash_times_ms: VecDeque::new(),
+        }
+    }
+
+    /// What follows a worker that died or was killed for `reason`. `call_over` is why its call had
+    /// ended for good, if it had: that worker is not brought back.
+    fn on_worker_failure(
+        &mut self,
+        now_unbiased_ms: u64,
+        reason: &str,
+        call_over: Option<&str>,
+    ) -> RestartDecision {
+        if let Some(why) = call_over {
+            return RestartDecision::Stop {
+                reason: format!("Not restarting ({reason}): the call is over ({why})."),
+            };
+        }
+        while let Some(&front) = self.crash_times_ms.front() {
+            if now_unbiased_ms.saturating_sub(front) >= CRASH_WINDOW_MS {
+                self.crash_times_ms.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.crash_times_ms.push_back(now_unbiased_ms);
+        match self.crash_times_ms.len() {
+            1 => RestartDecision::RestartFull,
+            2 => RestartDecision::RestartAudioOnly {
+                banner: format!(
+                    "Recovered in audio-only safe mode after repeated crash ({reason})"
+                ),
+            },
+            _ => RestartDecision::Stop {
+                reason: format!(
+                    "Stopping after 3 worker failures within 60 s (last: {reason}). Check {}.",
+                    self.program.crash_log
+                ),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeartbeatVerdict {
+    Ok,
+    SuspendJumpIgnored,
+    SessionHung { age_ms: u64 },
+    WindowHung { age_ms: u64 },
+}
+
+/// Evaluates the worker's dual heartbeats using suspend-aware clocks plus a wall-clock jump guard.
+///
+/// Judges by the age of the last beats it has read, never by a read that brought nothing: one
+/// failed read is not a hang, and with no snapshot ever read there is nothing to judge.
+#[derive(Debug)]
+struct HeartbeatMonitor {
+    worker_started_unbiased_ms: u64,
+    last_check_unbiased_ms: u64,
+    last_check_wall_ms: u64,
+    grace_until_unbiased_ms: u64,
+    last_read: Option<HeartbeatSnapshot>,
+}
+
+impl HeartbeatMonitor {
+    fn new(now_unbiased_ms: u64, now_wall_ms: u64) -> Self {
+        Self {
+            worker_started_unbiased_ms: now_unbiased_ms,
+            last_check_unbiased_ms: now_unbiased_ms,
+            last_check_wall_ms: now_wall_ms,
+            grace_until_unbiased_ms: now_unbiased_ms.saturating_add(STARTUP_GRACE_MS),
+            last_read: None,
+        }
+    }
+
+    fn check(
+        &mut self,
+        now_unbiased_ms: u64,
+        now_wall_ms: u64,
+        read: Option<HeartbeatSnapshot>,
+    ) -> HeartbeatVerdict {
+        if read.is_some() {
+            self.last_read = read;
+        }
+        let d_wall = now_wall_ms.saturating_sub(self.last_check_wall_ms);
+        let d_unbiased = now_unbiased_ms.saturating_sub(self.last_check_unbiased_ms);
+        self.last_check_wall_ms = now_wall_ms;
+        self.last_check_unbiased_ms = now_unbiased_ms;
+
+        // System woke from sleep: wall jumped far ahead of unbiased clock -> grant fresh grace.
+        if d_wall >= SUSPEND_WALL_JUMP_MS && d_unbiased <= SUSPEND_UNBIASED_MAX_MS {
+            self.grant_grace(now_unbiased_ms);
+            return HeartbeatVerdict::SuspendJumpIgnored;
+        }
+
+        if now_unbiased_ms < self.grace_until_unbiased_ms {
+            return HeartbeatVerdict::Ok;
+        }
+
+        let Some(last) = &self.last_read else {
+            return HeartbeatVerdict::Ok;
+        };
+
+        // A call that is over has no thread left to beat, and one not begun has not beaten yet.
+        if last.phase != WorkerPhase::Ended && last.session_unbiased_ms > 0 {
+            let session_age = now_unbiased_ms.saturating_sub(last.session_unbiased_ms);
+            if session_age > SESSION_HEARTBEAT_TIMEOUT_MS {
+                return HeartbeatVerdict::SessionHung {
+                    age_ms: session_age,
+                };
+            }
+        }
+        // An interface thread that has not beaten yet has been silent since the worker started.
+        let window_beat = last.window_unbiased_ms.max(self.worker_started_unbiased_ms);
+        let window_age = now_unbiased_ms.saturating_sub(window_beat);
+        if window_age > WINDOW_HEARTBEAT_TIMEOUT_MS {
+            return HeartbeatVerdict::WindowHung { age_ms: window_age };
+        }
+        HeartbeatVerdict::Ok
+    }
+
+    /// Judges nothing for `WINDOW_HEARTBEAT_TIMEOUT_MS` from now.
+    fn grant_grace(&mut self, now_unbiased_ms: u64) {
+        self.grace_until_unbiased_ms = now_unbiased_ms.saturating_add(WINDOW_HEARTBEAT_TIMEOUT_MS);
+    }
+
+    /// Why the worker's call is over for good, once it has said so.
+    fn call_over(&self) -> Option<&str> {
+        self.last_read
+            .as_ref()
+            .filter(|last| last.phase == WorkerPhase::Ended)
+            .map(|last| last.ended_reason.as_deref().unwrap_or("no reason given"))
+    }
+}
+
+/// A heartbeat file that takes longer than this to write says nothing about the worker: its own
+/// writes wait on the same disk.
+const SLOW_WRITE: Duration = Duration::from_secs(1);
+
+/// One supervisor's heartbeat file. The name carries the supervisor's pid and start time, so two
+/// viewers on one data directory never share it; it goes when its supervisor does.
+struct HeartbeatFile {
+    path: PathBuf,
+}
+
+impl HeartbeatFile {
+    fn new(data_dir: &Path, pid: u32, started_unix_ms: u64) -> Self {
+        Self {
+            path: data_dir.join(format!("heartbeat-{pid}-{started_unix_ms}.json")),
+        }
+    }
+
+    /// Whether a heartbeat can reach this file now, tried on a file beside it.
+    fn try_writing(&self) -> Result<(), String> {
+        let beside = self.path.with_extension("probe");
+        let from = Instant::now();
+        let written = write_atomic(&beside, "probe.tmp", b"probe");
+        let _ = fs::remove_file(&beside);
+        written.map_err(|err| format!("{}: {err}", self.path.display()))?;
+        if from.elapsed() > SLOW_WRITE {
+            return Err(format!(
+                "{}: a write took {} ms",
+                self.path.display(),
+                from.elapsed().as_millis()
+            ));
+        }
+        Ok(())
+    }
+
+    fn remove(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for HeartbeatFile {
+    fn drop(&mut self) {
+        self.remove();
+        // What a killed worker was in the middle of writing.
+        let _ = fs::remove_file(self.path.with_extension("hb.tmp"));
+    }
+}
+
+/// Private framing prefix written by worker stdout to hand rotated refresh tokens to the
+/// supervisor's RAM. Consumed by the supervisor and never logged, printed, or written to disk.
+const TOKEN_PIPE_PREFIX: &str = "\x1ePYLON_SUPERVISOR_TOKEN:";
+
+#[derive(Serialize, Deserialize)]
+struct StdinTokenInit {
+    refresh_token: Option<String>,
+}
+
+/// Writes the initial in-memory refresh token (or `None`) to the worker's private stdin pipe.
+fn write_initial_refresh_token(mut stdin: impl Write, token: Option<&str>) {
+    let payload = StdinTokenInit {
+        refresh_token: token.map(str::to_owned),
+    };
+    if let Ok(line) = serde_json::to_string(&payload) {
+        let _ = writeln!(stdin, "{line}");
+        let _ = stdin.flush();
+    }
+}
+
+/// Reads the single-line initial refresh token handshake from the supervisor's private stdin pipe.
+fn read_initial_refresh_token(mut reader: impl BufRead) -> Option<String> {
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    let parsed: StdinTokenInit = serde_json::from_str(line.trim()).ok()?;
+    parsed.refresh_token.filter(|t| !t.is_empty())
+}
+
+/// Worker-side entry point reading the supervisor's initial refresh token from stdin.
+pub fn read_initial_refresh_token_from_stdin() -> Option<String> {
+    let stdin = std::io::stdin();
+    read_initial_refresh_token(stdin.lock())
+}
+
+/// Formats one private worker->supervisor refresh-token update line.
+fn format_refresh_token_line(token: &str) -> String {
+    format!("{TOKEN_PIPE_PREFIX}{token}\n")
+}
+
+/// Worker-side helper delivering the latest rotated refresh token over the private pipe.
+pub fn emit_refresh_token_to_parent(token: &str) {
+    if token.is_empty() || token.contains(['\n', '\r']) {
+        return;
+    }
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let _ = lock.write_all(format_refresh_token_line(token).as_bytes());
+    let _ = lock.flush();
+}
+
+/// Pumps worker stdout lines: captures private refresh-token updates into `latest` (RAM only)
+/// without forwarding or logging them, while passing any ordinary stdout lines through.
+fn pump_worker_stdout(
+    mut reader: impl BufRead,
+    latest: Arc<Mutex<Option<String>>>,
+    mut passthrough: impl Write,
+) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if let Some(tok) = trimmed.strip_prefix(TOKEN_PIPE_PREFIX) {
+                    if !tok.is_empty() {
+                        *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(tok.to_string());
+                    }
+                    continue;
+                }
+                let _ = passthrough.write_all(line.as_bytes());
+                let _ = passthrough.flush();
+            }
+        }
+    }
+}
+
+/// Runs the supervisor parent loop, re-execing the current executable with `--worker`.
+pub fn run_supervisor(
+    program: Program,
+    raw_args: &[String],
+    data_dir_override: Option<&Path>,
+) -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("{} supervisor: current_exe failed: {err}", program.name);
+            return ExitCode::FAILURE;
+        }
+    };
+    let data_dir = resolve_data_dir(program, data_dir_override);
+    if let Some(logs) = data_dir.join(program.crash_log).parent() {
+        let _ = fs::create_dir_all(logs);
+    }
+    let code = supervise(program, &data_dir, |worker| {
+        let mut command = Command::new(&exe);
+        command.args(build_worker_args(
+            raw_args,
+            worker.heartbeat_file,
+            worker.state_file,
+            worker.audio_only,
+            worker.banner,
+        ));
+        command
+    });
+    ExitCode::from(code)
+}
+
+/// What the next worker is started with.
+struct WorkerStart<'a> {
+    heartbeat_file: &'a Path,
+    state_file: &'a Path,
+    audio_only: bool,
+    banner: Option<&'a str>,
+}
+
+/// Starts workers with `command` and restarts them as the policy says, until one ends the run.
+/// Returns the supervisor's exit status.
+fn supervise(
+    program: Program,
+    data_dir: &Path,
+    command: impl Fn(&WorkerStart<'_>) -> Command,
+) -> u8 {
+    let state_file = active_call_path(program, data_dir);
+    let heartbeat = HeartbeatFile::new(data_dir, std::process::id(), wall_now_ms());
+    if let Err(why) = heartbeat.try_writing() {
+        say_no_heartbeat(program, &why);
+    }
+
+    let mut policy = SupervisorPolicy::new(program);
+    let mut audio_only = false;
+    let mut banner: Option<String> = None;
+    let latest_refresh_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let code = loop {
+        heartbeat.remove();
+        let mut cmd = command(&WorkerStart {
+            heartbeat_file: &heartbeat.path,
+            state_file: &state_file,
+            audio_only,
+            banner: banner.as_deref(),
+        });
+        let current_token = latest_refresh_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        // Once the supervisor holds an in-memory refresh token, restarted workers receive it over
+        // the private stdin pipe and never inherit `PYLON_PASSWORD`.
+        if current_token.is_some() {
+            cmd.env_remove(pylon_call_core::args::PASSWORD_VAR);
+        }
+        #[cfg(target_os = "windows")]
+        cmd.env(
+            crate::parent::SUPERVISOR_PID_VAR,
+            std::process::id().to_string(),
+        );
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("{} supervisor: failed to spawn worker: {err}", program.name);
+                break 1;
+            }
+        };
+        // Open until the worker has ended: a worker whose standard input ends knows that its
+        // supervisor is gone.
+        let mut lifeline = child.stdin.take();
+        if let Some(stdin) = &mut lifeline {
+            write_initial_refresh_token(stdin, current_token.as_deref());
+        }
+        let stdout_pump = child.stdout.take().and_then(|stdout| {
+            let latest = Arc::clone(&latest_refresh_token);
+            std::thread::Builder::new()
+                .name("supervisor-token-pipe".into())
+                .spawn(move || {
+                    pump_worker_stdout(BufReader::new(stdout), latest, std::io::stdout());
+                })
+                .ok()
+        });
+
+        let mut monitor = HeartbeatMonitor::new(unbiased_now_ms(), wall_now_ms());
+        let end = watch_worker(program, &mut child, &mut monitor, &heartbeat);
+        drop(lifeline);
+        if let Some(handle) = stdout_pump {
+            let _ = handle.join();
+        }
+        let reason = match end {
+            WorkerEnd::Finished(code) => break code,
+            WorkerEnd::Failed(reason) => reason,
+        };
+        match policy.on_worker_failure(unbiased_now_ms(), &reason, monitor.call_over()) {
+            RestartDecision::RestartFull => {
+                eprintln!(
+                    "{} supervisor: {reason}; restarting full viewer",
+                    program.name
+                );
+                audio_only = false;
+                banner = Some(format!("Rejoined call after crash ({reason})"));
+            }
+            RestartDecision::RestartAudioOnly { banner: msg } => {
+                eprintln!(
+                    "{} supervisor: {reason}; restarting audio-only safe mode",
+                    program.name
+                );
+                audio_only = true;
+                banner = Some(msg);
+            }
+            RestartDecision::Stop { reason: msg } => {
+                eprintln!("{} supervisor: {msg}", program.name);
+                break 1;
+            }
+        }
+    };
+    let _ = fs::remove_file(&state_file);
+    code
+}
+
+enum WorkerEnd {
+    /// It ended by itself in a way that is no failure: the supervisor's own exit status.
+    Finished(u8),
+    /// It died, or was killed as hung, for this reason.
+    Failed(String),
+}
+
+/// Waits for the worker's end, killing it when it hangs. What it last wrote is read once more
+/// after it ended, so the monitor knows whether its call was over.
+fn watch_worker(
+    program: Program,
+    child: &mut Child,
+    monitor: &mut HeartbeatMonitor,
+    heartbeat: &HeartbeatFile,
+) -> WorkerEnd {
+    let mut said = false;
+    loop {
+        let status = child.try_wait();
+        let verdict = monitor.check(
+            unbiased_now_ms(),
+            wall_now_ms(),
+            HeartbeatSnapshot::read(&heartbeat.path),
+        );
+        match status {
+            Ok(Some(status)) if status.success() => return WorkerEnd::Finished(0),
+            // Exit code 2 = usage / unsupported platform (e.g. X11 refusal): do not loop.
+            Ok(Some(status)) if status.code() == Some(2) => return WorkerEnd::Finished(2),
+            Ok(Some(status)) => return WorkerEnd::Failed(format!("worker exited with {status}")),
+            Ok(None) => {}
+            Err(err) => return WorkerEnd::Failed(format!("wait error: {err}")),
+        }
+        let hung = match verdict {
+            HeartbeatVerdict::Ok | HeartbeatVerdict::SuspendJumpIgnored => None,
+            HeartbeatVerdict::SessionHung { age_ms } => {
+                Some(format!("session heartbeat timed out after {age_ms} ms"))
+            }
+            HeartbeatVerdict::WindowHung { age_ms } => {
+                Some(format!("window heartbeat timed out after {age_ms} ms"))
+            }
+        };
+        if let Some(reason) = hung {
+            // Old beats from a disk that takes no new ones say nothing about the worker.
+            if let Err(why) = heartbeat.try_writing() {
+                if !std::mem::replace(&mut said, true) {
+                    say_no_heartbeat(program, &why);
+                }
+                monitor.grant_grace(unbiased_now_ms());
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return WorkerEnd::Failed(reason);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn say_no_heartbeat(program: Program, why: &str) {
+    eprintln!(
+        "{} supervisor: no heartbeat can be written ({why}); a hang will not be \
+         noticed, only the worker's exit",
+        program.name
+    );
+}
+
+fn build_worker_args(
+    raw_args: &[String],
+    hb_file: &Path,
+    state_file: &Path,
+    audio_only: bool,
+    banner: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_args.len() + 8);
+    out.push("--worker".into());
+    let mut skip_next = false;
+    for arg in raw_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        match arg.as_str() {
+            "--supervisor" | "--worker" | "--no-supervisor" => continue,
+            "--heartbeat-file" | "--state-file" | "--banner" => {
+                skip_next = true;
+                continue;
+            }
+            _ => out.push(arg.clone()),
+        }
+    }
+    out.push("--heartbeat-file".into());
+    out.push(hb_file.to_string_lossy().into_owned());
+    out.push("--state-file".into());
+    out.push(state_file.to_string_lossy().into_owned());
+    if audio_only && !out.iter().any(|a| a == "--no-video") {
+        out.push("--no-video".into());
+    }
+    if let Some(b) = banner {
+        out.push("--banner".into());
+        out.push(b.to_string());
+    }
+    out
+}
+
+/// Where the call that is on is noted when no path is given.
+pub fn active_call_path(program: Program, data_dir: &Path) -> PathBuf {
+    data_dir.join(program.state_file)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, thread::JoinHandle};
+
+    use super::*;
+    use crate::{
+        exit::{Asked, Ends, Exit},
+        heartbeat::{HeartbeatWriter, WorkerPulse},
+    };
+
+    #[test]
+    fn poison_stream_breaker_restarts_full_then_audio_only_then_stops() {
+        let mut p = SupervisorPolicy::new(Program::VIEWER);
+        assert_eq!(
+            p.on_worker_failure(1_000, "segfault", None),
+            RestartDecision::RestartFull
+        );
+        assert!(matches!(
+            p.on_worker_failure(15_000, "segfault", None),
+            RestartDecision::RestartAudioOnly { .. }
+        ));
+        assert!(matches!(
+            p.on_worker_failure(30_000, "segfault", None),
+            RestartDecision::Stop { .. }
+        ));
+    }
+
+    #[test]
+    fn poison_stream_window_resets_after_sixty_seconds() {
+        let mut p = SupervisorPolicy::new(Program::VIEWER);
+        assert_eq!(
+            p.on_worker_failure(1_000, "a", None),
+            RestartDecision::RestartFull
+        );
+        assert!(matches!(
+            p.on_worker_failure(10_000, "b", None),
+            RestartDecision::RestartAudioOnly { .. }
+        ));
+        // 65 s after the second crash, both earlier crashes expired.
+        assert_eq!(
+            p.on_worker_failure(75_000, "c", None),
+            RestartDecision::RestartFull
+        );
+    }
+
+    fn beats(session: u64, window: u64, wall: u64) -> Option<HeartbeatSnapshot> {
+        let pulse = WorkerPulse::new();
+        pulse.call_started(session);
+        pulse.beat_window(window);
+        Some(pulse.snapshot(wall))
+    }
+
+    #[test]
+    fn dual_heartbeat_distinguishes_session_window_and_system_suspend() {
+        let mut mon = HeartbeatMonitor::new(10_000, 1_000_000);
+        // Inside startup grace: OK even without heartbeat file.
+        assert_eq!(mon.check(15_000, 1_005_000, None), HeartbeatVerdict::Ok);
+
+        // Fresh heartbeats past grace: OK.
+        let fresh = beats(24_000, 24_000, 1_014_000);
+        assert_eq!(
+            mon.check(25_000, 1_015_000, fresh.clone()),
+            HeartbeatVerdict::Ok
+        );
+
+        // System suspends for 120 s of wall time while unbiased clock advances only 100 ms.
+        assert_eq!(
+            mon.check(25_100, 1_135_000, fresh.clone()),
+            HeartbeatVerdict::SuspendJumpIgnored
+        );
+        // Immediate tick after wake stays inside post-suspend grace.
+        assert_eq!(
+            mon.check(26_000, 1_135_900, fresh.clone()),
+            HeartbeatVerdict::Ok
+        );
+
+        // Now after post-suspend grace expires: session stale (> 5 s) trips while window is fresh.
+        let session_stale = beats(35_000, 41_000, 1_151_000);
+        assert!(matches!(
+            mon.check(42_000, 1_152_000, session_stale),
+            HeartbeatVerdict::SessionHung { .. }
+        ));
+
+        // Window stale (> 15 s) trips even when session is healthy.
+        let window_stale = beats(59_000, 42_000, 1_169_000);
+        assert!(matches!(
+            mon.check(60_000, 1_170_000, window_stale),
+            HeartbeatVerdict::WindowHung { .. }
+        ));
+    }
+
+    #[test]
+    fn private_pipe_hands_off_and_updates_refresh_tokens_without_leaking_to_stdout() {
+        // Parent -> Worker stdin handshake.
+        let mut pipe_in = Vec::new();
+        write_initial_refresh_token(&mut pipe_in, Some("rt-secret-1"));
+        assert_eq!(
+            read_initial_refresh_token(pipe_in.as_slice()),
+            Some("rt-secret-1".into())
+        );
+
+        let mut empty_in = Vec::new();
+        write_initial_refresh_token(&mut empty_in, None);
+        assert_eq!(read_initial_refresh_token(empty_in.as_slice()), None);
+
+        // Worker -> Parent stdout pump captures rotated tokens into RAM and strips them from stdout.
+        let mut worker_out = String::new();
+        worker_out.push_str("ordinary line 1\n");
+        worker_out.push_str(&format_refresh_token_line("rt-secret-2"));
+        worker_out.push_str("ordinary line 2\n");
+        worker_out.push_str(&format_refresh_token_line("rt-secret-3"));
+
+        let latest = Arc::new(Mutex::new(None));
+        let mut passthrough = Vec::new();
+        pump_worker_stdout(worker_out.as_bytes(), Arc::clone(&latest), &mut passthrough);
+        assert_eq!(*latest.lock().unwrap(), Some("rt-secret-3".into()));
+        let forwarded = String::from_utf8(passthrough).unwrap();
+        assert_eq!(forwarded, "ordinary line 1\nordinary line 2\n");
+        assert!(!forwarded.contains("rt-secret"));
+    }
+
+    #[test]
+    fn crash_rejoin_uses_rotated_refresh_token_from_pipe_without_password_or_reuse() {
+        use std::io::{Read, Write as IoWrite};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Single-use refresh-token mock backend: login -> rt-1; refresh(rt-1) -> rt-2;
+        // refresh(rt-2) -> rt-3. Reusing any prior token returns 401 refresh_reused.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_rt = Arc::new(Mutex::new(String::from("rt-1")));
+        let reuse_errors = Arc::new(AtomicUsize::new(0));
+        let exp_c = Arc::clone(&expected_rt);
+        let reuse_c = Arc::clone(&reuse_errors);
+
+        let server_thread = std::thread::spawn(move || {
+            for req_idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let now = wall_now_ms();
+                let (status, resp_json) = if req_str.starts_with("POST /auth/login ") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "access_token": "at-1",
+                            "access_expires_at": now + 900_000,
+                            "refresh_token": "rt-1",
+                            "refresh_expires_at": now + 86_400_000,
+                            "server_time": now,
+                            "client": { "id": "42", "name": "alice" }
+                        }),
+                    )
+                } else {
+                    let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let got = parsed["refresh_token"].as_str().unwrap_or("");
+                    let mut exp = exp_c.lock().unwrap();
+                    if got != *exp {
+                        reuse_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "401 Unauthorized",
+                            serde_json::json!({ "code": "refresh_reused", "message": "reused" }),
+                        )
+                    } else {
+                        let next_num = req_idx + 1;
+                        let next_rt = format!("rt-{next_num}");
+                        *exp = next_rt.clone();
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "access_token": format!("at-{next_num}"),
+                                "access_expires_at": now + 900_000,
+                                "refresh_token": next_rt,
+                                "refresh_expires_at": now + 86_400_000,
+                                "server_time": now,
+                                "client": { "id": "42", "name": "alice" }
+                            }),
+                        )
+                    }
+                };
+                let body_str = resp_json.to_string();
+                let raw = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let base_url = format!("http://{addr}");
+        let supervisor_ram: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        // Worker #1: logs in with password, rotates rt-1 -> rt-2, writes both updates to pipe.
+        let mut w1_stdout = Vec::<u8>::new();
+        rt.block_on(async {
+            let timing = pylon_call_core::AuthTiming {
+                request_timeout: Duration::from_secs(5),
+                ..pylon_call_core::AuthTiming::default()
+            };
+            let s1 = pylon_call_core::AccountSession::login_at_base(
+                &pylon_call_core::auth::default_tls_config(),
+                base_url.clone(),
+                "alice",
+                "pw",
+                "test",
+                timing,
+            )
+            .await
+            .unwrap();
+            let pipe_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let pb = Arc::clone(&pipe_buf);
+            s1.set_refresh_token_sink(Arc::new(move |tok| {
+                pb.lock()
+                    .unwrap()
+                    .extend_from_slice(format_refresh_token_line(&tok).as_bytes());
+            }));
+            s1.refresh().await.unwrap();
+            w1_stdout = pipe_buf.lock().unwrap().clone();
+        });
+        // Supervisor consumes worker #1's stdout pipe before worker #2 restarts.
+        let mut passthrough = Vec::new();
+        pump_worker_stdout(
+            w1_stdout.as_slice(),
+            Arc::clone(&supervisor_ram),
+            &mut passthrough,
+        );
+        assert!(passthrough.is_empty());
+        assert_eq!(*supervisor_ram.lock().unwrap(), Some("rt-2".into()));
+
+        // Worker #1 crashes -> supervisor writes rt-2 to worker #2 stdin (no password!).
+        let mut w2_stdin = Vec::new();
+        write_initial_refresh_token(&mut w2_stdin, supervisor_ram.lock().unwrap().as_deref());
+        let handed_token = read_initial_refresh_token(w2_stdin.as_slice()).unwrap();
+        assert_eq!(handed_token, "rt-2");
+
+        // Worker #2 authenticates purely from handed_token -> rotates rt-2 -> rt-3.
+        let mut w2_stdout = Vec::<u8>::new();
+        rt.block_on(async {
+            let s2 = pylon_call_core::AccountSession::from_refresh_token_at_base(
+                &pylon_call_core::auth::default_tls_config(),
+                base_url,
+                handed_token,
+                pylon_call_core::AuthTiming::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(s2.client().unwrap().id.as_str(), "42");
+            let pipe_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let pb = Arc::clone(&pipe_buf);
+            s2.set_refresh_token_sink(Arc::new(move |tok| {
+                pb.lock()
+                    .unwrap()
+                    .extend_from_slice(format_refresh_token_line(&tok).as_bytes());
+            }));
+            w2_stdout = pipe_buf.lock().unwrap().clone();
+        });
+        pump_worker_stdout(
+            w2_stdout.as_slice(),
+            Arc::clone(&supervisor_ram),
+            &mut passthrough,
+        );
+        assert_eq!(*supervisor_ram.lock().unwrap(), Some("rt-3".into()));
+        assert_eq!(reuse_errors.load(Ordering::SeqCst), 0);
+        server_thread.join().unwrap();
+    }
+
+    /// What a worker's call thread does at one moment.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Call {
+        /// Running, whether or not any media flows.
+        Alive,
+        /// Something holds the thread.
+        Held,
+        /// Returned, for this reason.
+        Over(&'static str),
+    }
+
+    /// Runs the real pulse, monitor and heartbeat timings against a clock of our own: the call
+    /// thread as `call` says, the interface thread's timer while `interface` holds, the writer
+    /// every second, and the supervisor every 250 ms, whose read succeeds while `readable` holds.
+    /// Returns when the first verdict other than `Ok` fell, with the monitor.
+    fn run_worker(
+        call: impl Fn(u64) -> Call,
+        interface: impl Fn(u64) -> bool,
+        readable: impl Fn(u64) -> bool,
+    ) -> (Option<(u64, HeartbeatVerdict)>, HeartbeatMonitor) {
+        const START: u64 = 1_000_000;
+        const WALL: u64 = 5_000_000;
+        let pulse = WorkerPulse::new();
+        let mut monitor = HeartbeatMonitor::new(START, WALL);
+        let mut file = None;
+        for t in (0..120_000u64).step_by(50) {
+            if t % 1_000 == 600 {
+                match call(t) {
+                    Call::Alive if t == 600 => pulse.call_started(START + t),
+                    Call::Alive => pulse.beat_session(START + t),
+                    Call::Held => {}
+                    Call::Over(why) => pulse.ended(why),
+                }
+            }
+            if t % 1_000 == 300 && interface(t) {
+                pulse.beat_window(START + t);
+            }
+            if t % 1_000 == 0 {
+                file = Some(pulse.snapshot(WALL + t));
+            }
+            if t % 250 == 0 {
+                let read = file.clone().filter(|_| readable(t));
+                let verdict = monitor.check(START + t, WALL + t, read);
+                if verdict != HeartbeatVerdict::Ok {
+                    return (Some((t, verdict)), monitor);
+                }
+            }
+        }
+        (None, monitor)
+    }
+
+    fn always(_: u64) -> bool {
+        true
+    }
+
+    #[test]
+    fn a_live_call_thread_and_interface_thread_are_left_alone_for_120_s() {
+        // Beats are all there is to it: slow first media, a session torn down, a reconnect and a
+        // hidden window leave both threads beating and are this same case.
+        assert_eq!(run_worker(|_| Call::Alive, always, always).0, None);
+    }
+
+    #[test]
+    fn a_call_that_ended_for_good_is_neither_a_hang_nor_restarted() {
+        for (ends_at, why) in [
+            (60_000, "voice ended: kicked"),
+            (1_000, "login refused: wrong password"),
+        ] {
+            let call = |t| {
+                if t < ends_at {
+                    Call::Alive
+                } else {
+                    Call::Over(why)
+                }
+            };
+            let (hang, monitor) = run_worker(call, always, always);
+            assert_eq!(hang, None, "{why}");
+            let decision = SupervisorPolicy::new(Program::VIEWER).on_worker_failure(
+                0,
+                "worker exited with 101",
+                monitor.call_over(),
+            );
+            let RestartDecision::Stop { reason } = decision else {
+                panic!("{why}: {decision:?}");
+            };
+            assert!(reason.contains(why), "{reason}");
+        }
+    }
+
+    #[test]
+    fn an_interface_that_hangs_after_the_call_ended_is_a_hang_that_is_not_restarted() {
+        let call = |t| {
+            if t < 20_000 {
+                Call::Alive
+            } else {
+                Call::Over("kicked")
+            }
+        };
+        let (hang, monitor) = run_worker(call, |t| t < 60_000, always);
+        assert!(
+            matches!(hang, Some((_, HeartbeatVerdict::WindowHung { .. }))),
+            "{hang:?}"
+        );
+        assert!(matches!(
+            SupervisorPolicy::new(Program::VIEWER).on_worker_failure(
+                0,
+                "hung",
+                monitor.call_over()
+            ),
+            RestartDecision::Stop { .. }
+        ));
+    }
+
+    #[test]
+    fn a_call_thread_held_for_6_s_is_reported_session_hung() {
+        let held = |t| {
+            if (60_000..66_000).contains(&t) {
+                Call::Held
+            } else {
+                Call::Alive
+            }
+        };
+        let (hang, monitor) = run_worker(held, always, always);
+        let Some((at, HeartbeatVerdict::SessionHung { age_ms })) = hang else {
+            panic!("{hang:?}");
+        };
+        assert!((64_000..=66_500).contains(&at), "at {at} ms");
+        assert!(age_ms > SESSION_HEARTBEAT_TIMEOUT_MS);
+        assert_eq!(monitor.call_over(), None);
+    }
+
+    #[test]
+    fn an_interface_thread_blocked_for_16_s_is_reported_window_hung_and_for_6_s_is_not() {
+        let blocked = |t: u64| !(60_000..76_000).contains(&t);
+        let (hang, _) = run_worker(|_| Call::Alive, blocked, always);
+        let Some((at, HeartbeatVerdict::WindowHung { age_ms })) = hang else {
+            panic!("{hang:?}");
+        };
+        assert!((74_000..=76_500).contains(&at), "at {at} ms");
+        assert!(age_ms > WINDOW_HEARTBEAT_TIMEOUT_MS);
+
+        let stalled = |t: u64| !(60_000..66_500).contains(&t);
+        assert_eq!(run_worker(|_| Call::Alive, stalled, always).0, None);
+    }
+
+    #[test]
+    fn an_interface_thread_that_never_beats_is_window_hung_after_its_timeout() {
+        let (hang, _) = run_worker(|_| Call::Alive, |_| false, always);
+        let Some((at, HeartbeatVerdict::WindowHung { .. })) = hang else {
+            panic!("{hang:?}");
+        };
+        assert!(
+            at > WINDOW_HEARTBEAT_TIMEOUT_MS && at < 16_000,
+            "at {at} ms"
+        );
+    }
+
+    #[test]
+    fn a_read_that_brings_nothing_is_judged_by_the_last_beats_read() {
+        // One missed read, and one that never works at all: neither is a hang.
+        assert_eq!(run_worker(|_| Call::Alive, always, |t| t != 60_000).0, None);
+        assert_eq!(run_worker(|_| Call::Alive, always, |_| false).0, None);
+        // Reads that go on failing leave the beats to grow old: the session's timeout counts.
+        let (hang, _) = run_worker(|_| Call::Alive, always, |t| t < 60_000);
+        let Some((at, HeartbeatVerdict::SessionHung { .. })) = hang else {
+            panic!("{hang:?}");
+        };
+        assert!((63_000..66_000).contains(&at), "at {at} ms");
+    }
+
+    /// A folder of this test's own, gone when it is dropped.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("pylon-sup-{}-{name}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_second_supervisor_on_the_data_directory_leaves_the_firsts_heartbeat_alone() {
+        let dir = TestDir::new("two");
+        let first = HeartbeatFile::new(&dir.0, 10, 1_000);
+        let written = WorkerPulse::new().snapshot(1);
+        written.write_atomic(&first.path).unwrap();
+        for second in [
+            HeartbeatFile::new(&dir.0, 11, 1_000),
+            HeartbeatFile::new(&dir.0, 10, 2_000),
+        ] {
+            second.try_writing().unwrap();
+            second.remove();
+            WorkerPulse::new()
+                .snapshot(2)
+                .write_atomic(&second.path)
+                .unwrap();
+            drop(second);
+        }
+        assert_eq!(HeartbeatSnapshot::read(&first.path), Some(written));
+        assert_eq!(dir.names(), ["heartbeat-10-1000.json"]);
+        drop(first);
+        assert!(dir.names().is_empty(), "{:?}", dir.names());
+    }
+
+    #[test]
+    fn a_data_directory_that_takes_no_file_is_found_by_trying() {
+        let dir = TestDir::new("unwritable");
+        // A plain file where the directory should be, which refuses every user alike.
+        let blocked = dir.0.join("data");
+        fs::write(&blocked, b"").unwrap();
+        let heartbeat = HeartbeatFile::new(&blocked, 1, 1);
+        assert!(heartbeat.try_writing().is_err());
+    }
+
+    const STAND_IN: &str = "PYLON_TEST_STAND_IN_WORKER";
+    const STAND_IN_DIR: &str = "PYLON_TEST_STAND_IN_DIR";
+
+    /// Not a test of its own: the worker process the tests below have `supervise` start. It
+    /// passes at once in an ordinary run.
+    #[test]
+    fn stand_in_worker_process() {
+        let (Ok(does), Ok(dir)) = (std::env::var(STAND_IN), std::env::var(STAND_IN_DIR)) else {
+            return;
+        };
+        let (does, heartbeat) = does.split_once('|').unwrap();
+        let starts = Path::new(&dir).join("starts");
+        let before = fs::read_to_string(&starts).unwrap_or_default();
+        fs::write(&starts, format!("{before}{does}\n")).unwrap();
+        let pulse = WorkerPulse::new();
+        pulse.call_started(unbiased_now_ms());
+        if let Some(sign) = does.strip_prefix("calls-until-") {
+            call_until_the_supervisor_goes(sign, &pulse, Path::new(&dir));
+        }
+        if does == "refused" {
+            pulse.ended("login refused: wrong password");
+        }
+        HeartbeatWriter::start(Program::VIEWER, pulse, heartbeat.into())
+            .unwrap()
+            .finish(Duration::from_secs(5));
+        std::process::exit(if does == "finishes" { 0 } else { 3 });
+    }
+
+    /// Supervises stand-in workers that do `does`: the exit status and how many were started.
+    fn supervise_stand_ins(dir: &TestDir, does: &str) -> (u8, usize) {
+        let code = supervise(Program::VIEWER, &dir.0, |worker| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "supervisor::tests::stand_in_worker_process"])
+                .env(
+                    STAND_IN,
+                    format!("{does}|{}", worker.heartbeat_file.display()),
+                )
+                .env(STAND_IN_DIR, &dir.0);
+            command
+        });
+        let starts = fs::read_to_string(dir.0.join("starts")).unwrap();
+        (code, starts.lines().count())
+    }
+
+    #[test]
+    fn a_worker_that_dies_after_a_refused_login_is_started_once() {
+        let dir = TestDir::new("refused");
+        assert_eq!(supervise_stand_ins(&dir, "refused"), (1, 1));
+        assert_eq!(dir.names(), ["starts"], "the heartbeat file is gone");
+    }
+
+    #[test]
+    fn a_worker_that_dies_in_its_call_is_started_three_times_and_one_that_finishes_once() {
+        let dies = TestDir::new("dies");
+        assert_eq!(supervise_stand_ins(&dies, "dies"), (1, 3));
+        let finishes = TestDir::new("finishes");
+        assert_eq!(supervise_stand_ins(&finishes, "finishes"), (0, 1));
+    }
+
+    /// A stand-in worker's call: it goes on until `sign` says that the supervisor is gone, and is
+    /// then left the way the window leaves it. Returns once the window may go.
+    fn call_until_the_supervisor_goes(sign: &str, pulse: &Arc<WorkerPulse>, dir: &Path) {
+        struct StandIn<'a> {
+            pulse: &'a WorkerPulse,
+            leave: mpsc::Sender<()>,
+            call: JoinHandle<()>,
+        }
+        impl Ends for StandIn<'_> {
+            fn say_ended(&mut self) {
+                self.pulse.ended("left");
+            }
+            fn send_leave(&mut self) {
+                let _ = self.leave.send(());
+            }
+            fn running(&self) -> bool {
+                !self.call.is_finished()
+            }
+            fn shut_layer_down(&mut self) {}
+        }
+
+        let (goes, gone) = mpsc::channel();
+        match sign {
+            "either" => crate::parent::when_supervisor_goes(move || {
+                let _ = goes.send(());
+            }),
+            "its-pipe-ends" => {
+                std::thread::spawn(move || {
+                    crate::parent::wait_for_end_of_input(std::io::stdin());
+                    let _ = goes.send(());
+                });
+            }
+            "its-process-ends" => {
+                let wait = crate::parent::end_of_parent().unwrap();
+                std::thread::spawn(move || {
+                    wait();
+                    let _ = goes.send(());
+                });
+            }
+            other => panic!("no sign {other:?}"),
+        }
+        let left = dir.join("left");
+        let (leave, asked) = mpsc::channel();
+        let call = std::thread::spawn(move || {
+            asked.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            fs::write(left, "Leave").unwrap();
+        });
+        fs::write(dir.join("in-a-call"), "").unwrap();
+        // Not for ever, for the case that nothing tells it.
+        if gone.recv_timeout(Duration::from_secs(12)).is_err() {
+            return;
+        }
+        let mut ends = StandIn { pulse, leave, call };
+        Exit::default().finish(Asked::SupervisorGone, &mut ends);
+    }
+
+    const STAND_IN_SUPERVISOR: &str = "PYLON_TEST_STAND_IN_SUPERVISOR";
+
+    /// Not a test of its own: the supervisor process that the test below kills. It passes at once
+    /// in an ordinary run.
+    #[test]
+    fn stand_in_supervisor_process() {
+        let (Ok(does), Ok(dir)) = (
+            std::env::var(STAND_IN_SUPERVISOR),
+            std::env::var(STAND_IN_DIR),
+        ) else {
+            return;
+        };
+        // Forgotten, so that the folder is left to the test, which reads it.
+        let dir = std::mem::ManuallyDrop::new(TestDir(dir.into()));
+        supervise_stand_ins(&dir, &does);
+    }
+
+    /// Kills a supervisor whose worker is in a call and notices only `sign`: how long the worker
+    /// ran on, or `None` when it did for 5 s, and what its call was told.
+    fn kill_the_supervisor_of_a_call(sign: &str) -> (Option<Duration>, String) {
+        let dir = TestDir::new(sign);
+        let mut supervisor = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supervisor::tests::stand_in_supervisor_process"])
+            .env(STAND_IN_SUPERVISOR, format!("calls-until-{sign}"))
+            .env(STAND_IN_DIR, &dir.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The worker has this pipe too: it ends when both processes have.
+        let mut said = supervisor.stderr.take().unwrap();
+        let from = Instant::now();
+        while !dir.0.join("in-a-call").exists() {
+            assert!(from.elapsed() < Duration::from_secs(10), "no call");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+        let killed = Instant::now();
+        let (ended, end) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut said, &mut std::io::sink());
+            let _ = ended.send(killed.elapsed());
+        });
+        let ran_on = end.recv_timeout(Duration::from_secs(5)).ok();
+        let told = fs::read_to_string(dir.0.join("left")).unwrap_or_default();
+        // It ends by itself, so that nothing is left running.
+        reader.join().unwrap();
+        (ran_on, told)
+    }
+
+    #[test]
+    fn a_worker_whose_supervisor_is_killed_leaves_its_call_and_exits_within_5_s() {
+        let (ran_on, told) = kill_the_supervisor_of_a_call("either");
+        assert!(ran_on.is_some(), "the worker went on");
+        assert_eq!(told, "Leave");
+    }
+
+    #[test]
+    fn the_end_of_its_input_alone_tells_a_worker_that_its_supervisor_was_killed() {
+        let (ran_on, told) = kill_the_supervisor_of_a_call("its-pipe-ends");
+        assert!(ran_on.is_some(), "the worker went on");
+        assert_eq!(told, "Leave");
+    }
+
+    #[test]
+    fn the_end_of_the_process_alone_tells_a_worker_that_its_supervisor_was_killed() {
+        let (ran_on, told) = kill_the_supervisor_of_a_call("its-process-ends");
+        assert!(ran_on.is_some(), "the worker went on");
+        assert_eq!(told, "Leave");
+    }
+}

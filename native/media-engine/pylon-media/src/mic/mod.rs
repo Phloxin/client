@@ -200,6 +200,7 @@ pub enum MicEvent {
 
 enum Command {
     Start(Box<dyn AudioSource>),
+    PrepareOpus(MicOpus, Sender<Result<Value, Error>>),
     SetKey(pylon_e2ee::Format, u8, [u8; KEY_LEN]),
     SetPaused(bool),
     RestartIce(IceCreds, Duration),
@@ -284,6 +285,7 @@ impl MicSession {
         #[cfg(all(test, feature = "audio"))]
         let passes = Arc::new(AtomicU64::new(0));
         let settings = params.opus.settings();
+        let pt = wire.pt;
         let session = Session {
             rtc,
             link,
@@ -291,7 +293,10 @@ impl MicSession {
             wake: wake.clone(),
             commands: command_rx,
             events: events.clone(),
-            pt: wire.pt,
+            wire,
+            cname,
+            mid_counter: 0,
+            pt,
             mid: MIC_MID.into(),
             ssrc: Ssrc::from(numbers.ssrc),
             seq: numbers.seq,
@@ -357,12 +362,34 @@ impl MicSession {
     }
 
     /// Starts the microphone's audio from `source` once the transport is connected and while the
-    /// session is not paused. Once per session. The source encodes with the session's Opus
-    /// settings (`AudioControl::opus_settings`). A source that fails or ends ends the session.
+    /// session is not paused. Once per session (or again after `prepare_opus`). The source
+    /// encodes with the session's Opus settings (`AudioControl::opus_settings`). A source that
+    /// fails or ends ends the session.
     pub fn start(&mut self, source: Box<dyn AudioSource>) -> Result<(), Error> {
         if self.started {
             return Err(Error::InvalidState("already started"));
         }
+        self.send(Command::Start(source))?;
+        self.started = true;
+        Ok(())
+    }
+
+    /// Switches the microphone's Opus profile (`Speech` mono 96k DTX ↔ `Hi-Fi` stereo 128k
+    /// no-DTX) on the existing send transport, stopping the previous source, allocating a fresh
+    /// SSRC/mid on the same `Rtc` while preserving the E2EE encryptor and monotonic counter, and
+    /// returning the new `rtp_parameters` for `CreateSource { replaces }`. Call `replace_source`
+    /// once the node answers `Source`.
+    pub fn prepare_opus(&mut self, opus: MicOpus) -> Result<Value, Error> {
+        opus.check()?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(Command::PrepareOpus(opus, reply_tx))?;
+        let rtp_parameters = reply_rx.recv().map_err(|_| Error::Closed)??;
+        self.started = false;
+        Ok(rtp_parameters)
+    }
+
+    /// Starts a replacement `AudioSource` after `prepare_opus`.
+    pub fn replace_source(&mut self, source: Box<dyn AudioSource>) -> Result<(), Error> {
         self.send(Command::Start(source))?;
         self.started = true;
         Ok(())
@@ -541,6 +568,9 @@ struct Session {
     wake: Wake,
     commands: Receiver<Command>,
     events: Sender<MicEvent>,
+    wire: MicWire,
+    cname: String,
+    mid_counter: u32,
     pt: u8,
     mid: Mid,
     ssrc: Ssrc,
@@ -661,6 +691,10 @@ impl Session {
     fn command(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::Start(source) => self.source = SourceState::Waiting(source),
+            Command::PrepareOpus(opus, reply) => {
+                let res = self.reconfigure_opus(opus);
+                let _ = reply.send(res);
+            }
             Command::SetKey(format, epoch, key) => {
                 if let Some(sealing) = &mut self.sealing {
                     sealing.encryptor.set_key(format, epoch, &key);
@@ -707,6 +741,45 @@ impl Session {
         self.level = LevelSum::default();
         self.tell_voice(false);
         Some(running.thread)
+    }
+
+    /// Stops any active/stopped source, registers a fresh mid + SSRC for `opus` on the existing
+    /// str0m transport (preserving E2EE encryptor/counter), and returns its `rtp_parameters`.
+    fn reconfigure_opus(&mut self, opus: MicOpus) -> Result<Value, Error> {
+        opus.check()?;
+        if let Some(thread) = self.stop_source() {
+            let _ = thread.join();
+        }
+        if let SourceState::Stopped(thread) = std::mem::replace(&mut self.source, SourceState::None) {
+            let _ = thread.join();
+        }
+        let numbers = Numbers::pick()?;
+        self.mid_counter += 1;
+        let mid_str = self.mid_counter.to_string();
+        let next_mid: Mid = mid_str.as_str().into();
+        {
+            let mut api = self.rtc.direct_api();
+            api.declare_media(next_mid, MediaKind::Audio);
+            api.declare_stream_tx(Ssrc::from(numbers.ssrc), None, next_mid, None);
+        }
+        let settings = opus.settings();
+        let rtp_parameters = self.wire.rtp_parameters(&mid_str, numbers.ssrc, &self.cname, opus.codec());
+        self.mid = next_mid;
+        self.ssrc = Ssrc::from(numbers.ssrc);
+        self.seq = numbers.seq;
+        self.clock = AudioRtpClock::new(numbers.rtp_base);
+        self.settings = settings;
+        self.dtx = DtxGate::default();
+        self.marker = MarkerBit::default();
+        self.level = LevelSum::default();
+        self.stats.encoder_bitrate_bps = settings.bitrate;
+        tracing::info!(
+            mid = %mid_str,
+            ssrc = numbers.ssrc,
+            opus = ?opus,
+            "microphone session reconfigured on existing transport"
+        );
+        Ok(rtp_parameters)
     }
 
     /// Starts the source given, or the one a pause stopped, on a thread of its own with a new

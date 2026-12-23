@@ -23,15 +23,20 @@
 //
 //   cargo run --example relay -- udp --listen 127.0.0.1:0 --to <ip:port> --for <seconds>
 //       [--drop <at>+<seconds>[:up|:down]]... [--rebind-at <seconds>]...
-//       [--loss <percent>[@<at>+<seconds>]]...
+//       [--loss <percent>[@<at>+<seconds>]]... [--rate <kbps>[@<at>+<seconds>][:up|:down]]...
 //
 // `--drop 20+8` loses everything both ways from 20 s after the start for 8 s; `:up` only what
 // goes to the node, `:down` only what comes from it. `--rebind-at 30` gives every client a new
 // upstream socket at 30 s, so the node sees its packets come from a new port, and what the node
 // still sends to the old one is lost, as when a NAT's mapping changes. `--loss 5` loses 5 % of
-// the datagrams each way, at random, throughout; `--loss 5@10+30` only from 10 s for 30 s. Lines
-// on stdin do the same at once: `drop <seconds> [up|down]`, `rebind`, `loss <percent>`. Every
-// second a line counts what was forwarded and lost each way.
+// the datagrams each way, at random, throughout; `--loss 5@10+30` only from 10 s for 30 s.
+// `--rate 2500` makes the link narrow: each way passes 2500 kbit/s (1000 bits each, of the
+// datagrams' own bytes, without IP and UDP headers), shared by all clients as one line out of a
+// house is. What comes faster waits up to 200 ms in a queue, in order; what would wait longer is
+// lost. `:up` or `:down` narrows one way only, `@10+30` only from 10 s for 30 s, and 0 is no
+// limit. Lines on stdin do the same at once: `drop <seconds> [up|down]`, `rebind`,
+// `loss <percent>`, `rate <kbps> [up|down]`. Every second a line counts what was forwarded and
+// lost each way, the bytes forwarded, and how many of the lost found the queue full.
 //
 // One JSON line on stdout for each thing that happens, the first naming the address it listens
 // on; it exits after `--for`. Standard library only, and nothing platform-specific: it runs on
@@ -607,12 +612,12 @@ mod tests {
 /// The UDP relay for the media.
 mod udp {
     use std::{
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
         io::{self, BufRead},
         net::{SocketAddr, ToSocketAddrs, UdpSocket},
         process::ExitCode,
         sync::{
-            Arc, Mutex,
+            Arc, Condvar, Mutex, MutexGuard,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread,
@@ -693,12 +698,15 @@ mod udp {
         pub rebinds: Vec<Duration>,
         /// Loss in percent, and when: always without a window.
         pub losses: Vec<(f64, Option<Window>)>,
+        /// Rates in bits a second, which way, and when: always without a window.
+        pub rates: Vec<(u64, Way, Option<Window>)>,
     }
 
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         let mut args = args.into_iter();
         let (mut listen, mut to, mut stay) = (None, None, None);
         let (mut drops, mut rebinds, mut losses) = (Vec::new(), Vec::new(), Vec::new());
+        let mut rates = Vec::new();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or(format!("{flag} needs a value"));
             match flag.as_str() {
@@ -722,6 +730,18 @@ mod udp {
                     };
                     losses.push((percent_of(percent)?, span));
                 }
+                "--rate" => {
+                    let text = value()?;
+                    let (rest, way) = match text.split_once(':') {
+                        Some((rest, way)) => (rest, Way::parse(way)?),
+                        None => (text.as_str(), Way::Both),
+                    };
+                    let (kbps, span) = match rest.split_once('@') {
+                        Some((kbps, span)) => (kbps, Some(window(span)?)),
+                        None => (rest, None),
+                    };
+                    rates.push((rate_of(kbps)?, way, span));
+                }
                 other => return Err(format!("unknown flag {other:?}")),
             }
         }
@@ -733,7 +753,15 @@ mod udp {
             drops,
             rebinds,
             losses,
+            rates,
         })
+    }
+
+    /// Kilobits a second as bits a second.
+    fn rate_of(text: &str) -> Result<u64, String> {
+        text.parse::<u32>()
+            .map(|kbps| u64::from(kbps) * 1_000)
+            .map_err(|_| format!("a rate is whole kbit/s, 0 for no limit, got {text:?}"))
     }
 
     fn percent_of(text: &str) -> Result<f64, String> {
@@ -797,11 +825,94 @@ mod udp {
         }
     }
 
+    /// How long a datagram may wait for the narrow link before it is lost instead.
+    const QUEUE: Duration = Duration::from_millis(200);
+
+    /// What becomes of a datagram that reaches the link.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Passage {
+        /// The link is free and unlimited.
+        Now,
+        /// Through once its last bit has passed.
+        At(Instant),
+        /// The queue is full.
+        Lost,
+    }
+
+    /// When a link of `bits_per_s` (0: no limit) is through with what it was given.
+    #[derive(Debug, Default)]
+    struct Pace {
+        bits_per_s: u64,
+        free_at: Option<Instant>,
+    }
+
+    impl Pace {
+        fn admit(&mut self, len: usize, now: Instant) -> Passage {
+            if self.bits_per_s == 0 {
+                return Passage::Now;
+            }
+            let starts = self.free_at.map_or(now, |free| free.max(now));
+            if starts - now > QUEUE {
+                return Passage::Lost;
+            }
+            let lasts = Duration::from_nanos(len as u64 * 8 * 1_000_000_000 / self.bits_per_s);
+            self.free_at = Some(starts + lasts);
+            Passage::At(starts + lasts)
+        }
+    }
+
+    /// A datagram waiting for the link.
+    struct Waiting {
+        due: Instant,
+        data: Vec<u8>,
+        client: SocketAddr,
+        upstream: Arc<Upstream>,
+    }
+
+    /// One way of the link.
+    #[derive(Default)]
+    struct Line {
+        pace: Pace,
+        queue: VecDeque<Waiting>,
+    }
+
+    /// One way's line, and what wakes the thread that empties its queue.
+    #[derive(Default)]
+    struct Link {
+        line: Mutex<Line>,
+        changed: Condvar,
+    }
+
+    impl Link {
+        fn line(&self) -> MutexGuard<'_, Line> {
+            self.line
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        /// The rate from now on. Without a limit what waited goes at once.
+        fn set_rate(&self, bits_per_s: u64) {
+            let mut line = self.line();
+            line.pace.bits_per_s = bits_per_s;
+            if bits_per_s == 0 {
+                line.pace.free_at = None;
+                let now = Instant::now();
+                for waiting in &mut line.queue {
+                    waiting.due = now;
+                }
+            }
+            self.changed.notify_one();
+        }
+    }
+
     /// The counts of one way.
     #[derive(Default)]
     struct Counts {
         forwarded: AtomicU64,
+        bytes: AtomicU64,
         lost: AtomicU64,
+        /// Those of `lost` that found the queue full.
+        queue_full: AtomicU64,
     }
 
     /// One client's upstream socket, the port the node sees it on.
@@ -819,6 +930,8 @@ mod udp {
         clients: Mutex<HashMap<SocketAddr, Arc<Upstream>>>,
         up: Counts,
         down: Counts,
+        up_link: Link,
+        down_link: Link,
         stop: AtomicBool,
     }
 
@@ -841,15 +954,106 @@ mod udp {
         pub fn bind(listen: &str, to: SocketAddr, faults: Faults) -> io::Result<Arc<Relay>> {
             let socket = UdpSocket::bind(listen)?;
             socket.set_read_timeout(Some(READ_TIMEOUT))?;
-            Ok(Arc::new(Relay {
+            let relay = Arc::new(Relay {
                 listen: socket,
                 to,
                 faults: Mutex::new(faults),
                 clients: Mutex::new(HashMap::new()),
                 up: Counts::default(),
                 down: Counts::default(),
+                up_link: Link::default(),
+                down_link: Link::default(),
                 stop: AtomicBool::new(false),
-            }))
+            });
+            for up in [true, false] {
+                let emptying = relay.clone();
+                thread::spawn(move || emptying.empty_queue(up));
+            }
+            Ok(relay)
+        }
+
+        fn link(&self, up: bool) -> &Link {
+            if up { &self.up_link } else { &self.down_link }
+        }
+
+        /// Narrows the link to `bits_per_s` the ways `way` covers, 0 for no limit.
+        fn set_rate(&self, bits_per_s: u64, way: Way) {
+            for up in [true, false] {
+                if way.covers(up) {
+                    self.link(up).set_rate(bits_per_s);
+                }
+            }
+            say(format!(
+                "\"event\":\"rate\",\"kbps\":{},\"way\":\"{}\"",
+                bits_per_s / 1_000,
+                way.as_str()
+            ));
+        }
+
+        /// Sends a datagram on, at once or when the narrow link lets it.
+        fn pass(&self, up: bool, data: &[u8], client: SocketAddr, upstream: &Arc<Upstream>) {
+            let counts = if up { &self.up } else { &self.down };
+            let link = self.link(up);
+            let mut line = link.line();
+            let now = Instant::now();
+            let due = match line.pace.admit(data.len(), now) {
+                // Behind what still waits, so that nothing overtakes.
+                Passage::Now if !line.queue.is_empty() => now,
+                Passage::Now => {
+                    drop(line);
+                    self.send(up, data, client, upstream);
+                    return;
+                }
+                Passage::At(due) => due,
+                Passage::Lost => {
+                    counts.lost.fetch_add(1, Ordering::Relaxed);
+                    counts.queue_full.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            };
+            line.queue.push_back(Waiting {
+                due,
+                data: data.to_vec(),
+                client,
+                upstream: upstream.clone(),
+            });
+            link.changed.notify_one();
+        }
+
+        fn send(&self, up: bool, data: &[u8], client: SocketAddr, upstream: &Upstream) {
+            let counts = if up { &self.up } else { &self.down };
+            let _ = if up {
+                upstream.socket.send_to(data, self.to)
+            } else {
+                self.listen.send_to(data, client)
+            };
+            counts.forwarded.fetch_add(1, Ordering::Relaxed);
+            counts.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+
+        /// Sends one way's waiting datagrams as each comes due, until stopped.
+        fn empty_queue(&self, up: bool) {
+            let link = self.link(up);
+            let mut line = link.line();
+            while !self.stop.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                let wait = match line.queue.front() {
+                    Some(first) if first.due <= now => {
+                        // Sent while the line is held, so that nothing overtakes it.
+                        if let Some(first) = line.queue.pop_front() {
+                            self.send(up, &first.data, first.client, &first.upstream);
+                        }
+                        continue;
+                    }
+                    Some(first) => first.due - now,
+                    None => READ_TIMEOUT,
+                };
+                line = link
+                    .changed
+                    .wait_timeout(line, wait)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
+            }
         }
 
         pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -926,13 +1130,12 @@ mod udp {
                     self.up.lost.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                let _ = upstream.socket.send_to(&buffer[..len], self.to);
-                self.up.forwarded.fetch_add(1, Ordering::Relaxed);
+                self.pass(true, &buffer[..len], client, &upstream);
             }
         }
 
         /// From the node to `client`, through its upstream socket, until stopped.
-        fn down(&self, client: SocketAddr, upstream: &Upstream) {
+        fn down(&self, client: SocketAddr, upstream: &Arc<Upstream>) {
             let mut buffer = vec![0u8; 2048];
             while !self.stop.load(Ordering::Relaxed) {
                 let len = match upstream.socket.recv_from(&mut buffer) {
@@ -946,8 +1149,7 @@ mod udp {
                     self.down.lost.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                let _ = self.listen.send_to(&buffer[..len], client);
-                self.down.forwarded.fetch_add(1, Ordering::Relaxed);
+                self.pass(false, &buffer[..len], client, upstream);
             }
         }
 
@@ -979,11 +1181,15 @@ mod udp {
         fn counts(&self) -> String {
             let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
             format!(
-                "\"event\":\"counts\",\"up_forwarded\":{},\"up_lost\":{},\"down_forwarded\":{},\"down_lost\":{}",
+                "\"event\":\"counts\",\"up_forwarded\":{},\"up_lost\":{},\"down_forwarded\":{},\"down_lost\":{},\"up_bytes\":{},\"up_queue_full\":{},\"down_bytes\":{},\"down_queue_full\":{}",
                 take(&self.up.forwarded),
                 take(&self.up.lost),
                 take(&self.down.forwarded),
-                take(&self.down.lost)
+                take(&self.down.lost),
+                take(&self.up.bytes),
+                take(&self.up.queue_full),
+                take(&self.down.bytes),
+                take(&self.down.queue_full)
             )
         }
 
@@ -1041,6 +1247,20 @@ mod udp {
                 window.until.as_millis(),
                 way.as_str()
             ));
+        }
+
+        for (rate, way, span) in args.rates.clone() {
+            let Some(span) = span else {
+                relay.set_rate(rate, way);
+                continue;
+            };
+            let narrowing = relay.clone();
+            thread::spawn(move || {
+                thread::sleep((start + span.from).saturating_duration_since(Instant::now()));
+                narrowing.set_rate(rate, way);
+                thread::sleep((start + span.until).saturating_duration_since(Instant::now()));
+                narrowing.set_rate(0, way);
+            });
         }
 
         let forwarding = relay.clone();
@@ -1127,6 +1347,13 @@ mod udp {
                         });
                         say(format!("\"event\":\"loss_begins\",\"percent\":{percent}"));
                     }),
+                    ["rate", kbps, rest @ ..] if rest.len() <= 1 => {
+                        rate_of(kbps).and_then(|rate| {
+                            let way = rest.first().map_or(Ok(Way::Both), |way| Way::parse(way))?;
+                            commanded.set_rate(rate, way);
+                            Ok(())
+                        })
+                    }
                     [] => Ok(()),
                     _ => Err("unknown command".to_string()),
                 };
@@ -1187,6 +1414,52 @@ mod udp {
             assert!(parse(args("--to n:1 --for 5 --drop 3")).is_err());
             assert!(parse(args("--to n:1 --for 5 --drop 3+1:sideways")).is_err());
             assert!(parse(args("--to n:1 --for 5 --loss 101")).is_err());
+        }
+
+        #[test]
+        fn rates_are_read_with_their_windows_and_ways() {
+            let parsed = parse(args(
+                "--to n:1 --for 60 --rate 2500 --rate 800:down --rate 1200@10+30:up --rate 0",
+            ))
+            .unwrap();
+            let window = Window {
+                from: Duration::from_secs(10),
+                until: Duration::from_secs(40),
+            };
+            assert_eq!(
+                parsed.rates,
+                vec![
+                    (2_500_000, Way::Both, None),
+                    (800_000, Way::Down, None),
+                    (1_200_000, Way::Up, Some(window)),
+                    (0, Way::Both, None),
+                ]
+            );
+            for wrong in ["fast", "-1", "2.5", "100@5", "100:sideways"] {
+                let given = format!("--to n:1 --for 5 --rate {wrong}");
+                assert!(parse(args(&given)).is_err(), "{wrong}");
+            }
+        }
+
+        #[test]
+        fn a_pace_passes_its_rate_holds_200_ms_and_loses_the_rest() {
+            let start = Instant::now();
+            let mut pace = Pace::default();
+            assert_eq!(pace.admit(1_250, start), Passage::Now, "no limit");
+            // 1250 bytes at 1 Mbit/s last 10 ms.
+            pace.bits_per_s = 1_000_000;
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            for n in 1..=21 {
+                assert_eq!(pace.admit(1_250, start), Passage::At(at(10 * n)), "{n}");
+            }
+            assert_eq!(
+                pace.admit(1_250, start),
+                Passage::Lost,
+                "210 ms ahead of it"
+            );
+            assert_eq!(pace.admit(1_250, at(10)), Passage::At(at(220)));
+            // An idle link saves nothing up.
+            assert_eq!(pace.admit(1_250, at(1_000)), Passage::At(at(1_010)));
         }
 
         #[test]
@@ -1271,6 +1544,113 @@ mod udp {
                 .set_read_timeout(Some(Duration::from_millis(300)))
                 .unwrap();
             assert!(client.recv_from(&mut buffer).is_err());
+            relay.stop();
+        }
+
+        /// A relay to a node that only receives, forwarding, and that node.
+        fn relay_to_a_sink() -> (Arc<Relay>, UdpSocket) {
+            let node = UdpSocket::bind("127.0.0.1:0").unwrap();
+            node.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let relay = Relay::bind(
+                "127.0.0.1:0",
+                node.local_addr().unwrap(),
+                Faults::new(Instant::now(), Vec::new(), Vec::new()),
+            )
+            .unwrap();
+            let forwarding = relay.clone();
+            thread::spawn(move || forwarding.up());
+            (relay, node)
+        }
+
+        #[test]
+        fn a_narrow_link_passes_its_rate_within_a_tenth_in_order_and_no_more_than_the_queue_late() {
+            let (relay, node) = relay_to_a_sink();
+            relay.set_rate(2_500_000, Way::Up);
+            let to = relay.local_addr().unwrap();
+            let start = Instant::now();
+            // Two clients offer about 8 Mbit/s together for 2 s.
+            thread::spawn(move || {
+                let clients = [(); 2].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+                let mut datagram = [0u8; 1_000];
+                for n in 0u32..2_000 {
+                    thread::sleep(
+                        (start + Duration::from_millis(u64::from(n)))
+                            .saturating_duration_since(Instant::now()),
+                    );
+                    datagram[..4].copy_from_slice(&n.to_be_bytes());
+                    let since = start.elapsed().as_micros() as u64;
+                    datagram[4..12].copy_from_slice(&since.to_be_bytes());
+                    let _ = clients[n as usize % 2].send_to(&datagram, to);
+                }
+            });
+            let mut buffer = [0u8; 2_048];
+            let (mut first, mut last) = (None, start);
+            let (mut bytes, mut newest, mut latest) = (0, None, Duration::ZERO);
+            node.set_read_timeout(Some(Duration::from_millis(700)))
+                .unwrap();
+            while let Ok((len, _)) = node.recv_from(&mut buffer) {
+                last = Instant::now();
+                let n = u32::from_be_bytes(buffer[..4].try_into().unwrap());
+                assert!(
+                    newest.is_none_or(|newest| n > newest),
+                    "{n} after {newest:?}"
+                );
+                newest = Some(n);
+                let sent = u64::from_be_bytes(buffer[4..12].try_into().unwrap());
+                latest = latest.max(last - start - Duration::from_micros(sent));
+                // What the first one carried passed before the clock started.
+                if first.is_none() {
+                    first = Some(last);
+                } else {
+                    bytes += len;
+                }
+            }
+            relay.stop();
+            let took = (last - first.expect("something came through")).as_secs_f64();
+            let kbps = bytes as f64 * 8.0 / took / 1_000.0;
+            assert!(
+                (2_250.0..=2_750.0).contains(&kbps),
+                "{kbps:.0} kbit/s over {took:.2} s"
+            );
+            assert!(took > 1.5, "{took:.2} s");
+            assert!(
+                latest > Duration::from_millis(150),
+                "the queue filled: {latest:?}"
+            );
+            assert!(latest < Duration::from_millis(300), "{latest:?}");
+            assert!(relay.up.queue_full.load(Ordering::Relaxed) > 500);
+        }
+
+        #[test]
+        fn a_rate_narrows_only_its_way_and_its_end_lets_what_waits_go_at_once() {
+            let (node, _sources) = echo_node();
+            let relay = Relay::bind(
+                "127.0.0.1:0",
+                node,
+                Faults::new(Instant::now(), Vec::new(), Vec::new()),
+            )
+            .unwrap();
+            let forwarding = relay.clone();
+            thread::spawn(move || forwarding.up());
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let to = relay.local_addr().unwrap();
+            let mut buffer = [0u8; 64];
+
+            // 50 bytes at 100 bit/s last 4 s.
+            relay.set_rate(100, Way::Down);
+            client.send_to(&[7; 50], to).unwrap();
+            assert!(client.recv_from(&mut buffer).is_err(), "it waits");
+            assert_eq!(relay.up.forwarded.load(Ordering::Relaxed), 1);
+            assert_eq!(relay.down.forwarded.load(Ordering::Relaxed), 0);
+            relay.set_rate(0, Way::Both);
+            let (len, _) = client.recv_from(&mut buffer).unwrap();
+            assert_eq!(&buffer[..len], &[7; 50]);
+            client.send_to(b"free", to).unwrap();
+            let (len, _) = client.recv_from(&mut buffer).unwrap();
+            assert_eq!(&buffer[..len], b"free");
             relay.stop();
         }
     }

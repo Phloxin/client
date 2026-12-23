@@ -1,4 +1,4 @@
-// Restarting ICE on a receiving or microphone session's transport, after its path died while the
+// Restarting ICE on a receiving, microphone or (in a call) video session's transport, after its path died while the
 // signalling lived: the node gives the transport new ICE credentials (`RestartIce`, answered with
 // `IceRestarted`), the session checks the same pair again with them, and DTLS, SRTP and everything
 // above carry on as they were. The node is ICE-lite and keeps its DTLS through an ICE
@@ -16,7 +16,7 @@
 // A stall shorter than about 2.8 s loses at most four checks in a row and passes unnoticed; with
 // 5 % loss each way a check goes unanswered 9.75 % of the time, and five in a row come about once
 // in 25 hours. The sidecar's `Engine` keeps str0m's timing: this is for the receiving and
-// microphone sessions alone.
+// microphone sessions and for an engine opened in a call.
 
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ pub(crate) struct StunTiming {
     pub retransmits: usize,
 }
 
-/// The receiving and microphone sessions' timing (see the top of this file).
+/// The timing of the sessions of a call (see the top of this file).
 pub(crate) const VOICE_STUN: StunTiming = StunTiming {
     initial_rto: Duration::from_millis(200),
     max_rto: Duration::from_millis(800),
@@ -75,7 +75,7 @@ impl StunTiming {
     }
 }
 
-/// Sets a receiving or microphone session's STUN timing.
+/// Sets the STUN timing of a session of a call.
 pub(crate) fn voice_ice_timing(config: &mut str0m::RtcConfig) {
     #[cfg(test)]
     if let Some(timing) = TEST_TIMING.get() {

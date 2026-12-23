@@ -64,17 +64,17 @@
     "str0m": {
       "flake": false,
       "locked": {
-        "lastModified": 1797454088,
-        "narHash": "sha256-69tv/Z5H06SXzFyrZshn6kjxWLPm3q9s+LXtEFE1j2c=",
+        "lastModified": 1797637971,
+        "narHash": "sha256-A6CMP9a/YxmhBQmr8dktEsURduxSYAF5rqIilCYbNzE=",
         "owner": "Phloxin",
         "repo": "str0m",
-        "rev": "44a6720e8d25b6374af08222e3bba2fcb4e210a8",
+        "rev": "20c7af5ed7fb53d682cd81698e11668528e956c2",
         "type": "github"
       },
       "original": {
         "owner": "Phloxin",
         "repo": "str0m",
-        "rev": "44a6720e8d25b6374af08222e3bba2fcb4e210a8",
+        "rev": "20c7af5ed7fb53d682cd81698e11668528e956c2",
         "type": "github"
       }
     }

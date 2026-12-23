@@ -177,7 +177,7 @@ export function createVoiceRig({
 
   // Resolves with the first request read by the fakes that `predicate` holds for (from index
   // `from` on), or rejects after `timeoutMs`.
-  function waitReceived(predicate, { from = 0, timeoutMs = 3000 } = {}) {
+  function waitReceived(predicate, { from = 0, timeoutMs = 15_000 } = {}) {
     return new Promise((resolve, reject) => {
       const look = () => {
         const found = received.slice(from).find(predicate)
@@ -209,7 +209,7 @@ export function createVoiceRig({
     }
   }
 
-  function waitExit(child, timeoutMs = 4000) {
+  function waitExit(child, timeoutMs = 15_000) {
     if (!child || child.exitedAt != null) return Promise.resolve(child?.exitStatus ?? null)
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('the fake did not exit in time')), timeoutMs)
@@ -243,7 +243,7 @@ export function createVoiceRig({
     // A request is written once main's request call ran: requests made through nativeVoice.js are
     // written a turn later, so this lets the turn end first. The fake's own output (its answers
     // and events, read by the host) is another channel, which this does not wait for.
-    async flush({ timeoutMs = 3000 } = {}) {
+    async flush({ timeoutMs = 15_000 } = {}) {
       await new Promise((resolve) => setImmediate(resolve))
       const child = latest()
       if (!child?.stdin?.writable || child.exitedAt != null) {

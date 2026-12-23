@@ -1,7 +1,8 @@
 // The GPU device of a call's pictures, opened once and shared by every sink's decoder, pool and
-// upload: on Linux FFmpeg's VA-API device on the render node, on Windows a D3D11 device on the
-// system's default adapter with FFmpeg's D3D11VA device context on it. In tests also a device that
-// is none, whose surfaces are pictures in memory.
+// upload: on Linux FFmpeg's VA-API device on the render node, or where that is an NVIDIA GPU's under
+// NVIDIA's own driver its CUDA device, whose pictures are copied into memory; on Windows a D3D11
+// device on the system's default adapter with FFmpeg's D3D11VA device context on it. In tests also a
+// device that is none, whose surfaces are pictures in memory.
 
 use std::sync::{
     Arc,
@@ -11,7 +12,10 @@ use std::sync::{
 use super::DecodeFailure;
 use crate::Error;
 #[cfg(target_os = "linux")]
-use crate::video::ffi::Buffer;
+use crate::video::{
+    ffi::Buffer,
+    linux::nvdec::{self, DecodesOn, NvdecDevice, Opening},
+};
 #[cfg(target_os = "windows")]
 use crate::video::windows::device::{D3d11DeviceAccess, DefaultDevice};
 
@@ -151,7 +155,10 @@ pub(crate) enum Kind {
     /// The D3D11 device on the default adapter, with FFmpeg's D3D11VA device context.
     #[cfg(target_os = "windows")]
     D3d11(Arc<DefaultDevice>),
-    /// CPU-only NV12 pools (used on Linux `nvidia-vaapi-driver` per Ruling 82 and `wl_shm` fallbacks).
+    /// NVDEC on an NVIDIA GPU, its pictures copied into NV12 pools in memory.
+    #[cfg(target_os = "linux")]
+    Nvdec(NvdecDevice),
+    /// CPU-only NV12 pools: everything is decoded in software.
     Cpu,
     /// No GPU: surfaces are pictures in memory, with the same pools, leases and limits as on a
     /// GPU, so that a test sees the bytes a picture was handed on with; with a fake hardware
@@ -172,46 +179,66 @@ unsafe impl Send for VaDevice {}
 unsafe impl Sync for VaDevice {}
 
 impl GpuDevice {
-    /// Opens the device whose surfaces are laid out as `layout`. Touches the GPU (a VA display on
-    /// Linux, a D3D11 device on Windows); makes no surface and opens no decoder.
+    /// Opens the device whose surfaces are laid out as `layout`, each of which another process can
+    /// import (`Surface::export`): on Linux always a VA display, never NVDEC. Touches the GPU (a VA
+    /// display on Linux, a D3D11 device on Windows); makes no surface and opens no decoder.
     pub fn open(layout: SurfaceLayout) -> Result<GpuDevice, DecodeFailure> {
+        #[cfg(target_os = "linux")]
+        {
+            let device = GpuDevice::on_node(crate::video::linux::va::RENDER_NODE, layout).map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
+            tracing::info!(render_node = %crate::video::linux::va::RENDER_NODE.to_string_lossy(), ?layout, "VA display for decoding");
+            Ok(device)
+        }
+        #[cfg(not(target_os = "linux"))]
         GpuDevice::open_on(layout, &DecodeAdapter::System)
     }
 
-    /// As `open`, on the GPU `adapter` names (NT-handle mode on Windows for the frozen sidecar).
+    /// The device on the GPU `adapter` names, for pictures that stay in this process: as `open`,
+    /// but on Linux NVDEC on an NVIDIA GPU, whose pictures are in memory and cannot be exported
+    /// (NT-handle mode on Windows for the frozen sidecar).
     pub fn open_on(layout: SurfaceLayout, adapter: &DecodeAdapter) -> Result<GpuDevice, DecodeFailure> {
         let kind = open_kind(layout, adapter, false).map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
         Ok(GpuDevice { inner: Arc::new(Inner::new(layout, adapter.clone(), kind)) })
     }
 
-    /// CPU-only device decoding everything in software into CPU NV12 pools (`wl_shm` path on
-    /// `nvidia-vaapi-driver` per Ruling 82 and minimal compositors).
+    /// CPU-only device decoding everything in software into CPU NV12 pools, which are shown through
+    /// `wl_shm`: where hardware is turned off, or there is none.
     pub fn software_only() -> GpuDevice {
         GpuDevice { inner: Arc::new(Inner::new(SurfaceLayout::Linear, DecodeAdapter::System, Kind::Cpu)) }
     }
 
+    /// Opens a device whose decoded pictures live in CPU memory and never require DMA-BUF export:
+    /// on Linux, NVDEC when `adapter`'s render node uses NVIDIA's own kernel driver, otherwise
+    /// software decoding into CPU NV12 pools; on other platforms, software decoding.
+    pub fn open_cpu_backed(adapter: &DecodeAdapter) -> GpuDevice {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(node) = render_node(adapter) {
+                let kernel_driver = nvdec::kernel_driver(&node);
+                if nvdec::cpu_backed_uses_nvdec(kernel_driver.as_deref()) {
+                    tracing::info!(render_node = %node.to_string_lossy(), kernel_driver, "NVDEC for decoding with CPU-memory pictures (no DMA-BUF)");
+                    return GpuDevice { inner: Arc::new(Inner::new(SurfaceLayout::Linear, adapter.clone(), Kind::Nvdec(NvdecDevice::new()))) };
+                }
+            }
+            GpuDevice::software_only()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = adapter;
+            GpuDevice::software_only()
+        }
+    }
+
     /// Opens the device for the in-process native video layer:
-    /// - Linux: detects `nvidia-vaapi-driver` via `vaQueryVendorString` and returns
-    ///   `GpuDevice::software_only()` so its DMA-BUFs are never attached (Ruling 82).
+    /// - Linux: a VA display on the render node, or on an NVIDIA GPU under NVIDIA's own driver
+    ///   NVDEC with its pictures in memory: a DMA-BUF of that driver attached to a surface has reset
+    ///   the GPU, so none is ever exported. NVDEC is not asked for anything here: where it cannot be
+    ///   had, a sink's first picture finds out and is decoded in software.
     /// - Windows: opens D3D11 in `same_device_direct` mode (no NT handles, direct slice leasing).
     pub fn open_native(layout: SurfaceLayout, adapter: &DecodeAdapter) -> Result<GpuDevice, DecodeFailure> {
         #[cfg(target_os = "linux")]
         {
-            let node = render_node(adapter).map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
-            let kind = va_kind(&node).map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
-            if let Kind::Va(ref va) = kind {
-                let vendor = crate::video::linux::va::vendor_string(&va.0);
-                if crate::video::linux::va::is_nvidia_vaapi_driver(&vendor) {
-                    tracing::warn!(
-                        render_node = %node.to_string_lossy(),
-                        vendor,
-                        "detected nvidia-vaapi-driver: disabling VA-API DMA-BUF export and using software decode to wl_shm (Ruling 82)"
-                    );
-                    return Ok(GpuDevice::software_only());
-                }
-            }
-            tracing::info!(render_node = %node.to_string_lossy(), ?layout, "VA display for native decoding");
-            Ok(GpuDevice { inner: Arc::new(Inner::new(layout, adapter.clone(), kind)) })
+            GpuDevice::open_on(layout, adapter)
         }
         #[cfg(target_os = "windows")]
         {
@@ -225,11 +252,17 @@ impl GpuDevice {
         }
     }
 
-    /// A device on the VA display of the render node `node`, its opening not logged: for the probe,
-    /// which opens one of its own, and whose tests name a node that does not exist.
+    /// A device on the VA display of the render node `node`, its opening not logged.
     #[cfg(target_os = "linux")]
     pub(crate) fn on_node(node: &std::ffi::CStr, layout: SurfaceLayout) -> Result<GpuDevice, Error> {
-        Ok(GpuDevice { inner: Arc::new(Inner::new(layout, DecodeAdapter::System, va_kind(node)?)) })
+        Ok(GpuDevice { inner: Arc::new(Inner::new(layout, DecodeAdapter::System, Kind::Va(va_device(node)?))) })
+    }
+
+    /// A device that decodes through NVDEC on the CUDA device `make` makes.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn nvdec_made_by(make: fn() -> Result<Buffer, String>) -> GpuDevice {
+        let kind = Kind::Nvdec(NvdecDevice::made_by(make));
+        GpuDevice { inner: Arc::new(Inner::new(SurfaceLayout::Linear, DecodeAdapter::System, kind)) }
     }
 
     /// A device that is none: its surfaces are pictures in memory.
@@ -257,6 +290,19 @@ impl GpuDevice {
         if let Kind::Cpu = self.kind() {
             return Ok(self.clone());
         }
+        // A VA display again: whoever has this device may export its surfaces, which `open_on` does
+        // not promise on an NVIDIA GPU.
+        #[cfg(target_os = "linux")]
+        if let Kind::Va(_) = self.kind() {
+            let kind = render_node(&self.inner.adapter).and_then(|node| va_device(&node)).map(Kind::Va);
+            let kind = kind.map_err(|e| DecodeFailure::Surfaces(e.to_string()))?;
+            return Ok(GpuDevice { inner: Arc::new(Inner::new(self.layout(), self.inner.adapter.clone(), kind)) });
+        }
+        // Its surfaces are in memory: software, which goes on after a stuck decoder, calls no driver.
+        #[cfg(target_os = "linux")]
+        if let Kind::Nvdec(_) = self.kind() {
+            return Ok(self.clone());
+        }
         #[cfg(test)]
         if let Kind::Memory(_) = self.kind() {
             return Ok(self.clone());
@@ -268,8 +314,25 @@ impl GpuDevice {
         GpuDevice::open_on(self.layout(), &self.inner.adapter)
     }
 
+    /// Everything is decoded in software.
     pub fn is_cpu_only(&self) -> bool {
         matches!(self.kind(), Kind::Cpu)
+    }
+
+    /// Whether this device's decoded pictures live in CPU memory (software decode and NVDEC on
+    /// Linux) rather than GPU surfaces that require DMA-BUF or D3D11 import.
+    pub fn outputs_cpu_frames(&self) -> bool {
+        match self.kind() {
+            Kind::Cpu => true,
+            #[cfg(target_os = "linux")]
+            Kind::Nvdec(_) => true,
+            #[cfg(target_os = "linux")]
+            Kind::Va(_) => false,
+            #[cfg(target_os = "windows")]
+            Kind::D3d11(_) => false,
+            #[cfg(test)]
+            Kind::Memory(_) => false,
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -302,6 +365,19 @@ impl GpuDevice {
         self.lost() || self.stuck()
     }
 
+    /// A turn to make a hardware decoder in, which a free that is under way is waited for at most
+    /// `bound` for; `None` when it goes on longer. Only NVDEC's decoders take turns with frees:
+    /// for the others there is always one.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn opening(&self, bound: std::time::Duration) -> Option<Opening> {
+        match self.kind() {
+            Kind::Nvdec(_) => nvdec::freeing().opening(bound),
+            #[cfg(test)]
+            Kind::Memory(Some(test)) => test.freeing().opening(bound),
+            _ => Some(Opening::at_any_time()),
+        }
+    }
+
     /// The layout its surfaces are made in.
     pub fn layout(&self) -> SurfaceLayout {
         self.inner.layout
@@ -329,7 +405,7 @@ impl GpuDevice {
     pub(crate) fn va(&self) -> Option<&Buffer> {
         match self.kind() {
             Kind::Va(va) => Some(&va.0),
-            Kind::Cpu => None,
+            Kind::Nvdec(_) | Kind::Cpu => None,
             #[cfg(test)]
             Kind::Memory(_) => None,
         }
@@ -400,9 +476,22 @@ impl SurfaceLayout {
 #[cfg(target_os = "linux")]
 fn open_kind(layout: SurfaceLayout, adapter: &DecodeAdapter, _same_device_direct: bool) -> Result<Kind, Error> {
     let node = render_node(adapter)?;
-    let kind = va_kind(&node)?;
-    tracing::info!(render_node = %node.to_string_lossy(), ?layout, "VA display for decoding");
-    Ok(kind)
+    let kernel_driver = nvdec::kernel_driver(&node);
+    let found = nvdec::decodes_on(kernel_driver.as_deref(), || {
+        let va = va_device(&node)?;
+        let vendor = crate::video::linux::va::vendor_string(&va.0);
+        Ok((va, vendor))
+    })?;
+    Ok(match found {
+        DecodesOn::Vaapi(va) => {
+            tracing::info!(render_node = %node.to_string_lossy(), kernel_driver, ?layout, "VA display for decoding");
+            Kind::Va(va)
+        }
+        DecodesOn::Nvdec => {
+            tracing::info!(render_node = %node.to_string_lossy(), kernel_driver, "NVDEC for decoding, its pictures in memory");
+            Kind::Nvdec(NvdecDevice::new())
+        }
+    })
 }
 
 /// The render node `adapter` names: the first one for the system's.
@@ -416,12 +505,12 @@ pub(crate) fn render_node(adapter: &DecodeAdapter) -> Result<std::ffi::CString, 
 
 /// FFmpeg's VA-API device on the render node `node`.
 #[cfg(target_os = "linux")]
-fn va_kind(node: &std::ffi::CStr) -> Result<Kind, Error> {
+fn va_device(node: &std::ffi::CStr) -> Result<VaDevice, Error> {
     use crate::video::ffi;
     use ffmpeg_sys_next as ff;
 
     ffi::quiet_logs();
-    Ok(Kind::Va(VaDevice(ffi::device(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, node)?)))
+    Ok(VaDevice(ffi::device(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, node)?))
 }
 
 /// The D3D11 device on the default adapter. The layout says nothing there: a texture shared by an
@@ -482,12 +571,64 @@ mod tests {
         assert!(cpu.stuck() && cpu.unusable());
     }
 
+    #[test]
+    fn outputs_cpu_frames_is_true_for_cpu_and_nvdec_and_false_for_gpu_surfaces() {
+        let cpu = GpuDevice::software_only();
+        assert!(cpu.is_cpu_only());
+        assert!(cpu.outputs_cpu_frames());
+
+        let memory = GpuDevice::memory(SurfaceLayout::DriverDefault);
+        assert!(!memory.outputs_cpu_frames());
+
+        #[cfg(target_os = "linux")]
+        {
+            fn unused_cuda() -> Result<Buffer, String> {
+                Err("not opened in this test".into())
+            }
+            let nvdec = GpuDevice::nvdec_made_by(unused_cuda);
+            assert!(!nvdec.is_cpu_only());
+            assert!(nvdec.outputs_cpu_frames());
+
+            if let Ok(va) = GpuDevice::open(SurfaceLayout::Linear) {
+                assert!(!va.is_cpu_only());
+                assert!(!va.outputs_cpu_frames());
+            }
+        }
+    }
+
+    #[test]
+    fn open_cpu_backed_returns_software_device_for_missing_or_invalid_render_node() {
+        for adapter in [
+            DecodeAdapter::Named("/dev/dri/no-such-render-node".into()),
+            DecodeAdapter::Named("/dev/dri/render\0D128".into()),
+        ] {
+            let dev = GpuDevice::open_cpu_backed(&adapter);
+            assert!(dev.is_cpu_only());
+            assert!(dev.outputs_cpu_frames());
+            assert_eq!(dev.layout(), SurfaceLayout::Linear);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn on_linux_a_named_adapter_is_a_render_nodes_path_and_the_systems_is_the_first_node() {
         assert_eq!(render_node(&DecodeAdapter::System).unwrap().as_c_str(), c"/dev/dri/renderD128");
         assert_eq!(render_node(&DecodeAdapter::Named("/dev/dri/renderD129".into())).unwrap().as_c_str(), c"/dev/dri/renderD129");
         assert!(render_node(&DecodeAdapter::Named("/dev/dri/render\0D129".into())).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_whose_surfaces_can_be_exported_is_opened_afresh_as_one_whatever_the_gpu() {
+        let device = match GpuDevice::open(SurfaceLayout::Linear) {
+            Ok(device) => device,
+            Err(e) => {
+                let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("skipped: a_device_whose_surfaces_can_be_exported_is_opened_afresh_as_one_whatever_the_gpu: no VA display here ({e:?})\n"));
+                return;
+            }
+        };
+        assert!(device.va().is_some());
+        assert!(device.reopen().unwrap().va().is_some());
     }
 
     #[test]

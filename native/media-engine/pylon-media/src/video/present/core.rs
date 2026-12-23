@@ -434,6 +434,7 @@ impl VideoJitter {
         self.entries.push_back((decoded_us, transit));
 
         let base = self.entries.iter().map(|&(_, t)| t).min().unwrap_or(transit);
+        let rise = self.base_us.map_or(0, |before| (base - before).max(0));
         self.base_us = Some(base);
 
         let p95 = if self.entries.len() < 2 {
@@ -446,6 +447,12 @@ impl VideoJitter {
             (*at).min(MAX_OWN_DELAY_US)
         };
         self.jitter_us = p95;
+
+        // After a lasting rise of the path's latency the delay grew by it, over the base of the
+        // pictures from before. Once those leave the window the base rises by it as well: the same
+        // rise counted twice would hold every picture back by it again, a second freeze. So the
+        // delay gives up what the base took over, down to what the pictures in the window need.
+        self.own_delay_us = (self.own_delay_us - rise).max(p95.min(self.own_delay_us));
 
         if p95 >= self.own_delay_us {
             let alpha = 1.0 - (-(elapsed_us as f64) / OWN_DELAY_GROW_TAU_US).exp();

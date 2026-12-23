@@ -181,8 +181,12 @@ pub enum Next {
 /// Sessions made along the way do not end it.
 #[derive(Debug, Clone, Default)]
 pub struct Recovery {
-    /// Attempts scheduled since the last success; the next delay grows with it.
+    /// Attempts scheduled since the last success; a resume's delay grows with it.
     attempts: u32,
+    /// Those of them at a new session; its delay grows with these alone. The resumes that came
+    /// before say nothing about a new session: when the node's hold runs out it is tried from the
+    /// first delay, not from the one the failed resumes grew to.
+    fresh_attempts: u32,
     /// When the outage began, while there is one: the give-up counts from it.
     since: Option<Instant>,
     /// When the session's socket was lost, until a socket carries a session again: the node's
@@ -275,12 +279,19 @@ impl Recovery {
         } else {
             MAX_DELAY
         };
+        let earlier = match kind {
+            Attempt::Resume => self.attempts,
+            Attempt::Fresh => self.fresh_attempts,
+        };
         let delay = if immediate {
             Duration::ZERO
         } else {
-            backoff_delay(self.attempts, cap, jitter)
+            backoff_delay(earlier, cap, jitter)
         };
         self.attempts += 1;
+        if kind == Attempt::Fresh {
+            self.fresh_attempts += 1;
+        }
         let mut at = now + delay;
         // A Resume planned past the hold is pointless: it waits no longer than the hold.
         if kind == Attempt::Resume
@@ -313,6 +324,7 @@ impl Recovery {
     /// starts from the first delay.
     pub fn recovered(&mut self) {
         self.attempts = 0;
+        self.fresh_attempts = 0;
         self.since = None;
         self.held_from = None;
         self.ever_ready = true;

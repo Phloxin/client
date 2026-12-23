@@ -11,6 +11,7 @@
   python3,
   pkg-config,
   libva,
+  libglvnd,
   pipewire,
   libx11,
   libxtst,
@@ -272,6 +273,13 @@ buildNpmPackage {
       ];
     })
   ];
+
+  # The sidecar copied into the app goes through this package's fix-up too, which drops the folder
+  # of libEGL from its run path again (it loads that library when a capture starts and does not
+  # depend on it): put back, or every capture goes through memory.
+  postFixup = ''
+    patchelf --add-rpath ${lib.getLib libglvnd}/lib $out/share/pylon/media-engine/pylon-media-host
+  '';
 
   passthru = {
     inherit

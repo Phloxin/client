@@ -910,6 +910,11 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                 };
                 self.finish(reason, code)
             }
+            // Only an engine opened for a call gives these, and the sidecar opens none.
+            Event::Call(news) => {
+                tracing::warn!(?news, "news of a call from an engine that is in none");
+                Next::Continue
+            }
         }
     }
 
@@ -1304,6 +1309,7 @@ fn main() {
         .with_ansi(false)
         .with_env_filter(filter)
         .init();
+    pylon_media::memory::return_large_blocks_to_the_system();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         crypto = pylon_media::CRYPTO_BACKEND,

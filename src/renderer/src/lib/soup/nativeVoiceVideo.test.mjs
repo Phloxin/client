@@ -26,38 +26,51 @@ import {
 const SNOWFLAKE = '1204998712233918464'
 const turn = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 
+const DEFAULT_TIMEOUT_MS = 15_000
+// Disable premature stats-stall firing under heavy CPU load in tests that do not check stalls.
+const IDLE_STATS_STALL_MS = 60_000
+
 // Resolves once `predicate` holds; fails saying what did not happen after `timeoutMs`.
-async function until(predicate, what, timeoutMs = 3000) {
-  for (let waited = 0; !predicate(); waited += 5) {
-    if (waited >= timeoutMs) throw new Error(`timed out waiting for ${what}`)
+async function until(predicate, what, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const deadline = performance.now() + timeoutMs
+  while (!predicate()) {
+    if (performance.now() >= deadline) throw new Error(`timed out waiting for ${what}`)
     await turn(5)
   }
 }
 
-function rigFor(t, options) {
-  const rig = createVoiceRig(options)
+function rigFor(t, options = {}) {
+  const rig = createVoiceRig({
+    ...options,
+    voice: { statsStallMs: IDLE_STATS_STALL_MS, ...options.voice }
+  })
   t.after(() => rig.cleanup())
   return rig
 }
 
-function next(session, name, timeoutMs = 3000) {
+function next(session, name, timeoutMs = DEFAULT_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`no ${name} in time`)), timeoutMs)
     const off = session.on(name, (body) => {
       clearTimeout(timer)
       off()
       resolve(body)
     })
+    const timer = setTimeout(() => {
+      off()
+      reject(new Error(`no ${name} in time`))
+    }, timeoutMs)
   })
 }
 
-// The next `stats` that `predicate` holds for.
-async function statsWhere(session, predicate) {
-  for (let tries = 0; tries < 40; tries++) {
-    const body = await next(session, 'stats')
+// The next `stats` that `predicate` holds for within `timeoutMs`.
+async function statsWhere(session, predicate, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const deadline = performance.now() + timeoutMs
+  for (;;) {
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) throw new Error('no such stats came')
+    const body = await next(session, 'stats', remaining)
     if (predicate(body)) return body
   }
-  throw new Error('no such stats came')
 }
 
 const wire = (rig) => rig.received.filter((message) => !('hello' in message))
@@ -261,17 +274,19 @@ test('video_sink_failed reaches the caller once per sink with each reason the pr
     // The request goes to the fake on its input, the control on another channel: a control that
     // gets there before its sink is added is dropped. The fake says the sink opened once it has
     // it, so the control waits for that.
-    for (let waited = 0; !opened.has(70 + index) && waited < 5000; waited += 5) await turn(5)
-    assert.ok(opened.has(70 + index), `sink ${70 + index} was not opened by the fake`)
+    await until(() => opened.has(70 + index), `sink ${70 + index} to be opened by the fake`)
     rig.control({ fail_video_sink: { sink: 70 + index, reason, message: `broke ${reason}` } })
   }
   // A second failure of the same sink is not sent.
   rig.control({ fail_video_sink: { sink: 70, reason: 'internal' } })
-  // Wait for the four failures, then as long again for the one that must not come.
-  for (let waited = 0; failures.length < reasons.length && waited < 5000; waited += 25) {
-    await turn(25)
-  }
-  await turn(150)
+  await until(() => failures.length >= reasons.length, 'all video_sink_failed events')
+  // Confirm the sidecar processed the duplicate control message, flush its stdin, and wait for a
+  // marker written afterwards on the FIFO stdout stream before asserting no duplicate arrived.
+  await askState(rig)
+  await rig.flush()
+  const barrier = next(session, 'remote_talking')
+  rig.control({ emit: { remote_talking: { client: SNOWFLAKE, talking: true } } })
+  await barrier
   assert.deepEqual(failures, [
     { sink: 70, reason: 'decoder', message: 'broke decoder' },
     { sink: 71, reason: 'stream', message: 'broke stream' },

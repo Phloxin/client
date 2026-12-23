@@ -35,6 +35,18 @@ pub enum Timer {
     SinkRetry,
     /// The microphone's speaking flags change on their own (a tone's beeps).
     Speaking,
+    /// Periodic 1-second tick expiring overdue incoming and outgoing DM call rings.
+    RingExpiry,
+    /// Stream attenuation release hold timer (800 ms hold before 350 ms release ramp).
+    Attenuation,
+    /// Our share: its lease, its capture, its engine and its path each have a limit.
+    Share,
+    /// Our camera: the same without a lease.
+    Camera,
+    /// The lists an interface picks from, and the look for a followed window.
+    Lists,
+    /// The uplink divided again, and what we send reported, while we send video.
+    Uplink,
 }
 
 /// What acting on a deadline needs of the session.
@@ -51,7 +63,7 @@ pub enum Needs {
 impl Timer {
     /// Every timer, in the order a turn acts on those that are due: what ends the stay or the
     /// session first.
-    pub const ALL: [Timer; 10] = [
+    pub const ALL: [Timer; 16] = [
         Timer::GiveUp,
         Timer::Request,
         Timer::Handshake,
@@ -62,6 +74,12 @@ impl Timer {
         Timer::Call,
         Timer::SinkRetry,
         Timer::Speaking,
+        Timer::RingExpiry,
+        Timer::Attenuation,
+        Timer::Share,
+        Timer::Camera,
+        Timer::Lists,
+        Timer::Uplink,
     ];
 
     fn index(self) -> usize {
@@ -70,7 +88,8 @@ impl Timer {
 
     /// What acting on this deadline needs. A sink made again while no socket carries the session
     /// would be refused by the matcher and lost with its budget; the speaking flags go out on the
-    /// socket, and a resume sends them anew. Everything else is acted on in any phase.
+    /// socket, and a resume sends them anew. Everything else is acted on in any phase: what our share
+    /// and our camera cannot send then they keep until a socket carries the session.
     pub fn needs(self) -> Needs {
         match self {
             Timer::SinkRetry => Needs::AttachedReady,
@@ -82,7 +101,13 @@ impl Timer {
             | Timer::Attempt
             | Timer::Paths
             | Timer::Devices
-            | Timer::Call => Needs::Nothing,
+            | Timer::Call
+            | Timer::RingExpiry
+            | Timer::Attenuation
+            | Timer::Share
+            | Timer::Camera
+            | Timer::Lists
+            | Timer::Uplink => Needs::Nothing,
         }
     }
 }

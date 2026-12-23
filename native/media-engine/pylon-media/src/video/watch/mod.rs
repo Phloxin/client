@@ -12,7 +12,9 @@
 // every sink's decoder shares it. An open that timed out is remembered: every later sink of the
 // call is refused at once with the same text and no thread is started for it, since a driver that
 // hung once is likely to hang again. A lost device is dropped (its sinks fail with it) and the next
-// sink opens a new one. A sink that fails is taken down at once and keeps its last figures, marked
+// sink opens a new one. A device that came with the output is never replaced here, since that output
+// shows no other's surfaces: once it is lost every later sink is refused, until the owner starts anew
+// with a new output and its device. A sink that fails is taken down at once and keeps its last figures, marked
 // failed, until its owner removes it. Nothing here waits without a deadline: the presenter's own
 // waits are bounded, and a stage, whose decoder may be stuck in a driver, is stopped on a thread of
 // its own.
@@ -241,6 +243,8 @@ pub struct WatchedVideo {
     /// How long an open of the device is waited for.
     deadline: Duration,
     device: Option<GpuDevice>,
+    /// `device` came with the output: it is kept when it is lost, and no other is opened.
+    given: bool,
     /// Set once opening the call's device timed out: every later sink of the call is refused at
     /// once with the same text, without starting another thread.
     device_timed_out: Option<String>,
@@ -311,6 +315,7 @@ impl WatchedVideo {
             presenter: Some(presenter),
             open,
             deadline: GPU_DEADLINE,
+            given: device.is_some(),
             device,
             device_timed_out: None,
             notices: Some(notices),
@@ -377,12 +382,16 @@ impl WatchedVideo {
     }
 
     /// The call's GPU device: the one there is, unless lost; else a new one, opened within the
-    /// deadline. Once an open times out, the call remembers it and refuses later sinks at once.
+    /// deadline. Once an open times out, the call remembers it and refuses later sinks at once, as
+    /// it does once a device that came with the output is lost.
     fn device(&mut self) -> Result<GpuDevice, String> {
         if let Some(message) = &self.device_timed_out {
             return Err(message.clone());
         }
         if self.device.as_ref().is_some_and(GpuDevice::unusable) {
+            if self.given {
+                return Err("the GPU device that came with the output is lost or stuck".into());
+            }
             tracing::warn!("the GPU device is unusable (lost or stuck): a new one opens for the next sinks");
             self.device = None;
         }
@@ -493,7 +502,7 @@ impl WatchedVideo {
         sink.last = Some(row);
         sink.failed = Some(reason);
         take_down(self.presenter.as_ref(), sink);
-        if self.device.as_ref().is_some_and(GpuDevice::unusable) {
+        if !self.given && self.device.as_ref().is_some_and(GpuDevice::unusable) {
             tracing::warn!("the GPU device is unusable (lost or stuck): a new one opens for the next sinks");
             self.device = None;
         }

@@ -1,16 +1,20 @@
 // Linux Wayland direct-buffer video layer (guest mode on GPUI's wl_display).
 //
 // Each video tile owns a desynchronized wl_subsurface placed below GPUI's wl_surface with an empty
-// input region and a wp_viewport. Hardware VA-API surfaces are imported once per BufferKey via
+// input region and a wp_viewport. Hardware VA-API surfaces are imported once and kept by BufferKey via
 // non-immediate zwp_linux_buffer_params_v1::create() after verifying the compositor's advertised
 // format/modifier table; CPU-backed NV12 surfaces (such as software decode on nvidia-vaapi-driver
 // or minimal compositors) convert directly into double-buffered wl_shm XRGB8888 memfd pools.
+//
+// A tile that is not visible has no buffer attached and nothing is converted or imported for it;
+// its sink's newest picture is kept and attached as soon as the tile is seen again.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::CString,
     fs,
-    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+    io::ErrorKind,
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::Path,
     ptr,
     sync::{
@@ -33,7 +37,8 @@ use pylon_video_output::{BufferKey, Rect};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
+    backend::WaylandError,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer::{self, WlBuffer},
@@ -67,15 +72,23 @@ use wayland_protocols::wp::{
 };
 
 use crate::{
-    FaultInjection, PlatformLayer, PresentTier, TileId, TilePlacement, VideoLayerConfig,
-    VideoLayerError, VideoLayerStats,
+    Due, FaultInjection, NewestPictures, PlatformLayer, PresentTier, TileId, TilePlacement,
+    TileView, Unshown, VideoLayerConfig, VideoLayerError, VideoLayerStats,
     color::{ColorMatrix, ColorRange, ResolvedColor, nv12_to_xrgb8888, resolve_color},
-    layout::{PhysicalRect, clamp_source_crop, fit_picture, snap_logical_with_underlap},
+    layout::{PhysicalRect, SourceCrop, clamp_source_crop, video_destination},
     stats::AtomicStats,
 };
 
 const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// How long the layer's thread waits at a time for a compositor that has stopped reading.
+const SOCKET_FULL_WAIT: Duration = Duration::from_millis(100);
+
+/// A picture held by the thread's `NewestPictures` and, while the compositor has its buffer, by
+/// its `BufferCache`. One thread has them all: the lock is what makes the handle one that may be
+/// moved to it, and is never waited for.
+type SharedPicture = Arc<Mutex<PresentedFrame>>;
 
 enum Msg {
     Frame {
@@ -96,32 +109,94 @@ struct TileSurface {
     placement: Option<TilePlacement>,
     applied_dst: Option<PhysicalRect>,
     last_visible: Option<Rect>,
-    attached: bool,
-    using_shm: bool,
+    /// The sink whose picture is attached.
+    showing: Option<SinkId>,
     shm_slots: Vec<ShmSlot>,
 }
 
-struct ShmSlot {
-    _pool: WlShmPool,
-    buffer: WlBuffer,
-    ptr: *mut u8,
-    len: usize,
-    width: u32,
-    height: u32,
-    busy: bool,
+impl TileSurface {
+    /// Whether the interface shows the tile.
+    fn seen(&self) -> bool {
+        self.placement
+            .is_some_and(|p| p.visible && p.rect.width > 0.0 && p.rect.height > 0.0)
+    }
+
+    fn detach(&mut self) {
+        if self.showing.take().is_some() {
+            self.surface.attach(None, 0, 0);
+            self.surface.commit();
+        }
+    }
+
+    /// Where a picture whose visible part is `visible` goes, and which part of it is shown.
+    fn destination(
+        &self,
+        visible: Rect,
+        inset: (f32, f32),
+        underlap: i32,
+    ) -> Option<(PhysicalRect, SourceCrop)> {
+        let p = self.placement.filter(|_| self.seen())?;
+        let (dst, crop) = video_destination(p.rect, p.scale, inset, visible, p.fit, underlap);
+        (dst.width > 0 && dst.height > 0).then_some((dst, crop))
+    }
+
+    /// Moves and scales the surface to `dst`; true when the surface is to be committed for it.
+    fn apply_destination(&mut self, dst: PhysicalRect) -> bool {
+        let prev = self.applied_dst.replace(dst);
+        if prev.is_none_or(|o| (o.x, o.y) != (dst.x, dst.y)) {
+            self.subsurface.set_position(dst.x, dst.y);
+        }
+        let resized = prev.is_none_or(|o| (o.width, o.height) != (dst.width, dst.height));
+        if resized {
+            self.viewport.set_destination(dst.width, dst.height);
+        }
+        resized
+    }
+
+    fn shm_slot(&mut self, buffer: &WlBuffer) -> Option<&mut ShmSlot> {
+        self.shm_slots.iter_mut().find(|s| s.buffer == *buffer)
+    }
 }
 
-// SAFETY: ShmSlot owns its mmap region and is accessed solely under the tile mutex / video thread.
-unsafe impl Send for ShmSlot {}
+struct ShmSlot {
+    buffer: WlBuffer,
+    memory: Arc<ShmMemory>,
+    width: u32,
+    height: u32,
+    state: SlotState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Free,
+    /// The video thread writes a picture into its memory.
+    Filling,
+    /// The compositor has its buffer.
+    Shown,
+}
 
 impl Drop for ShmSlot {
     fn drop(&mut self) {
         self.buffer.destroy();
-        if !self.ptr.is_null() && self.len > 0 {
-            // SAFETY: ptr/len came from libc::mmap in create_shm_slot.
-            unsafe {
-                libc::munmap(self.ptr.cast(), self.len);
-            }
+    }
+}
+
+/// The mapped memory of a slot. Whoever writes into it holds it: the slot can go meanwhile, with
+/// its tile, and the memory stays mapped until the writing is done.
+struct ShmMemory {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the memory is written by the video thread alone, and unmapped by the last holder.
+unsafe impl Send for ShmMemory {}
+unsafe impl Sync for ShmMemory {}
+
+impl Drop for ShmMemory {
+    fn drop(&mut self) {
+        // SAFETY: ptr/len came from libc::mmap in create_shm_slot.
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
         }
     }
 }
@@ -170,8 +245,7 @@ impl Shared {
                     placement: None,
                     applied_dst: None,
                     last_visible: None,
-                    attached: false,
-                    using_shm: false,
+                    showing: None,
                     shm_slots: Vec::new(),
                 },
             );
@@ -203,51 +277,73 @@ impl Shared {
     }
 
     fn apply_tile_geometry(&mut self, tile: TileId) {
-        let inset = self.client_inset;
-        let underlap = self.underlap_logical;
         let Some(t) = self.tiles.get_mut(&tile) else {
             return;
         };
-        let Some(p) = t.placement else {
+        if t.placement.is_none() {
             return;
-        };
-        if !p.visible || p.rect.width <= 0.0 || p.rect.height <= 0.0 {
-            if t.attached {
-                t.surface.attach(None, 0, 0);
-                t.surface.commit();
-                t.attached = false;
-            }
+        }
+        if !t.seen() {
+            t.detach();
             t.applied_dst = None;
             return;
         }
-        let container = snap_logical_with_underlap(p.rect, p.scale, inset.0, inset.1, 0);
-        let fitted = if let Some(vis) = t.last_visible {
-            fit_picture(container, vis, p.fit).0
-        } else {
-            container
+        // Before the first picture there is nothing to place.
+        if let Some(visible) = t.last_visible
+            && let Some((dst, _)) = t.destination(visible, self.client_inset, self.underlap_logical)
+            && t.apply_destination(dst)
+            && t.showing.is_some()
+        {
+            t.surface.commit();
+        }
+    }
+
+    /// `sink`'s tile, if it has one.
+    fn tile_of(&mut self, sink: SinkId) -> Option<&mut TileSurface> {
+        self.tiles.get_mut(self.sink_to_tile.get(&sink)?)
+    }
+
+    fn view(&self, sink: SinkId) -> TileView {
+        let tile = self.sink_to_tile.get(&sink);
+        match tile.and_then(|tile| self.tiles.get(tile)) {
+            Some(t) if t.seen() => TileView::Seen {
+                empty: t.showing != Some(sink),
+            },
+            _ => TileView::Unseen,
+        }
+    }
+
+    /// Attaches `buffer`, `size` of whose pixels are new, with a picture of `sink` in the part
+    /// `source` of it, and moves and scales the tile to it. False when the tile is not seen any
+    /// more.
+    fn show(
+        &mut self,
+        sink: SinkId,
+        buffer: &WlBuffer,
+        size: (u32, u32),
+        source: SourceCrop,
+        visible: Rect,
+        feedback: Option<(&WpPresentation, FeedbackMeta)>,
+    ) -> bool {
+        let (inset, underlap, qh) = (self.client_inset, self.underlap_logical, self.qh.clone());
+        let Some(t) = self.tile_of(sink) else {
+            return false;
         };
-        let dst = PhysicalRect {
-            x: fitted.x - underlap,
-            y: fitted.y - underlap,
-            width: fitted.width + 2 * underlap,
-            height: fitted.height + 2 * underlap,
+        let Some((dst, _)) = t.destination(visible, inset, underlap) else {
+            return false;
         };
-        if dst.width <= 0 || dst.height <= 0 {
-            return;
+        t.last_visible = Some(visible);
+        t.apply_destination(dst);
+        t.surface.attach(Some(buffer), 0, 0);
+        t.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        t.viewport
+            .set_source(source.x, source.y, source.width, source.height);
+        if let Some((presentation, meta)) = feedback {
+            presentation.feedback(&t.surface, &qh, meta);
         }
-        let prev = t.applied_dst;
-        let moved = prev.is_none_or(|o| o.x != dst.x || o.y != dst.y);
-        let resized = prev.is_none_or(|o| o.width != dst.width || o.height != dst.height);
-        if moved {
-            t.subsurface.set_position(dst.x, dst.y);
-        }
-        if resized {
-            t.viewport.set_destination(dst.width, dst.height);
-            if t.attached {
-                t.surface.commit();
-            }
-        }
-        t.applied_dst = Some(dst);
+        t.surface.commit();
+        t.showing = Some(sink);
+        true
     }
 
     fn destroy_tile(&mut self, tile: TileId) {
@@ -265,7 +361,7 @@ impl Shared {
             t.viewport.destroy();
             t.subsurface.destroy();
             t.surface.destroy();
-            t.shm_slots.clear();
+            drop(t);
             let _ = self.conn.flush();
         }
     }
@@ -279,6 +375,144 @@ struct FeedbackMeta {
     zero_copy: bool,
 }
 
+/// What the cache needs of a `wl_buffer`.
+trait ImportedBuffer: Clone {
+    /// Its id in the protocol, which no other living object of the connection has.
+    fn protocol_id(&self) -> u32;
+    fn destroy(&self);
+}
+
+impl ImportedBuffer for WlBuffer {
+    fn protocol_id(&self) -> u32 {
+        self.id().protocol_id()
+    }
+
+    fn destroy(&self) {
+        WlBuffer::destroy(self);
+    }
+}
+
+/// The compositor's buffers of the decoded surfaces shown, each imported once and shown again
+/// whenever the decoder puts another picture into its surface.
+///
+/// A buffer is shown once at a time: from `hold` until the compositor's release it keeps its
+/// picture, and with it the surface's lease, and is neither shown again nor destroyed. A surface
+/// shown again before that (a VP9 or AV1 frame can show an existing picture) gets a second buffer:
+/// a release says which buffer is free, not which showing of it, so one on its way for the first
+/// showing would free the surface while the second is on the screen.
+struct BufferCache<B, P> {
+    /// By the buffers' protocol ids.
+    buffers: HashMap<u32, CachedBuffer<B, P>>,
+    /// The pool generation of each sink's newest picture.
+    sink_generation: HashMap<SinkId, u64>,
+}
+
+struct CachedBuffer<B, P> {
+    buffer: B,
+    key: BufferKey,
+    /// The picture the compositor shows or may still read.
+    shown: Option<P>,
+    /// Its generation is over: it is destroyed once released.
+    retired: bool,
+}
+
+impl<B: ImportedBuffer, P> BufferCache<B, P> {
+    fn new() -> Self {
+        Self {
+            buffers: HashMap::new(),
+            sink_generation: HashMap::new(),
+        }
+    }
+
+    /// `sink`'s next picture is of `generation`: the buffers of the one before are retired.
+    fn note_sink_generation(&mut self, sink: SinkId, generation: u64) {
+        if let Some(old) = self.sink_generation.insert(sink, generation)
+            && old != generation
+        {
+            self.retire_generation(old);
+        }
+    }
+
+    fn retire_sink(&mut self, sink: SinkId) {
+        if let Some(old) = self.sink_generation.remove(&sink) {
+            self.retire_generation(old);
+        }
+    }
+
+    /// Destroys the buffers of `generation`: now those the compositor does not have, the others
+    /// when it releases them.
+    fn retire_generation(&mut self, generation: u64) {
+        self.buffers.retain(|_, cached| {
+            if cached.key.pool_generation != generation {
+                return true;
+            }
+            cached.retired = true;
+            if cached.shown.is_none() {
+                cached.buffer.destroy();
+            }
+            cached.shown.is_some()
+        });
+    }
+
+    /// A buffer of the surface `key` that the compositor does not have.
+    fn unused(&self, key: BufferKey) -> Option<B> {
+        self.buffers
+            .values()
+            .find(|cached| cached.key == key && cached.shown.is_none())
+            .map(|cached| cached.buffer.clone())
+    }
+
+    fn insert(&mut self, key: BufferKey, buffer: B) {
+        self.buffers.insert(
+            buffer.protocol_id(),
+            CachedBuffer {
+                buffer,
+                key,
+                shown: None,
+                retired: false,
+            },
+        );
+    }
+
+    /// `buffer` was given to the compositor with `picture` in it.
+    fn hold(&mut self, buffer: &B, picture: P) {
+        if let Some(cached) = self.buffers.get_mut(&buffer.protocol_id()) {
+            cached.shown = Some(picture);
+        }
+    }
+
+    /// The compositor released the buffer `id`; false when it is none of these.
+    fn released(&mut self, id: u32) -> bool {
+        let Some(cached) = self.buffers.get_mut(&id) else {
+            return false;
+        };
+        cached.shown = None;
+        if cached.retired {
+            cached.buffer.destroy();
+            self.buffers.remove(&id);
+        }
+        true
+    }
+
+    /// Destroys every buffer, shown or not: for when the surfaces they are shown on go too.
+    fn clear(&mut self) {
+        for (_, cached) in self.buffers.drain() {
+            cached.buffer.destroy();
+        }
+    }
+}
+
+/// What the compositor offers, bound.
+struct Globals {
+    compositor: WlCompositor,
+    subcompositor: WlSubcompositor,
+    viewporter: WpViewporter,
+    shm: WlShm,
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    presentation: Option<WpPresentation>,
+    color_mgr: Option<WpColorRepresentationManagerV1>,
+}
+
 struct WaylandState {
     stats: Arc<AtomicStats>,
     feedback: Arc<Mutex<Option<Arc<dyn PresentationFeedback>>>>,
@@ -287,14 +521,12 @@ struct WaylandState {
     main_device: Option<u64>,
     supported_color_repr: HashSet<(u32, u32)>,
     clock_id: Option<u32>,
-    dmabuf_buffers: HashMap<BufferKey, WlBuffer>,
-    sink_pool_gen: HashMap<SinkId, u64>,
-    retired_buffers: HashSet<BufferKey>,
-    buffer_id_to_key: HashMap<u32, BufferKey>,
-    shm_buffer_ids: HashMap<u32, (TileId, usize)>,
+    imported: BufferCache<WlBuffer, SharedPicture>,
     shared: Option<Arc<Mutex<Shared>>>,
-    held_by_buffer: HashMap<BufferKey, PresentedFrame>,
     created_buffer: Option<Result<WlBuffer, ()>>,
+    /// Called while a picture is being converted.
+    #[cfg(test)]
+    during_conversion: Option<Box<dyn Fn() + Send>>,
 }
 
 impl WaylandState {
@@ -310,14 +542,11 @@ impl WaylandState {
             main_device: None,
             supported_color_repr: HashSet::new(),
             clock_id: None,
-            dmabuf_buffers: HashMap::new(),
-            sink_pool_gen: HashMap::new(),
-            retired_buffers: HashSet::new(),
-            buffer_id_to_key: HashMap::new(),
-            shm_buffer_ids: HashMap::new(),
+            imported: BufferCache::new(),
             shared: None,
-            held_by_buffer: HashMap::new(),
             created_buffer: None,
+            #[cfg(test)]
+            during_conversion: None,
         }
     }
 
@@ -339,32 +568,75 @@ impl WaylandState {
             None
         }
     }
+}
 
-    fn retire_generation(&mut self, old_gen: u64) {
-        let stale: Vec<BufferKey> =
-            keys_for_generation(self.dmabuf_buffers.keys().copied(), old_gen);
-        for key in stale {
-            if self.held_by_buffer.contains_key(&key) {
-                self.retired_buffers.insert(key);
-            } else if let Some(buf) = self.dmabuf_buffers.remove(&key) {
-                self.buffer_id_to_key.remove(&buf.id().protocol_id());
-                buf.destroy();
+trait DecodeDevice {
+    fn layout(&self) -> SurfaceLayout;
+    fn outputs_cpu_frames(&self) -> bool;
+}
+
+impl DecodeDevice for GpuDevice {
+    fn layout(&self) -> SurfaceLayout {
+        GpuDevice::layout(self)
+    }
+
+    fn outputs_cpu_frames(&self) -> bool {
+        GpuDevice::outputs_cpu_frames(self)
+    }
+}
+
+struct DeviceSelection<D> {
+    device: D,
+    layout: SurfaceLayout,
+    tier: PresentTier,
+    error: Option<String>,
+}
+
+fn select_decode_device<D: DecodeDevice>(
+    force_software: bool,
+    has_nv12_dmabuf: bool,
+    preferred_layout: SurfaceLayout,
+    software_only: impl FnOnce() -> D,
+    open_cpu_backed: impl FnOnce() -> D,
+    open_native: impl FnOnce(SurfaceLayout) -> Result<D, String>,
+) -> DeviceSelection<D> {
+    if force_software {
+        return DeviceSelection {
+            device: software_only(),
+            layout: SurfaceLayout::Linear,
+            tier: PresentTier::WaylandShm,
+            error: None,
+        };
+    }
+    if !has_nv12_dmabuf {
+        return DeviceSelection {
+            device: open_cpu_backed(),
+            layout: SurfaceLayout::Linear,
+            tier: PresentTier::WaylandShm,
+            error: None,
+        };
+    }
+    match open_native(preferred_layout) {
+        Ok(device) => {
+            let tier = if device.outputs_cpu_frames() {
+                PresentTier::WaylandShm
+            } else {
+                PresentTier::WaylandDmaBuf
+            };
+            let layout = device.layout();
+            DeviceSelection {
+                device,
+                layout,
+                tier,
+                error: None,
             }
         }
-    }
-
-    fn note_sink_generation(&mut self, sink: SinkId, pool_generation: u64) {
-        if let Some(old_gen) = self.sink_pool_gen.insert(sink, pool_generation)
-            && old_gen != pool_generation
-        {
-            self.retire_generation(old_gen);
-        }
-    }
-
-    fn retire_sink(&mut self, sink: SinkId) {
-        if let Some(old_gen) = self.sink_pool_gen.remove(&sink) {
-            self.retire_generation(old_gen);
-        }
+        Err(err) => DeviceSelection {
+            device: software_only(),
+            layout: SurfaceLayout::Linear,
+            tier: PresentTier::WaylandShm,
+            error: Some(err),
+        },
     }
 }
 
@@ -401,7 +673,6 @@ impl WaylandVideoLayer {
 
         let stats = Arc::new(AtomicStats::default());
         let feedback = Arc::new(Mutex::new(None));
-        let recovery_reason = Arc::new(Mutex::new(None));
 
         // SAFETY: `wl_display_ptr` is GPUI's live wl_display on this process.
         let backend = unsafe { Backend::from_foreign_display(wl_display_ptr.cast()) };
@@ -458,34 +729,20 @@ impl WaylandVideoLayer {
         let has_nv12_dmabuf =
             dmabuf.is_some() && state.formats.iter().any(|&(fmt, _)| fmt == DRM_FORMAT_NV12);
 
-        let (gpu_device, layout, initial_tier) = if config.force_software || !has_nv12_dmabuf {
-            (
-                Some(GpuDevice::software_only()),
-                SurfaceLayout::Linear,
-                PresentTier::WaylandShm,
-            )
-        } else {
-            match GpuDevice::open_native(config.preferred_layout, &adapter) {
-                Ok(dev) => {
-                    let tier = if dev.is_cpu_only() {
-                        PresentTier::WaylandShm
-                    } else {
-                        PresentTier::WaylandDmaBuf
-                    };
-                    let eff_layout = dev.layout();
-                    (Some(dev), eff_layout, tier)
-                }
-                Err(err) => {
-                    tracing::warn!(%adapter, ?err, "VA-API open failed; falling back to software decode -> wl_shm");
-                    stats.set_last_error(format!("{err:?}"));
-                    (
-                        Some(GpuDevice::software_only()),
-                        SurfaceLayout::Linear,
-                        PresentTier::WaylandShm,
-                    )
-                }
-            }
-        };
+        let selection = select_decode_device(
+            config.force_software,
+            has_nv12_dmabuf,
+            config.preferred_layout,
+            GpuDevice::software_only,
+            || GpuDevice::open_cpu_backed(&adapter),
+            |layout| GpuDevice::open_native(layout, &adapter).map_err(|err| format!("{err:?}")),
+        );
+        if let Some(err) = selection.error {
+            tracing::warn!(%adapter, err, "VA-API open failed; falling back to software decode -> wl_shm");
+            stats.set_last_error(err);
+        }
+        let (gpu_device, layout, initial_tier) =
+            (Some(selection.device), selection.layout, selection.tier);
 
         stats.set_tier(initial_tier);
         stats.set_adapter(format!("{adapter}"));
@@ -497,6 +754,55 @@ impl WaylandVideoLayer {
         let parent = WlSurface::from_id(&conn, parent_id)
             .map_err(|e| VideoLayerError::InitFailed(format!("parent wl_surface proxy: {e}")))?;
 
+        let globals = Globals {
+            compositor,
+            subcompositor,
+            viewporter,
+            shm,
+            dmabuf,
+            presentation,
+            color_mgr,
+        };
+        Self::start(
+            conn,
+            queue,
+            state,
+            globals,
+            parent,
+            config.underlap_logical,
+            gpu_device,
+            adapter,
+            layout,
+        )
+        .map(Arc::new)
+    }
+
+    /// The layer under `parent`, with its thread.
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        conn: Connection,
+        queue: EventQueue<WaylandState>,
+        mut state: WaylandState,
+        globals: Globals,
+        parent: WlSurface,
+        underlap_logical: i32,
+        gpu_device: Option<GpuDevice>,
+        adapter: DecodeAdapter,
+        layout: SurfaceLayout,
+    ) -> Result<Self, VideoLayerError> {
+        let Globals {
+            compositor,
+            subcompositor,
+            viewporter,
+            shm,
+            dmabuf,
+            presentation,
+            color_mgr,
+        } = globals;
+        let qh = queue.handle();
+        let stats = state.stats.clone();
+        let feedback = state.feedback.clone();
+        let recovery_reason = Arc::new(Mutex::new(None));
         let shared = Arc::new(Mutex::new(Shared {
             compositor,
             subcompositor,
@@ -505,7 +811,7 @@ impl WaylandVideoLayer {
             parent,
             qh: qh.clone(),
             conn: conn.clone(),
-            underlap_logical: config.underlap_logical,
+            underlap_logical,
             client_inset: (0.0, 0.0),
             tiles: BTreeMap::new(),
             sink_to_tile: HashMap::new(),
@@ -554,7 +860,7 @@ impl WaylandVideoLayer {
             })
             .map_err(|e| VideoLayerError::InitFailed(format!("spawn wayland thread: {e}")))?;
 
-        Ok(Arc::new(Self {
+        Ok(Self {
             shared,
             stats,
             feedback,
@@ -566,7 +872,7 @@ impl WaylandVideoLayer {
             wake,
             shutdown_called: AtomicBool::new(false),
             thread: Mutex::new(Some(thread)),
-        }))
+        })
     }
 }
 
@@ -587,6 +893,8 @@ impl PlatformLayer for WaylandVideoLayer {
             s.sink_to_tile.remove(&old_sink);
         }
         s.sink_to_tile.insert(sink, tile);
+        // Its newest picture may have come before its tile.
+        wake_eventfd(&self.wake);
     }
 
     fn unbind_tile(&self, tile: TileId) {
@@ -596,25 +904,28 @@ impl PlatformLayer for WaylandVideoLayer {
 
     fn place(&self, tile: TileId, placement: TilePlacement) {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let z_changed = {
+        let (z_changed, unhidden) = {
             let t = s.ensure_tile(tile);
             let z_changed = t.placement.is_none_or(|p| p.z_order != placement.z_order);
+            let was_seen = t.seen();
             t.placement = Some(placement);
-            z_changed
+            (z_changed, t.seen() && !was_seen)
         };
         if z_changed {
             s.restack_tiles();
         }
         s.apply_tile_geometry(tile);
         let _ = s.conn.flush();
+        if unhidden {
+            // The video thread has the picture to show in it.
+            wake_eventfd(&self.wake);
+        }
     }
 
     fn tile_content_size(&self, tile: TileId) -> Option<(u32, u32)> {
         let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = s.tiles.get(&tile)?;
-        if !t.attached {
-            return None;
-        }
+        t.showing?;
         let vis = t.last_visible?;
         if vis.width > 0 && vis.height > 0 {
             Some((vis.width, vis.height))
@@ -746,31 +1057,29 @@ fn run_wayland_loop(
 ) {
     let display_fd = conn.backend().poll_fd().as_raw_fd();
     let mut fail_next_dmabuf = false;
-    let mut pending: BTreeMap<SinkId, (PresentedFrame, Instant)> = BTreeMap::new();
+    let mut pictures: NewestPictures<SharedPicture> = NewestPictures::new();
+    let mut socket_full = false;
 
     loop {
         let mut shutdown = false;
         loop {
             match rx.try_recv() {
                 Ok(Msg::Frame { frame, handout }) => {
-                    let frame = *frame;
-                    if let Some(_old) = pending.insert(frame.picture.sink, (frame, handout)) {
-                        stats
-                            .frames_dropped_superseded
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
+                    let sink = frame.picture.sink;
+                    let picture = Arc::new(Mutex::new(*frame));
+                    let dropped = match pictures.arrived(sink, picture, handout) {
+                        Some(Unshown::Superseded) => &stats.frames_dropped_superseded,
+                        Some(Unshown::Unseen) => &stats.frames_dropped_unplaced,
+                        None => continue,
+                    };
+                    dropped.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(Msg::SinkRemoved(sink)) => {
-                    pending.remove(&sink);
-                    state.retire_sink(sink);
+                    pictures.remove_sink(sink);
+                    state.imported.retire_sink(sink);
                     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(&tile) = s.sink_to_tile.get(&sink)
-                        && let Some(t) = s.tiles.get_mut(&tile)
-                        && t.attached
-                    {
-                        t.surface.attach(None, 0, 0);
-                        t.surface.commit();
-                        t.attached = false;
+                    if let Some(t) = s.tile_of(sink) {
+                        t.detach();
                     }
                     let _ = s.conn.flush();
                 }
@@ -798,30 +1107,62 @@ fn run_wayland_loop(
             break;
         }
 
-        while let Some((sink, (frame, handout))) = pending.pop_first() {
-            present_frame(
-                &conn,
-                &mut queue,
-                &mut state,
-                &shared,
-                dmabuf.as_ref(),
-                &shm,
-                presentation.as_ref(),
-                &qh,
-                sink,
-                frame,
-                handout,
-                &stats,
-                &recovery_reason,
-                &mut fail_next_dmabuf,
-            );
+        // While the compositor takes no more, a picture shown would only be one more request in
+        // line; the newest ones are shown once it reads again.
+        if !socket_full {
+            let due = {
+                let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                pictures.due(Instant::now(), |sink| s.view(sink))
+            };
+            for due in due {
+                let Some(picture) = pictures.picture(due.sink).cloned() else {
+                    continue;
+                };
+                let outcome = present_frame(
+                    &conn,
+                    &mut queue,
+                    &mut state,
+                    &shared,
+                    dmabuf.as_ref(),
+                    &shm,
+                    presentation.as_ref(),
+                    &qh,
+                    due,
+                    &picture,
+                    &stats,
+                    &recovery_reason,
+                    &mut fail_next_dmabuf,
+                );
+                match outcome {
+                    PresentOutcome::Shown => pictures.shown(due.sink),
+                    // Tried again at the event that makes it possible: a buffer's release or the
+                    // tile's next placement.
+                    PresentOutcome::NotNow => pictures.postpone(due.sink, None),
+                    PresentOutcome::Failed => pictures.finish(due.sink),
+                }
+            }
         }
 
-        if let Err(err) = conn.flush() {
-            tracing::warn!(%err, "wayland flush failed");
-            *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(format!("wayland display disconnected: {err}"));
-            break;
+        let flushed = flush_waiting(
+            SOCKET_FULL_WAIT,
+            || conn.flush(),
+            |most| wait_writable(display_fd, most),
+        );
+        match flushed {
+            Flushed::All => socket_full = false,
+            Flushed::SocketFull => {
+                if !socket_full {
+                    stats.socket_full.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!("the compositor reads nothing; the video waits for it");
+                }
+                socket_full = true;
+            }
+            Flushed::Lost(err) => {
+                tracing::warn!(%err, "wayland flush failed");
+                *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("wayland display disconnected: {err}"));
+                break;
+            }
         }
         if let Err(err) = queue.dispatch_pending(&mut state) {
             tracing::warn!(%err, "wayland dispatch failed");
@@ -836,7 +1177,11 @@ fn run_wayland_loop(
         let mut fds = [
             libc::pollfd {
                 fd: display_fd,
-                events: libc::POLLIN,
+                events: if socket_full {
+                    libc::POLLIN | libc::POLLOUT
+                } else {
+                    libc::POLLIN
+                },
                 revents: 0,
             },
             libc::pollfd {
@@ -870,11 +1215,77 @@ fn run_wayland_loop(
     }
 
     // Release cached buffers cleanly on shutdown.
-    state.held_by_buffer.clear();
-    for (_, buf) in state.dmabuf_buffers.drain() {
-        buf.destroy();
-    }
+    state.imported.clear();
     let _ = conn.flush();
+    tracing::info!(stats = ?stats.snapshot(), "the video layer's thread ends");
+}
+
+/// What became of a picture that was due.
+enum PresentOutcome {
+    Shown,
+    /// There is no buffer or no visible tile for it at the moment.
+    NotNow,
+    Failed,
+}
+
+enum Flushed {
+    All,
+    /// The compositor has not read for as long as was waited.
+    SocketFull,
+    Lost(WaylandError),
+}
+
+/// Writes out what was asked of the compositor. A socket that takes no more is no lost compositor,
+/// only one that is not reading: it is waited for, `most` in all. `wait` waits until the socket can
+/// be written, at most as long as it is told, and tells how long that took.
+fn flush_waiting(
+    most: Duration,
+    mut flush: impl FnMut() -> Result<(), WaylandError>,
+    mut wait: impl FnMut(Duration) -> Duration,
+) -> Flushed {
+    let mut left = most;
+    loop {
+        match flush() {
+            Ok(()) => return Flushed::All,
+            Err(err) if !would_block(&err) => return Flushed::Lost(err),
+            Err(_) if left.is_zero() => return Flushed::SocketFull,
+            Err(_) => {}
+        }
+        // A wait that ends at once counts too: this never goes round without end.
+        left = left.saturating_sub(wait(left).max(Duration::from_millis(1)));
+    }
+}
+
+fn would_block(err: &WaylandError) -> bool {
+    matches!(err, WaylandError::Io(err) if err.kind() == ErrorKind::WouldBlock)
+}
+
+fn wait_writable(display_fd: RawFd, most: Duration) -> Duration {
+    let began = Instant::now();
+    let mut fd = libc::pollfd {
+        fd: display_fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd.
+    unsafe { libc::poll(&raw mut fd, 1, most.as_millis().max(1) as libc::c_int) };
+    began.elapsed()
+}
+
+/// `blocking_dispatch`, going on when it finds the socket full.
+fn dispatch_waiting(
+    conn: &Connection,
+    queue: &mut EventQueue<WaylandState>,
+    state: &mut WaylandState,
+) -> Result<(), DispatchError> {
+    loop {
+        match queue.blocking_dispatch(state) {
+            Err(DispatchError::Backend(err)) if would_block(&err) => {
+                wait_writable(conn.backend().poll_fd().as_raw_fd(), SOCKET_FULL_WAIT);
+            }
+            done => return done.map(drop),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -887,77 +1298,49 @@ fn present_frame(
     shm: &WlShm,
     presentation: Option<&WpPresentation>,
     qh: &QueueHandle<WaylandState>,
-    sink: SinkId,
-    frame: PresentedFrame,
-    handout: Instant,
+    due: Due,
+    shared_picture: &SharedPicture,
     stats: &AtomicStats,
     recovery_reason: &Mutex<Option<String>>,
     fail_next_dmabuf: &mut bool,
-) {
+) -> PresentOutcome {
+    let Due { sink, handout } = due;
+    let frame = shared_picture.lock().unwrap_or_else(|e| e.into_inner());
     let picture: &DecodedFrame = &frame.picture;
     let (coded_w, coded_h) = picture.surface.size();
     let visible = picture.visible;
     if coded_w == 0 || coded_h == 0 || visible.width == 0 || visible.height == 0 {
         stats.frames_failed.fetch_add(1, Ordering::Relaxed);
-        return;
+        return PresentOutcome::Failed;
     }
-
-    // Look up tile placement first; drop cleanly if tile is unbound or hidden.
-    let (tile_id, placement, inset, underlap) = {
-        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&tile_id) = s.sink_to_tile.get(&sink) else {
-            stats
-                .frames_dropped_unplaced
-                .fetch_add(1, Ordering::Relaxed);
-            return;
+    let color = resolve_color(picture.color, coded_h);
+    let feedback = |zero_copy| {
+        let meta = FeedbackMeta {
+            sink,
+            frame: frame.frame,
+            handout: handout?,
+            zero_copy,
         };
-        let Some(t) = s.tiles.get_mut(&tile_id) else {
-            stats
-                .frames_dropped_unplaced
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let prev_vis = t.last_visible;
-        t.last_visible = Some(visible);
-        if prev_vis != Some(visible) {
-            let p_copy = t.placement;
-            let _ = p_copy;
-            s.apply_tile_geometry(tile_id);
-        }
-        let Some(t) = s.tiles.get(&tile_id) else {
-            return;
-        };
-        let Some(placement) = t.placement else {
-            stats
-                .frames_dropped_unplaced
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        if !placement.visible || placement.rect.width <= 0.0 || placement.rect.height <= 0.0 {
-            stats
-                .frames_dropped_unplaced
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        (tile_id, placement, s.client_inset, s.underlap_logical)
+        Some((presentation?, meta))
     };
 
-    let container =
-        snap_logical_with_underlap(placement.rect, placement.scale, inset.0, inset.1, underlap);
-    let (dst, raw_crop) = fit_picture(container, visible, placement.fit);
-    if dst.width <= 0 || dst.height <= 0 {
-        stats
-            .frames_dropped_unplaced
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+    let raw_crop = {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let (inset, underlap) = (s.client_inset, s.underlap_logical);
+        let destination = s
+            .tile_of(sink)
+            .and_then(|t| t.destination(visible, inset, underlap));
+        let Some((_, crop)) = destination else {
+            return PresentOutcome::NotNow;
+        };
+        crop
+    };
     let Some(crop) = clamp_source_crop(raw_crop, coded_w, coded_h) else {
         stats.frames_failed.fetch_add(1, Ordering::Relaxed);
-        return;
+        return PresentOutcome::Failed;
     };
-    let color = resolve_color(picture.color, coded_h);
 
-    // Path A: CPU-backed NV12 planes -> wl_shm XRGB8888 (Ruling 82 NVIDIA Linux & software fallback).
+    // Path A: CPU-backed NV12 planes -> wl_shm XRGB8888 (NVIDIA on Linux and software fallback).
     if let Some(planes) = picture.surface.cpu_nv12() {
         let crop_x = (crop.x.floor() as usize).min(coded_w as usize - 1);
         let crop_y = (crop.y.floor() as usize).min(coded_h as usize - 1);
@@ -966,38 +1349,33 @@ fn present_frame(
         let crop_h =
             (crop.height.round() as usize).clamp(1, (coded_h as usize).saturating_sub(crop_y));
 
-        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(t) = s.tiles.get_mut(&tile_id) else {
-            return;
-        };
-        // Destroy any YCbCr color representation object before attaching an RGB buffer so the
-        // compositor never raises wp_color_representation_surface_v1::error::pixel_format.
-        if let Some(cs) = t.color_surface.take() {
-            cs.destroy();
-            t.color_applied = None;
-        }
-        t.using_shm = true;
-
-        let slot_idx = match acquire_shm_slot(
-            t,
-            tile_id,
-            crop_w as u32,
-            crop_h as u32,
-            shm,
-            qh,
-            &mut state.shm_buffer_ids,
-        ) {
-            Ok(idx) => idx,
-            Err(err) => {
-                stats.frames_failed.fetch_add(1, Ordering::Relaxed);
-                stats.set_last_error(err);
-                return;
+        let (buffer, memory) = {
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(t) = s.tile_of(sink) else {
+                return PresentOutcome::NotNow;
+            };
+            match acquire_shm_slot(t, crop_w as u32, crop_h as u32, shm, qh) {
+                Ok(Some(slot)) => {
+                    slot.state = SlotState::Filling;
+                    (slot.buffer.clone(), slot.memory.clone())
+                }
+                Ok(None) => return PresentOutcome::NotNow,
+                Err(err) => {
+                    stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+                    stats.set_last_error(err);
+                    return PresentOutcome::Failed;
+                }
             }
         };
-        let slot = &mut t.shm_slots[slot_idx];
-        // SAFETY: `slot.ptr` points to `slot.len >= crop_w * crop_h * 4` writable bytes and is not
-        // busy (`wl_buffer.release` already returned).
-        let dst_slice = unsafe { std::slice::from_raw_parts_mut(slot.ptr, crop_w * crop_h * 4) };
+        #[cfg(test)]
+        if let Some(hook) = &state.during_conversion {
+            hook();
+        }
+        // Without the lock, which the interface's thread takes at every paint: a large picture
+        // takes longer than a paint has.
+        // SAFETY: the memory is `crop_w * crop_h * 4` writable bytes, mapped while `memory` is
+        // held; only this thread writes into it, and the compositor does not have its buffer.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(memory.ptr, memory.len) };
         nv12_to_xrgb8888(
             planes.y,
             planes.y_stride,
@@ -1008,61 +1386,76 @@ fn present_frame(
             crop_w,
             crop_h,
             color,
-            dst_slice,
+            pixels,
         );
-        slot.busy = true;
-        let buffer = slot.buffer.clone();
-        t.surface.attach(Some(&buffer), 0, 0);
-        t.surface.damage_buffer(0, 0, crop_w as i32, crop_h as i32);
-        t.viewport
-            .set_source(0.0, 0.0, crop_w as f64, crop_h as f64);
-        t.viewport.set_destination(dst.width, dst.height);
-        if let Some(pres) = presentation {
-            pres.feedback(
-                &t.surface,
-                qh,
-                FeedbackMeta {
-                    sink,
-                    frame: frame.frame,
-                    handout,
-                    zero_copy: false,
-                },
-            );
+
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        // The tile may have gone meanwhile, and another one taken its place.
+        let Some(t) = s.tile_of(sink).filter(|t| {
+            let mut slots = t.shm_slots.iter();
+            slots.any(|slot| slot.buffer == buffer)
+        }) else {
+            return PresentOutcome::NotNow;
+        };
+        // Destroy any YCbCr color representation object before attaching an RGB buffer so the
+        // compositor never raises wp_color_representation_surface_v1::error::pixel_format.
+        if let Some(cs) = t.color_surface.take() {
+            cs.destroy();
+            t.color_applied = None;
         }
-        t.surface.commit();
-        t.attached = true;
+        let source = SourceCrop {
+            x: 0.0,
+            y: 0.0,
+            width: crop_w as f64,
+            height: crop_h as f64,
+        };
+        let size = (crop_w as u32, crop_h as u32);
+        let shown = s.show(sink, &buffer, size, source, visible, feedback(false));
+        if let Some(slot) = s.tile_of(sink).and_then(|t| t.shm_slot(&buffer)) {
+            slot.state = if shown {
+                SlotState::Shown
+            } else {
+                SlotState::Free
+            };
+        }
         drop(s);
+        if !shown {
+            return PresentOutcome::NotNow;
+        }
         let _ = conn.flush();
         stats.set_tier(PresentTier::WaylandShm);
-        stats.frames_presented.fetch_add(1, Ordering::Relaxed);
-        return;
+        stats.count_shown(handout.is_none());
+        return PresentOutcome::Shown;
     }
 
     // Path B: VA-API NV12 DMA-BUF zero-copy import cached by BufferKey.
     let key = picture.surface.buffer_key();
-    state.note_sink_generation(sink, key.pool_generation);
+    state
+        .imported
+        .note_sink_generation(sink, key.pool_generation);
 
-    if *fail_next_dmabuf || !state.dmabuf_buffers.contains_key(&key) {
+    let mut unused = state.imported.unused(key);
+    if *fail_next_dmabuf || unused.is_none() {
         if *fail_next_dmabuf {
             *fail_next_dmabuf = false;
             stats.frames_failed.fetch_add(1, Ordering::Relaxed);
             stats.set_last_error("injected DMA-BUF import failure");
             *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some("injected DMA-BUF import failure".into());
-            return;
+            return PresentOutcome::Failed;
         }
         let Some(dmabuf) = dmabuf else {
             stats.frames_failed.fetch_add(1, Ordering::Relaxed);
             *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some("compositor lacks zwp_linux_dmabuf_v1".into());
-            return;
+            return PresentOutcome::Failed;
         };
         let handle = match picture.surface.export() {
             Ok(h) => h,
             Err(err) => {
                 stats.frames_failed.fetch_add(1, Ordering::Relaxed);
                 stats.set_last_error(format!("DMA-BUF export failed: {err}"));
-                return;
+                return PresentOutcome::Failed;
             }
         };
         let SurfaceHandle::DmaBuf {
@@ -1079,7 +1472,7 @@ fn present_frame(
             stats.frames_failed.fetch_add(1, Ordering::Relaxed);
             stats.set_last_error(msg.clone());
             *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
-            return;
+            return PresentOutcome::Failed;
         }
 
         let params = dmabuf.create_params(qh, ());
@@ -1103,23 +1496,21 @@ fn present_frame(
         );
         state.created_buffer = None;
         while state.created_buffer.is_none() {
-            if let Err(err) = queue.blocking_dispatch(state) {
+            if let Err(err) = dispatch_waiting(conn, queue, state) {
                 params.destroy();
                 stats.frames_failed.fetch_add(1, Ordering::Relaxed);
                 stats.set_last_error(format!("wayland dispatch during import: {err}"));
                 *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(format!("wayland dispatch during import: {err}"));
-                return;
+                return PresentOutcome::Failed;
             }
         }
         params.destroy();
         match state.created_buffer.take() {
             Some(Ok(buffer)) => {
                 stats.wl_buffer_imports.fetch_add(1, Ordering::Relaxed);
-                state
-                    .buffer_id_to_key
-                    .insert(buffer.id().protocol_id(), key);
-                state.dmabuf_buffers.insert(key, buffer);
+                state.imported.insert(key, buffer.clone());
+                unused = Some(buffer);
             }
             _ => {
                 let msg = format!("compositor refused DMA-BUF import (modifier {modifier:#x})");
@@ -1127,22 +1518,21 @@ fn present_frame(
                 stats.frames_failed.fetch_add(1, Ordering::Relaxed);
                 stats.set_last_error(msg.clone());
                 *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
-                return;
+                return PresentOutcome::Failed;
             }
         }
     }
 
-    let Some(buffer) = state.dmabuf_buffers.get(&key).cloned() else {
-        return;
+    let Some(buffer) = unused else {
+        return PresentOutcome::Failed;
     };
     let color_repr = state.supports_color_repr(color);
     {
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
         let color_mgr = s.color_mgr.clone();
-        let Some(t) = s.tiles.get_mut(&tile_id) else {
-            return;
+        let Some(t) = s.tile_of(sink).filter(|t| t.seen()) else {
+            return PresentOutcome::NotNow;
         };
-        t.using_shm = false;
         if let (Some(mgr), Some((coeffs, range))) = (color_mgr, color_repr)
             && t.color_applied != Some(color)
         {
@@ -1152,70 +1542,46 @@ fn present_frame(
             cs.set_coefficients_and_range(coeffs, range);
             t.color_applied = Some(color);
         }
-        t.surface.attach(Some(&buffer), 0, 0);
-        t.surface
-            .damage_buffer(0, 0, coded_w as i32, coded_h as i32);
-        t.viewport
-            .set_source(crop.x, crop.y, crop.width, crop.height);
-        t.viewport.set_destination(dst.width, dst.height);
-        if let Some(pres) = presentation {
-            pres.feedback(
-                &t.surface,
-                qh,
-                FeedbackMeta {
-                    sink,
-                    frame: frame.frame,
-                    handout,
-                    zero_copy: true,
-                },
-            );
+        let size = (coded_w, coded_h);
+        if !s.show(sink, &buffer, size, crop, visible, feedback(true)) {
+            return PresentOutcome::NotNow;
         }
-        t.surface.commit();
-        t.attached = true;
     }
     let _ = conn.flush();
-    state.held_by_buffer.insert(key, frame);
+    state.imported.hold(&buffer, shared_picture.clone());
     stats.set_tier(PresentTier::WaylandDmaBuf);
-    stats.frames_presented.fetch_add(1, Ordering::Relaxed);
+    stats.count_shown(handout.is_none());
+    PresentOutcome::Shown
 }
 
-fn acquire_shm_slot(
-    tile: &mut TileSurface,
-    tile_id: TileId,
+/// A slot of `width` by `height` that the compositor does not have; none while it has them all.
+fn acquire_shm_slot<'a>(
+    tile: &'a mut TileSurface,
     width: u32,
     height: u32,
     shm: &WlShm,
     qh: &QueueHandle<WaylandState>,
-    shm_map: &mut HashMap<u32, (TileId, usize)>,
-) -> Result<usize, String> {
-    if let Some(idx) = tile
-        .shm_slots
+) -> Result<Option<&'a mut ShmSlot>, String> {
+    let slots = &mut tile.shm_slots;
+    let free = |s: &ShmSlot| s.state == SlotState::Free;
+    let fitting = slots
         .iter()
-        .position(|s| !s.busy && s.width == width && s.height == height)
+        .position(|s| free(s) && s.width == width && s.height == height);
+    let idx = if let Some(idx) = fitting {
+        idx
+    } else if slots.len() >= 2
+        && let Some(idx) = slots.iter().position(free)
     {
-        return Ok(idx);
-    }
-    // Reclaim any non-busy slot of a different size before creating a new one (double-buffered).
-    if tile.shm_slots.len() >= 2
-        && let Some(idx) = tile.shm_slots.iter().position(|s| !s.busy)
-    {
-        let old_id = tile.shm_slots[idx].buffer.id().protocol_id();
-        shm_map.remove(&old_id);
-        tile.shm_slots[idx] = create_shm_slot(width, height, shm, qh)?;
-        shm_map.insert(
-            tile.shm_slots[idx].buffer.id().protocol_id(),
-            (tile_id, idx),
-        );
-        return Ok(idx);
-    }
-    if tile.shm_slots.len() < 3 {
-        let idx = tile.shm_slots.len();
-        let slot = create_shm_slot(width, height, shm, qh)?;
-        shm_map.insert(slot.buffer.id().protocol_id(), (tile_id, idx));
-        tile.shm_slots.push(slot);
-        return Ok(idx);
-    }
-    Err("all wl_shm buffers are still busy".into())
+        // One of a different size gives way before a third is made.
+        slots[idx] = create_shm_slot(width, height, shm, qh)?;
+        idx
+    } else if slots.len() < 3 {
+        slots.push(create_shm_slot(width, height, shm, qh)?);
+        slots.len() - 1
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(&mut slots[idx]))
 }
 
 fn create_shm_slot(
@@ -1264,14 +1630,15 @@ fn create_shm_slot(
         qh,
         (),
     );
+    // The buffer keeps what it needs of the pool; nothing else would ever tell the compositor to
+    // let go of the pool's own hold on the memory.
+    pool.destroy();
     Ok(ShmSlot {
-        _pool: pool,
         buffer,
-        ptr,
-        len,
+        memory: Arc::new(ShmMemory { ptr, len }),
         width,
         height,
-        busy: false,
+        state: SlotState::Free,
     })
 }
 
@@ -1295,15 +1662,6 @@ fn wake_eventfd(fd: &OwnedFd) {
     unsafe {
         let _ = libc::write(fd.as_raw_fd(), (&raw const one).cast(), 8);
     }
-}
-
-pub(crate) fn keys_for_generation(
-    keys: impl IntoIterator<Item = BufferKey>,
-    old_gen: u64,
-) -> Vec<BufferKey> {
-    keys.into_iter()
-        .filter(|k| k.pool_generation == old_gen)
-        .collect()
 }
 
 /// Checks whether `(fourcc, modifier)` is advertised in the compositor's format/modifier table.
@@ -1574,25 +1932,16 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
             .stats
             .wl_buffer_releases
             .fetch_add(1, Ordering::Relaxed);
-        let id = buffer.id().protocol_id();
-        if let Some(&key) = state.buffer_id_to_key.get(&id) {
-            state.held_by_buffer.remove(&key);
-            if state.retired_buffers.remove(&key)
-                && let Some(buf) = state.dmabuf_buffers.remove(&key)
-            {
-                state.buffer_id_to_key.remove(&id);
-                buf.destroy();
-            }
+        if state.imported.released(buffer.id().protocol_id()) {
             return;
         }
-        if let Some(&(tile_id, slot_idx)) = state.shm_buffer_ids.get(&id)
-            && let Some(shared) = &state.shared
-        {
+        if let Some(shared) = &state.shared {
             let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = s.tiles.get_mut(&tile_id)
-                && let Some(slot) = t.shm_slots.get_mut(slot_idx)
+            let mut tiles = s.tiles.values_mut();
+            if let Some(slot) = tiles.find_map(|t| t.shm_slot(buffer))
+                && slot.state == SlotState::Shown
             {
-                slot.busy = false;
+                slot.state = SlotState::Free;
             }
         }
     }
@@ -1683,7 +2032,19 @@ impl Dispatch<WpPresentationFeedback, FeedbackMeta> for WaylandState {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::RefCell,
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        rc::Rc,
+    };
+
+    use pylon_media::video::decode::{ColorDescription, Nv12Picture, UploadPool};
+    use wayland_backend::protocol::{ArgumentType, Interface};
+    use wayland_client::protocol::wl_display::WlDisplay;
+
     use super::*;
+    use crate::{LogicalRect, ScaleFit};
 
     #[test]
     fn dmabuf_format_table_parser_decodes_sixteen_byte_entries() {
@@ -1708,29 +2069,152 @@ mod tests {
         assert!(!dmabuf_format_supported(&set, DRM_FORMAT_NV12, 999));
     }
 
+    /// A buffer of a compositor that is not there: it says when it is destroyed.
+    #[derive(Clone)]
+    struct FakeBuffer {
+        id: u32,
+        destroyed: Rc<RefCell<Vec<u32>>>,
+    }
+
+    impl ImportedBuffer for FakeBuffer {
+        fn protocol_id(&self) -> u32 {
+            self.id
+        }
+
+        fn destroy(&self) {
+            self.destroyed.borrow_mut().push(self.id);
+        }
+    }
+
+    /// The cache as the present path uses it, with the buffers the compositor was given.
+    struct Screen {
+        cache: BufferCache<FakeBuffer, Rc<()>>,
+        imports: u32,
+        destroyed: Rc<RefCell<Vec<u32>>>,
+    }
+
+    impl Screen {
+        fn new() -> Screen {
+            Screen {
+                cache: BufferCache::new(),
+                imports: 0,
+                destroyed: Rc::default(),
+            }
+        }
+
+        /// Shows a picture in the surface `key` of `sink`: the id of the buffer it is shown in, and
+        /// the picture's lease, whose count says whether the cache still holds it.
+        fn show(&mut self, sink: u64, key: BufferKey) -> (u32, Rc<()>) {
+            let sink = SinkId(sink);
+            self.cache.note_sink_generation(sink, key.pool_generation);
+            let buffer = self.cache.unused(key).unwrap_or_else(|| {
+                self.imports += 1;
+                let buffer = FakeBuffer {
+                    id: self.imports,
+                    destroyed: self.destroyed.clone(),
+                };
+                self.cache.insert(key, buffer.clone());
+                buffer
+            });
+            let picture = Rc::new(());
+            self.cache.hold(&buffer, picture.clone());
+            (buffer.id, picture)
+        }
+
+        fn destroyed(&self) -> Vec<u32> {
+            self.destroyed.borrow().clone()
+        }
+    }
+
+    fn key(pool_generation: u64, surface_id: u32) -> BufferKey {
+        BufferKey {
+            pool_generation,
+            surface_id,
+            coded_width: 1280,
+            coded_height: 720,
+        }
+    }
+
+    fn held(picture: &Rc<()>) -> bool {
+        Rc::strong_count(picture) > 1
+    }
+
     #[test]
-    fn multi_sink_same_size_generations_do_not_evict_each_other() {
-        let k1 = BufferKey {
-            pool_generation: 1,
-            surface_id: 0,
-            coded_width: 1280,
-            coded_height: 720,
-        };
-        let k2 = BufferKey {
-            pool_generation: 2,
-            surface_id: 0,
-            coded_width: 1280,
-            coded_height: 720,
-        };
-        let k3 = BufferKey {
-            pool_generation: 3,
-            surface_id: 1,
-            coded_width: 1280,
-            coded_height: 720,
-        };
-        // Only the explicitly retired old generation is returned; sibling sinks stay cached.
-        assert_eq!(keys_for_generation([k1, k2, k3], 1), vec![k1]);
-        assert!(keys_for_generation([k2, k3], 1).is_empty());
+    fn pictures_cycling_through_a_pool_are_imported_once_per_surface() {
+        const POOL: u32 = 7;
+        let mut screen = Screen::new();
+        let mut on_screen: Option<u32> = None;
+        for n in 0..300 {
+            let (id, picture) = screen.show(1, key(1, n % POOL));
+            assert!(held(&picture));
+            // The compositor lets a picture go once the next one is on the screen.
+            if let Some(before) = on_screen.replace(id) {
+                assert!(screen.cache.released(before));
+            }
+        }
+        assert_eq!(screen.imports, POOL);
+        assert_eq!(screen.destroyed(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_new_generation_destroys_the_old_ones_buffers_each_only_once_released() {
+        let mut screen = Screen::new();
+        let (free, _) = screen.show(1, key(1, 0));
+        let (shown, picture) = screen.show(1, key(1, 1));
+        screen.cache.released(free);
+
+        screen.show(1, key(2, 0));
+        assert_eq!(screen.destroyed(), vec![free], "the one shown is kept");
+        assert!(held(&picture));
+
+        screen.show(1, key(2, 1));
+        assert_eq!(screen.destroyed(), vec![free]);
+
+        assert!(screen.cache.released(shown));
+        assert_eq!(screen.destroyed(), vec![free, shown]);
+        assert!(!held(&picture));
+        assert!(!screen.cache.released(shown), "it is forgotten");
+    }
+
+    #[test]
+    fn a_removed_sink_destroys_its_buffers_each_only_once_released_and_no_other_sinks() {
+        let mut screen = Screen::new();
+        let (free, _) = screen.show(1, key(1, 0));
+        let (shown, _) = screen.show(1, key(1, 1));
+        let (other, _) = screen.show(2, key(2, 0));
+        screen.cache.released(free);
+        screen.cache.released(other);
+
+        screen.cache.retire_sink(SinkId(1));
+        assert_eq!(screen.destroyed(), vec![free]);
+        screen.cache.released(shown);
+        assert_eq!(screen.destroyed(), vec![free, shown]);
+        assert_eq!(screen.show(2, key(2, 0)).0, other, "still cached");
+    }
+
+    #[test]
+    fn a_surface_shown_again_before_its_release_stays_held_until_its_last_showing_is_released() {
+        let mut screen = Screen::new();
+        // The release of the first showing is on its way when the surface is shown again.
+        let (first, _) = screen.show(1, key(1, 0));
+        let (between, _) = screen.show(1, key(1, 1));
+        let (again, picture) = screen.show(1, key(1, 0));
+        screen.cache.released(first);
+        screen.cache.released(between);
+        assert!(
+            held(&picture),
+            "the picture on the screen gave its surface back"
+        );
+
+        screen.show(1, key(2, 0));
+        assert!(
+            !screen.destroyed().contains(&again),
+            "destroyed on the screen"
+        );
+        screen.cache.released(again);
+        assert!(screen.destroyed().contains(&again));
+        assert!(!held(&picture));
+        assert_eq!(screen.imports, 4);
     }
 
     #[test]
@@ -1746,5 +2230,793 @@ mod tests {
             Some("/dev/dri/renderD128")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The other end of the layer's socket: a compositor that shows nothing, and tells what it was
+    /// asked for by reading the requests off the wire.
+    struct Compositor {
+        socket: UnixStream,
+        unread: Vec<u8>,
+        objects: HashMap<u32, &'static Interface>,
+        requests: Vec<Request>,
+    }
+
+    /// One request: whose, which, and its arguments that are numbers (an object's or a new object's
+    /// id among them), in their order.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Request {
+        object: u32,
+        interface: &'static str,
+        name: &'static str,
+        numbers: Vec<i32>,
+    }
+
+    impl Compositor {
+        fn new(socket: UnixStream) -> Compositor {
+            socket.set_nonblocking(true).unwrap();
+            Compositor {
+                socket,
+                unread: Vec::new(),
+                objects: HashMap::from([(1, WlDisplay::interface())]),
+                requests: Vec::new(),
+            }
+        }
+
+        /// Reads what the layer has written so far.
+        fn read(&mut self) {
+            let mut chunk = [0u8; 65536];
+            while let Ok(n) = self.socket.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                self.unread.extend_from_slice(&chunk[..n]);
+            }
+            let mut at = 0;
+            while self.unread.len() >= at + 8 {
+                let word = |i: usize| {
+                    u32::from_ne_bytes(self.unread[at + 4 * i..at + 4 * i + 4].try_into().unwrap())
+                };
+                let (object, size, opcode) = (word(0), (word(1) >> 16) as usize, word(1) & 0xffff);
+                if self.unread.len() < at + size {
+                    break;
+                }
+                let body: Vec<u32> = (2..size / 4).map(word).collect();
+                at += size;
+                self.request(object, opcode as usize, &body);
+            }
+            self.unread.drain(..at);
+        }
+
+        fn request(&mut self, object: u32, opcode: usize, body: &[u32]) {
+            let interface = self.objects[&object];
+            let desc = &interface.requests[opcode];
+            let mut numbers = Vec::new();
+            if interface.name == "wl_registry" {
+                // name, interface (its length, then its bytes padded to words), version, new id.
+                let bytes: Vec<u8> = body[2..].iter().flat_map(|w| w.to_ne_bytes()).collect();
+                let bound = &bytes[..body[1] as usize - 1];
+                let known: [&'static Interface; 6] = [
+                    WlCompositor::interface(),
+                    WlSubcompositor::interface(),
+                    WpViewporter::interface(),
+                    WlShm::interface(),
+                    WpPresentation::interface(),
+                    ZwpLinuxDmabufV1::interface(),
+                ];
+                let bound = known.into_iter().find(|i| i.name.as_bytes() == bound);
+                self.objects.insert(
+                    *body.last().unwrap(),
+                    bound.expect("an interface bound here"),
+                );
+            } else {
+                let mut words = body.iter();
+                for argument in desc.signature {
+                    match argument {
+                        // It comes beside the bytes.
+                        ArgumentType::Fd => continue,
+                        ArgumentType::NewId => {
+                            let id = *words.next().unwrap();
+                            self.objects.insert(id, desc.child_interface.unwrap());
+                            numbers.push(id as i32);
+                        }
+                        ArgumentType::Str(_) | ArgumentType::Array => unreachable!("none is sent"),
+                        _ => numbers.push(*words.next().unwrap() as i32),
+                    }
+                }
+            }
+            self.requests.push(Request {
+                object,
+                interface: interface.name,
+                name: desc.name,
+                numbers,
+            });
+        }
+
+        /// The requests named `name` to objects of `interface`, of those from the `from`th on.
+        fn asked(&mut self, from: usize, interface: &str, name: &str) -> Vec<Request> {
+            self.read();
+            self.requests[from..]
+                .iter()
+                .filter(|r| r.interface == interface && r.name == name)
+                .cloned()
+                .collect()
+        }
+
+        /// The buffers attached from the `from`th request on; 0 is none.
+        fn attached(&mut self, from: usize) -> Vec<i32> {
+            let attaches = self.asked(from, "wl_surface", "attach");
+            attaches.iter().map(|r| r.numbers[0]).collect()
+        }
+
+        fn release(&mut self, buffer: i32) {
+            let message = [buffer as u32, 8 << 16];
+            let bytes: Vec<u8> = message.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            self.socket.write_all(&bytes).unwrap();
+        }
+
+        fn seen(&mut self) -> usize {
+            self.read();
+            self.requests.len()
+        }
+    }
+
+    /// Waits until `happened` says so, at most five seconds.
+    fn until(what: &str, mut happened: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !happened() {
+            assert!(Instant::now() < end, "not within 5 s: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    impl Dispatch<WlRegistry, ()> for WaylandState {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: <WlRegistry as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    /// The layer on the software path (pictures in memory, shown in `wl_shm` buffers), with its
+    /// thread, on the socket of a `Compositor`.
+    fn software_layer(prepare: impl FnOnce(&mut WaylandState)) -> (WaylandVideoLayer, Compositor) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let queue: EventQueue<WaylandState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let compositor: WlCompositor = registry.bind(1, 4, &qh, ());
+        let subcompositor: WlSubcompositor = registry.bind(2, 1, &qh, ());
+        let viewporter: WpViewporter = registry.bind(3, 1, &qh, ());
+        let shm: WlShm = registry.bind(4, 1, &qh, ());
+        let stats = Arc::new(AtomicStats::default());
+        let feedback = Arc::new(Mutex::new(None));
+        let mut state = WaylandState::new(stats.clone(), feedback.clone());
+        prepare(&mut state);
+        let parent = compositor.create_surface(&qh, ());
+        let globals = Globals {
+            compositor,
+            subcompositor,
+            viewporter,
+            shm,
+            dmabuf: None,
+            presentation: None,
+            color_mgr: None,
+        };
+        let layer = WaylandVideoLayer::start(
+            conn,
+            queue,
+            state,
+            globals,
+            parent,
+            1,
+            Some(GpuDevice::software_only()),
+            DecodeAdapter::System,
+            SurfaceLayout::Linear,
+        )
+        .unwrap();
+        (layer, Compositor::new(theirs))
+    }
+
+    /// Pictures in memory as a decoder hands them on, each in a surface of the pool whose leases
+    /// it counts.
+    struct Source {
+        pool: UploadPool,
+        size: (u32, u32),
+        sent: u64,
+    }
+
+    impl Source {
+        fn new(width: u32, height: u32) -> Source {
+            let device = GpuDevice::software_only();
+            Source {
+                pool: UploadPool::new(&device, width, height, 30).unwrap(),
+                size: (width, height),
+                sent: 0,
+            }
+        }
+
+        fn picture(&mut self, sink: SinkId) -> PresentedFrame {
+            let (width, height) = self.size;
+            let now = Instant::now();
+            self.sent += 1;
+            let picture = Nv12Picture::new(width, height).unwrap();
+            PresentedFrame {
+                frame: self.sent,
+                presentation: now,
+                timestamp_us: self.sent,
+                picture: DecodedFrame {
+                    sink,
+                    surface: self.pool.upload(&picture).unwrap().unwrap(),
+                    width,
+                    height,
+                    visible: Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    color: ColorDescription {
+                        primaries: 1,
+                        transfer: 1,
+                        matrix: 1,
+                        full_range: false,
+                    },
+                    key: true,
+                    rtp_time: 0,
+                    capture_time: None,
+                    arrival: now,
+                    decoded: now,
+                    decode_time: Duration::ZERO,
+                },
+            }
+        }
+    }
+
+    const TILE: TileId = TileId(1);
+    const SINK: SinkId = SinkId(7);
+
+    fn placed(visible: bool) -> TilePlacement {
+        TilePlacement {
+            rect: LogicalRect {
+                x: 10.0,
+                y: 54.0,
+                width: 1260.0,
+                height: 656.0,
+            },
+            scale: 1.0,
+            visible,
+            z_order: 0,
+            fit: ScaleFit::Contain,
+        }
+    }
+
+    /// A tile of `SINK` that shows the first picture of `source`: the buffer it is in.
+    fn shown_tile(
+        layer: &WaylandVideoLayer,
+        compositor: &mut Compositor,
+        source: &mut Source,
+    ) -> i32 {
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, placed(true));
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("the first picture is attached", || {
+            !compositor.attached(0).is_empty()
+        });
+        compositor.attached(0)[0]
+    }
+
+    #[test]
+    fn a_tile_shown_again_shows_the_picture_it_had_without_a_new_one() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let buffer = shown_tile(&layer, &mut compositor, &mut source);
+
+        layer.place(TILE, placed(false));
+        until("the hidden tile has no buffer", || {
+            compositor.attached(0).last() == Some(&0)
+        });
+        compositor.release(buffer);
+        until("the release is read", || {
+            layer.stats().wl_buffer_releases == 1
+        });
+        let hidden = compositor.seen();
+
+        layer.place(TILE, placed(true));
+        until("a picture is attached again", || {
+            !compositor.attached(hidden).is_empty()
+        });
+        assert!(layer.tile_content_size(TILE).is_some());
+        until("it is counted", || layer.stats().frames_presented == 2);
+        // Once: nothing more is attached while no picture comes.
+        std::thread::sleep(Duration::from_millis(250));
+        let attached = compositor.attached(hidden);
+        assert!(attached.len() == 1 && attached[0] != 0, "{attached:?}");
+    }
+
+    #[test]
+    fn a_hidden_tile_is_given_nothing_and_shows_the_newest_picture_once_shown() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        shown_tile(&layer, &mut compositor, &mut source);
+        layer.place(TILE, placed(false));
+        let hidden = compositor.seen();
+
+        let mut newer = Source::new(96, 64);
+        for _ in 0..5 {
+            layer.send_frame(newer.picture(SINK), Instant::now());
+        }
+        until("only the newest picture is kept", || {
+            source.pool.held() == 0 && newer.pool.held() == 1
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            compositor.attached(hidden).is_empty(),
+            "nothing for a hidden tile"
+        );
+        assert_eq!(compositor.asked(hidden, "wl_shm", "create_pool"), []);
+        assert_eq!(layer.stats().frames_presented, 1);
+
+        layer.place(TILE, placed(true));
+        until("a picture is attached again", || {
+            !compositor.attached(hidden).is_empty()
+        });
+        let created = compositor.asked(hidden, "wl_shm_pool", "create_buffer");
+        assert_eq!(created[0].numbers[2..4], [96, 64], "the newest one's size");
+        assert_eq!(layer.tile_content_size(TILE), Some((96, 64)));
+        until("it is counted", || layer.stats().frames_presented == 2);
+        assert_eq!(newer.pool.held(), 1);
+    }
+
+    #[test]
+    fn a_removed_sink_gives_back_the_picture_kept_for_its_hidden_tile() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        shown_tile(&layer, &mut compositor, &mut source);
+        layer.place(TILE, placed(false));
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("the newest picture is kept", || source.pool.held() == 1);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(source.pool.held(), 1);
+        let hidden = compositor.seen();
+
+        layer.sink_removed(SINK);
+        until("it is given back", || source.pool.held() == 0);
+        layer.place(TILE, placed(true));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            compositor.attached(hidden).is_empty(),
+            "there is nothing to show"
+        );
+    }
+
+    #[test]
+    fn every_shm_pool_is_destroyed_right_after_its_buffer_is_made() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        shown_tile(&layer, &mut compositor, &mut Source::new(64, 48));
+        layer.send_frame(Source::new(96, 64).picture(SINK), Instant::now());
+        until("the second size is attached", || {
+            compositor.attached(0).len() == 2
+        });
+        let pools = compositor.asked(0, "wl_shm", "create_pool");
+        assert_eq!(pools.len(), 2);
+        for pool in pools {
+            let of_pool: Vec<&str> = compositor
+                .requests
+                .iter()
+                .filter(|r| r.object == pool.numbers[0] as u32)
+                .map(|r| r.name)
+                .collect();
+            assert_eq!(of_pool, ["create_buffer", "destroy"]);
+        }
+    }
+
+    #[test]
+    fn a_compositor_that_reads_nothing_for_a_while_is_not_taken_for_lost() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        shown_tile(&layer, &mut compositor, &mut source);
+        // Moved until the socket takes no more: then the layer's thread finds it full too.
+        let mut x = 0;
+        until("the socket is full", || {
+            for _ in 0..50 {
+                x += 1;
+                let mut placement = placed(true);
+                placement.rect.x = (x % 200) as f32;
+                placement.rect.width = 1000.0 + (x % 3) as f32;
+                layer.place(TILE, placement);
+            }
+            let s = layer.shared.lock().unwrap();
+            s.conn.flush().is_err()
+        });
+        layer.send_frame(source.picture(SINK), Instant::now());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(layer.needs_recovery(), None);
+
+        let before = compositor.seen();
+        until("the picture sent meanwhile is attached", || {
+            !compositor.attached(before).is_empty() || compositor.attached(0).len() == 2
+        });
+        assert_eq!(layer.needs_recovery(), None);
+    }
+
+    #[test]
+    fn a_conversion_under_way_holds_up_neither_place_nor_tile_content_size() {
+        let (begun_tx, begun) = mpsc::channel();
+        let (go_on, go_on_rx) = mpsc::channel::<()>();
+        let (layer, mut compositor) = software_layer(|state| {
+            state.during_conversion = Some(Box::new(move || {
+                let _ = begun_tx.send(());
+                // Not for ever: were the lock held, the calls below would wait for this.
+                let _ = go_on_rx.recv_timeout(Duration::from_secs(2));
+            }));
+        });
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, placed(true));
+        layer.send_frame(Source::new(3840, 2160).picture(SINK), Instant::now());
+        begun.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The quickest of several, so that a busy machine does not fail it: a held lock would
+        // make every one of them wait.
+        let mut quickest = Duration::MAX;
+        let mut sizes = Vec::new();
+        for n in 0..20 {
+            let mut placement = placed(true);
+            placement.rect.x = n as f32;
+            let began = Instant::now();
+            layer.place(TILE, placement);
+            sizes.push(layer.tile_content_size(TILE));
+            quickest = quickest.min(began.elapsed());
+        }
+        assert!(
+            compositor.attached(0).is_empty(),
+            "the conversion is still held"
+        );
+        assert!(quickest < Duration::from_millis(1), "{quickest:?}");
+        assert_eq!(sizes, [None; 20], "nothing is shown yet");
+        go_on.send(()).unwrap();
+        until("the picture is attached", || {
+            !compositor.attached(0).is_empty()
+        });
+    }
+
+    #[test]
+    fn a_tile_destroyed_during_its_conversion_takes_nothing_with_it() {
+        let (begun_tx, begun) = mpsc::channel();
+        let (go_on, go_on_rx) = mpsc::channel::<()>();
+        let (layer, mut compositor) = software_layer(|state| {
+            state.during_conversion = Some(Box::new(move || {
+                let _ = begun_tx.send(());
+                let _ = go_on_rx.recv_timeout(Duration::from_secs(2));
+            }));
+        });
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, placed(true));
+        let mut source = Source::new(640, 480);
+        layer.send_frame(source.picture(SINK), Instant::now());
+        begun.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        layer.unbind_tile(TILE);
+        go_on.send(()).unwrap();
+        let from = compositor.seen();
+        // The same ids again: a tile of its own, which shows the sink's newest picture.
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, placed(true));
+        go_on.send(()).unwrap();
+        until("the new tile has the picture", || {
+            compositor.attached(from).iter().any(|&b| b != 0)
+        });
+        assert_eq!(layer.needs_recovery(), None);
+        assert!(!layer.stats().panicked);
+    }
+
+    #[test]
+    fn the_shown_picture_covers_the_hole_the_interface_leaves_for_it() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        layer.bind_sink(TILE, SINK);
+        let mut uncovered = Vec::new();
+        for scale in [1.0f32, 1.25, 1.5, 1.67, 1.75, 2.0] {
+            for n in 0..12u32 {
+                let rect = LogicalRect {
+                    x: 10.0 + n as f32 * 7.3,
+                    y: 54.0 + n as f32 * 3.7,
+                    width: 401.0 + n as f32 * 61.7,
+                    height: 233.0 + n as f32 * 37.1,
+                };
+                layer.place(
+                    TILE,
+                    TilePlacement {
+                        rect,
+                        scale,
+                        ..placed(true)
+                    },
+                );
+                let from = compositor.seen();
+                let (width, height) = [(64, 36), (36, 64), (64, 48)][n as usize % 3];
+                layer.send_frame(Source::new(width, height).picture(SINK), Instant::now());
+                until("the picture is attached", || {
+                    !compositor.attached(from).is_empty()
+                });
+                let shown = *compositor.attached(from).last().unwrap();
+                compositor.release(shown);
+                let at = compositor.asked(0, "wl_subsurface", "set_position");
+                let size = compositor.asked(0, "wp_viewport", "set_destination");
+                let (at, size) = (&at.last().unwrap().numbers, &size.last().unwrap().numbers);
+                let hole = crate::fit_logical_contain(rect, (width, height), scale);
+                let most = [
+                    at[0] as f32 - hole.x,
+                    at[1] as f32 - hole.y,
+                    hole.x + hole.width - (at[0] + size[0]) as f32,
+                    hole.y + hole.height - (at[1] + size[1]) as f32,
+                ]
+                .into_iter()
+                .fold(0.0, f32::max);
+                if most > 0.0 {
+                    uncovered.push((scale, n, most));
+                }
+            }
+        }
+        assert!(uncovered.is_empty(), "(scale, case, px): {uncovered:?}");
+    }
+
+    #[test]
+    fn a_tile_hidden_during_its_conversion_is_given_the_picture_only_once_seen() {
+        let (begun_tx, begun) = mpsc::channel();
+        let (go_on, go_on_rx) = mpsc::channel::<()>();
+        let (layer, mut compositor) = software_layer(|state| {
+            state.during_conversion = Some(Box::new(move || {
+                let _ = begun_tx.send(());
+                let _ = go_on_rx.recv_timeout(Duration::from_secs(2));
+            }));
+        });
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, placed(true));
+        layer.send_frame(Source::new(640, 480).picture(SINK), Instant::now());
+        begun.recv_timeout(Duration::from_secs(5)).unwrap();
+        layer.place(TILE, placed(false));
+        go_on.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(compositor.attached(0).is_empty());
+
+        go_on.send(()).unwrap();
+        layer.place(TILE, placed(true));
+        until("the picture is attached", || {
+            !compositor.attached(0).is_empty()
+        });
+        assert_eq!(compositor.asked(0, "wl_shm", "create_pool").len(), 1);
+    }
+
+    #[test]
+    fn a_picture_that_came_before_its_tile_is_shown_in_it() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        layer.send_frame(Source::new(64, 48).picture(SINK), Instant::now());
+        std::thread::sleep(Duration::from_millis(50));
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, placed(true));
+        until("the picture is attached", || {
+            !compositor.attached(0).is_empty()
+        });
+    }
+
+    #[test]
+    fn a_picture_that_finds_every_shm_buffer_taken_is_shown_at_the_first_release() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        shown_tile(&layer, &mut compositor, &mut source);
+        for shown in 2..=3 {
+            layer.send_frame(source.picture(SINK), Instant::now());
+            until("the next picture is attached", || {
+                compositor.attached(0).len() == shown
+            });
+        }
+        layer.send_frame(source.picture(SINK), Instant::now());
+        std::thread::sleep(Duration::from_millis(50));
+        let attached = compositor.attached(0);
+        assert_eq!(attached.len(), 3, "the compositor has all three");
+
+        compositor.release(attached[0]);
+        until("the fourth is attached", || {
+            compositor.attached(0).len() == 4
+        });
+        assert_eq!(compositor.attached(0)[3], attached[0]);
+        assert_eq!(layer.stats().frames_failed, 0);
+    }
+
+    #[test]
+    fn a_full_socket_is_waited_for_until_the_bound_and_only_another_error_is_a_lost_compositor() {
+        let io = |kind: ErrorKind| Err(WaylandError::Io(kind.into()));
+        let bound = Duration::from_millis(100);
+        // What became of a flush that finds the socket full `full` times and then ends in `then`,
+        // with 30 ms until the socket is told to be writable; and how long was waited.
+        let flushed = |full: u32, then: ErrorKind| {
+            let mut tries = 0;
+            let mut waited = Duration::ZERO;
+            let outcome = flush_waiting(
+                bound,
+                || {
+                    tries += 1;
+                    if tries <= full {
+                        return io(ErrorKind::WouldBlock);
+                    }
+                    if then == ErrorKind::Other {
+                        return Ok(());
+                    }
+                    io(then)
+                },
+                |most| {
+                    let wait = most.min(Duration::from_millis(30));
+                    waited += wait;
+                    wait
+                },
+            );
+            (outcome, waited.as_millis())
+        };
+        let succeeds = ErrorKind::Other;
+        assert!(matches!(flushed(0, succeeds), (Flushed::All, 0)));
+        assert!(matches!(flushed(3, succeeds), (Flushed::All, 90)));
+        assert!(matches!(flushed(4, succeeds), (Flushed::All, 100)));
+        assert!(matches!(flushed(5, succeeds), (Flushed::SocketFull, 100)));
+        assert!(matches!(
+            flushed(1000, succeeds),
+            (Flushed::SocketFull, 100)
+        ));
+        assert!(matches!(
+            flushed(2, ErrorKind::BrokenPipe),
+            (Flushed::Lost(_), 60)
+        ));
+    }
+
+    #[test]
+    fn a_full_socket_whose_waits_end_at_once_is_not_tried_for_ever() {
+        let mut tries = 0;
+        let outcome = flush_waiting(
+            Duration::from_millis(100),
+            || {
+                tries += 1;
+                Err(WaylandError::Io(ErrorKind::WouldBlock.into()))
+            },
+            |_| Duration::ZERO,
+        );
+        assert!(matches!(outcome, Flushed::SocketFull));
+        assert_eq!(tries, 101);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FakeDevice {
+        Software,
+        NvdecCpuBacked,
+        VaapiDmaBuf(SurfaceLayout),
+    }
+
+    impl DecodeDevice for FakeDevice {
+        fn layout(&self) -> SurfaceLayout {
+            match self {
+                FakeDevice::Software | FakeDevice::NvdecCpuBacked => SurfaceLayout::Linear,
+                FakeDevice::VaapiDmaBuf(layout) => *layout,
+            }
+        }
+
+        fn outputs_cpu_frames(&self) -> bool {
+            matches!(self, FakeDevice::Software | FakeDevice::NvdecCpuBacked)
+        }
+    }
+
+    #[test]
+    fn select_decode_device_honors_force_software_regardless_of_dmabuf_support() {
+        for has_nv12_dmabuf in [false, true] {
+            let sel = select_decode_device(
+                true,
+                has_nv12_dmabuf,
+                SurfaceLayout::DriverDefault,
+                || FakeDevice::Software,
+                || panic!("open_cpu_backed called when force_software is true"),
+                |_| panic!("open_native called when force_software is true"),
+            );
+            assert_eq!(sel.device, FakeDevice::Software);
+            assert_eq!(sel.layout, SurfaceLayout::Linear);
+            assert_eq!(sel.tier, PresentTier::WaylandShm);
+            assert_eq!(sel.error, None);
+        }
+    }
+
+    #[test]
+    fn select_decode_device_uses_cpu_backed_device_when_compositor_lacks_nv12_dmabuf() {
+        for expected in [FakeDevice::NvdecCpuBacked, FakeDevice::Software] {
+            let sel = select_decode_device(
+                false,
+                false,
+                SurfaceLayout::DriverDefault,
+                || panic!("software_only called instead of open_cpu_backed"),
+                || expected,
+                |_| panic!("open_native called when compositor lacks NV12 DMA-BUF"),
+            );
+            assert_eq!(sel.device, expected);
+            assert_eq!(sel.layout, SurfaceLayout::Linear);
+            assert_eq!(sel.tier, PresentTier::WaylandShm);
+            assert_eq!(sel.error, None);
+        }
+    }
+
+    #[test]
+    fn select_decode_device_picks_shm_tier_for_cpu_frame_devices_and_dmabuf_tier_for_vaapi() {
+        let nvdec = select_decode_device(
+            false,
+            true,
+            SurfaceLayout::DriverDefault,
+            || panic!("software_only called on open_native Ok"),
+            || panic!("open_cpu_backed called when compositor advertises NV12 DMA-BUF"),
+            |_| Ok(FakeDevice::NvdecCpuBacked),
+        );
+        assert_eq!(nvdec.device, FakeDevice::NvdecCpuBacked);
+        assert_eq!(nvdec.layout, SurfaceLayout::Linear);
+        assert_eq!(nvdec.tier, PresentTier::WaylandShm);
+        assert_eq!(nvdec.error, None);
+
+        let vaapi = select_decode_device(
+            false,
+            true,
+            SurfaceLayout::DriverDefault,
+            || panic!("software_only called on open_native Ok"),
+            || panic!("open_cpu_backed called when compositor advertises NV12 DMA-BUF"),
+            |layout| Ok(FakeDevice::VaapiDmaBuf(layout)),
+        );
+        assert_eq!(
+            vaapi.device,
+            FakeDevice::VaapiDmaBuf(SurfaceLayout::DriverDefault)
+        );
+        assert_eq!(vaapi.layout, SurfaceLayout::DriverDefault);
+        assert_eq!(vaapi.tier, PresentTier::WaylandDmaBuf);
+        assert_eq!(vaapi.error, None);
+
+        let software = select_decode_device(
+            false,
+            true,
+            SurfaceLayout::DriverDefault,
+            || panic!("software_only called on open_native Ok"),
+            || panic!("open_cpu_backed called when compositor advertises NV12 DMA-BUF"),
+            |_| Ok(FakeDevice::Software),
+        );
+        assert_eq!(software.device, FakeDevice::Software);
+        assert_eq!(software.layout, SurfaceLayout::Linear);
+        assert_eq!(software.tier, PresentTier::WaylandShm);
+        assert_eq!(software.error, None);
+    }
+
+    #[test]
+    fn select_decode_device_falls_back_to_software_when_native_open_fails() {
+        let sel = select_decode_device(
+            false,
+            true,
+            SurfaceLayout::DriverDefault,
+            || FakeDevice::Software,
+            || panic!("open_cpu_backed called when compositor advertises NV12 DMA-BUF"),
+            |_| Err("no VA display".into()),
+        );
+        assert_eq!(sel.device, FakeDevice::Software);
+        assert_eq!(sel.layout, SurfaceLayout::Linear);
+        assert_eq!(sel.tier, PresentTier::WaylandShm);
+        assert_eq!(sel.error.as_deref(), Some("no VA display"));
+    }
+
+    #[test]
+    fn select_decode_device_with_real_gpu_device_without_dmabuf_uses_shm_tier() {
+        let missing = DecodeAdapter::Named("/dev/dri/no-such-render-node".into());
+        let sel = select_decode_device(
+            false,
+            false,
+            SurfaceLayout::DriverDefault,
+            GpuDevice::software_only,
+            || GpuDevice::open_cpu_backed(&missing),
+            |_| panic!("open_native called without NV12 DMA-BUF"),
+        );
+        assert!(sel.device.is_cpu_only());
+        assert!(sel.device.outputs_cpu_frames());
+        assert_eq!(sel.layout, SurfaceLayout::Linear);
+        assert_eq!(sel.tier, PresentTier::WaylandShm);
+        assert_eq!(sel.error, None);
     }
 }

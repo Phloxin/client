@@ -1,10 +1,12 @@
 // One sending session: str0m in RTP mode through the direct API on a transport thread of its
-// own, fed by a `Source` on a second thread and, with audio, an `AudioSource` on a third.
+// own, fed by a `Source` on a second thread and, with audio, an `AudioSource` on a third. Opened in
+// a call it may send the video as two simulcast layers: every frame of both, and the audio, goes
+// through the one `Encryption` on the transport thread, the only place that counts.
 
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread::JoinHandle,
@@ -19,21 +21,23 @@ use str0m::{
     bwe::{Bitrate, BweKind},
     change::DirectApi,
     format::{Codec as RtpCodec, CodecConfig, FormatParams},
-    media::{Frequency, KeyframeRequestKind, MediaKind, Mid},
+    ice::IceCreds,
+    media::{Frequency, KeyframeRequestKind, MediaKind, Mid, Rid},
     net::Transmit,
     rtp::{Extension, ExtensionMap, ExtensionSerializer, ExtensionValues, RtpWrite, SeqNo, Ssrc},
     stats::MediaEgressStats,
 };
 
 use crate::{
-    AudioParams, E2eeParams, Error, KEY_LEN, OpenParams, Opened, VideoCodec,
+    AudioParams, E2eeParams, Error, IceRestartOutcome, KEY_LEN, OpenParams, Opened, RouteLost, SourceBinding, VideoCodec,
     audio::{AudioControl, AudioSource, EncodedAudioFrame, SAMPLE_RATE, audio_frame_channel},
     av1::{self, DEPENDENCY_DESCRIPTOR_URI, DependencyDescriptor},
     h264::{self, PAYLOAD_LIMIT},
-    link::{self, Link},
+    link::{self, Link, RouteWatch},
     params,
-    source::{EncodedFrame, Source, SourceControl, frame_channel},
-    wire::{AUDIO_MID, AudioWire, Format, MID, RemoteTransport, Wire},
+    restart::{self, Restarts},
+    source::{EncodedFrame, LayerSplit, Source, SourceControl, SourceReport, frame_channel},
+    wire::{self, AUDIO_MID, AudioWire, Format, LAYERS, MID, RemoteTransport, Wire},
 };
 
 /// The Dependency Descriptor of one packet, as `RtpWrite::ext_vals` carries it to the
@@ -87,6 +91,32 @@ const AUDIO_PACKET_OVERHEAD_BYTES: u64 = 83;
 /// 50 kbps (`PADDING_TARGET` in its pacer) when there is nothing to send.
 const MIN_BITRATE: Bitrate = Bitrate::ZERO;
 pub(crate) const STATS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the video may send and may look for, in bits per second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bounds {
+    /// The most it may send now.
+    cap: u64,
+    /// The most it is ever to send, whatever the link has room for.
+    limit: u64,
+    /// Nothing else in the call sends video.
+    alone: bool,
+}
+
+impl Bounds {
+    /// One maximum for all: what may be sent is what there is to look for.
+    fn at(max: u64) -> Self {
+        Bounds { cap: max, limit: max, alone: false }
+    }
+
+    /// What the estimator is to look for. The cap of an only sender is made from its own estimate:
+    /// held to that, the estimator would never see more asked for than it already has, and would not
+    /// probe. Beside another sender the cap says what may be taken from it, and paused the uplink is
+    /// the others'.
+    fn ceiling(&self, paused: bool) -> u64 {
+        if self.alone && !paused { self.cap.max(self.limit) } else { self.cap }
+    }
+}
 
 /// The minimum passed to the estimator for a share whose source asked to sustain `sustain` toward a
 /// larger picture: that, never over the share's maximum; zero when nothing is asked.
@@ -225,6 +255,15 @@ pub struct Stats {
     /// The audio's counters while it is on, from an open with audio until the audio ends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioStats>,
+    /// The encoder's name, whether it runs on the GPU, and how many simulcast layers are encoded,
+    /// `None` for a source that does not say. For a host in the same process: never serialized,
+    /// so the statistics a sidecar sends stay as they are.
+    #[serde(skip)]
+    pub encoder: Option<&'static str>,
+    #[serde(skip)]
+    pub hardware: Option<bool>,
+    #[serde(skip)]
+    pub layers: Option<u8>,
 }
 
 /// The audio's counters, in all unless said otherwise.
@@ -263,6 +302,79 @@ pub enum Event {
     /// gone from the transport, the video goes on.
     AudioFailed { message: String },
     Closed(CloseReason),
+    /// News only an engine opened for a call (`open_in_call`) gives.
+    Call(CallNews),
+}
+
+/// What an engine inside a call tells its call besides the events every engine has.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallNews {
+    /// An ICE restart ended.
+    IceRestart(IceRestartOutcome),
+    /// The OS says there is no route to the node.
+    RouteLost(RouteLost),
+    /// The video source failed. The transport and the stream stay, another source may be put in
+    /// its place.
+    SourceFailed { message: String },
+}
+
+/// How many simulcast layers an engine sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layers {
+    One,
+    Two,
+}
+
+/// What each of two layers may send, in bits per second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerCaps {
+    pub small_bps: u64,
+    /// `None` sheds the large layer: the source stops encoding it.
+    pub large_bps: Option<u64>,
+    /// What the estimator is to sustain with padding while the large layer is shed.
+    pub seek_bps: u64,
+}
+
+impl LayerCaps {
+    fn check(&self) -> Result<(), Error> {
+        params::check_bitrate(self.small_bps)?;
+        if let Some(large) = self.large_bps {
+            params::check_bitrate(large)?;
+        }
+        params::check_bitrate(self.total())?;
+        if self.seek_bps > 0 {
+            params::check_bitrate(self.seek_bps)?;
+        }
+        Ok(())
+    }
+
+    /// What both layers may send together.
+    fn total(&self) -> u64 {
+        self.small_bps.saturating_add(self.large_bps.unwrap_or(0))
+    }
+
+    /// The caps a video of at most `max` starts with: the small layer's ceiling first, the large
+    /// one the rest, shed when there is none.
+    fn within(max: u64) -> Self {
+        let small_bps = max.min(LAYERS[0].1);
+        LayerCaps { small_bps, large_bps: Some(max - small_bps).filter(|rest| *rest > 0), seek_bps: 0 }
+    }
+}
+
+/// Opens an engine inside a call, as `Engine::open` does and with these differences: it finds a
+/// dead path within some 4 s, can restart ICE on it, and gives `Event::Call`; a source that fails
+/// or ends does not end it, another may be put in its place; and with `Layers::Two` it sends the
+/// video as two simulcast layers (the router's Baseline H264, `EncodedFrame::layer` 0 and 1), both
+/// sealed with the one key and the one counter.
+pub fn open_in_call(params: OpenParams, layers: Layers) -> Result<(Engine, Opened, Receiver<Event>), Error> {
+    // A call's media is never sent in the clear: without the frame key there is nothing to open.
+    if params.e2ee.is_none() {
+        return Err(Error::InvalidState("an engine in a call is opened with frame encryption"));
+    }
+    if layers == Layers::Two && params.video.codec != VideoCodec::H264 {
+        return Err(Error::invalid(format!("two layers are sent in H264 alone, not {}", params.video.codec.name())));
+    }
+    Engine::open_with(params, Some(layers))
 }
 
 /// One encoded frame for the sharer's own preview, in the clear. It is the sharer's
@@ -420,12 +532,13 @@ impl Encryption {
 }
 
 /// The audio's place on the transport, from what the open asked for: the router's Opus and the
-/// binding the audio is sealed with. An error is the `audio_error` of the open.
-fn open_audio(caps: &Value, video: &Wire, asked: AudioParams, e2ee: Option<&E2eeParams>) -> Result<(AudioWire, Option<pylon_e2ee::Source>), Error> {
+/// binding the audio is sealed with, made from the video's. An error is the `audio_error` of the
+/// open.
+fn open_audio(caps: &Value, video: &Wire, asked: AudioParams, bound: Option<&SourceBinding>) -> Result<(AudioWire, Option<pylon_e2ee::Source>), Error> {
     asked.check()?;
     let audio = AudioWire::from_router_capabilities(caps, asked.bitrate, asked.ptime_ms)?;
     audio.check_extensions(video)?;
-    let binding = e2ee.map(|e2ee| e2ee.source.to_stream_audio()).transpose()?;
+    let binding = bound.map(SourceBinding::to_stream_audio).transpose()?;
     Ok((audio, binding))
 }
 
@@ -454,7 +567,7 @@ enum Command {
     /// The audio's source, started once connected.
     StartAudio(Box<dyn AudioSource>),
     SetKey(pylon_e2ee::Format, u8, [u8; KEY_LEN]),
-    SetMaxBitrate(u64),
+    SetMaxBitrate(Bounds),
     DropMedia(u64),
     /// Fails the audio as its source would, with the message.
     FailAudio(String),
@@ -464,8 +577,22 @@ enum Command {
     SetCodec(Wire, Numbers, Sender<Value>),
     /// The host's source for the new stream exists: its frames may go.
     StartStream,
+    RestartIce(IceCreds, Duration),
+    SetPaused(bool),
+    RequestKeyFrame,
+    ReplaceSource(Box<dyn Source>),
+    /// Declares audio beside the video, answering its RTP parameters.
+    AddAudio(AudioWire, Option<pylon_e2ee::Source>, Sender<Result<Value, Error>>),
+    EndAudio,
+    SetLayers(LayerCaps),
+    /// Takes the small layer away, answering the RTP parameters of the large one alone.
+    SingleLayer(Sender<Value>),
     Close,
 }
+
+/// The threads of sources another one took the place of. The transport thread puts them here and
+/// never waits for them: one stuck in a driver holds up nothing but the close, which joins them.
+type Replaced = Arc<Mutex<Vec<JoinHandle<()>>>>;
 
 /// One sending session.
 pub struct Engine {
@@ -473,9 +600,17 @@ pub struct Engine {
     thread: Option<JoinHandle<()>>,
     encrypted: bool,
     started: bool,
-    /// Whether the open gave the audio RTP parameters, and whether its source was given.
-    audio: bool,
-    audio_started: bool,
+    /// The layers of an engine opened in a call, `None` outside one.
+    in_call: Option<Layers>,
+    /// Whether the open or `add_audio` gave the audio RTP parameters, and whether its source was
+    /// given.
+    audio: AtomicBool,
+    audio_started: AtomicBool,
+    /// What audio added later must fit and be bound by: the video's header extension ids, the same
+    /// for every codec of the router, and its binding, `None` in the clear.
+    wire: Wire,
+    binding: Option<SourceBinding>,
+    replaced: Replaced,
     /// What a codec change takes its payload types and extensions from, and the payload types
     /// str0m was built with.
     router_rtp_capabilities: Value,
@@ -507,6 +642,16 @@ pub(crate) struct Numbers {
 }
 
 impl Numbers {
+    /// Numbers whose SSRCs are none of `taken`.
+    fn pick_beside(taken: &[u32]) -> Result<Self, Error> {
+        loop {
+            let numbers = Self::pick()?;
+            if ![numbers.ssrc, numbers.rtx_ssrc].iter().any(|ssrc| taken.contains(ssrc)) {
+                return Ok(numbers);
+            }
+        }
+    }
+
     pub(crate) fn pick() -> Result<Self, Error> {
         let nonzero = || loop {
             match random_u32() {
@@ -531,14 +676,71 @@ impl Numbers {
     }
 }
 
-/// Declares the video media on `mid` and its stream with `numbers`' SSRCs.
-fn declare_stream(api: &mut DirectApi<'_>, mid: Mid, numbers: &Numbers) {
+/// One encoding of the video being sent, on an SSRC of its own: the only one, or one of two
+/// simulcast layers. It has no key and no counter: every frame of every layer is sealed by the
+/// transport's one `Encryption`.
+struct Layer {
+    /// Its number in the source's frames (`EncodedFrame::layer`).
+    number: u8,
+    /// Its rid, by which str0m tells two streams on one mid apart; `None` for an only encoding.
+    rid: Option<&'static str>,
+    ssrc: Ssrc,
+    rtx_ssrc: Ssrc,
+    seq: u64,
+    rtp_clock: RtpClock,
+    /// Frames before it were not sent, so none is until a key frame.
+    waiting_for_key: bool,
+    /// NACKs, PLIs, FIRs and the loss in its last egress report.
+    reported: (u64, u64, u64, Option<f32>),
+}
+
+impl Layer {
+    fn new(number: u8, rid: Option<&'static str>, numbers: &Numbers) -> Self {
+        Layer {
+            number,
+            rid,
+            ssrc: Ssrc::from(numbers.ssrc),
+            rtx_ssrc: Ssrc::from(numbers.rtx_ssrc),
+            seq: numbers.seq,
+            rtp_clock: RtpClock::new(numbers.rtp_base),
+            waiting_for_key: false,
+            reported: (0, 0, 0, None),
+        }
+    }
+
+    /// The video's only encoding, as every engine with one layer sends it.
+    fn only(numbers: &Numbers) -> Self {
+        Self::new(0, None, numbers)
+    }
+}
+
+/// Declares the video media on `mid` and a stream for each of `layers`.
+fn declare_video(api: &mut DirectApi<'_>, mid: Mid, layers: &[Layer]) {
     api.declare_media(mid, MediaKind::Video);
-    api.declare_stream_tx(Ssrc::from(numbers.ssrc), Some(Ssrc::from(numbers.rtx_ssrc)), mid, None);
+    for layer in layers {
+        api.declare_stream_tx(layer.ssrc, Some(layer.rtx_ssrc), mid, layer.rid.map(Into::into));
+    }
+}
+
+/// The RTP parameters of the video on `mid` as `layers` send it.
+fn video_rtp_parameters(wire: &Wire, mid: &str, layers: &[Layer], cname: &str) -> Value {
+    match layers {
+        [Layer { rid: None, ssrc, rtx_ssrc, .. }] => wire.rtp_parameters(mid, **ssrc, **rtx_ssrc, cname),
+        _ => {
+            let encodings = layers.iter().filter_map(|layer| Some((layer.rid?, *layer.ssrc, *layer.rtx_ssrc)));
+            wire.layered_rtp_parameters(mid, encodings, cname)
+        }
+    }
+}
+
+/// Declares audio on `mid`. It is unpaced in str0m: its packets go ahead of the video's queue.
+fn declare_audio(api: &mut DirectApi<'_>, mid: Mid, numbers: &Numbers) {
+    api.declare_media(mid, MediaKind::Audio);
+    api.declare_stream_tx(Ssrc::from(numbers.ssrc), None, mid, None);
 }
 
 /// Registers `wire`'s codec and its RTX with str0m.
-fn add_codec(config: &mut CodecConfig, wire: &Wire) {
+pub(crate) fn add_codec(config: &mut CodecConfig, wire: &Wire) {
     match wire.format {
         Format::H264 { profile_level_id } => {
             config.add_h264(wire.pt.into(), Some(wire.rtx_pt.into()), true, profile_level_id);
@@ -569,28 +771,35 @@ pub(crate) fn add_opus(config: &mut CodecConfig, pt: u8) {
 impl Engine {
     /// Binds the socket and starts ICE and DTLS toward the node's transport.
     pub fn open(params: OpenParams) -> Result<(Engine, Opened, Receiver<Event>), Error> {
+        Self::open_with(params, None)
+    }
+
+    /// `open`, or with `in_call` `open_in_call` with those layers.
+    fn open_with(params: OpenParams, in_call: Option<Layers>) -> Result<(Engine, Opened, Receiver<Event>), Error> {
         let opened_at = Instant::now();
         let wire = Wire::from_router_capabilities(&params.router_rtp_capabilities, params.video.codec)?;
         let remote = RemoteTransport::from_json(&params.transport)?;
         params.video.check()?;
         let mut encryption = params.e2ee.as_ref().map(Encryption::new).transpose()?;
-        let numbers = Numbers::pick()?;
+        let layers = if in_call == Some(Layers::Two) {
+            let small = Numbers::pick()?;
+            let large = Numbers::pick_beside(&[small.ssrc, small.rtx_ssrc])?;
+            vec![Layer::new(0, Some(LAYERS[0].0), &small), Layer::new(1, Some(LAYERS[1].0), &large)]
+        } else {
+            vec![Layer::only(&Numbers::pick()?)]
+        };
+        let ssrcs: Vec<u32> = layers.iter().flat_map(|layer| [*layer.ssrc, *layer.rtx_ssrc]).collect();
+        let binding = params.e2ee.as_ref().map(|e2ee| e2ee.source.clone());
         let cname = session_cname()?;
         // The audio asked for, if `open` can tell at once that it can be sent. Otherwise why not:
         // the video opens without it.
-        let (audio, audio_error) = match params.audio.map(|asked| open_audio(&params.router_rtp_capabilities, &wire, asked, params.e2ee.as_ref())) {
+        let (audio, audio_error) = match params.audio.map(|asked| open_audio(&params.router_rtp_capabilities, &wire, asked, binding.as_ref())) {
             None => (None, None),
             Some(Ok((audio, binding))) => {
                 if let Some(encryption) = &mut encryption {
                     encryption.audio = binding;
                 }
-                let numbers = loop {
-                    let audio_numbers = Numbers::pick()?;
-                    if ![numbers.ssrc, numbers.rtx_ssrc].contains(&audio_numbers.ssrc) {
-                        break audio_numbers;
-                    }
-                };
-                (Some((audio, numbers)), None)
+                (Some((audio, Numbers::pick_beside(&ssrcs)?)), None)
             }
             Some(Err(error)) => {
                 let message = match error {
@@ -629,6 +838,14 @@ impl Engine {
         }) {
             exts.set(dependency_descriptor_id, Extension::with_serializer(DEPENDENCY_DESCRIPTOR_URI, DependencyDescriptorSerializer));
         }
+        // Which layer a packet is of, beside its SSRC, as a browser's simulcast says it.
+        if in_call == Some(Layers::Two) {
+            for (id, extension) in [(wire.rid_id, Extension::RtpStreamId), (wire.repaired_rid_id, Extension::RepairedRtpStreamId)] {
+                if let Some(id) = id {
+                    exts.set(id, extension);
+                }
+            }
+        }
         let mut config = Rtc::builder()
             .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
             .set_rtp_mode(true)
@@ -636,11 +853,16 @@ impl Engine {
             .set_extension_map(exts)
             .enable_bwe(Some(start))
             .set_stats_interval(Some(STATS_INTERVAL));
+        if in_call.is_some() {
+            restart::voice_ice_timing(&mut config);
+        }
         for wire in &wires {
             add_codec(config.codec_config(), wire);
         }
-        if let Some((audio, _)) = &audio {
-            add_opus(config.codec_config(), audio.pt);
+        // In a call the router's Opus is there from the start, for audio added later.
+        let opus = audio.as_ref().map(|(audio, _)| audio.pt).or_else(|| in_call.and_then(|_| wire::opus_payload_type(&params.router_rtp_capabilities)));
+        if let Some(pt) = opus {
+            add_opus(config.codec_config(), pt);
         }
         let payload_types = wires.iter().map(|wire| wire.pt).collect();
         let mut rtc = config.build(Instant::now());
@@ -649,11 +871,9 @@ impl Engine {
         let dtls_parameters = {
             let mut api = rtc.direct_api();
             let dtls_parameters = link::connect(&mut api, &remote)?;
-            declare_stream(&mut api, MID.into(), &numbers);
-            // Audio is unpaced in str0m: its packets go ahead of the video's queue.
+            declare_video(&mut api, MID.into(), &layers);
             if let Some((_, audio_numbers)) = &audio {
-                api.declare_media(AUDIO_MID.into(), MediaKind::Audio);
-                api.declare_stream_tx(Ssrc::from(audio_numbers.ssrc), None, AUDIO_MID.into(), None);
+                declare_audio(&mut api, AUDIO_MID.into(), audio_numbers);
             }
             dtls_parameters
         };
@@ -662,7 +882,7 @@ impl Engine {
 
         let opened = Opened {
             dtls_parameters,
-            rtp_parameters: wire.rtp_parameters(MID, numbers.ssrc, numbers.rtx_ssrc, &cname),
+            rtp_parameters: video_rtp_parameters(&wire, MID, &layers, &cname),
             audio_rtp_parameters: audio.as_ref().map(|(audio, numbers)| audio.rtp_parameters(numbers.ssrc, &cname)),
             audio_error,
         };
@@ -676,15 +896,18 @@ impl Engine {
             remote = %remote.candidate,
             pt = wire.pt,
             rtx_pt = wire.rtx_pt,
-            ssrc = numbers.ssrc,
-            rtx_ssrc = numbers.rtx_ssrc,
-            first_seq = numbers.seq,
+            ssrc = *layers[0].ssrc,
+            rtx_ssrc = *layers[0].rtx_ssrc,
+            first_seq = layers[0].seq,
             encrypted,
             start_bps = start.as_u64(),
             max_bps = max.as_u64(),
             codec = wire.codec.name(),
             "engine open"
         );
+        if let [_, large] = &layers[..] {
+            tracing::info!(ssrc = *large.ssrc, rtx_ssrc = *large.rtx_ssrc, first_seq = large.seq, "large layer");
+        }
 
         let (commands, command_rx) = mpsc::channel();
         let (events, event_rx) = mpsc::channel();
@@ -692,23 +915,31 @@ impl Engine {
         let reserve = audio_reserve(audio.as_ref().map(|(audio, _)| audio));
         control.set_target_bitrate(target(start.as_u64().saturating_sub(reserve), max.as_u64()));
         // The ladder steps up only to sizes the maximum carries.
-        control.set_max_bitrate(max.as_u64());
+        control.set_max_bitrate(max.as_u64(), max.as_u64());
+        let caps = (in_call == Some(Layers::Two)).then(|| LayerCaps::within(max.as_u64()));
+        control.set_layer_split(layer_split(caps, layers.len()));
         let opened_with_audio = audio.is_some();
-        let audio = audio.map(|(wire, numbers)| AudioSend::new(wire, &numbers, opened_at));
+        let audio = audio.map(|(wire, numbers)| AudioSend::new(AUDIO_MID.into(), wire, &numbers, opened_at));
+        let replaced = Replaced::default();
+        let opened_wire = wire.clone();
         let transport = Transport {
             rtc,
             link,
+            in_call: in_call.is_some(),
+            restarts: Restarts::default(),
+            route: RouteWatch::default(),
+            paused: false,
             cname,
+            audios: u32::from(audio.is_some()),
             audio,
-            ended_audio_thread: None,
+            ended_audio_threads: Vec::new(),
             wire,
             stream: 0,
             mid: MID.into(),
             waiting: None,
             stream_began: None,
-            ssrc: Ssrc::from(numbers.ssrc),
-            seq: numbers.seq,
-            rtp_clock: RtpClock::new(numbers.rtp_base),
+            layers,
+            caps,
             frame_number: 0,
             encryption,
             commands: command_rx,
@@ -718,12 +949,15 @@ impl Engine {
             source_thread: None,
             frames: None,
             source_dropped: Arc::new(AtomicU64::new(0)),
+            replaced: replaced.clone(),
+            replaced_report: SourceReport::default(),
+            replaced_dropped: 0,
             opened_at,
             connected: false,
             next_stats: opened_at,
             drop_media: 0,
             start: start.as_u64(),
-            max: max.as_u64(),
+            bounds: Bounds::at(max.as_u64()),
             estimate: None,
             stats: Stats::default(),
             queue: QueueSample::default(),
@@ -732,6 +966,7 @@ impl Engine {
             last_send: None,
             send_intervals: Vec::new(),
             stream_preview: None,
+            preview_layer: 0,
             sustain: Sustain::default(),
         };
         let thread = std::thread::Builder::new()
@@ -748,8 +983,12 @@ impl Engine {
                 thread: Some(thread),
                 encrypted,
                 started: false,
-                audio: opened_with_audio,
-                audio_started: false,
+                in_call,
+                audio: AtomicBool::new(opened_with_audio),
+                audio_started: AtomicBool::new(false),
+                wire: opened_wire,
+                binding,
+                replaced,
                 router_rtp_capabilities: params.router_rtp_capabilities,
                 payload_types,
             },
@@ -764,6 +1003,7 @@ impl Engine {
     /// `start`, before the source was started) says the node has it; until then the source's
     /// frames are dropped. An error before anything changed when the router has no `codec`.
     pub fn set_codec(&self, codec: VideoCodec) -> Result<Value, Error> {
+        self.one_layer("two layers keep their codec")?;
         let wire = Wire::from_router_capabilities(&self.router_rtp_capabilities, codec)?;
         if !self.payload_types.contains(&wire.pt) {
             return Err(Error::invalid(format!("payload type {} of {} was not there at open", wire.pt, codec.name())));
@@ -794,18 +1034,18 @@ impl Engine {
         Ok(())
     }
 
-    /// Starts the audio from `source` once the transport is connected. Once per engine, and only
-    /// when the open gave audio RTP parameters. A source that cannot start or stops later ends the
-    /// audio alone, with `Event::AudioFailed`.
+    /// Starts the audio from `source` once the transport is connected. Once for each audio, and only
+    /// when the open or `add_audio` gave audio RTP parameters. A source that cannot start or stops
+    /// later ends the audio alone, with `Event::AudioFailed`.
     pub fn start_audio(&mut self, source: Box<dyn AudioSource>) -> Result<(), Error> {
-        if !self.audio {
+        if !self.audio.load(Ordering::Relaxed) {
             return Err(Error::InvalidState("opened without audio"));
         }
-        if self.audio_started {
+        if self.audio_started.load(Ordering::Relaxed) {
             return Err(Error::InvalidState("audio already started"));
         }
         self.send(Command::StartAudio(source))?;
-        self.audio_started = true;
+        self.audio_started.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -817,10 +1057,22 @@ impl Engine {
         self.send(Command::SetKey(params::format(format)?, epoch, key))
     }
 
-    /// Caps the target bitrate and what the estimator probes for.
+    /// Caps the target bitrate and what the estimator probes for. With two layers `set_layers` does.
     pub fn set_max_bitrate(&self, bps: u64) -> Result<(), Error> {
+        self.one_layer("two layers are capped with set_layers")?;
         params::check_bitrate(bps)?;
-        self.send(Command::SetMaxBitrate(bps))
+        self.send(Command::SetMaxBitrate(Bounds::at(bps)))
+    }
+
+    /// Caps a share that is not to have the whole uplink: it may send `cap_bps` now, a part that
+    /// moves with the link, and is never to send more than `limit_bps`, which does not. `alone` says
+    /// that nothing else in the call sends video. With one layer, in a call only.
+    pub fn set_share_cap(&self, cap_bps: u64, limit_bps: u64, alone: bool) -> Result<(), Error> {
+        self.check_in_call()?;
+        self.one_layer("two layers are capped with set_layers")?;
+        params::check_bitrate(cap_bps)?;
+        params::check_bitrate(limit_bps)?;
+        self.send(Command::SetMaxBitrate(Bounds { cap: cap_bps, limit: limit_bps, alone }))
     }
 
     /// Test hook: drops the next `count` media packets on their way to the socket.
@@ -831,7 +1083,7 @@ impl Engine {
     /// Test hook: fails the audio with `message` as its source failing would, whatever the source:
     /// `Event::AudioFailed`, its media gone, the video going on. Nothing when it has ended already.
     pub fn fail_audio(&self, message: impl Into<String>) -> Result<(), Error> {
-        if !self.audio {
+        if !self.audio.load(Ordering::Relaxed) {
             return Err(Error::InvalidState("opened without audio"));
         }
         self.send(Command::FailAudio(message.into()))
@@ -839,15 +1091,118 @@ impl Engine {
 
     /// Hands every frame sent from the next key frame on to `tap` in the clear, before
     /// encryption, or stops that with `None`. Turning it on, again too, asks the
-    /// source for a key frame.
+    /// source for a key frame. Paused, the frames made go to `tap` alone. Of two layers it gets the
+    /// large one's, the small one's while the large one is shed or none of it was made yet, from a
+    /// key frame at each change.
     pub fn set_stream_preview(&self, tap: Option<PreviewTap>) -> Result<(), Error> {
         self.send(Command::StreamPreview(tap))
     }
 
-    /// Stops the engine and waits for its threads.
+    fn check_in_call(&self) -> Result<(), Error> {
+        self.in_call.map(drop).ok_or(Error::InvalidState("not opened in a call"))
+    }
+
+    fn one_layer(&self, otherwise: &'static str) -> Result<(), Error> {
+        if self.in_call == Some(Layers::Two) { Err(Error::InvalidState(otherwise)) } else { Ok(()) }
+    }
+
+    fn two_layers(&self) -> Result<(), Error> {
+        if self.in_call == Some(Layers::Two) { Ok(()) } else { Err(Error::InvalidState("not opened with two layers")) }
+    }
+
+    /// Restarts ICE on the transport with the node's new `ice_parameters`, from its
+    /// `IceRestarted` answer to `RestartIce`, for a path that died while the signalling lives.
+    /// Sources, sealing and DTLS stay as they are: packets keep their SSRCs, sequence numbers and
+    /// frame counters, and reach the node again once ICE connects. `CallNews::IceRestart` tells how
+    /// it ended: connected; failed, when not connected `within`; or superseded by a newer restart.
+    /// Harmless while the path is up. In a call only.
+    pub fn restart_ice(&self, ice_parameters: &Value, within: Duration) -> Result<(), Error> {
+        self.check_in_call()?;
+        self.send(Command::RestartIce(restart::remote_credentials(ice_parameters)?, within))
+    }
+
+    /// Stops sending video and audio, or sends again. Paused, the sources go on and what they make
+    /// is dropped before it is sealed; only padding and RTCP are sent. The command is taken between
+    /// frames: after a pause returns at most one frame is still sealed, and what was sealed before
+    /// still leaves the pacer's queue. Resumed, the source is asked for a key frame and the video
+    /// goes on from it; sequence numbers and the counter go on where they were, the RTP timestamps
+    /// step over the pause. In a call only.
+    pub fn set_paused(&self, paused: bool) -> Result<(), Error> {
+        self.check_in_call()?;
+        self.send(Command::SetPaused(paused))
+    }
+
+    /// Asks the source for a key frame, of every layer, as a receiver's request does.
+    pub fn request_key_frame(&self) -> Result<(), Error> {
+        self.send(Command::RequestKeyFrame)
+    }
+
+    /// Puts `source` in the place of the started one, which is stopped, or which failed
+    /// (`CallNews::SourceFailed`). The stream goes on: SSRCs, sequence numbers, timestamps, codec
+    /// and counter, from the new source's first key frame. It is made for the stream's codec, or
+    /// changes to it: it is asked to when there was a codec change. During one (before
+    /// `start_stream`) nothing of it is sent until then. The old source's thread is not waited for
+    /// before the engine closes. In a call only.
+    pub fn replace_source(&self, source: Box<dyn Source>) -> Result<(), Error> {
+        self.check_in_call()?;
+        if !self.started {
+            return Err(Error::InvalidState("not started"));
+        }
+        self.send(Command::ReplaceSource(source))
+    }
+
+    /// Declares the stream's audio on the running transport, when there is none: not asked for at
+    /// the open, ended or failed. Each has an SSRC and a mid of its own (`a0`, `a1`, ...). Returns
+    /// its RTP parameters for `CreateSource`; `start_audio` then gives its source. In a call only.
+    pub fn add_audio(&self, params: AudioParams) -> Result<Value, Error> {
+        self.check_in_call()?;
+        let (audio, binding) = open_audio(&self.router_rtp_capabilities, &self.wire, params, self.binding.as_ref())?;
+        let (reply, answer) = mpsc::channel();
+        self.send(Command::AddAudio(audio, binding, reply))?;
+        let rtp_parameters = answer.recv().map_err(|_| Error::Closed)??;
+        self.audio.store(true, Ordering::Relaxed);
+        self.audio_started.store(false, Ordering::Relaxed);
+        Ok(rtp_parameters)
+    }
+
+    /// Ends the audio on purpose: its source is stopped, its media gone from the transport, without
+    /// `Event::AudioFailed`. Nothing when there is none.
+    pub fn end_audio(&self) -> Result<(), Error> {
+        self.send(Command::EndAudio)?;
+        self.audio.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// What each of two layers may send. Within it the engine follows its estimate, the small layer
+    /// first. A large layer shed (`large_bps` `None`) is not sent whatever the source makes of it,
+    /// and the estimator is asked to sustain `seek_bps` with padding, over the small layer's cap;
+    /// back, it goes on from the key frame the source is asked for.
+    pub fn set_layers(&self, caps: LayerCaps) -> Result<(), Error> {
+        self.two_layers()?;
+        caps.check()?;
+        self.send(Command::SetLayers(caps))
+    }
+
+    /// Sends the large layer alone from now on, for a node that refuses two: its RTP parameters,
+    /// the same but for the small layer's encoding. The source is asked for no small frames, and
+    /// the caps of `set_layers` are one for their sum.
+    pub fn single_layer(&self) -> Result<Value, Error> {
+        self.two_layers()?;
+        let (reply, answer) = mpsc::channel();
+        self.send(Command::SingleLayer(reply))?;
+        answer.recv().map_err(|_| Error::Closed)
+    }
+
+    /// Stops the engine and waits for its threads, those of replaced sources too: with a source
+    /// that never returns it does not either.
     pub fn close(&mut self) {
         let _ = self.commands.send(Command::Close);
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        // The transport thread is gone: it puts none here any more.
+        let replaced = std::mem::take(&mut *self.replaced.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        for thread in replaced {
             let _ = thread.join();
         }
     }
@@ -864,8 +1219,19 @@ fn target(estimate: u64, max: u64) -> u64 {
     (estimate.saturating_mul(9) / 10).min(max)
 }
 
-/// The audio on the transport, from an open with audio until the audio ends.
+/// How a source divides the target between its layers: `caps` of an engine opened with two, of
+/// which `sent` are sent.
+fn layer_split(caps: Option<LayerCaps>, sent: usize) -> LayerSplit {
+    match caps {
+        None => LayerSplit::Only,
+        Some(_) if sent == 1 => LayerSplit::LargeAlone,
+        Some(caps) => LayerSplit::Both { small: caps.small_bps, large: caps.large_bps },
+    }
+}
+
+/// The audio on the transport, from an open with audio or `add_audio` until the audio ends.
 struct AudioSend {
+    mid: Mid,
     wire: AudioWire,
     ssrc: Ssrc,
     seq: u64,
@@ -883,9 +1249,10 @@ struct AudioSend {
 }
 
 impl AudioSend {
-    fn new(wire: AudioWire, numbers: &Numbers, now: Instant) -> Self {
+    fn new(mid: Mid, wire: AudioWire, numbers: &Numbers, now: Instant) -> Self {
         let control = Arc::new(AudioControl::new(wire.bitrate, wire.ptime_ms));
         AudioSend {
+            mid,
             wire,
             ssrc: Ssrc::from(numbers.ssrc),
             seq: numbers.seq,
@@ -930,7 +1297,7 @@ fn egress_stats(report: &MediaEgressStats, video_mid: Mid, audio: Option<&AudioC
         if let Some(rtt) = report.rtt {
             stats.rtt_ms = Some(rtt.as_secs_f64() * 1000.0);
         }
-    } else if report.mid == Mid::from(AUDIO_MID)
+    } else if wire::is_audio_mid(&report.mid)
         && let (Some(audio), Some(loss)) = (audio, report.loss)
     {
         audio.set_loss_fraction(loss);
@@ -941,11 +1308,21 @@ fn egress_stats(report: &MediaEgressStats, video_mid: Mid, audio: Option<&AudioC
 struct Transport {
     rtc: Rtc,
     link: Link,
+    /// Opened in a call: the path is watched and may be restarted, `Event::Call` is given, and a
+    /// source that fails does not end the engine.
+    in_call: bool,
+    restarts: Restarts,
+    /// Whether the route to the node is known to be gone.
+    route: RouteWatch,
+    /// Nothing is sealed or sent.
+    paused: bool,
     /// The session's CNAME, in every RTP parameters handed out.
     cname: String,
     audio: Option<AudioSend>,
-    /// The thread of an audio source that ended, joined when the engine closes.
-    ended_audio_thread: Option<JoinHandle<()>>,
+    /// How many audios there were: the next one's mid.
+    audios: u32,
+    /// The threads of audio sources that ended, joined when the engine closes.
+    ended_audio_threads: Vec<JoinHandle<()>>,
     /// The stream being sent: its codec, number (0, then one more for each codec change; the
     /// source's frames carry it) and mid.
     wire: Wire,
@@ -956,9 +1333,10 @@ struct Transport {
     /// When the stream after a codec change was made, and the frames dropped since, until its
     /// first frame is sent.
     stream_began: Option<(Instant, u64)>,
-    ssrc: Ssrc,
-    seq: u64,
-    rtp_clock: RtpClock,
+    /// The stream's encodings, the lowest first: one, or with `caps` two.
+    layers: Vec<Layer>,
+    /// What each of two layers may send, `None` for an engine opened with one.
+    caps: Option<LayerCaps>,
     /// The Dependency Descriptor's frame number: frames sent so far, wrapping (AV1).
     frame_number: u16,
     encryption: Option<Encryption>,
@@ -969,12 +1347,16 @@ struct Transport {
     source_thread: Option<JoinHandle<()>>,
     frames: Option<Receiver<EncodedFrame>>,
     source_dropped: Arc<AtomicU64>,
+    replaced: Replaced,
+    /// What the sources before the one now counted in all, and their frames dropped.
+    replaced_report: SourceReport,
+    replaced_dropped: u64,
     opened_at: Instant,
     connected: bool,
     next_stats: Instant,
     drop_media: u64,
     start: u64,
-    max: u64,
+    bounds: Bounds,
     estimate: Option<u64>,
     stats: Stats,
     /// The send queue as last sampled, and the highest since the last statistics.
@@ -986,6 +1368,8 @@ struct Transport {
     send_intervals: Vec<f64>,
     /// The sharer's preview as the share itself, while it is on.
     stream_preview: Option<StreamPreview>,
+    /// The layer the preview gets: the highest one made since the source began or a layer was shed.
+    preview_layer: u8,
     /// The rate to sustain with padding, as handed to str0m.
     sustain: Sustain,
 }
@@ -1072,7 +1456,7 @@ impl Transport {
         if let Some(thread) = self.source_thread.take() {
             let _ = thread.join();
         }
-        for thread in [self.audio.as_mut().and_then(|audio| audio.thread.take()), self.ended_audio_thread.take()].into_iter().flatten() {
+        for thread in self.audio.as_mut().and_then(|audio| audio.thread.take()).into_iter().chain(self.ended_audio_threads.drain(..)) {
             let _ = thread.join();
         }
         tracing::info!(?reason, frames = self.stats.frames_sent, "engine closed");
@@ -1097,8 +1481,10 @@ impl Transport {
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            if self.connected && self.pending_source.is_some() {
-                self.start_source()?;
+            if self.connected && self.pending_source.is_some()
+                && let Err(message) = self.start_source()
+            {
+                self.source_failed(message.clone(), message)?;
             }
             if self.connected {
                 self.start_audio_source();
@@ -1116,7 +1502,7 @@ impl Transport {
                 return Ok(CloseReason::Disconnected);
             }
             if let Some(failure) = self.control.failure() {
-                return Err(format!("source: {failure}"));
+                self.source_failed(format!("source: {failure}"), failure)?;
             }
             if let Some((stream, message)) = self.control.take_encoder_failure() {
                 self.encoder_failed(stream, message);
@@ -1128,6 +1514,9 @@ impl Transport {
             self.follow_sustain();
 
             let now = Instant::now();
+            if let Some(outcome) = self.restarts.expired(now) {
+                self.restart_ended(outcome);
+            }
             if self.connected && now >= self.next_stats {
                 self.emit_stats();
                 self.next_stats = (self.next_stats + STATS_INTERVAL).max(now);
@@ -1139,12 +1528,17 @@ impl Transport {
                 continue;
             }
 
-            // A source that failed just before it ended says why.
-            let frame = next_frame(self.frames.as_ref())
-                .map_err(|ended| self.control.failure().map_or(ended, |failure| format!("source: {failure}")))?;
-            if let Some(frame) = frame {
-                self.send_frame(frame)?;
-                continue;
+            match next_frame(self.frames.as_ref()) {
+                Ok(Some(frame)) => {
+                    self.send_frame(frame)?;
+                    continue;
+                }
+                Ok(None) => {}
+                // A source that failed just before it ended says why.
+                Err(ended) => match self.control.failure() {
+                    Some(failure) => self.source_failed(format!("source: {failure}"), failure)?,
+                    None => self.source_failed(ended, "the source ended".into())?,
+                },
             }
 
             if timeout <= now {
@@ -1179,12 +1573,13 @@ impl Transport {
                     tracing::info!(epoch, "frame key replaced");
                 }
             }
-            Command::SetMaxBitrate(bps) => {
-                self.max = bps;
-                self.control.set_max_bitrate(bps);
+            Command::SetMaxBitrate(bounds) => {
+                self.bounds = bounds;
+                self.control.set_max_bitrate(bounds.limit, bounds.cap);
                 self.hand_bitrates();
                 self.update_target();
-                tracing::info!(bps, "max bitrate");
+                // A call divides its uplink again and again.
+                if self.in_call { tracing::debug!(?bounds, "max bitrate") } else { tracing::info!(bps = bounds.cap, "max bitrate") }
             }
             Command::DropMedia(count) => self.drop_media = self.drop_media.saturating_add(count),
             // As a source that fails: the loop then ends the audio the way it ends a failed one.
@@ -1196,8 +1591,153 @@ impl Transport {
                 self.stream_preview = tap.map(|tap| StreamPreview::on(tap, &self.control));
                 tracing::info!(on = self.stream_preview.is_some(), "stream preview");
             }
+            Command::RestartIce(creds, within) => {
+                self.link.restart_ice(&mut self.rtc, creds);
+                tracing::info!(ms = self.ms_since_open(), within_ms = within.as_millis() as u64, "ice restart");
+                if let Some(outcome) = self.restarts.begin(Instant::now(), within) {
+                    self.emit(Event::Call(CallNews::IceRestart(outcome)));
+                }
+            }
+            Command::SetPaused(paused) => self.set_paused(paused),
+            Command::RequestKeyFrame => self.control.want_key_frame(),
+            Command::ReplaceSource(source) => {
+                self.leave_source();
+                self.pending_source = Some(source);
+                tracing::info!(stream = self.stream, "another source");
+            }
+            Command::AddAudio(wire, binding, reply) => {
+                let _ = reply.send(self.add_audio(wire, binding));
+            }
+            Command::EndAudio => {
+                if let Some(frames_sent) = self.end_audio() {
+                    tracing::info!(frames_sent, "audio ended as asked, the video goes on");
+                }
+            }
+            Command::SetLayers(caps) => self.set_layers(caps),
+            Command::SingleLayer(reply) => {
+                let _ = reply.send(self.single_layer());
+            }
             Command::Close => {}
         }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            for layer in &mut self.layers {
+                layer.waiting_for_key = true;
+            }
+        } else {
+            self.control.want_key_frame();
+        }
+        self.hand_bitrates();
+        tracing::info!(paused, frames_sent = self.stats.frames_sent, "sending");
+    }
+
+    /// Whether the large layer is shed.
+    fn shed(&self) -> bool {
+        self.layers.len() == 2 && self.caps.is_some_and(|caps| caps.large_bps.is_none())
+    }
+
+    fn set_layers(&mut self, caps: LayerCaps) {
+        let was_shed = self.shed();
+        self.caps = Some(caps);
+        self.bounds = Bounds::at(caps.total());
+        self.control.set_max_bitrate(self.bounds.limit, self.bounds.cap);
+        self.control.set_layer_split(layer_split(self.caps, self.layers.len()));
+        if self.shed() != was_shed {
+            tracing::info!(shed = !was_shed, "large layer");
+            if was_shed {
+                self.control.want_key_frame();
+            } else {
+                // Drop any unsent large-layer packets queued in the pacer so they do not
+                // drain the pacing budget or starve the small layer, and ask for a small-layer
+                // key frame so receivers can switch down without waiting for a PLI round-trip.
+                if let Some(stream) = self.rtc.direct_api().stream_tx(&self.layers[1].ssrc) {
+                    stream.clear_send_queue();
+                }
+                self.layers[1].waiting_for_key = true;
+                self.preview_from(0);
+                self.control.want_key_frame();
+            }
+        }
+        self.follow_sustain();
+        self.hand_bitrates();
+        self.update_target();
+        tracing::debug!(?caps, "layers");
+    }
+
+    /// Takes the small layer away. The large one keeps its SSRCs, its numbers and its rid.
+    fn single_layer(&mut self) -> Value {
+        if self.layers.len() == 2 {
+            let small = self.layers.remove(0);
+            self.rtc.direct_api().remove_stream_tx(small.ssrc);
+            self.control.set_layer_split(layer_split(self.caps, 1));
+            self.follow_sustain();
+            self.hand_bitrates();
+            tracing::info!(ssrc = *self.layers[0].ssrc, "the large layer alone");
+        }
+        video_rtp_parameters(&self.wire, &self.mid, &self.layers, &self.cname)
+    }
+
+    /// Hands the preview `layer` from its next key frame on.
+    fn preview_from(&mut self, layer: u8) {
+        self.preview_layer = layer;
+        if let Some(preview) = &mut self.stream_preview {
+            preview.waiting_for_key = true;
+            self.control.want_key_frame();
+        }
+    }
+
+    /// Lets go of the source: it is stopped and its thread left to end by itself, what it had made
+    /// and was not sent is dropped, and the stream waits for a key frame of the next one, which a
+    /// new control stands ready for.
+    fn leave_source(&mut self) {
+        self.control.stop();
+        self.frames = None;
+        let report = self.control.take_report();
+        self.replaced_report.count(&report);
+        self.replaced_dropped += std::mem::take(&mut self.source_dropped).load(Ordering::Relaxed);
+        // One never started is dropped on a thread too: closing its encoder may take a while.
+        let unstarted = self.pending_source.take().and_then(|source| std::thread::Builder::new().name("pylon-media source".into()).spawn(move || drop(source)).ok());
+        {
+            let mut replaced = self.replaced.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            replaced.retain(|thread| !thread.is_finished());
+            replaced.extend(self.source_thread.take().into_iter().chain(unstarted));
+        }
+
+        let control = Arc::new(SourceControl::default());
+        control.set_target_bitrate(self.control.target_bitrate());
+        control.set_max_bitrate(self.bounds.limit, self.bounds.cap);
+        control.set_layer_split(layer_split(self.caps, self.layers.len()));
+        // A source begins at stream 0: after a codec change it is told the stream and its codec.
+        // While one waits for its start, that start tells it.
+        if self.stream > 0 && self.waiting.is_none() {
+            control.want_codec(self.wire.codec, self.stream);
+        }
+        self.control = control;
+        for layer in &mut self.layers {
+            layer.waiting_for_key = true;
+        }
+        self.preview_layer = 0;
+        if let Some(preview) = &mut self.stream_preview {
+            preview.waiting_for_key = true;
+        }
+    }
+
+    /// The source failed or ended. Outside a call that ends the engine, with `fatal`. In one it is
+    /// told, with `message`, and the transport and the stream wait for another source.
+    fn source_failed(&mut self, fatal: String, message: String) -> Result<(), String> {
+        if !self.in_call {
+            return Err(fatal);
+        }
+        tracing::warn!(%message, frames_sent = self.stats.frames_sent, "the source failed, another may be put in its place");
+        self.leave_source();
+        self.emit(Event::Call(CallNews::SourceFailed { message }));
+        Ok(())
     }
 
     /// Ends the stream being sent (its media and SSRCs go from str0m, nothing more of it is sent)
@@ -1210,12 +1750,14 @@ impl Transport {
         self.stream += 1;
         let mid_text = self.stream.to_string();
         let mid = Mid::from(mid_text.as_str());
+        let mut layers = vec![Layer::only(&numbers)];
+        layers[0].waiting_for_key = self.paused;
         {
             let mut api = self.rtc.direct_api();
             api.remove_media(self.mid);
-            declare_stream(&mut api, mid, &numbers);
+            declare_video(&mut api, mid, &layers);
         }
-        let rtp_parameters = wire.rtp_parameters(&mid_text, numbers.ssrc, numbers.rtx_ssrc, &self.cname);
+        let rtp_parameters = video_rtp_parameters(&wire, &mid_text, &layers, &self.cname);
         tracing::info!(
             ended = ended.0,
             ended_codec = ended.1,
@@ -1232,9 +1774,7 @@ impl Transport {
         self.mid = mid;
         self.waiting = Some(wire.codec);
         self.wire = wire;
-        self.ssrc = Ssrc::from(numbers.ssrc);
-        self.seq = numbers.seq;
-        self.rtp_clock = RtpClock::new(numbers.rtp_base);
+        self.layers = layers;
         self.frame_number = 0;
         self.stream_began = Some((Instant::now(), 0));
         // The preview's decoder starts again from the new stream's first frame, a key frame.
@@ -1326,24 +1866,53 @@ impl Transport {
         }
     }
 
-    /// Ends the audio and nothing else: its source is stopped, its media goes from the transport,
-    /// and what it took of the estimate goes back to the video.
+    /// The audio failed: it ends, and nothing else.
     fn audio_failed(&mut self, message: String) {
-        let Some(mut audio) = self.audio.take() else {
+        let Some(frames_sent) = self.end_audio() else {
             return;
         };
+        tracing::warn!(%message, frames_sent, "audio ended, the video goes on");
+        self.emit(Event::AudioFailed { message });
+    }
+
+    /// Ends the audio and nothing else: its source is stopped, its media goes from the transport,
+    /// and what it took of the estimate goes back to the video. The frames it sent, `None` when
+    /// there was no audio.
+    fn end_audio(&mut self) -> Option<u64> {
+        let mut audio = self.audio.take()?;
         audio.control.stop();
         audio.frames = None;
         // Not joined here: a source stuck in the OS must not hold up the video.
-        self.ended_audio_thread = audio.thread.take();
-        self.rtc.direct_api().remove_media(AUDIO_MID.into());
+        self.ended_audio_threads.retain(|thread| !thread.is_finished());
+        self.ended_audio_threads.extend(audio.thread.take());
+        self.rtc.direct_api().remove_media(audio.mid);
         if let Some(encryption) = &mut self.encryption {
             encryption.audio = None;
         }
-        tracing::warn!(%message, frames_sent = audio.stats.frames_sent, "audio ended, the video goes on");
-        self.emit(Event::AudioFailed { message });
         self.hand_bitrates();
         self.update_target();
+        Some(audio.stats.frames_sent)
+    }
+
+    /// Declares audio beside the video, sealed with `binding` by the encryptor the video has.
+    fn add_audio(&mut self, wire: AudioWire, binding: Option<pylon_e2ee::Source>) -> Result<Value, Error> {
+        if self.audio.is_some() {
+            return Err(Error::InvalidState("the audio is on"));
+        }
+        let taken: Vec<u32> = self.layers.iter().flat_map(|layer| [*layer.ssrc, *layer.rtx_ssrc]).collect();
+        let numbers = Numbers::pick_beside(&taken)?;
+        let mid = wire::audio_mid(self.audios);
+        self.audios += 1;
+        declare_audio(&mut self.rtc.direct_api(), mid.as_str().into(), &numbers);
+        if let Some(encryption) = &mut self.encryption {
+            encryption.audio = binding;
+        }
+        let rtp_parameters = wire.rtp_parameters_on(&mid, numbers.ssrc, &self.cname);
+        tracing::info!(%mid, pt = wire.pt, ssrc = numbers.ssrc, first_seq = numbers.seq, bitrate = wire.bitrate, ptime_ms = wire.ptime_ms, "audio added");
+        self.audio = Some(AudioSend::new(mid.as_str().into(), wire, &numbers, Instant::now()));
+        self.hand_bitrates();
+        self.update_target();
+        Ok(rtp_parameters)
     }
 
     /// Seals and sends one audio packet. One that does not seal is dropped, never sent in the
@@ -1352,6 +1921,10 @@ impl Transport {
         let Some(audio) = &mut self.audio else {
             return;
         };
+        if self.paused {
+            audio.clock.dropped();
+            return;
+        }
         let data = match self.encryption.as_mut().map(|encryption| encryption.seal_audio(&frame.data)) {
             None => frame.data,
             Some(Some(Ok(sealed))) => sealed,
@@ -1383,9 +1956,38 @@ impl Transport {
         audio.stats.silence_frames_sent += u64::from(frame.silence);
     }
 
+    /// The rate to sustain with padding: what the source asks, and what a shed large layer seeks.
+    /// Paused, none: the uplink is the others'.
+    fn sustain_asked(&self) -> u64 {
+        if self.paused { 0 } else { self.control.sustain_bitrate().max(self.seeking()) }
+    }
+
+    /// The rate a shed large layer needs the estimate to reach, 0 for none.
+    fn seeking(&self) -> u64 {
+        self.caps.filter(|_| self.shed()).map_or(0, |caps| caps.seek_bps)
+    }
+
+    /// The most that is sustained with padding: the video's cap, or what a shed large layer seeks,
+    /// which is more than the small one may send. Held to the small layer's cap the padding would
+    /// never show that there is room for the large one.
+    fn sustain_max(&self) -> u64 {
+        self.bounds.cap.max(self.seeking())
+    }
+
+    /// The maximum as the estimator gets it: that, or what the video is to look for.
+    fn estimator_max(&self) -> u64 {
+        self.sustain_max().max(self.bounds.ceiling(self.paused))
+    }
+
+    /// What str0m's estimator is to have now.
+    fn bitrates(&self) -> (Bitrate, Bitrate) {
+        let sustain = self.sustain.asked.min(self.sustain_max());
+        estimator_bitrates(sustain, self.estimator_max(), self.audio.as_ref().map(|audio| &audio.wire))
+    }
+
     /// Hands a changed sustain rate to str0m, keeping the desired rate.
     fn follow_sustain(&mut self) {
-        if let Some(minimum) = self.sustain.changed(self.control.sustain_bitrate(), self.max) {
+        if let Some(minimum) = self.sustain.changed(self.sustain_asked(), self.sustain_max()) {
             self.hand_bitrates();
             // At debug: the pipeline hands a change on only when it matters.
             tracing::debug!(bps = minimum.as_u64(), "sustain bitrate");
@@ -1394,7 +1996,7 @@ impl Transport {
 
     /// Hands str0m's estimator the sustain rate and the ceiling as they are now.
     fn hand_bitrates(&mut self) {
-        let (floor, ceiling) = estimator_bitrates(self.sustain.asked, self.max, self.audio.as_ref().map(|audio| &audio.wire));
+        let (floor, ceiling) = self.bitrates();
         self.rtc.bwe().set_bitrate(floor, ceiling);
     }
 
@@ -1402,7 +2004,7 @@ impl Transport {
         let estimate = self.estimate.unwrap_or(self.start);
         // While the audio is on, its bitrate and packet overhead are not the video's to take.
         let reserve = audio_reserve(self.audio.as_ref().map(|audio| &audio.wire));
-        self.control.set_target_bitrate(target(estimate.saturating_sub(reserve), self.max));
+        self.control.set_target_bitrate(target(estimate.saturating_sub(reserve), self.bounds.cap));
     }
 
     fn transmit(&mut self, transmit: Transmit) {
@@ -1425,7 +2027,19 @@ impl Transport {
                 audio.stats.bytes_sent += data.len() as u64;
             }
         }
-        self.link.send(data, transmit.destination);
+        if !self.in_call {
+            self.link.send(data, transmit.destination);
+        } else if let Some(lost) = self.link.send_watching(data, transmit.destination, &mut self.route) {
+            tracing::warn!(error = %lost.error, address_gone = lost.address_gone, "no route to the node");
+            self.emit(Event::Call(CallNews::RouteLost(lost)));
+        }
+    }
+
+    /// Tells how the restart under way ended.
+    fn restart_ended(&mut self, outcome: IceRestartOutcome) {
+        let ms = self.restarts.began().map(|at| at.elapsed().as_millis() as u64);
+        tracing::info!(?outcome, ms_since_restart = ms, "ice restart ended");
+        self.emit(Event::Call(CallNews::IceRestart(outcome)));
     }
 
     fn rtc_event(&mut self, event: RtcEvent) {
@@ -1442,6 +2056,16 @@ impl Transport {
                 let state = link::ice_state(state);
                 tracing::info!(?state, ms = self.ms_since_open(), "ice");
                 self.emit(Event::IceState(state));
+                if let Some(outcome) = self.restarts.ice(state) {
+                    self.restart_ended(outcome);
+                }
+                // A pair given up while the call still waits for it (to connect at all, or a restart
+                // to connect within its limit) is checked again: the call's limit decides when the
+                // path is dead, not the few seconds of the quick timing.
+                if self.in_call && state == IceState::Disconnected && (!self.connected || self.restarts.under_way()) {
+                    tracing::info!(connected = self.connected, "ice: checking the pair again");
+                    self.link.recheck(&mut self.rtc);
+                }
             }
             RtcEvent::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
                 self.estimate = Some(estimate.as_u64());
@@ -1459,6 +2083,9 @@ impl Transport {
             RtcEvent::MediaEgressStats(report) => {
                 let audio = self.audio.as_ref().map(|audio| &*audio.control);
                 egress_stats(&report, self.mid, audio, &mut self.stats);
+                if self.caps.is_some() && report.mid == self.mid {
+                    self.layer_stats(&report);
+                }
             }
             RtcEvent::PeerStats(stats) => {
                 if let Some(rtt) = stats.rtt {
@@ -1472,31 +2099,63 @@ impl Transport {
         }
     }
 
+    /// One layer's egress report, after `egress_stats` took it as the video's: the requests counted
+    /// are those of every layer, the loss is the worst of the layers sent.
+    fn layer_stats(&mut self, report: &MediaEgressStats) {
+        let shed = self.shed();
+        if let Some(layer) = self.layers.iter_mut().find(|layer| layer.rid.map(Rid::from) == report.rid) {
+            layer.reported = (report.nacks, report.plis, report.firs, report.loss.or(layer.reported.3));
+        }
+        let sum = |of: fn(&Layer) -> u64| self.layers.iter().map(of).sum();
+        self.stats.nacks = sum(|layer| layer.reported.0);
+        self.stats.plis = sum(|layer| layer.reported.1);
+        self.stats.firs = sum(|layer| layer.reported.2);
+        let losses = self.layers.iter().filter(|layer| !(shed && layer.number == 1)).filter_map(|layer| layer.reported.3);
+        self.stats.loss_fraction = losses.reduce(f32::max).or(self.stats.loss_fraction);
+    }
+
     /// Reads str0m's send queue (it refreshes its snapshot on every poll), for the source's
-    /// backlog rule and the statistics.
+    /// backlog rule and the statistics. A shed large layer is excluded so stale bytes from it
+    /// never block the small layer.
     fn sample_queue(&mut self) {
-        let reading = self
-            .rtc
-            .direct_api()
-            .stream_tx(&self.ssrc)
-            .and_then(|stream| stream.queue_info().map(|q| (q.packet_count() as u64, q.byte_size() as u64)));
-        let (packets, bytes) = reading.unwrap_or((0, 0));
+        let shed = self.shed();
+        let mut api = self.rtc.direct_api();
+        let (mut packets, mut bytes) = (0, 0);
+        let mut per_layer = [0u64; 2];
+        for layer in &self.layers {
+            if layer.number == 1 && shed {
+                continue;
+            }
+            if let Some(queue) = api.stream_tx(&layer.ssrc).and_then(|stream| stream.queue_info()) {
+                let layer_bytes = queue.byte_size() as u64;
+                packets += queue.packet_count() as u64;
+                bytes += layer_bytes;
+                if let Some(slot) = per_layer.get_mut(usize::from(layer.number)) {
+                    *slot = layer_bytes;
+                }
+            }
+        }
         self.queue = QueueSample {
             packets,
             bytes,
             ms: queue_ms(bytes, self.control.target_bitrate()),
         };
         self.queue_max = self.queue_max.max(self.queue);
-        self.control.set_queued_bytes(bytes);
+        if self.layers.len() == 2 {
+            self.control.set_layer_queued_bytes(per_layer);
+        } else {
+            self.control.set_queued_bytes(bytes);
+        }
     }
 
     fn emit_stats(&mut self) {
         let mut report = self.control.take_report();
+        report.count(&self.replaced_report);
         let (encode_ms_median, encode_ms_max) = median_max(&mut report.encode_ms);
         let mut stats = self.stats.clone();
         stats.codec = self.wire.codec.name();
         stats.ms_since_open = self.ms_since_open();
-        stats.frames_dropped_source = self.source_dropped.load(Ordering::Relaxed);
+        stats.frames_dropped_source = self.replaced_dropped + self.source_dropped.load(Ordering::Relaxed);
         stats.queued_packets = self.queue.packets;
         stats.queued_packets_max = self.queue_max.packets;
         stats.queued_bytes = self.queue.bytes;
@@ -1504,7 +2163,7 @@ impl Transport {
         stats.queued_ms_max = self.queue_max.ms;
         stats.bandwidth_estimate_bps = self.estimate;
         stats.target_bitrate_bps = self.control.target_bitrate();
-        stats.sustain_bitrate_bps = estimator_bitrates(self.sustain.asked, self.max, self.audio.as_ref().map(|audio| &audio.wire)).0.as_u64();
+        stats.sustain_bitrate_bps = self.bitrates().0.as_u64();
         stats.frames_skipped_backlog = report.frames_skipped_backlog;
         stats.frames_skipped_rate = report.frames_skipped_rate;
         stats.frame_rate_divisor = report.frame_rate_divisor;
@@ -1539,7 +2198,21 @@ impl Transport {
         self.send_intervals.clear();
         self.queue_max = self.queue;
         stats.audio = self.audio.as_mut().map(|audio| audio.take_stats(Instant::now()));
+        stats.encoder = report.encoder;
+        stats.hardware = report.hardware;
+        stats.layers = report.layers;
         self.emit(Event::Stats(stats));
+    }
+
+    /// Whether the preview takes a frame of `layer`. A layer above the one it has takes its place.
+    fn preview_wants(&mut self, layer: u8, key: bool) -> bool {
+        if layer > self.preview_layer {
+            self.preview_layer = layer;
+            if let Some(preview) = &mut self.stream_preview {
+                preview.waiting_for_key = true;
+            }
+        }
+        layer == self.preview_layer && self.stream_preview.as_ref().is_some_and(|preview| preview.wants(key))
     }
 
     fn preview_frame(&mut self, data: Vec<u8>, key: bool, capture_time: Instant) {
@@ -1563,10 +2236,25 @@ impl Transport {
         if let Some((began, dropped)) = self.stream_began.take() {
             tracing::info!(stream = self.stream, key = frame.key, dropped, ms = began.elapsed().as_secs_f64() * 1000.0, "first frame of the stream");
         }
+        // A frame of a layer that is not sent (shed, taken away, or never there) goes no further.
+        let sent = self.layers.iter().position(|layer| layer.number == frame.layer);
+        let Some(layer) = sent.filter(|_| !(frame.layer == 1 && self.shed())) else {
+            return Ok(());
+        };
+        let wanted = self.preview_wants(frame.layer, frame.key);
+        // Before the seal, so what is not sent takes no counter: nothing while paused, and after
+        // frames that were not sent nothing that refers to them.
+        if self.paused || (self.layers[layer].waiting_for_key && !frame.key) {
+            if wanted {
+                self.preview_frame(frame.data, frame.key, frame.capture_time);
+            }
+            return Ok(());
+        }
         let codec = match self.wire.codec {
             VideoCodec::H264 | VideoCodec::H264High => Codec::H264,
             VideoCodec::Av1 => Codec::Av1,
         };
+        // The one place a video frame is sealed, whichever layer it is of.
         let sealed = match &mut self.encryption {
             None => None,
             Some(encryption) => match encryption.seal_video(codec, &frame.data) {
@@ -1586,7 +2274,6 @@ impl Transport {
         };
         // The sharer's preview gets the frame in the clear as it goes to the packetizer:
         // the plaintext itself when it was encrypted, a copy when it is sent plain.
-        let wanted = self.stream_preview.as_ref().is_some_and(|preview| preview.wants(frame.key));
         let data = match sealed {
             Some(sealed) => {
                 if wanted {
@@ -1622,7 +2309,9 @@ impl Transport {
             self.control.want_key_frame();
             return Ok(());
         }
-        let rtp_time = self.rtp_clock.at(frame.capture_time);
+        let layer = &mut self.layers[layer];
+        layer.waiting_for_key = false;
+        let rtp_time = layer.rtp_clock.at(frame.capture_time);
         // str0m is never handed a wallclock in the future: a sender report made before it would
         // carry RTP time 0. The RTP timestamp keeps the capture time.
         let wallclock = frame.capture_time.min(Instant::now());
@@ -1635,9 +2324,9 @@ impl Transport {
         };
 
         let mut api = self.rtc.direct_api();
-        let stream = api.stream_tx(&self.ssrc).ok_or("the declared stream is gone")?;
+        let stream = api.stream_tx(&layer.ssrc).ok_or("the declared stream is gone")?;
         for (index, payload) in payloads.into_iter().enumerate() {
-            let mut write = RtpWrite::new(pt, SeqNo::from(self.seq), rtp_time, wallclock, payload)
+            let mut write = RtpWrite::new(pt, SeqNo::from(layer.seq), rtp_time, wallclock, payload)
                 .marker(index == last)
                 .nackable(true);
             if let Some(descriptor) = descriptors.get(index) {
@@ -1646,7 +2335,7 @@ impl Transport {
                 write = write.ext_vals(ext_vals);
             }
             stream.write_rtp(write);
-            self.seq += 1;
+            layer.seq += 1;
         }
         self.frame_number = self.frame_number.wrapping_add(1);
         let now = Instant::now();
@@ -1663,13 +2352,14 @@ impl Transport {
 pub(crate) mod tests {
     use super::*;
     use crate::{E2eeParams, FileSource, SourceBinding, VideoParams, wire};
+    use crate::stand_in::{Act, Seen, loopback_node, run_node};
+    pub(crate) use crate::stand_in::{StandInSocket, stun_remote_ufrag};
     use serde_json::json;
     use std::{
-        net::{SocketAddr, UdpSocket},
+        net::UdpSocket,
         sync::atomic::AtomicBool,
     };
     use str0m::{
-        Candidate,
         config::Fingerprint,
         ice::IceCreds,
         net::{Protocol, Receive},
@@ -1737,53 +2427,6 @@ pub(crate) mod tests {
         caps
     }
 
-    /// A stand-in for the node on loopback: an ICE-lite str0m in RTP mode with the router's two
-    /// H264 entries and the media of mids 0 and 1, and with its Opus, if it has one, the audio's
-    /// mid. The DTLS server. Its transport parameters as the node sends them.
-    fn loopback_node(caps: &Value) -> (Rtc, UdpSocket, Value) {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let address = socket.local_addr().unwrap();
-        let wires: Vec<Wire> = [VideoCodec::H264, VideoCodec::H264High].map(|codec| Wire::from_router_capabilities(caps, codec).unwrap()).into();
-        let mut exts = ExtensionMap::empty();
-        exts.set(wires[0].mid_id, Extension::RtpMid);
-        exts.set(wires[0].abs_send_time_id, Extension::AbsoluteSendTime);
-        exts.set(wires[0].twcc_id, Extension::TransportSequenceNumber);
-        let mut config = Rtc::builder()
-            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
-            .set_rtp_mode(true)
-            .set_ice_lite(true)
-            .clear_codecs()
-            .set_extension_map(exts);
-        for wire in &wires {
-            add_codec(config.codec_config(), wire);
-        }
-        let audio = AudioWire::from_router_capabilities(caps, 128_000, 20).ok();
-        if let Some(audio) = &audio {
-            add_opus(config.codec_config(), audio.pt);
-        }
-        let mut rtc = config.build(Instant::now());
-        rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
-        let (credentials, fingerprint) = {
-            let mut api = rtc.direct_api();
-            api.set_ice_controlling(false);
-            for mid in ["0", "1"] {
-                api.declare_media(mid.into(), MediaKind::Video);
-            }
-            if audio.is_some() {
-                api.declare_media(AUDIO_MID.into(), MediaKind::Audio);
-            }
-            (api.local_ice_credentials(), api.local_dtls_fingerprint().clone())
-        };
-        let fingerprint = fingerprint.bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
-        let transport = json!({
-            "id": "loopback",
-            "ice_parameters": { "usernameFragment": credentials.ufrag, "password": credentials.pass, "iceLite": true },
-            "ice_candidates": [{ "foundation": "udpcandidate", "priority": 1, "address": "127.0.0.1", "port": address.port(), "type": "host", "protocol": "udp" }],
-            "dtls_parameters": { "role": "auto", "fingerprints": [{ "algorithm": "sha-256", "value": fingerprint }] },
-        });
-        (rtc, socket, transport)
-    }
-
     /// One media packet the loopback node received: payload type, SSRC, mid (while sent), the
     /// payload's first bytes.
     type Received = (u8, u32, Option<String>, Vec<u8>);
@@ -1792,46 +2435,6 @@ pub(crate) mod tests {
         let mid = packet.header.ext_vals.mid.map(|mid| mid.to_string());
         let head = packet.payload[..packet.payload.len().min(4)].to_vec();
         (*packet.header.payload_type, *packet.header.ssrc, mid, head)
-    }
-
-    /// A stand-in's socket, read as the sessions read theirs: a read waits until the socket is
-    /// readable, then reads without blocking. Not a read with a timeout: on Windows a receive that
-    /// times out can lose the datagram that arrives at that moment.
-    pub(crate) struct StandInSocket {
-        readable: crate::wait::RecvWait,
-        /// Nothing wakes a stand-in early; kept so that the other end of the wait stays open.
-        _wake: crate::wait::Wake,
-        socket: UdpSocket,
-    }
-
-    impl StandInSocket {
-        /// How long a read waits for a datagram.
-        const WAIT: Duration = Duration::from_millis(1);
-
-        pub(crate) fn new(socket: UdpSocket) -> StandInSocket {
-            socket.set_nonblocking(true).unwrap();
-            let (readable, wake) = crate::wait::RecvWait::new(&socket).unwrap();
-            StandInSocket { readable, _wake: wake, socket }
-        }
-
-        /// The datagram waiting, or the first that comes within `WAIT`.
-        pub(crate) fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-            match self.socket.recv_from(buffer) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    self.readable.wait(&self.socket, Instant::now() + Self::WAIT);
-                    self.socket.recv_from(buffer)
-                }
-                read => read,
-            }
-        }
-
-        pub(crate) fn send_to(&self, data: &[u8], to: SocketAddr) -> std::io::Result<usize> {
-            self.socket.send_to(data, to)
-        }
-
-        pub(crate) fn local_addr(&self) -> std::io::Result<SocketAddr> {
-            self.socket.local_addr()
-        }
     }
 
     /// Runs the loopback node until `stop`, handing over each media packet of `pts` as `map`
@@ -1872,25 +2475,6 @@ pub(crate) mod tests {
                 rtc.handle_input(Input::Timeout(now)).unwrap();
             }
         }
-    }
-
-    /// The sender's ufrag in a STUN binding request's USERNAME (`receiver:sender`).
-    pub(crate) fn stun_remote_ufrag(packet: &[u8]) -> Option<String> {
-        if packet.len() < 20 || packet[..2] != [0x00, 0x01] || packet[4..8] != [0x21, 0x12, 0xa4, 0x42] {
-            return None;
-        }
-        let mut at = 20;
-        while at + 4 <= packet.len() {
-            let kind = u16::from_be_bytes([packet[at], packet[at + 1]]);
-            let len = u16::from_be_bytes([packet[at + 2], packet[at + 3]]) as usize;
-            let value = packet.get(at + 4..at + 4 + len)?;
-            if kind == 0x0006 {
-                let text = std::str::from_utf8(value).ok()?;
-                return text.split_once(':').map(|(_, sender)| sender.to_string());
-            }
-            at += 4 + len.div_ceil(4) * 4;
-        }
-        None
     }
 
     /// Whether an H264 payload starts a key frame: a STAP-A whose first unit is an SPS, or an IDR.
@@ -2194,6 +2778,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_estimator_looks_for_a_shares_own_limit_only_while_nothing_else_sends_video() {
+        let share = Bounds { cap: 1_700_000, limit: 10_000_000, alone: true };
+        assert_eq!(share.ceiling(false), 10_000_000);
+        assert_eq!(share.ceiling(true), 1_700_000, "paused");
+        assert_eq!(Bounds { alone: false, ..share }.ceiling(false), 1_700_000);
+        assert_eq!(Bounds::at(8_000_000).ceiling(false), 8_000_000);
+    }
+
+    #[test]
     fn targets() {
         assert_eq!(target(10_000_000, 8_000_000), 8_000_000);
         assert_eq!(target(1_500_000, 8_000_000), 1_350_000);
@@ -2201,11 +2794,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_statistics_serialize_the_same_whatever_they_say_of_the_encoder() {
+        let without = Stats { codec: "H264", frames_sent: 30, ..Stats::default() };
+        let with = Stats { encoder: Some("an encoder"), hardware: Some(true), layers: Some(2), ..without.clone() };
+        assert_eq!(serde_json::to_string(&with).unwrap(), serde_json::to_string(&without).unwrap());
+    }
+
+    #[test]
     fn a_source_gone_from_its_channel_has_ended() {
         assert!(matches!(next_frame(None), Ok(None)));
         let (sink, frames, _) = frame_channel(2);
         assert!(matches!(next_frame(Some(&frames)), Ok(None)));
-        sink.push(EncodedFrame { data: vec![1], key: true, capture_time: Instant::now(), stream: 0 }).unwrap();
+        sink.push(EncodedFrame { data: vec![1], key: true, capture_time: Instant::now(), stream: 0, layer: 0 }).unwrap();
         // A source thread that panicked drops its sink like one that returned.
         let source = std::thread::spawn(move || {
             let _sink = sink;
@@ -2939,5 +3539,1172 @@ pub(crate) mod tests {
         let events = session.close();
         assert!(!events.iter().any(|e| matches!(e, Event::AudioFailed { .. } | Event::Error { .. })), "{events:?}");
         assert_eq!(events.last(), Some(&Event::Closed(CloseReason::Requested)));
+    }
+
+    /// The bandwidth estimator of a share alone on its link, in simulated time: str0m's own, its
+    /// probes, pacer and padding included, on two transports in memory.
+    mod alone {
+        use std::{collections::VecDeque, net::SocketAddr};
+
+        use str0m::Candidate;
+
+        use super::*;
+
+        const VIDEO: u32 = 42;
+        const LATENCY: Duration = Duration::from_millis(10);
+        /// What the link holds back before it drops.
+        const LINK_QUEUE: Duration = Duration::from_millis(200);
+        const PACKET: usize = 1_100;
+
+        struct Side {
+            rtc: Rtc,
+            at: SocketAddr,
+            due: Instant,
+            /// On their way here, in order.
+            coming: VecDeque<(Instant, Vec<u8>)>,
+        }
+
+        /// The share's transport first, then the one that receives it.
+        struct Uplink {
+            sides: [Side; 2],
+            /// Bits a second from the first to the second, 0 for no limit.
+            rate: u64,
+            free_at: Instant,
+            estimate: Option<u64>,
+        }
+
+        impl Uplink {
+            fn new(start: u64, now: Instant) -> Uplink {
+                let mut sides = [1u8, 2].map(|last| {
+                    let builder = Rtc::builder().set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags())).set_rtp_mode(true);
+                    let builder = if last == 1 { builder.enable_bwe(Some(Bitrate::bps(start))) } else { builder };
+                    Side { rtc: builder.build(now), at: SocketAddr::from(([10, 0, 0, last], 5_000)), due: now, coming: VecDeque::new() }
+                });
+                for side in 0..2 {
+                    let there = &mut sides[1 - side];
+                    let (at, fingerprint, creds) = (there.at, there.rtc.direct_api().local_dtls_fingerprint().clone(), there.rtc.direct_api().local_ice_credentials());
+                    let here = &mut sides[side];
+                    here.rtc.add_local_candidate(Candidate::host(here.at, "udp").unwrap());
+                    here.rtc.add_remote_candidate(Candidate::host(at, "udp").unwrap());
+                    let mut api = here.rtc.direct_api();
+                    api.set_remote_fingerprint(fingerprint);
+                    api.set_remote_ice_credentials(creds);
+                    api.set_ice_controlling(side == 0);
+                    api.start_dtls(side == 0).unwrap();
+                    api.declare_media(MID.into(), MediaKind::Video);
+                    if side == 0 {
+                        api.declare_stream_tx(VIDEO.into(), Some((VIDEO + 1).into()), MID.into(), None);
+                    } else {
+                        api.expect_stream_rx(VIDEO.into(), Some((VIDEO + 1).into()), MID.into(), None);
+                        api.enable_twcc_feedback();
+                    }
+                }
+                Uplink { sides, rate: 0, free_at: now, estimate: None }
+            }
+
+            fn poll(&mut self, side: usize, now: Instant) {
+                loop {
+                    match self.sides[side].rtc.poll_output().unwrap() {
+                        Output::Timeout(at) => {
+                            self.sides[side].due = at.max(now + Duration::from_micros(50));
+                            return;
+                        }
+                        Output::Transmit(out) => {
+                            let mut through = now;
+                            if side == 0 && self.rate > 0 {
+                                let starts = self.free_at.max(now);
+                                if starts - now > LINK_QUEUE {
+                                    continue;
+                                }
+                                through = starts + Duration::from_nanos(out.contents.len() as u64 * 8_000_000_000 / self.rate);
+                                self.free_at = through;
+                            }
+                            self.sides[1 - side].coming.push_back((through + LATENCY, out.contents.to_vec()));
+                        }
+                        Output::Event(str0m::Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. })) => self.estimate = Some(estimate.as_u64()),
+                        Output::Event(_) => {}
+                    }
+                }
+            }
+
+            /// Whatever is due before `until`, in its order.
+            fn run(&mut self, until: Instant) {
+                loop {
+                    let next = |side: &Side| side.coming.front().map_or(side.due, |(at, _)| side.due.min(*at));
+                    let side = usize::from(next(&self.sides[1]) < next(&self.sides[0]));
+                    let now = next(&self.sides[side]);
+                    if now >= until {
+                        return;
+                    }
+                    let source = self.sides[1 - side].at;
+                    let here = &mut self.sides[side];
+                    match here.coming.pop_front_if(|(at, _)| *at <= now) {
+                        Some((_, data)) => {
+                            let receive = Receive { proto: Protocol::Udp, source, destination: here.at, contents: data[..].try_into().unwrap() };
+                            here.rtc.handle_input(Input::Receive(now, receive)).unwrap();
+                        }
+                        None => here.rtc.handle_input(Input::Timeout(now)).unwrap(),
+                    }
+                    self.poll(side, now);
+                }
+            }
+        }
+
+        /// A share whose picture needs `bps`, steadily, on a link of `narrow` for half a minute and
+        /// then on a free one: its estimate a minute later. Its cap follows that estimate once a
+        /// second, down at once and up to the least of the last three, as the only sender's does.
+        fn a_minute_after_the_link_is_free(narrow: u64, bps: u64) -> u64 {
+            let start = Instant::now();
+            let mut link = Uplink::new(narrow, start);
+            let mut now = start;
+            while !link.sides.iter().all(|side| side.rtc.is_connected()) {
+                now += Duration::from_millis(10);
+                link.run(now);
+                assert!(now - start < Duration::from_secs(10), "not connected");
+            }
+            let (begun, mut seq) = (now, 1_000u64);
+            let mut estimates = VecDeque::from([narrow; 3]);
+            for frame in 0..60 * 90u64 {
+                now = begun + Duration::from_micros(frame * 16_667);
+                link.run(now);
+                link.rate = if frame < 60 * 30 { narrow } else { 0 };
+                if frame % 60 == 0 {
+                    estimates.rotate_left(1);
+                    estimates[2] = link.estimate.unwrap_or(narrow);
+                    let cap = *estimates.iter().min().unwrap();
+                    let (floor, ceiling) = estimator_bitrates(0, Bounds { cap, limit: 10_000_000, alone: true }.ceiling(false), None);
+                    link.sides[0].rtc.bwe().set_bitrate(floor, ceiling);
+                }
+                let bytes = (target(estimates[2], 10_000_000).min(bps) / 8 / 60) as usize;
+                let mut api = link.sides[0].rtc.direct_api();
+                let stream = api.stream_tx(&VIDEO.into()).unwrap();
+                for left in (0..bytes).step_by(PACKET).map(|at| bytes - at) {
+                    let write = RtpWrite::new(96.into(), seq.into(), (frame * 1_500) as u32, now, vec![7; left.min(PACKET)]);
+                    stream.write_rtp(write.marker(left <= PACKET).nackable(true));
+                    seq += 1;
+                }
+                link.sides[0].rtc.handle_input(Input::Timeout(now)).unwrap();
+                link.poll(0, now);
+            }
+            link.estimate.unwrap()
+        }
+
+        /// A steady picture of some two thirds of the estimate leaves no pause that is probed in, and
+        /// half as much again as is sent is all the estimate grows to by itself. These four stayed
+        /// where they were when the estimator was to look for no more than the cap; the rates beside
+        /// them did not.
+        #[test]
+        fn a_steady_share_alone_finds_a_link_that_is_free_again_while_its_cap_follows_its_estimate() {
+            for (narrow, bps) in [(600_000, 320_000), (600_000, 330_000), (1_000_000, 520_000), (1_000_000, 640_000)] {
+                let estimate = a_minute_after_the_link_is_free(narrow, bps);
+                assert!(estimate > 5_000_000, "a picture of {bps} after a link of {narrow}: the estimate is {estimate}");
+            }
+        }
+    }
+
+    /// The engine as a call opens it, against a stand-in for the node whose path a test can cut, and
+    /// which it can have take new ICE credentials and ask for key frames.
+    pub(crate) mod in_call {
+        use std::{collections::HashSet, sync::Mutex};
+
+        use super::*;
+        use crate::{FrameSink, ICE_RESTART_LIMIT, restart};
+
+        const KEY: [u8; KEY_LEN] = [7; KEY_LEN];
+        const NEXT_KEY: [u8; KEY_LEN] = [8; KEY_LEN];
+        /// The longest a test waits for something that should come at once.
+        const SOON: Duration = Duration::from_secs(5);
+
+        /// Opens one sealed frame with the key of its epoch, 0 `KEY` and 1 `NEXT_KEY`. Each with a
+        /// decryptor of its own, so that a counter used twice is not refused here.
+        pub(crate) fn open(codec: Codec, binding: &pylon_e2ee::Source, sealed: &[u8]) -> (Vec<u8>, pylon_e2ee::FrameInfo) {
+            let mut decryptor = pylon_e2ee::Decryptor::new(1);
+            for (epoch, key) in [(0, KEY), (1, NEXT_KEY)] {
+                decryptor.set_key(pylon_e2ee::Format::from_id(1).unwrap(), epoch, &key);
+            }
+            let (plain, info) = decryptor.decrypt_with_info(codec, binding, sealed).expect("a frame that opens");
+            (plain, info.expect("a trailer"))
+        }
+
+        /// An H264 access unit that says which it is: a slice of `bytes`, after SPS and PPS for a
+        /// key frame. The slice header parses (first_mb_in_slice, slice_type and the PPS id 0
+        /// each), as frame encryption needs.
+        fn picture(key: bool, number: u32, bytes: usize) -> Vec<u8> {
+            let mut data = Vec::new();
+            if key {
+                data.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x34, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
+            }
+            data.extend_from_slice(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }, 0xe0]);
+            // Seven bits a byte under a set one: no start code can appear.
+            data.extend((0..4).map(|n| 0x80 | (number >> (7 * n)) as u8 & 0x7f));
+            data.resize(data.len() + bytes, 0x55);
+            data
+        }
+
+        /// Whether `picture` made it a key frame, and its number.
+        fn which(picture: &[u8]) -> (bool, u32) {
+            let slice = picture.windows(5).rposition(|w| w[..4] == [0, 0, 0, 1]).expect("a slice") + 4;
+            let number = picture[slice + 2..slice + 6].iter().enumerate().map(|(n, b)| u32::from(b & 0x7f) << (7 * n)).sum();
+            (picture[slice] == 0x65, number)
+        }
+
+        /// An engine in a call toward a running stand-in.
+        pub(crate) struct Call {
+            pub(crate) engine: Engine,
+            opened: Opened,
+            events: Receiver<Event>,
+            seen: Arc<Mutex<Seen>>,
+            acts: Sender<Act>,
+            /// The path between the two is cut: nothing gets through either way.
+            cut: Arc<AtomicBool>,
+            stop: Arc<AtomicBool>,
+            node: JoinHandle<()>,
+        }
+
+        impl Call {
+            pub(crate) fn open(mut params: OpenParams, layers: Layers) -> Call {
+                let (mut rtc, socket, transport) = loopback_node(&params.router_rtp_capabilities);
+                params.transport = transport;
+                // A test whose made-up video cannot be sealed opens past the refusal of a call in the
+                // clear; every other goes the way a caller does.
+                let (engine, opened, events) = if params.e2ee.is_some() {
+                    open_in_call(params, layers).unwrap()
+                } else {
+                    Engine::open_with(params, Some(layers)).unwrap()
+                };
+                let fingerprint = opened.dtls_parameters["fingerprints"][0]["value"].as_str().unwrap();
+                let bytes = fingerprint.split(':').map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
+                {
+                    let mut api = rtc.direct_api();
+                    api.set_remote_fingerprint(Fingerprint { hash_func: "sha-256".into(), bytes });
+                    api.start_dtls(false).unwrap();
+                }
+                let (seen, cut, stop) = (Arc::new(Mutex::new(Seen::default())), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+                let (acts, act_rx) = mpsc::channel();
+                let node = {
+                    let (seen, cut, stop) = (seen.clone(), cut.clone(), stop.clone());
+                    std::thread::spawn(move || run_node(rtc, socket, act_rx, &seen, &cut, &stop))
+                };
+                Call { engine, opened, events, seen, acts, cut, stop, node }
+            }
+
+            /// Does `act` on the stand-in's thread.
+            pub(crate) fn on_node<T: Send + 'static>(&self, act: impl FnOnce(&mut Rtc) -> T + Send + 'static) -> T {
+                let (answer, answered) = mpsc::channel();
+                self.acts.send(Box::new(move |rtc| drop(answer.send(act(rtc))))).unwrap();
+                answered.recv_timeout(SOON).unwrap()
+            }
+
+            /// Has the stand-in take new ICE credentials, as the node does for `RestartIce`: its
+            /// `ice_parameters`.
+            fn new_ice(&self) -> Value {
+                self.on_node(|rtc| {
+                    let creds = IceCreds::new();
+                    rtc.direct_api().set_local_ice_credentials(creds.clone());
+                    json!({ "usernameFragment": creds.ufrag, "password": creds.pass, "iceLite": true })
+                })
+            }
+
+            pub(crate) fn ssrc(&self, layer: usize) -> u32 {
+                self.opened.rtp_parameters["encodings"][layer]["ssrc"].as_u64().unwrap() as u32
+            }
+
+            fn rtx_ssrc(&self, layer: usize) -> u32 {
+                self.opened.rtp_parameters["encodings"][layer]["rtx"]["ssrc"].as_u64().unwrap() as u32
+            }
+
+            fn seen(&self) -> Seen {
+                self.seen.lock().unwrap().clone()
+            }
+
+            /// Waits until the stand-in has seen what `wanted` says.
+            pub(crate) fn until(&self, what: &str, wanted: impl Fn(&Seen) -> bool) {
+                soon(what, || wanted(&self.seen.lock().unwrap()));
+            }
+
+            /// The next event `wanted` takes, within `SOON`.
+            fn event(&self, wanted: impl Fn(&Event) -> bool) -> Event {
+                let deadline = Instant::now() + SOON;
+                loop {
+                    match self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(event) if wanted(&event) => break event,
+                        Ok(event @ (Event::Closed(_) | Event::Error { .. })) => panic!("{event:?}"),
+                        Ok(_) => {}
+                        Err(error) => panic!("no such event: {error}"),
+                    }
+                }
+            }
+
+            pub(crate) fn stats(&self, wanted: impl Fn(&Stats) -> bool) -> Stats {
+                match self.event(|e| matches!(e, Event::Stats(stats) if wanted(stats))) {
+                    Event::Stats(stats) => stats,
+                    _ => unreachable!(),
+                }
+            }
+
+            /// Stops the stand-in and closes the engine: what was seen and the events left, of which
+            /// none is an error and the last is the close asked for.
+            pub(crate) fn close(mut self) -> (Seen, Vec<Event>) {
+                self.stop.store(true, Ordering::Relaxed);
+                self.node.join().unwrap();
+                self.engine.close();
+                let events: Vec<Event> = self.events.try_iter().collect();
+                assert_eq!(events.last(), Some(&Event::Closed(CloseReason::Requested)));
+                assert!(!events.iter().any(|e| matches!(e, Event::Error { .. })), "{events:?}");
+                let seen = self.seen.lock().unwrap().clone();
+                (seen, events)
+            }
+        }
+
+        /// Waits until `done`, at most `SOON`.
+        fn soon(what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + SOON;
+            while !done() {
+                assert!(Instant::now() < deadline, "not within {SOON:?}: {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// A share in a call: sealed as the stream keyed "s", a router with both H264 profiles and
+        /// Opus, and a rate at which nothing waits long in the pacer.
+        fn share() -> OpenParams {
+            OpenParams {
+                router_rtp_capabilities: wire::tests::with_opus(router_with_high()),
+                e2ee: Some(E2eeParams { key: KEY, ..stream_e2ee() }),
+                video: VideoParams { start_bitrate: 20_000_000, max_bitrate: 20_000_000, codec: VideoCodec::H264 },
+                ..params()
+            }
+        }
+
+        /// A camera in a call: as `share`, sealed as a webcam, its counter starting at 500.
+        pub(crate) fn camera() -> OpenParams {
+            let binding = SourceBinding { tag: 2, stream_key: None };
+            OpenParams { e2ee: Some(E2eeParams { key: KEY, kid: 9, counter: 500, source: binding, ..stream_e2ee() }), ..share() }
+        }
+
+        /// What a test has a `Fed` source do.
+        enum Order {
+            /// A picture of a layer: whether it is a key frame, and its number.
+            Send(u8, bool, u32),
+            Fail(&'static str),
+            End,
+            Panic,
+            /// Comes back only once the other end is dropped, whatever it is told.
+            Hang(Receiver<()>),
+        }
+
+        /// A source that does what it is told and nothing else.
+        struct Fed {
+            orders: Receiver<Order>,
+            /// The codec change it took last.
+            codec: Arc<Mutex<Option<(VideoCodec, u64)>>>,
+            /// The layers' bitrates as last read.
+            rates: Arc<Mutex<[Option<u64>; 2]>>,
+            /// Set when it is dropped.
+            gone: Arc<AtomicBool>,
+        }
+
+        /// The test's end of a `Fed` source.
+        struct Feeder {
+            orders: Sender<Order>,
+            codec: Arc<Mutex<Option<(VideoCodec, u64)>>>,
+            rates: Arc<Mutex<[Option<u64>; 2]>>,
+            gone: Arc<AtomicBool>,
+        }
+
+        impl Feeder {
+            fn new() -> (Feeder, Box<Fed>) {
+                let (orders, order_rx) = mpsc::channel();
+                let (codec, rates, gone) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new([None; 2])), Arc::new(AtomicBool::new(false)));
+                (Feeder { orders, codec: codec.clone(), rates: rates.clone(), gone: gone.clone() }, Box::new(Fed { orders: order_rx, codec, rates, gone }))
+            }
+
+            fn order(&self, order: Order) {
+                self.orders.send(order).unwrap();
+            }
+
+            /// Pictures of the only layer: a key frame for each `true`, numbered from `first`.
+            fn send(&self, first: u32, keys: &[bool]) {
+                for (n, key) in keys.iter().enumerate() {
+                    self.order(Order::Send(0, *key, first + n as u32));
+                }
+            }
+        }
+
+        impl Drop for Fed {
+            fn drop(&mut self) {
+                self.gone.store(true, Ordering::Relaxed);
+            }
+        }
+
+        /// Pushes until the engine takes it. False once it is gone.
+        fn push(sink: &crate::FrameSink, frame: &EncodedFrame) -> bool {
+            loop {
+                match sink.push(frame.clone()) {
+                    Ok(()) => return true,
+                    Err(crate::PushError::Closed) => return false,
+                    Err(crate::PushError::Full) => std::thread::sleep(Duration::from_micros(200)),
+                }
+            }
+        }
+
+        impl Source for Fed {
+            fn run(&mut self, sink: crate::FrameSink, control: &SourceControl) {
+                let mut stream = 0;
+                while !control.stopped() {
+                    if let Some(change) = control.take_codec_wanted() {
+                        stream = change.1;
+                        *self.codec.lock().unwrap() = Some(change);
+                    }
+                    *self.rates.lock().unwrap() = control.layer_bitrates();
+                    match self.orders.recv_timeout(Duration::from_millis(1)) {
+                        Ok(Order::Send(layer, key, number)) => {
+                            let frame = EncodedFrame { data: picture(key, number, 200), key, capture_time: Instant::now(), stream, layer };
+                            if !push(&sink, &frame) {
+                                return;
+                            }
+                        }
+                        Ok(Order::Fail(why)) => return control.fail(why),
+                        Ok(Order::End) => return,
+                        Ok(Order::Panic) => panic!("a source that panics"),
+                        Ok(Order::Hang(released)) => drop(released.recv()),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+
+        /// A frame a `Pairs` source pushed: its number is its place among them.
+        #[derive(Clone)]
+        struct Pushed {
+            pair: u32,
+            layer: u8,
+            key: bool,
+            data: Vec<u8>,
+        }
+
+        /// What a `Pairs` source shows its test.
+        #[derive(Default)]
+        struct Shown {
+            pushed: Mutex<Vec<Pushed>>,
+            /// The bitrates the engine gave the two layers, as last read.
+            rates: Mutex<[Option<u64>; 2]>,
+            /// The next picture is a key frame.
+            key: AtomicBool,
+        }
+
+        /// A camera's source as far as the engine sees one: from each picture a frame of every layer
+        /// that has a bitrate, the lowest first, a key frame of all when one is wanted or a layer
+        /// comes back. It makes as many pictures as it is let.
+        struct Pairs {
+            let_go: Receiver<u32>,
+            shown: Arc<Shown>,
+        }
+
+        impl Pairs {
+            fn new() -> (Sender<u32>, Arc<Shown>, Box<Pairs>) {
+                let (go, let_go) = mpsc::channel();
+                let shown = Arc::new(Shown::default());
+                (go, shown.clone(), Box::new(Pairs { let_go, shown }))
+            }
+        }
+
+        impl Source for Pairs {
+            fn run(&mut self, sink: crate::FrameSink, control: &SourceControl) {
+                let (mut pair, mut left, mut key, mut had) = (0, 0, true, [false; 2]);
+                while !control.stopped() {
+                    let rates = control.layer_bitrates();
+                    *self.shown.rates.lock().unwrap() = rates;
+                    key |= control.take_key_frame_wanted();
+                    self.shown.key.store(key, Ordering::Relaxed);
+                    if left == 0 {
+                        left = self.let_go.recv_timeout(Duration::from_millis(1)).unwrap_or(0);
+                        continue;
+                    }
+                    left -= 1;
+                    key |= (0..2).any(|n| rates[n].is_some() && !had[n]);
+                    had = rates.map(|rate| rate.is_some());
+                    let capture_time = Instant::now();
+                    for layer in (0..2u8).filter(|layer| had[usize::from(*layer)]) {
+                        let data = {
+                            let mut pushed = self.shown.pushed.lock().unwrap();
+                            // The large layer's frames take several packets.
+                            let data = picture(key, pushed.len() as u32, if layer == 0 { 300 } else { 2_500 });
+                            pushed.push(Pushed { pair, layer, key, data: data.clone() });
+                            data
+                        };
+                        if !push(&sink, &EncodedFrame { data, key, capture_time, stream: 0, layer }) {
+                            return;
+                        }
+                    }
+                    key = false;
+                    pair += 1;
+                }
+            }
+        }
+
+        const BOTH: LayerCaps = LayerCaps { small_bps: 300_000, large_bps: Some(2_500_000), seek_bps: 0 };
+
+        #[test]
+        fn both_layers_seal_through_one_counter_and_no_nonce_comes_twice() {
+            let mut call = Call::open(camera(), Layers::Two);
+            let (small, large) = (call.ssrc(0), call.ssrc(1));
+            let (go, shown, source) = Pairs::new();
+            call.engine.start(source).unwrap();
+            let came = |s: usize, l: usize| call.until(&format!("{s} small and {l} large frames"), |seen| seen.ends(small) >= s && seen.ends(large) >= l);
+            go.send(100).unwrap();
+            came(100, 100);
+            // A key change in between.
+            call.engine.set_key(1, 1, NEXT_KEY).unwrap();
+            go.send(50).unwrap();
+            came(150, 150);
+            // The large layer shed for 50 pictures, and back.
+            call.engine.set_layers(LayerCaps { large_bps: None, ..BOTH }).unwrap();
+            soon("the large layer shed", || shown.rates.lock().unwrap()[1].is_none());
+            go.send(50).unwrap();
+            came(200, 150);
+            call.engine.set_layers(BOTH).unwrap();
+            soon("the large layer back", || shown.rates.lock().unwrap()[1].is_some());
+            go.send(100).unwrap();
+            came(300, 250);
+            let (seen, _) = call.close();
+
+            // Every frame of both, as the far end puts it together: (number, epoch, counter).
+            let webcam = pylon_e2ee::Source::webcam();
+            assert_eq!(webcam.tag(), 2);
+            let pushed = shown.pushed.lock().unwrap();
+            let mut sealed = Vec::new();
+            for (layer, ssrc, rid, frames) in [(0, small, "r0", 300), (1, large, "r1", 250)] {
+                assert!(seen.unbroken(ssrc));
+                assert!(seen.of(ssrc).iter().all(|p| p.pt == 100 && p.mid.as_deref() == Some("0") && p.rid.as_deref() == Some(rid)));
+                let whole = seen.frames(ssrc);
+                assert_eq!(whole.len(), frames);
+                for frame in whole {
+                    let (plain, info) = open(Codec::H264, &webcam, &frame.data);
+                    let (_, number) = which(&plain);
+                    let made = &pushed[number as usize];
+                    assert_eq!((made.layer, &made.data), (layer, &plain));
+                    assert_eq!(info.kid, 9);
+                    sealed.push((number, info.epoch, info.counter));
+                }
+            }
+            assert_eq!(sealed.len(), pushed.len());
+
+            // No nonce twice: the kid is one, so each epoch and counter once.
+            let nonces: HashSet<(u8, u32)> = sealed.iter().map(|(_, epoch, counter)| (*epoch, *counter)).collect();
+            assert_eq!(nonces.len(), sealed.len(), "a counter was used twice under one key");
+            // One counter across both layers: up by one from each frame sent to the next, whichever
+            // layer it is of, through the key change and the shed.
+            sealed.sort_unstable();
+            assert_eq!(sealed.iter().map(|s| s.2).collect::<Vec<_>>(), (500..500 + sealed.len() as u32).collect::<Vec<_>>());
+            assert!(sealed.windows(2).all(|w| w[1].1 >= w[0].1));
+            assert_eq!((sealed[0].1, sealed.last().unwrap().1), (0, 1));
+            // The large layer's frames stopped with the 150th picture and began again with a key
+            // frame of both from the 201st.
+            let of_large: Vec<u32> = pushed.iter().filter(|p| p.layer == 1).map(|p| p.pair).collect();
+            assert_eq!(of_large, (0..150).chain(200..300).collect::<Vec<_>>());
+            assert!(pushed.iter().filter(|p| p.pair == 200).all(|p| p.key));
+        }
+
+        #[test]
+        fn a_cut_path_carries_the_same_stream_again_after_an_ice_restart_its_counter_going_on() {
+            restart::TEST_TIMING.set(Some(restart::QUICK_STUN));
+            let mut call = Call::open(share(), Layers::One);
+            let ssrc = call.ssrc(0);
+            call.engine.start(Box::new(looping_h264())).unwrap();
+            call.until("frames before the cut", |seen| seen.ends(ssrc) >= 10);
+
+            call.cut.store(true, Ordering::Relaxed);
+            call.event(|e| *e == Event::IceState(IceState::Disconnected));
+            let before = call.seen().of(ssrc).last().unwrap().seq;
+            let ice = call.new_ice();
+            call.cut.store(false, Ordering::Relaxed);
+            call.engine.restart_ice(&ice, ICE_RESTART_LIMIT).unwrap();
+            let outcome = call.event(|e| matches!(e, Event::Call(CallNews::IceRestart(_))));
+            assert_eq!(outcome, Event::Call(CallNews::IceRestart(IceRestartOutcome::Connected)));
+            let restarted = call.seen().of(ssrc).last().unwrap().seq;
+            call.until("frames after the restart", |seen| seen.got.iter().filter(|p| p.ssrc == ssrc && p.marker && p.seq > restarted).count() >= 20);
+            let (seen, events) = call.close();
+
+            // The numbering went straight on through what the cut lost, and the frame counter with
+            // it. (What the cut lost and is still kept is resent afterwards, so in the end little or
+            // nothing is missing; the first packet to come after the cut shows what was.)
+            assert!(seen.got.iter().all(|p| p.ssrc == ssrc));
+            let lost = seen.got.iter().find(|p| p.seq > before).unwrap().seq - before;
+            assert!(lost > 10, "{lost} packets lost to the cut");
+            let stream = pylon_e2ee::Source::stream("s").unwrap();
+            let frames = seen.frames(ssrc);
+            let counters: Vec<u32> = frames.iter().map(|frame| open(Codec::H264, &stream, &frame.data).1.counter).collect();
+            assert!(counters.windows(2).all(|c| c[1] > c[0]), "{counters:?}");
+            assert!(frames.last().unwrap().seq > restarted && frames[0].seq < before);
+            // DTLS never began again.
+            assert!(!events.contains(&Event::Connected), "{events:?}");
+        }
+
+        #[test]
+        fn an_ice_restart_the_node_does_not_answer_fails_at_its_limit_and_a_newer_one_supersedes_it() {
+            let mut call = Call::open(share(), Layers::One);
+            let ssrc = call.ssrc(0);
+            call.engine.start(Box::new(looping_h264())).unwrap();
+            call.until("frames", |seen| seen.ends(ssrc) >= 5);
+            let restarted = || match call.event(|e| matches!(e, Event::Call(CallNews::IceRestart(_)))) {
+                Event::Call(CallNews::IceRestart(outcome)) => outcome,
+                _ => unreachable!(),
+            };
+            let wrong = json!({ "usernameFragment": "notthenodes", "password": "notthenodespasswordnotthenodes", "iceLite": true });
+            assert!(matches!(call.engine.restart_ice(&json!({}), ICE_RESTART_LIMIT), Err(Error::InvalidParameters(_))));
+            call.engine.restart_ice(&wrong, Duration::from_millis(300)).unwrap();
+            assert_eq!(restarted(), IceRestartOutcome::Failed { reason: "not connected within 300 ms".into() });
+            call.engine.restart_ice(&wrong, ICE_RESTART_LIMIT).unwrap();
+            call.engine.restart_ice(&call.new_ice(), ICE_RESTART_LIMIT).unwrap();
+            assert_eq!(restarted(), IceRestartOutcome::Superseded);
+            assert_eq!(restarted(), IceRestartOutcome::Connected);
+            let now = call.seen().ends(ssrc);
+            call.until("frames after the restarts", |seen| seen.ends(ssrc) >= now + 10);
+            call.close();
+        }
+
+        /// The numbers of the frames of `ssrc` in the order sent, all of them opened as the share's
+        /// pictures, on sequence numbers without a gap and rising timestamps, and their counters.
+        fn share_numbers(seen: &Seen, ssrc: u32) -> (Vec<u32>, Vec<u32>) {
+            assert!(seen.unbroken(ssrc));
+            let frames = seen.frames(ssrc);
+            assert!(frames.windows(2).all(|f| (1..1 << 31).contains(&f[1].timestamp.wrapping_sub(f[0].timestamp))));
+            let stream = pylon_e2ee::Source::stream("s").unwrap();
+            frames.iter().map(|frame| open(Codec::H264, &stream, &frame.data)).map(|(plain, info)| (which(&plain).1, info.counter)).unzip()
+        }
+
+        #[test]
+        fn another_source_goes_on_with_the_stream_without_a_gap_from_its_first_key_frame() {
+            let mut call = Call::open(share(), Layers::One);
+            let ssrc = call.ssrc(0);
+            let (first, source) = Feeder::new();
+            assert_eq!(call.engine.replace_source(Feeder::new().1), Err(Error::InvalidState("not started")));
+            call.engine.start(source).unwrap();
+            first.send(0, &[true, false, false]);
+            call.until("the first source's frames", |seen| seen.ends(ssrc) == 3);
+
+            let (second, source) = Feeder::new();
+            call.engine.replace_source(source).unwrap();
+            // The old one is stopped and gone, with what it still had to send.
+            soon("the first source gone", || first.gone.load(Ordering::Relaxed));
+            // Frames that refer to pictures no viewer has are not sent.
+            second.send(10, &[false, false, true, false]);
+            call.until("the second source's frames", |seen| seen.ends(ssrc) == 5);
+            let (seen, events) = call.close();
+            assert!(second.gone.load(Ordering::Relaxed));
+            assert_eq!(share_numbers(&seen, ssrc), (vec![0, 1, 2, 12, 13], vec![0, 1, 2, 3, 4]));
+            assert!(!events.iter().any(|e| matches!(e, Event::Call(_))), "{events:?}");
+        }
+
+        #[test]
+        fn a_source_that_never_returns_is_left_behind_and_the_one_in_its_place_is_sent() {
+            let mut call = Call::open(share(), Layers::One);
+            let ssrc = call.ssrc(0);
+            let (first, source) = Feeder::new();
+            call.engine.start(source).unwrap();
+            first.send(0, &[true]);
+            let (release, hung) = mpsc::channel();
+            first.order(Order::Hang(hung));
+            call.until("the first source's frame", |seen| seen.ends(ssrc) == 1);
+
+            let (second, source) = Feeder::new();
+            call.engine.replace_source(source).unwrap();
+            second.send(1, &[true, false]);
+            call.until("the second source's frames", |seen| seen.ends(ssrc) == 3);
+            // The transport goes on beside the stuck one: its statistics too.
+            call.stats(|stats| stats.frames_sent == 3);
+            assert!(!first.gone.load(Ordering::Relaxed));
+            // The close waits for every source.
+            drop(release);
+            let (seen, _) = call.close();
+            assert!(first.gone.load(Ordering::Relaxed) && second.gone.load(Ordering::Relaxed));
+            assert_eq!(share_numbers(&seen, ssrc).0, vec![0, 1, 2]);
+        }
+
+        #[test]
+        fn a_source_put_in_during_or_after_a_codec_change_starts_in_the_new_codec() {
+            let mut call = Call::open(OpenParams { video: VideoParams { codec: VideoCodec::H264High, ..share().video }, ..share() }, Layers::One);
+            let ssrc = call.ssrc(0);
+            let (first, source) = Feeder::new();
+            call.engine.start(source).unwrap();
+            first.send(0, &[true]);
+            call.until("the first codec's frame", |seen| seen.ends(ssrc) == 1);
+
+            // The node does not have the new stream yet: nothing of the new source goes.
+            let rtp = call.engine.set_codec(VideoCodec::H264).unwrap();
+            let next = rtp["encodings"][0]["ssrc"].as_u64().unwrap() as u32;
+            let (second, source) = Feeder::new();
+            call.engine.replace_source(source).unwrap();
+            second.send(10, &[true, false]);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(*second.codec.lock().unwrap(), None);
+            call.engine.start_stream().unwrap();
+            soon("the codec change taken", || *second.codec.lock().unwrap() == Some((VideoCodec::H264, 1)));
+            second.send(20, &[true, false]);
+            call.until("the new codec's frames", |seen| seen.ends(next) == 2);
+
+            // One put in after the change is asked for the stream's codec at once.
+            let (third, source) = Feeder::new();
+            call.engine.replace_source(source).unwrap();
+            soon("the codec of the stream", || *third.codec.lock().unwrap() == Some((VideoCodec::H264, 1)));
+            third.send(30, &[true]);
+            call.until("the third source's frame", |seen| seen.ends(next) == 3);
+            let (seen, _) = call.close();
+            assert_eq!(share_numbers(&seen, ssrc).0, vec![0]);
+            assert_eq!(share_numbers(&seen, next).0, vec![20, 21, 30]);
+            assert!(seen.of(next).iter().all(|p| p.pt == 100));
+        }
+
+        #[test]
+        fn a_source_that_fails_ends_or_panics_is_told_and_another_sends_in_its_place() {
+            for (order, told) in [(Order::Fail("the encoder stopped"), "the encoder stopped"), (Order::End, "the source ended"), (Order::Panic, "the source ended")] {
+                let mut call = Call::open(share(), Layers::One);
+                let ssrc = call.ssrc(0);
+                let (first, source) = Feeder::new();
+                call.engine.start(source).unwrap();
+                first.send(0, &[true, false]);
+                call.until("the first source's frames", |seen| seen.ends(ssrc) == 2);
+                first.order(order);
+                let news = call.event(|e| matches!(e, Event::Call(_)));
+                assert_eq!(news, Event::Call(CallNews::SourceFailed { message: told.into() }));
+                let (second, source) = Feeder::new();
+                call.engine.replace_source(source).unwrap();
+                second.send(2, &[true, false]);
+                call.until("the second source's frames", |seen| seen.ends(ssrc) == 4);
+                let (seen, events) = call.close();
+                assert_eq!(share_numbers(&seen, ssrc), (vec![0, 1, 2, 3], vec![0, 1, 2, 3]));
+                // Told once.
+                assert!(!events.iter().any(|e| matches!(e, Event::Call(_))), "{events:?}");
+            }
+        }
+
+        #[test]
+        fn paused_nothing_is_sealed_or_sent_and_it_goes_on_from_a_key_frame() {
+            let mut call = Call::open(OpenParams { audio: Some(AudioParams::default()), ..share() }, Layers::One);
+            let (picture, rtx) = (call.ssrc(0), call.rtx_ssrc(0));
+            let sound = call.opened.audio_rtp_parameters.as_ref().unwrap()["encodings"][0]["ssrc"].as_u64().unwrap() as u32;
+            // A key frame every fourth of 60 a second, and 50 packets of sound.
+            call.engine.start(Box::new(looping_h264())).unwrap();
+            call.engine.start_audio(Box::new(Numbered::new(1500))).unwrap();
+            let came = |video: usize, audio: usize| call.until("frames and sound", |seen| seen.ends(picture) >= video && seen.of(sound).len() >= audio);
+            came(10, 10);
+            call.engine.set_paused(true).unwrap();
+            // What was sealed before is on its way.
+            soon("quiet for 100 ms", || {
+                let seen = call.seen.lock().unwrap();
+                seen.wire.iter().rfind(|(_, ssrc)| [picture, sound].contains(ssrc)).is_some_and(|(at, _)| at.elapsed() > Duration::from_millis(100))
+            });
+            let quiet_from = Instant::now();
+            std::thread::sleep(Duration::from_millis(400));
+            let quiet_to = Instant::now();
+            let before = call.seen();
+            call.engine.set_paused(false).unwrap();
+            came(before.ends(picture) + 10, before.of(sound).len() + 10);
+            let (seen, _) = call.close();
+
+            // In the quiet only padding: the resend stream's, or the estimator's probes on SSRC 0.
+            let sent: Vec<u32> = seen.wire.iter().filter(|(at, _)| (quiet_from..quiet_to).contains(at)).map(|(_, ssrc)| *ssrc).filter(|s| ![rtx, 0].contains(s)).collect();
+            assert_eq!(sent, Vec::<u32>::new());
+            // Nothing was sealed either: 400 ms of both would have taken some 44 counters. (Sound
+            // lost on the way to the test's socket is not resent.)
+            let (stream, stream_audio) = (pylon_e2ee::Source::stream("s").unwrap(), pylon_e2ee::Source::stream_audio("s").unwrap());
+            let video: Vec<(bool, u32, u32)> = seen.frames(picture).iter().map(|f| (f, open(Codec::H264, &stream, &f.data))).map(|(f, (plain, info))| (which_type(&plain), f.timestamp, info.counter)).collect();
+            let audio: Vec<u32> = seen.of(sound).iter().map(|p| open(Codec::Opus, &stream_audio, &p.payload).1.counter).collect();
+            let counters: HashSet<u32> = video.iter().map(|v| v.2).chain(audio.iter().copied()).collect();
+            let missing = counters.iter().max().unwrap() + 1 - counters.len() as u32;
+            assert!(missing <= 5, "{missing} counters went to nothing that came");
+            // The picture goes on without a gap, over the pause in its timestamps, from a key frame.
+            assert!(seen.unbroken(picture));
+            let resumed: Vec<bool> = video.windows(2).filter(|v| v[1].1.wrapping_sub(v[0].1) > 400 * 90).map(|v| v[1].0).collect();
+            assert_eq!(resumed, vec![true]);
+            // So does the sound, marked as after any break.
+            let of_sound = seen.of(sound);
+            let resumed: Vec<bool> = of_sound.windows(2).filter(|p| p[1].timestamp.wrapping_sub(p[0].timestamp) > 400 * 48).map(|p| p[1].marker).collect();
+            assert_eq!(resumed, vec![true]);
+        }
+
+        /// Whether an access unit's last unit is an IDR slice.
+        fn which_type(picture: &[u8]) -> bool {
+            h264::nal_units(picture).last().is_some_and(|nal| h264::nal_type(nal) == 5)
+        }
+
+        #[test]
+        fn paused_the_stream_preview_goes_on_and_a_resume_asks_the_source_for_a_key_frame() {
+            let mut call = Call::open(camera(), Layers::Two);
+            let (go, shown, source) = Pairs::new();
+            let previewed = Arc::new(Mutex::new(Vec::new()));
+            let tap: PreviewTap = {
+                let previewed = previewed.clone();
+                Box::new(move |frame: PreviewFrame| {
+                    previewed.lock().unwrap().push(which(&frame.data));
+                    true
+                })
+            };
+            let previews = |count: usize| soon(&format!("{count} previews"), || previewed.lock().unwrap().len() >= count);
+            call.engine.set_stream_preview(Some(tap)).unwrap();
+            call.engine.set_paused(true).unwrap();
+            call.engine.start(source).unwrap();
+            go.send(3).unwrap();
+            // The first small frame, before a large one was seen, then the large layer's.
+            previews(4);
+            assert!(!shown.pushed.lock().unwrap().iter().skip(2).any(|p| p.key));
+            call.engine.set_paused(false).unwrap();
+            soon("the source asked", || shown.key.load(Ordering::Relaxed));
+            go.send(2).unwrap();
+            let ssrcs = [call.ssrc(0), call.ssrc(1)];
+            call.until("the frames after the pause", |seen| ssrcs.iter().all(|ssrc| seen.ends(*ssrc) == 2));
+            previews(6);
+            let (seen, _) = call.close();
+            let pushed = shown.pushed.lock().unwrap();
+            for ssrc in ssrcs {
+                let numbers = seen.frames(ssrc).into_iter().map(|frame| which(&open(Codec::H264, &pylon_e2ee::Source::webcam(), &frame.data).0));
+                let sent: Vec<(bool, u32)> = numbers.map(|(key, number)| (key, pushed[number as usize].pair)).collect();
+                assert_eq!(sent, vec![(true, 3), (false, 4)]);
+            }
+            // In the preview every picture once, large but for the first.
+            let previewed = previewed.lock().unwrap();
+            let large = |number: u32| pushed[number as usize].layer == 1;
+            assert_eq!(previewed[0], (true, 0));
+            assert_eq!(previewed[1], (true, 1));
+            assert!(previewed[1..].iter().all(|(_, number)| large(*number)));
+            assert!(previewed.windows(2).all(|p| p[1].1 > p[0].1));
+        }
+
+        #[test]
+        fn sound_added_after_the_open_is_sealed_as_the_streams_audio_and_may_end_and_be_added_again() {
+            let mut call = Call::open(share(), Layers::One);
+            assert_eq!((&call.opened.audio_rtp_parameters, &call.opened.audio_error), (&None, &None));
+            call.on_node(|rtc| {
+                for mid in ["a1", "a2"] {
+                    rtc.direct_api().declare_media(mid.into(), MediaKind::Audio);
+                }
+            });
+            assert_eq!(call.engine.start_audio(Counting::endless()), Err(Error::InvalidState("opened without audio")));
+            assert!(call.engine.end_audio().is_ok(), "nothing to end is no error");
+            call.engine.start(Box::new(looping_h264())).unwrap();
+            let picture = call.ssrc(0);
+            call.until("a picture", |seen| seen.ends(picture) >= 1);
+
+            let binding = pylon_e2ee::Source::stream_audio("s").unwrap();
+            assert_eq!(binding.tag(), 4);
+            let cname = call.opened.rtp_parameters["rtcp"]["cname"].clone();
+            let mut sounds: Vec<u32> = Vec::new();
+            // Ended on purpose the first time, by its source the second, on when closed the third.
+            for (n, mid) in ["a0", "a1", "a2"].into_iter().enumerate() {
+                assert!(matches!(call.engine.add_audio(AudioParams { bitrate: 1, ptime_ms: 20 }), Err(Error::InvalidParameters(_))));
+                let rtp = call.engine.add_audio(AudioParams::default()).unwrap();
+                assert_eq!((&rtp["mid"], &rtp["rtcp"]["cname"], &rtp["codecs"][0]["payloadType"]), (&json!(mid), &cname, &json!(111)));
+                assert_eq!(call.engine.add_audio(AudioParams::default()), Err(Error::InvalidState("the audio is on")));
+                let ssrc = rtp["encodings"][0]["ssrc"].as_u64().unwrap() as u32;
+                assert!(ssrc != picture && ssrc != call.rtx_ssrc(0) && !sounds.contains(&ssrc));
+                sounds.push(ssrc);
+                call.engine.start_audio(Box::new(Numbered::new(1500))).unwrap();
+                call.until("sound", |seen| seen.of(ssrc).len() >= 5);
+                if n == 0 {
+                    assert!(call.stats(|_| true).audio.is_some());
+                    call.engine.end_audio().unwrap();
+                    call.stats(|stats| stats.audio.is_none());
+                } else if n == 1 {
+                    call.engine.fail_audio("test: audio ended").unwrap();
+                    call.event(|e| matches!(e, Event::AudioFailed { .. }));
+                }
+            }
+            let (seen, events) = call.close();
+            assert!(!events.iter().any(|e| matches!(e, Event::AudioFailed { .. })), "{events:?}");
+            // Every packet opens as stream audio, on counters that rise from one sound to the next
+            // and that no picture has.
+            let mut counters: Vec<u32> = Vec::new();
+            for (ssrc, mid) in sounds.iter().zip(["a0", "a1", "a2"]) {
+                assert!(seen.of(*ssrc).iter().any(|p| p.mid.as_deref() == Some(mid)));
+                counters.extend(seen.of(*ssrc).iter().map(|p| open(Codec::Opus, &binding, &p.payload).1.counter));
+            }
+            assert!(counters.windows(2).all(|c| c[1] > c[0]), "{counters:?}");
+            let stream = pylon_e2ee::Source::stream("s").unwrap();
+            assert!(seen.unbroken(picture));
+            assert!(seen.frames(picture).iter().all(|f| !counters.contains(&open(Codec::H264, &stream, &f.data).1.counter)));
+
+            // A camera has no stream key to bind sound with.
+            let (engine, _, _) = open_in_call(camera(), Layers::Two).unwrap();
+            assert!(matches!(engine.add_audio(AudioParams::default()), Err(Error::InvalidParameters(why)) if why.contains("source tag 2")));
+            // A router without Opus has none to add.
+            let (engine, _, _) = open_in_call(OpenParams { router_rtp_capabilities: router_with_high(), ..share() }, Layers::One).unwrap();
+            assert!(engine.add_audio(AudioParams::default()).is_err());
+        }
+
+        /// Hands out its control and then only waits.
+        struct Shows(Sender<Arc<SourceControl>>);
+
+        impl Source for Shows {
+            fn run(&mut self, _sink: FrameSink, control: &SourceControl) {
+                let shown = Arc::new(SourceControl::default());
+                self.0.send(shown.clone()).unwrap();
+                while !control.stopped() {
+                    shown.set_max_bitrate(control.max_bitrate(), control.bitrate_cap());
+                    shown.set_target_bitrate(control.target_bitrate());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+
+        #[test]
+        fn a_shares_source_is_held_to_its_cap_and_told_the_limit_that_does_not_move_with_it() {
+            let mut call = Call::open(share(), Layers::One);
+            let (shows, shown) = mpsc::channel();
+            call.engine.start(Box::new(Shows(shows.clone()))).unwrap();
+            let control = shown.recv_timeout(SOON).unwrap();
+            let told = |control: &SourceControl| (control.max_bitrate(), control.bitrate_cap());
+            soon("what it opened with", || told(&control) == (20_000_000, 20_000_000));
+            call.engine.set_share_cap(1_700_000, 10_000_000, false).unwrap();
+            soon("the cap", || told(&control) == (10_000_000, 1_700_000) && control.target_bitrate() == 1_700_000);
+            // Another source goes on from it.
+            call.engine.replace_source(Box::new(Shows(shows))).unwrap();
+            let control = shown.recv_timeout(SOON).unwrap();
+            soon("the same for the next source", || told(&control) == (10_000_000, 1_700_000) && control.target_bitrate() == 1_700_000);
+            // One maximum is both.
+            call.engine.set_max_bitrate(4_000_000).unwrap();
+            soon("one maximum", || told(&control) == (4_000_000, 4_000_000));
+            for (cap, limit) in [(0, 1), (1, 0), (u64::MAX, 1), (1, u64::MAX)] {
+                assert!(matches!(call.engine.set_share_cap(cap, limit, true), Err(Error::InvalidParameters(_))), "{cap} of {limit}");
+            }
+            call.close();
+
+            let (engine, _, _) = Engine::open(params()).unwrap();
+            assert!(matches!(engine.set_share_cap(1, 1, true), Err(Error::InvalidState(_))));
+            let (engine, _, _) = open_in_call(camera(), Layers::Two).unwrap();
+            assert!(matches!(engine.set_share_cap(1, 1, true), Err(Error::InvalidState(_))));
+        }
+
+        #[test]
+        fn two_layers_are_offered_as_the_node_takes_them_and_the_large_one_alone_when_it_does_not() {
+            let (mut engine, opened, _) = open_in_call(camera(), Layers::Two).unwrap();
+            let rtp = &opened.rtp_parameters;
+            let id = |encoding: usize, rtx: bool| {
+                let encoding = &rtp["encodings"][encoding];
+                (if rtx { &encoding["rtx"]["ssrc"] } else { &encoding["ssrc"] }).as_u64().unwrap()
+            };
+            let ssrcs: HashSet<u64> = [id(0, false), id(0, true), id(1, false), id(1, true)].into();
+            assert!(ssrcs.len() == 4 && !ssrcs.contains(&0));
+            let large = json!({ "rid": "r1", "ssrc": id(1, false), "rtx": { "ssrc": id(1, true) }, "maxBitrate": 2_500_000 });
+            assert_eq!(rtp["encodings"], json!([{ "rid": "r0", "ssrc": id(0, false), "rtx": { "ssrc": id(0, true) }, "maxBitrate": 300_000 }, large]));
+            assert_eq!(rtp["mid"], "0");
+            assert_eq!(rtp["codecs"].as_array().unwrap().len(), 2);
+            assert_eq!((&rtp["codecs"][0]["payloadType"], &rtp["codecs"][0]["parameters"]["profile-level-id"]), (&json!(100), &json!("420034")));
+            let ids = |rtp: &Value| rtp["headerExtensions"].as_array().unwrap().iter().map(|e| e["id"].as_u64().unwrap()).collect::<Vec<_>>();
+            assert_eq!(ids(rtp), vec![1, 4, 5, 2, 3]);
+
+            // The large layer alone: as before but for the encodings. Asked again, the same.
+            let mut alone = rtp.clone();
+            alone["encodings"] = json!([large]);
+            assert_eq!(engine.single_layer(), Ok(alone.clone()));
+            assert_eq!(engine.single_layer(), Ok(alone));
+            engine.close();
+
+            // A router that lists no rid extensions: left out, the SSRCs say which layer it is.
+            let mut bare = camera();
+            bare.router_rtp_capabilities["headerExtensions"].as_array_mut().unwrap().retain(|e| ![2, 3].contains(&e["preferredId"].as_u64().unwrap()));
+            let (_engine, opened, _) = open_in_call(bare, Layers::Two).unwrap();
+            assert_eq!(ids(&opened.rtp_parameters), vec![1, 4, 5]);
+            assert_eq!(opened.rtp_parameters["encodings"][1]["rid"], "r1");
+
+            // One layer is offered as outside a call.
+            let (engine, opened, _) = open_in_call(share(), Layers::One).unwrap();
+            assert_eq!(ids(&opened.rtp_parameters), vec![1, 4, 5]);
+            let encodings = opened.rtp_parameters["encodings"].as_array().unwrap();
+            assert_eq!(encodings.len(), 1);
+            assert_eq!(encodings[0].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["rtx", "ssrc"]);
+            assert!(matches!(engine.set_layers(BOTH), Err(Error::InvalidState(_))));
+            assert!(matches!(engine.single_layer(), Err(Error::InvalidState(_))));
+            // Two are the router's Baseline H264 alone, with one place that sets their bitrates.
+            for codec in [VideoCodec::H264High, VideoCodec::Av1] {
+                let other = OpenParams { video: VideoParams { codec, ..camera().video }, ..camera() };
+                assert!(matches!(open_in_call(other, Layers::Two), Err(Error::InvalidParameters(_))));
+            }
+            let (engine, _, _) = open_in_call(camera(), Layers::Two).unwrap();
+            assert!(matches!(engine.set_codec(VideoCodec::H264), Err(Error::InvalidState(_))));
+            assert!(matches!(engine.set_max_bitrate(1_000_000), Err(Error::InvalidState(_))));
+            for caps in [LayerCaps { small_bps: 0, ..BOTH }, LayerCaps { large_bps: Some(0), ..BOTH }, LayerCaps { seek_bps: u64::MAX, ..BOTH }, LayerCaps { large_bps: Some(u64::MAX), ..BOTH }] {
+                assert!(matches!(engine.set_layers(caps), Err(Error::InvalidParameters(_))), "{caps:?}");
+            }
+        }
+
+        #[test]
+        fn the_large_layer_alone_is_sent_on_its_own_ssrc_and_the_source_is_asked_for_no_other() {
+            let mut call = Call::open(camera(), Layers::Two);
+            let (small, large) = (call.ssrc(0), call.ssrc(1));
+            call.engine.single_layer().unwrap();
+            let (feeder, source) = Feeder::new();
+            call.engine.start(source).unwrap();
+            // A small frame all the same goes nowhere, and takes no counter.
+            for (n, layer) in [0, 1, 0, 1].into_iter().enumerate() {
+                feeder.order(Order::Send(layer, n < 2, n as u32));
+            }
+            call.until("the large frames", |seen| seen.ends(large) == 2);
+            let (go, shown, source) = Pairs::new();
+            call.engine.replace_source(source).unwrap();
+            go.send(1).unwrap();
+            call.until("the source's large frame", |seen| seen.ends(large) == 3);
+            assert!(matches!(*shown.rates.lock().unwrap(), [None, Some(_)]));
+            let (seen, _) = call.close();
+            assert!(!seen.wire.iter().any(|(_, ssrc)| *ssrc == small));
+            let counters: Vec<u32> = seen.frames(large).iter().map(|f| open(Codec::H264, &pylon_e2ee::Source::webcam(), &f.data).1.counter).collect();
+            assert_eq!(counters, vec![500, 501, 502]);
+        }
+
+        #[test]
+        fn a_shed_layer_is_not_sent_whatever_the_source_makes_and_comes_back_from_a_key_frame() {
+            let mut call = Call::open(camera(), Layers::Two);
+            let (small, large) = (call.ssrc(0), call.ssrc(1));
+            let (feeder, source) = Feeder::new();
+            call.engine.start(source).unwrap();
+            let sent = |s: usize, l: usize| call.until(&format!("{s} small and {l} large frames"), |seen| seen.ends(small) == s && seen.ends(large) == l);
+            let send = |frames: &[(u8, bool, u32)]| frames.iter().for_each(|(layer, key, number)| feeder.order(Order::Send(*layer, *key, *number)));
+            send(&[(0, true, 0), (1, true, 1)]);
+            sent(1, 1);
+            call.engine.set_layers(LayerCaps { large_bps: None, ..BOTH }).unwrap();
+            soon("the large layer shed", || feeder.rates.lock().unwrap()[1].is_none());
+            let shed = Instant::now();
+            send(&[(0, false, 2), (1, false, 3), (0, false, 4), (1, true, 5)]);
+            sent(3, 1);
+            call.engine.set_layers(BOTH).unwrap();
+            soon("the large layer back", || feeder.rates.lock().unwrap()[1].is_some());
+            let back = Instant::now();
+            // The viewers' decoder has none of what was shed: nothing until a key frame.
+            send(&[(0, false, 6), (1, false, 7), (0, true, 8), (1, true, 9), (0, false, 10), (1, false, 11)]);
+            sent(6, 3);
+            let (seen, _) = call.close();
+            assert!(!seen.wire.iter().any(|(at, ssrc)| *ssrc == large && (shed..back).contains(at)));
+            let sealed = |ssrc| -> Vec<(u32, u32)> {
+                assert!(seen.unbroken(ssrc));
+                seen.frames(ssrc).iter().map(|f| open(Codec::H264, &pylon_e2ee::Source::webcam(), &f.data)).map(|(plain, info)| (which(&plain).1, info.counter)).collect()
+            };
+            // What was not sent took no counter either.
+            assert_eq!(sealed(small), vec![(0, 500), (2, 502), (4, 503), (6, 504), (8, 505), (10, 507)]);
+            assert_eq!(sealed(large), vec![(1, 501), (9, 506), (11, 508)]);
+        }
+
+        #[test]
+        fn shedding_the_large_layer_asks_the_source_for_a_key_frame_at_once() {
+            let mut call = Call::open(camera(), Layers::Two);
+            let (go, shown, source) = Pairs::new();
+            call.engine.start(source).unwrap();
+            go.send(1).unwrap();
+            let small = call.ssrc(0);
+            call.until("first picture", |seen| seen.ends(small) == 1);
+            shown.key.store(false, Ordering::Relaxed);
+            call.engine.set_layers(LayerCaps { large_bps: None, ..BOTH }).unwrap();
+            soon("key frame requested on shed", || shown.key.load(Ordering::Relaxed));
+            call.close();
+        }
+
+        #[test]
+        fn a_key_frame_asked_for_on_either_layer_or_by_the_host_is_made_of_both() {
+            let mut call = Call::open(camera(), Layers::Two);
+            let (small, large) = (call.ssrc(0), call.ssrc(1));
+            let (go, shown, source) = Pairs::new();
+            call.engine.start(source).unwrap();
+            let mut pictures = 0;
+            let mut more = |count: u32| {
+                go.send(count).unwrap();
+                pictures += count as usize;
+                call.until("the pictures let go", |seen| seen.ends(small) == pictures && seen.ends(large) == pictures);
+            };
+            more(3);
+            for (kind, asked) in [(KeyframeRequestKind::Pli, KeyFrameKind::Pli), (KeyframeRequestKind::Fir, KeyFrameKind::Fir)] {
+                for ssrc in [small, large] {
+                    call.on_node(move |rtc| rtc.direct_api().stream_rx(&ssrc.into()).unwrap().request_keyframe(kind));
+                    call.event(|e| *e == Event::KeyFrameRequest(asked));
+                    soon("the source asked", || shown.key.load(Ordering::Relaxed));
+                    more(3);
+                }
+            }
+            call.engine.request_key_frame().unwrap();
+            soon("the source asked", || shown.key.load(Ordering::Relaxed));
+            more(3);
+            // The requests counted are those on both layers.
+            let stats = call.stats(|stats| stats.plis + stats.firs >= 4);
+            assert_eq!((stats.plis, stats.firs), (2, 2));
+            call.close();
+            let keys: Vec<(u32, u8)> = shown.pushed.lock().unwrap().iter().filter(|p| p.key).map(|p| (p.pair, p.layer)).collect();
+            assert_eq!(keys, [0, 3, 6, 9, 12, 15].into_iter().flat_map(|pair| [(pair, 0), (pair, 1)]).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn a_shed_camera_sustains_the_rate_it_seeks_above_its_cap_and_not_while_paused() {
+            let mut call = Call::open(OpenParams { video: VideoParams { start_bitrate: 1_100_000, max_bitrate: 2_800_000, codec: VideoCodec::H264 }, ..camera() }, Layers::Two);
+            let (_go, shown, source) = Pairs::new();
+            call.engine.start(source).unwrap();
+            // The split of the start, 0.9 of it.
+            soon("the first split", || *shown.rates.lock().unwrap() == [Some(300_000), Some(690_000)]);
+            call.engine.set_layers(LayerCaps { small_bps: 300_000, large_bps: None, seek_bps: 1_700_000 }).unwrap();
+            let stats = call.stats(|stats| stats.sustain_bitrate_bps > 0);
+            assert_eq!((stats.sustain_bitrate_bps, stats.target_bitrate_bps), (1_700_000, 300_000));
+            assert_eq!(*shown.rates.lock().unwrap(), [Some(300_000), None]);
+            call.engine.set_paused(true).unwrap();
+            call.stats(|stats| stats.sustain_bitrate_bps == 0);
+            call.engine.set_paused(false).unwrap();
+            call.stats(|stats| stats.sustain_bitrate_bps == 1_700_000);
+            // With the large layer back nothing is sought, whatever the caps still say.
+            call.engine.set_layers(LayerCaps { seek_bps: 1_700_000, ..BOTH }).unwrap();
+            let stats = call.stats(|stats| stats.sustain_bitrate_bps == 0);
+            assert_eq!(stats.target_bitrate_bps, 990_000);
+            call.close();
+        }
+
+        #[test]
+        fn a_shed_cameras_estimate_grows_to_room_for_the_large_layer_only_once_it_seeks() {
+            // In the clear: the made-up video is no H264 that could be sealed.
+            let slow = VideoParams { start_bitrate: 300_000, max_bitrate: 2_800_000, codec: VideoCodec::H264 };
+            let mut call = Call::open(OpenParams { e2ee: None, video: slow, ..camera() }, Layers::Two);
+            call.on_node(|rtc| rtc.direct_api().enable_twcc_feedback());
+            let shed = LayerCaps { small_bps: 300_000, large_bps: None, seek_bps: 0 };
+            call.engine.set_layers(shed).unwrap();
+            call.engine.start(Box::new(crate::SyntheticSource::new(15).unwrap())).unwrap();
+            // On a link without a limit the small layer alone shows nothing of it.
+            for _ in 0..3 {
+                let estimate = call.stats(|_| true).bandwidth_estimate_bps;
+                assert!(estimate.is_none_or(|estimate| estimate < 1_000_000), "{estimate:?}");
+            }
+            call.engine.set_layers(LayerCaps { seek_bps: 1_700_000, ..shed }).unwrap();
+            call.stats(|stats| stats.bandwidth_estimate_bps.is_some_and(|estimate| estimate >= 1_700_000));
+            call.close();
+        }
+
+        #[test]
+        fn an_engine_outside_a_call_refuses_what_only_a_call_asks_for() {
+            let (mut engine, _, events) = Engine::open(OpenParams { audio: None, ..share() }).unwrap();
+            let refused = Err(Error::InvalidState("not opened in a call"));
+            let ice = json!({ "usernameFragment": "u", "password": "p", "iceLite": true });
+            assert_eq!(engine.restart_ice(&ice, ICE_RESTART_LIMIT), refused);
+            assert_eq!(engine.set_paused(true), refused);
+            engine.start(Feeder::new().1).unwrap();
+            assert_eq!(engine.replace_source(Feeder::new().1), refused);
+            assert_eq!(engine.add_audio(AudioParams::default()).map(drop), refused);
+            engine.close();
+            assert_eq!(events.iter().last(), Some(Event::Closed(CloseReason::Requested)));
+        }
+
+        #[test]
+        fn an_engine_in_a_call_is_not_opened_without_frame_encryption() {
+            for layers in [Layers::One, Layers::Two] {
+                let refused = open_in_call(OpenParams { e2ee: None, ..share() }, layers).err();
+                assert_eq!(refused, Some(Error::InvalidState("an engine in a call is opened with frame encryption")));
+            }
+        }
+
+        #[test]
+        fn an_engine_outside_a_call_ends_with_its_source() {
+            for (order, message) in [(Order::Fail("the encoder stopped"), "source: the encoder stopped"), (Order::End, "source: ended")] {
+                let mut session = Session::open(share(), &[100]);
+                let (feeder, source) = Feeder::new();
+                session.engine.start(source).unwrap();
+                feeder.send(0, &[true]);
+                session.next();
+                feeder.order(order);
+                let events: Vec<Event> = session.events.iter().collect();
+                assert_eq!(events[events.len() - 2..], [Event::Error { message: message.into(), fatal: true }, Event::Closed(CloseReason::Error)]);
+                session.close();
+            }
+        }
     }
 }

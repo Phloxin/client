@@ -1,0 +1,122 @@
+--- a/libavcodec/libopenh264enc.c
++++ b/libavcodec/libopenh264enc.c
+@@ -54,6 +54,11 @@
+ 
+     // rate control mode
+     int rc_mode;
++    int usage_type;
++    int scene_change_detect;
++    int64_t last_bit_rate;
++    int64_t last_max_rate;
++    AVRational last_framerate;
+ } SVCContext;
+ 
+ #define OFFSET(x) offsetof(SVCContext, x)
+@@ -84,6 +89,10 @@
+ #if OPENH264_VER_AT_LEAST(1, 4)
+         { "timestamp", "bit rate control based on timestamp",                                  0, AV_OPT_TYPE_CONST, { .i64 = RC_TIMESTAMP_MODE },   0, 0, VE, .unit = "rc_mode" },
+ #endif
++    { "usage_type", "Select encoder usage type", OFFSET(usage_type), AV_OPT_TYPE_INT, { .i64 = CAMERA_VIDEO_REAL_TIME }, CAMERA_VIDEO_REAL_TIME, SCREEN_CONTENT_REAL_TIME, VE, .unit = "usage_type" },
++        { "camera", "camera video real-time", 0, AV_OPT_TYPE_CONST, { .i64 = CAMERA_VIDEO_REAL_TIME },   0, 0, VE, .unit = "usage_type" },
++        { "screen", "screen content real-time", 0, AV_OPT_TYPE_CONST, { .i64 = SCREEN_CONTENT_REAL_TIME }, 0, 0, VE, .unit = "usage_type" },
++    { "scene_change_detect", "enable scene change detection", OFFSET(scene_change_detect), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VE },
+ 
+     { NULL }
+ };
+@@ -137,6 +146,7 @@
+     } else {
+         param.fMaxFrameRate = 1.0 / av_q2d(avctx->time_base);
+     }
++    param.iUsageType                 = s->usage_type;
+     param.iPicWidth                  = avctx->width;
+     param.iPicHeight                 = avctx->height;
+     param.iTargetBitrate             = avctx->bit_rate > 0 ? avctx->bit_rate : TARGET_BITRATE_DEFAULT;
+@@ -151,6 +161,7 @@
+     param.bEnableDenoise             = 0;
+     param.bEnableBackgroundDetection = 1;
+     param.bEnableAdaptiveQuant       = 1;
++    param.bEnableSceneChangeDetect   = s->scene_change_detect;
+     param.bEnableFrameSkip           = s->skip_frames;
+     param.bEnableLongTermReference   = 0;
+     param.iLtrMarkPeriod             = 30;
+@@ -330,6 +341,10 @@
+         return AVERROR_UNKNOWN;
+     }
+ 
++    s->last_bit_rate  = avctx->bit_rate;
++    s->last_max_rate  = avctx->rc_max_rate;
++    s->last_framerate = avctx->framerate;
++
+     if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) {
+         SFrameBSInfo fbi = { 0 };
+         int i, size = 0;
+@@ -352,6 +367,51 @@
+     return 0;
+ }
+ 
++static void svc_update_rate_control(AVCodecContext *avctx)
++{
++    SVCContext *s = avctx->priv_data;
++
++    if (avctx->bit_rate != s->last_bit_rate ||
++        avctx->rc_max_rate != s->last_max_rate) {
++        int64_t old_target = s->last_bit_rate > 0 ? s->last_bit_rate : TARGET_BITRATE_DEFAULT;
++        int64_t old_max    = FFMAX(s->last_max_rate, old_target);
++        int64_t new_target = avctx->bit_rate > 0 ? avctx->bit_rate : TARGET_BITRATE_DEFAULT;
++        int64_t new_max    = FFMAX(avctx->rc_max_rate, new_target);
++        SBitrateInfo target_info = {
++            .iLayer   = SPATIAL_LAYER_ALL,
++            .iBitrate = (int)av_clip64(new_target, 1, INT_MAX),
++        };
++        SBitrateInfo max_l0_info = {
++            .iLayer   = SPATIAL_LAYER_0,
++            .iBitrate = (int)av_clip64(new_max, 1, INT_MAX),
++        };
++        SBitrateInfo max_all_info = {
++            .iLayer   = SPATIAL_LAYER_ALL,
++            .iBitrate = (int)av_clip64(new_max, 1, INT_MAX),
++        };
++
++        if (new_max > old_max) {
++            (*s->encoder)->SetOption(s->encoder, ENCODER_OPTION_MAX_BITRATE, &max_l0_info);
++            (*s->encoder)->SetOption(s->encoder, ENCODER_OPTION_MAX_BITRATE, &max_all_info);
++            (*s->encoder)->SetOption(s->encoder, ENCODER_OPTION_BITRATE, &target_info);
++        } else {
++            (*s->encoder)->SetOption(s->encoder, ENCODER_OPTION_BITRATE, &target_info);
++            (*s->encoder)->SetOption(s->encoder, ENCODER_OPTION_MAX_BITRATE, &max_l0_info);
++            (*s->encoder)->SetOption(s->encoder, ENCODER_OPTION_MAX_BITRATE, &max_all_info);
++        }
++        s->last_bit_rate = avctx->bit_rate;
++        s->last_max_rate = avctx->rc_max_rate;
++    }
++
++    if (avctx->framerate.num > 0 && avctx->framerate.den > 0 &&
++        (avctx->framerate.num != s->last_framerate.num ||
++         avctx->framerate.den != s->last_framerate.den)) {
++        float fps = (float)av_q2d(avctx->framerate);
++        (*s->encoder)->SetOption(s->encoder, ENCODER_OPTION_FRAME_RATE, &fps);
++        s->last_framerate = avctx->framerate;
++    }
++}
++
+ static int svc_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
+                             const AVFrame *frame, int *got_packet)
+ {
+@@ -363,6 +423,8 @@
+     int size = 0, layer, first_layer = 0;
+     int layer_size[MAX_LAYER_NUM_OF_FRAME] = { 0 };
+ 
++    svc_update_rate_control(avctx);
++
+     sp.iColorFormat = videoFormatI420;
+     for (i = 0; i < 3; i++) {
+         sp.iStride[i] = frame->linesize[i];
+@@ -370,6 +432,8 @@
+     }
+     sp.iPicWidth  = avctx->width;
+     sp.iPicHeight = avctx->height;
++    if (frame->pts != AV_NOPTS_VALUE)
++        sp.uiTimeStamp = av_rescale_q(frame->pts, avctx->time_base, (AVRational){ 1, 1000 });
+ 
+     if (frame->pict_type == AV_PICTURE_TYPE_I) {
+         (*s->encoder)->ForceIntraFrame(s->encoder, true);

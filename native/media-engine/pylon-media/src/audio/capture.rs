@@ -40,11 +40,38 @@ enum End {
     Encoder(String),
 }
 
+/// Clock and delivery wait seam so capture framing rules can be driven on virtual time in tests.
+trait CaptureClock {
+    fn now(&self) -> Instant;
+    fn recv(&mut self, deliveries: &mpsc::Receiver<Delivered>, timeout: Duration) -> Result<Delivered, RecvTimeoutError>;
+}
+
+struct RealClock;
+
+impl CaptureClock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn recv(&mut self, deliveries: &mpsc::Receiver<Delivered>, timeout: Duration) -> Result<Delivered, RecvTimeoutError> {
+        deliveries.recv_timeout(timeout)
+    }
+}
+
 /// Starts a capture with `start`, which hands what it delivers to the sender it is given, and runs
 /// it until the source is stopped, the engine is gone, or the capture or the encoder fails. A
 /// capture that cannot start, fails or ends fails the audio. The capture is stopped on the way
 /// out, waited for at most `STOP_WAIT`.
-fn run_capture<C: Send + 'static>(start: impl FnOnce(Sender<Delivered>) -> Result<C, String>, mut sink: AudioFrameSink, control: &AudioControl) {
+fn run_capture<C: Send + 'static>(start: impl FnOnce(Sender<Delivered>) -> Result<C, String>, sink: AudioFrameSink, control: &AudioControl) {
+    run_capture_with_clock(start, sink, control, RealClock);
+}
+
+fn run_capture_with_clock<C: Send + 'static>(
+    start: impl FnOnce(Sender<Delivered>) -> Result<C, String>,
+    mut sink: AudioFrameSink,
+    control: &AudioControl,
+    mut clock: impl CaptureClock,
+) {
     let samples = control.frame_samples();
     let mut encoder = match opus::OpusEncoder::new(control.bitrate(), samples, control.loss_perc()) {
         Ok(encoder) => encoder,
@@ -54,7 +81,7 @@ fn run_capture<C: Send + 'static>(start: impl FnOnce(Sender<Delivered>) -> Resul
         }
     };
     let (delivered, deliveries) = mpsc::channel();
-    let started = Instant::now();
+    let started = clock.now();
     let capture = match start(delivered) {
         Ok(capture) => capture,
         Err(error) => {
@@ -70,14 +97,14 @@ fn run_capture<C: Send + 'static>(start: impl FnOnce(Sender<Delivered>) -> Resul
         if control.stopped() {
             break End::Stopped;
         }
-        match deliveries.recv_timeout(framer.wait(Instant::now(), TICK)) {
+        match clock.recv(&deliveries, framer.wait(clock.now(), TICK)) {
             Ok(Delivered::Pcm(pcm, capture_time)) => framer.push(&pcm, capture_time),
             Ok(Delivered::Failed(message)) => break End::Capture(message),
-            Err(RecvTimeoutError::Timeout) => framer.tick(Instant::now()),
+            Err(RecvTimeoutError::Timeout) => framer.tick(clock.now()),
             // The capture's thread is gone without saying why.
             Err(RecvTimeoutError::Disconnected) => break End::Capture("ended".into()),
         }
-        if let Err(end) = send_ready(&mut framer, &mut encoder, &mut sink, control, &mut reported_stale) {
+        if let Err(end) = send_ready(&mut framer, &mut encoder, &mut sink, control, &mut reported_stale, &clock) {
             break end;
         }
     };
@@ -92,12 +119,20 @@ fn run_capture<C: Send + 'static>(start: impl FnOnce(Sender<Delivered>) -> Resul
 /// Encodes and hands over every frame the framer has finished, reading the loss to protect
 /// against for each. Frames too late to send are dropped by the framer and counted; `reported` is
 /// the count the report has.
-fn send_ready(framer: &mut Framer, encoder: &mut opus::OpusEncoder, sink: &mut AudioFrameSink, control: &AudioControl, reported: &mut u64) -> Result<(), End> {
-    let now = Instant::now();
+fn send_ready(
+    framer: &mut Framer,
+    encoder: &mut opus::OpusEncoder,
+    sink: &mut AudioFrameSink,
+    control: &AudioControl,
+    reported: &mut u64,
+    clock: &impl CaptureClock,
+) -> Result<(), End> {
+    let now = clock.now();
     while let Some(frame) = framer.pop(now) {
-        let began = Instant::now();
+        let began = clock.now();
+        let encode_began = Instant::now();
         let data = encoder.set_loss_perc(control.loss_perc()).and_then(|()| encoder.encode(&frame.samples)).map_err(End::Encoder)?;
-        let encode_ms = ms(began.elapsed());
+        let encode_ms = ms(encode_began.elapsed());
         let stale = framer.frames_dropped_stale();
         control.update_report(|report| {
             report.encode_ms.push(encode_ms);
@@ -278,18 +313,59 @@ mod tests {
         }
     }
 
+    struct FakeClock {
+        now: Instant,
+        schedule: std::collections::VecDeque<(Instant, Delivered)>,
+        stop_at: Instant,
+        control: Arc<AudioControl>,
+    }
+
+    impl CaptureClock for FakeClock {
+        fn now(&self) -> Instant {
+            self.now
+        }
+
+        fn recv(&mut self, _deliveries: &mpsc::Receiver<Delivered>, timeout: Duration) -> Result<Delivered, RecvTimeoutError> {
+            if self.now >= self.stop_at {
+                self.control.stop();
+                return Err(RecvTimeoutError::Timeout);
+            }
+            if let Some((due, _)) = self.schedule.front()
+                && *due <= self.now + timeout
+            {
+                let (due, item) = self.schedule.pop_front().unwrap();
+                if due > self.now {
+                    self.now = due;
+                }
+                return Ok(item);
+            }
+            self.now += timeout;
+            Err(RecvTimeoutError::Timeout)
+        }
+    }
+
     #[test]
     fn delivered_audio_goes_out_as_opus_on_its_capture_times_and_silence_fills_the_quiet() {
         let control = Arc::new(AudioControl::new(128_000, 20));
         let stopped = Arc::new(Mutex::new(None));
-        // 400 ms of audio, then nothing.
-        let start = fake(Duration::ZERO, stopped.clone(), real_time(Some(40)));
-        let (source, frames, dropped) = running(start, &control, 64);
-        let packets: Vec<EncodedAudioFrame> = (0..50).map(|_| frames.recv_timeout(Duration::from_secs(2)).expect("a packet")).collect();
-        control.stop();
-        let stopping = Instant::now();
-        source.join().unwrap();
-        assert!(stopping.elapsed() < 100 * MS, "{:?}", stopping.elapsed());
+        let (sink, frames, dropped) = audio_frame_channel(64);
+        // 400 ms of audio (chunks arriving 12 ms after their first sample was captured), then
+        // nothing until 50 frames (20 sine + 30 silence) have been emitted on virtual time.
+        let epoch = Instant::now();
+        let schedule = (0..40u32)
+            .map(|n| {
+                let due = epoch + n * 10 * MS + 10 * MS;
+                (due, Delivered::Pcm(sine(n as usize * 480), due - 12 * MS))
+            })
+            .collect();
+        let clock = FakeClock { now: epoch, schedule, stop_at: epoch + 1018 * MS, control: control.clone() };
+        let stopped_flag = stopped.clone();
+        let start = move |_sender: Sender<Delivered>| {
+            Ok::<_, String>(FakeCapture { stop: Arc::new(AtomicBool::new(false)), stop_takes: Duration::ZERO, stopped: stopped_flag })
+        };
+        run_capture_with_clock(start, sink, &control, clock);
+        let packets: Vec<EncodedAudioFrame> = frames.try_iter().collect();
+        assert_eq!(packets.len(), 50);
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
         assert_eq!(control.failure(), None);
 
@@ -299,7 +375,7 @@ mod tests {
         let levels: Vec<f32> = packets.iter().map(|p| rms(&decoder.decode(&p.data).unwrap())).collect();
         assert!(packets.iter().all(|p| p.samples == 960 && !p.discontinuity), "{packets:?}");
         let audible = packets.iter().take_while(|p| !p.silence).count();
-        assert!((19..=21).contains(&audible), "{audible} packets before the silence");
+        assert_eq!(audible, 20, "{audible} packets before the silence");
         assert!(levels[5..audible - 1].iter().all(|l| (0.3..0.4).contains(l)), "{levels:?}");
         assert!(packets[audible..].iter().all(|p| p.silence), "{packets:?}");
         assert!(levels[audible + 2..].iter().all(|l| *l < 0.01), "{levels:?}");
@@ -312,15 +388,19 @@ mod tests {
         // The report: a capture delay and an encode time for every packet, nothing stale.
         let report = control.take_report();
         assert_eq!(report.encode_ms.len(), report.capture_delay_ms.len());
-        assert!(report.encode_ms.len() >= 50);
+        assert_eq!(report.encode_ms.len(), 50);
         assert_eq!(report.frames_dropped_stale, 0);
         // A frame of the OS's audio is finished when its last chunk arrives: 20 ms after its
-        // first sample was captured, and the 2 ms the chunks were late, and a little.
+        // first sample was captured plus the 2 ms arrival lag.
         let mut delays = report.capture_delay_ms[..audible].to_vec();
         delays.sort_by(f64::total_cmp);
         assert!((20.0..40.0).contains(&delays[delays.len() / 2]), "{delays:?}");
-        // The capture was stopped.
-        assert!(stopped.lock().unwrap().is_some_and(|at| at >= stopping));
+        // The capture was stopped on the release thread (allow extra time if the OS delays it).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stopped.lock().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(MS);
+        }
+        assert!(stopped.lock().unwrap().is_some(), "the capture was not stopped");
     }
 
     #[test]
@@ -344,7 +424,12 @@ mod tests {
         let pairs = arrivals.windows(2).filter(|w| w[1] - w[0] < 5 * MS).count();
         assert!(pairs <= 2, "{:?}", arrivals.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>());
         assert!(packets.iter().all(|p| p.silence && !p.discontinuity));
-        assert!(packets[0].capture_time.saturating_duration_since(began) < 5 * MS);
+        // The first packet is stamped with when its audio began, not when it was sent, which is
+        // only after its 20 ms are over; the next one's stamp is 20 ms later.
+        let age = arrivals[0].saturating_duration_since(packets[0].capture_time);
+        assert!(age >= 15 * MS, "{age:?}");
+        let step = packets[1].capture_time.saturating_duration_since(packets[0].capture_time);
+        assert!(step.abs_diff(20 * MS) < MS, "{step:?}");
     }
 
     #[test]

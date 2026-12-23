@@ -1025,3 +1025,26 @@ fn a_dead_send_path_is_found_dead_within_the_voice_timing_while_the_microphone_s
     assert!(took <= VOICE_STUN.gives_up_after() + VOICE_STUN.keepalive() + Duration::from_millis(300), "{took:?}");
     lo.close();
 }
+
+#[test]
+fn prepare_opus_switches_speech_to_hifi_on_same_transport_with_fresh_ssrc_and_mid() {
+    let mut lo = Loopback::open(None, MicOpus::SPEECH, false);
+    let initial_ssrc = lo.opened.rtp_parameters["encodings"][0]["ssrc"].as_u64().unwrap();
+    let initial_mid = lo.opened.rtp_parameters["mid"].as_str().unwrap().to_string();
+    lo.mic.start(Box::new(ToneAudioSource::new(Instant::now()).steady(440.0))).unwrap();
+    lo.event(|e| *e == MicEvent::Connected);
+    wait(120);
+
+    let hifi_rtp = lo.mic.prepare_opus(MicOpus::HIFI).unwrap();
+    let hifi_ssrc = hifi_rtp["encodings"][0]["ssrc"].as_u64().unwrap();
+    let hifi_mid = hifi_rtp["mid"].as_str().unwrap();
+    assert_ne!(hifi_ssrc, initial_ssrc, "replacement source must use a fresh SSRC");
+    assert_ne!(hifi_mid, initial_mid, "replacement source must use a fresh mid");
+    let fmtp = &hifi_rtp["codecs"][0]["parameters"];
+    assert_eq!(fmtp["sprop-stereo"], 1);
+    assert_eq!(fmtp["usedtx"], 0);
+    assert_eq!(hifi_rtp["encodings"][0]["maxBitrate"], 128_000);
+
+    lo.mic.replace_source(Box::new(ToneAudioSource::new(Instant::now()).steady(440.0))).unwrap();
+    lo.close();
+}

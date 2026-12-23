@@ -4,7 +4,10 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::font;
-use crate::{Error, source::check_fps};
+use crate::{
+    Error,
+    source::{check_fps, frame_time},
+};
 
 /// What both producers take: a frame rate `check_fps` allows and even sides of 16 to 4096.
 pub(super) fn check_pattern(width: u32, height: u32, fps: u32) -> Result<(), Error> {
@@ -258,6 +261,24 @@ impl PatternDrawing {
                 (epoch, first as u64)
             }
         }
+    }
+
+    /// Returns `(frame, at)` for the next frame slot at wall-clock `now`. When on time (earlier
+    /// than the following frame's slot), returns `(frame, at)` unchanged. When at least one frame
+    /// behind, jumps directly to the current wall-clock slot without going backwards so capture
+    /// timestamps and flash timing stay aligned with real time instead of accumulating drift.
+    pub(super) fn advance_slot(&self, start: Instant, first: u64, frame: u64, now: Instant) -> (u64, Instant) {
+        let at = frame_time(start, first + frame, self.fps);
+        let next_slot = frame_time(start, first + frame + 1, self.fps);
+        if now >= next_slot {
+            let mut current = (now.saturating_duration_since(start).as_nanos() * u128::from(self.fps) / 1_000_000_000) as u64;
+            if now >= frame_time(start, current + 1, self.fps) {
+                current += 1;
+            }
+            let next = current.saturating_sub(first).max(frame);
+            return (next, frame_time(start, first + next, self.fps));
+        }
+        (frame, at)
     }
 
     /// What of the picture to draw for frame `n` captured at `at`, when the picture shows the flash
@@ -525,5 +546,82 @@ mod tests {
         draw_overlay(&mut picture, w * 4, w, h, 1234567, "23:59:59.999");
         // The box starts at 36,36 for a scale of 9 and is black there.
         assert_eq!(&picture[(36 * w + 36) * 4..][..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn advance_slot_steps_sequentially_when_on_time() {
+        for fps in [24, 30, 50, 60, 144] {
+            let start = Instant::now();
+            let drawing = PatternDrawing::new(64, 64, fps, PatternKind::Screen);
+            let mut frame = 0;
+            for expected in 0..10u64 {
+                let nominal = frame_time(start, expected, fps);
+                // Slightly early and slightly late (still within the same frame slot) both stay sequential.
+                let now = if expected % 2 == 0 {
+                    nominal.checked_sub(Duration::from_micros(500)).unwrap_or(nominal)
+                } else {
+                    nominal + Duration::from_micros(500)
+                };
+                let (got, at) = drawing.advance_slot(start, 0, frame, now);
+                assert_eq!((got, at), (expected, nominal), "{fps} fps, frame {expected}");
+                frame = got + 1;
+            }
+        }
+    }
+
+    #[test]
+    fn advance_slot_skips_directly_to_current_slot_when_behind() {
+        for fps in [24, 30, 60, 144] {
+            let start = Instant::now();
+            let drawing = PatternDrawing::new(64, 64, fps, PatternKind::Screen);
+            // Fall 250 ms behind from frame 0: jumps directly to the current wall-clock slot.
+            let now = start + Duration::from_millis(250);
+            let (frame, at) = drawing.advance_slot(start, 0, 0, now);
+            let expected = (250_000_000u128 * u128::from(fps) / 1_000_000_000) as u64;
+            assert_eq!(frame, expected, "{fps} fps");
+            assert!(at <= now, "{fps} fps: {at:?} > {now:?}");
+            assert!(now < frame_time(start, frame + 1, fps), "{fps} fps: trailed by >= 1 frame");
+
+            // Never goes backwards if `now` is earlier than the next frame's slot.
+            let (mono, mono_at) = drawing.advance_slot(start, 0, frame + 1, now);
+            assert_eq!(mono, frame + 1, "{fps} fps");
+            assert_eq!(mono_at, frame_time(start, frame + 1, fps), "{fps} fps");
+
+            // Exact slot boundary (including non-integer nanosecond intervals like 60 fps slot 2)
+            // never trails by a full frame.
+            for slot in 1..20u64 {
+                let boundary = frame_time(start, slot, fps);
+                let (got, got_at) = drawing.advance_slot(start, 0, 0, boundary);
+                assert_eq!(got, slot, "{fps} fps boundary slot {slot}");
+                assert_eq!(got_at, boundary, "{fps} fps boundary slot {slot}");
+            }
+        }
+    }
+
+    #[test]
+    fn advance_slot_keeps_flash_aligned_with_wall_clock_seconds_after_stalls() {
+        let epoch = Instant::now();
+        let mut drawing = PatternDrawing::new(64, 64, 60, PatternKind::Screen);
+        drawing.flash_from(epoch);
+        let (start, first) = drawing.frame_clock(epoch + Duration::from_millis(120));
+        let mut frame = 0;
+
+        // Simulate repeated producer stalls across multiple seconds; the flash state of each
+        // produced slot matches the wall-clock second without accumulating debt.
+        for (offset_ms, expect_lit) in [
+            (120, false),
+            (370, false),  // 250 ms stall
+            (1000, true),  // jump straight to the next whole-second flash
+            (1020, true),  // still inside the 50 ms flash window
+            (1060, false), // past the 50 ms flash window
+            (2005, true),  // another stall landing inside second 2's flash
+            (2300, false), // 295 ms stall past second 2's flash
+        ] {
+            let now = epoch + Duration::from_millis(offset_ms);
+            let (next, at) = drawing.advance_slot(start, first, frame, now);
+            assert!(now < frame_time(start, first + next + 1, 60), "at {offset_ms} ms: trailed by >= 1 frame");
+            assert_eq!(drawing.flash_lit(at), Some(expect_lit), "at {offset_ms} ms (slot {next})");
+            frame = next + 1;
+        }
     }
 }

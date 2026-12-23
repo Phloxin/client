@@ -389,6 +389,57 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_device_the_output_came_with_is_reported_until_the_end_and_no_other_is_opened_for_a_sink()
+     {
+        use pylon_media::video::{
+            decode::{DecodedFrame, GpuDevice},
+            present::{FrameOutput, PresentedFrame},
+            watch::VideoKind,
+        };
+
+        struct NoopOutput;
+        impl FrameOutput<DecodedFrame> for NoopOutput {
+            fn present(&mut self, _frame: PresentedFrame) {}
+            fn sink_removed(&mut self, _sink: SinkId) {}
+        }
+
+        let device = GpuDevice::software_only();
+        let (mut watching, _notices) = Watching::start_custom(
+            pylon_media::video::decode::probe_software(),
+            // Opening it would say so.
+            DecodeAdapter::Named("no such adapter".into()),
+            PlayedClocks::new(1),
+            SenderReports::default(),
+            Instant::now(),
+            CustomVideoOutput {
+                output: Box::new(NoopOutput),
+                device: Some(device.clone()),
+                layout: SurfaceLayout::Linear,
+                on_feedback: None,
+            },
+        )
+        .unwrap();
+        device.mark_stuck();
+        let (_feed, frames) = std::sync::mpsc::sync_channel(1);
+        let sink = WatchedSink {
+            id: SinkId(1),
+            codec: RecvCodec::Vp9,
+            spatial_layers: 1,
+            frames,
+            kind: VideoKind::Webcam,
+            client: 7,
+            stream_key: None,
+        };
+        let refused = watching.add(sink, &[]).unwrap_err();
+        assert!(refused.contains("came with the output"), "{refused}");
+        assert_eq!(
+            watching.video_unusable_reason().as_deref(),
+            Some("GPU device lost or stuck")
+        );
+        watching.finish(|_| None);
+    }
+
+    #[test]
     fn seconds_add_up_to_totals_and_a_size_is_listed_again_only_when_it_changed() {
         let (mut total, mut size) = (None, None);
         merge(&mut total, &mut size, window(60, &[(1280, 720, 5)]));

@@ -4,7 +4,9 @@
 // more (no decoding, no jitter buffer, no reordering). A video sink is one remote picture stream:
 // its packets go, still encrypted, to a worker thread of the sink's own (`video`), which puts them
 // in order and hands out its pictures opened. The session's thread is the only one that touches
-// str0m, and no video sink ever blocks it.
+// str0m. It waits on a video sink's worker in one place: opening a voice packet of a sender whose
+// picture the worker is opening just then, for that one decryption (1.7 ms for a 1.1 MB H264
+// picture).
 
 mod keys;
 #[cfg(test)]
@@ -404,9 +406,17 @@ pub(crate) fn add_video_codecs(config: &mut CodecConfig, video: &RecvVideoWire) 
 
 impl RecvSession {
     /// Binds the socket and starts ICE and DTLS toward the node's receive transport. Returns the
-    /// session, what to send the node, its events, and the packets of its audio sinks.
+    /// session, what to send the node, its events, and the packets of its audio sinks. Its sinks
+    /// are numbered from 1.
     #[allow(clippy::type_complexity)]
     pub fn open(params: RecvParams) -> Result<(RecvSession, RecvOpened, Receiver<RecvEvent>, Receiver<ReceivedAudio>), Error> {
+        Self::open_numbered(params, 1)
+    }
+
+    /// As `open`, its sinks numbered from `first_sink`: for a program that opens one session after
+    /// another and tells their sinks apart by id alone.
+    #[allow(clippy::type_complexity)]
+    pub fn open_numbered(params: RecvParams, first_sink: u64) -> Result<(RecvSession, RecvOpened, Receiver<RecvEvent>, Receiver<ReceivedAudio>), Error> {
         let opened_at = Instant::now();
         let wire = RecvWire::from_router_capabilities(&params.router_rtp_capabilities)?;
         let video = params.video.then(|| RecvVideoWire::from_router_capabilities(&params.router_rtp_capabilities, &wire));
@@ -513,7 +523,7 @@ impl RecvSession {
                 video,
                 reports,
                 sinks: HashMap::new(),
-                next_sink: 1,
+                next_sink: first_sink,
                 #[cfg(test)]
                 passes,
             },

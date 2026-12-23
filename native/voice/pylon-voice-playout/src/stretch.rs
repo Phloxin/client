@@ -14,8 +14,9 @@ use crate::CHANNELS;
 /// The shortest and longest period searched: 2.5 and 15 ms.
 pub(crate) const MIN_LAG: usize = 120;
 pub(crate) const MAX_LAG: usize = 720;
-/// The decoded audio kept from before a block, from which an expansion repeats a period.
-pub(crate) const HISTORY: usize = MAX_LAG;
+/// The decoded audio kept from before a block, from which an expansion repeats a period and
+/// concealment fallback analyses recent pitch and energy.
+pub(crate) const HISTORY: usize = 2 * MAX_LAG;
 /// The most of a block analysed: three 20 ms frames.
 pub(crate) const MAX_BLOCK: usize = 2880;
 /// 48 kHz to 4 kHz for the coarse search.
@@ -45,6 +46,8 @@ pub(crate) enum Shape {
     After,
     /// The period before the seam and the one from it: what expand repeats.
     Around,
+    /// The two consecutive periods ending at the seam: what concealment synthesis repeats.
+    Before,
 }
 
 pub(crate) struct Analysis {
@@ -85,6 +88,24 @@ impl Analysis {
         }
     }
 
+    /// Takes one channel of interleaved stereo `pcm`, as much of it as the buffer holds.
+    pub(crate) fn load_channel(&mut self, pcm: &[f32], channel: usize) {
+        let mut n = 0;
+        for pair in pcm.as_chunks::<CHANNELS>().0 {
+            if n == self.mono.len() {
+                break;
+            }
+            self.mono[n] = pair[channel];
+            n += 1;
+        }
+        self.len = n;
+        self.coarse_len = n / DECIMATION;
+        for (i, out) in self.coarse[..self.coarse_len].iter_mut().enumerate() {
+            let from = i * DECIMATION;
+            *out = self.mono[from..from + DECIMATION].iter().sum::<f32>() / DECIMATION as f32;
+        }
+    }
+
     /// The best period of at most `max_lag` at `seam` (an index of the loaded signal), compared
     /// as `shape` says. None when no lag fits.
     pub(crate) fn period(&self, seam: usize, shape: Shape, max_lag: usize) -> Option<Period> {
@@ -97,8 +118,12 @@ impl Analysis {
         let start = |lag: usize, seam: usize| match shape {
             Shape::After => Some(seam),
             Shape::Around => seam.checked_sub(lag),
+            Shape::Before => seam.checked_sub(2 * lag),
         };
-        let coarse_seam = (seam + DECIMATION / 2) / DECIMATION;
+        let coarse_seam = match shape {
+            Shape::Before => seam / DECIMATION,
+            Shape::After | Shape::Around => (seam + DECIMATION / 2) / DECIMATION,
+        };
         let mut best: Option<(usize, f32)> = None;
         let mut coarse = [f32::MIN; MAX_LAG / DECIMATION + 1];
         for lag in MIN_LAG.div_ceil(DECIMATION)..=max_lag / DECIMATION {
@@ -274,5 +299,34 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
         assert!(worst < 1e-3, "{worst}");
+    }
+
+    #[test]
+    fn per_channel_before_search_finds_independent_stereo_periods() {
+        // Left: 160 Hz (period 300 samples). Right: 250 Hz (period 192 samples).
+        let mut interleaved = Vec::with_capacity(HISTORY * CHANNELS);
+        for i in 0..HISTORY {
+            let t = i as f32 / 48_000.0;
+            let left: f32 = (1..=4)
+                .map(|h| (std::f32::consts::TAU * 160.0 * h as f32 * t).sin() / h as f32)
+                .sum::<f32>()
+                * 0.2;
+            let right: f32 = (1..=4)
+                .map(|h| (std::f32::consts::TAU * 250.0 * h as f32 * t).sin() / h as f32)
+                .sum::<f32>()
+                * 0.2;
+            interleaved.push(left);
+            interleaved.push(right);
+        }
+        let mut analysis = Analysis::new();
+        analysis.load_channel(&interleaved, 0);
+        let left_period = analysis.period(HISTORY, Shape::Before, MAX_LAG).unwrap();
+        assert_eq!(left_period.lag % 300, 0, "{left_period:?}");
+        assert!(left_period.correlation > 0.99, "{left_period:?}");
+
+        analysis.load_channel(&interleaved, 1);
+        let right_period = analysis.period(HISTORY, Shape::Before, MAX_LAG).unwrap();
+        assert_eq!(right_period.lag % 192, 0, "{right_period:?}");
+        assert!(right_period.correlation > 0.99, "{right_period:?}");
     }
 }

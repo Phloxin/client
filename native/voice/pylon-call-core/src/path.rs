@@ -267,6 +267,17 @@ impl PathWatch {
         attached && self.restart == Restart::Wanted && self.watching()
     }
 
+    /// Requests an immediate ICE restart on a connected transport (e.g. after OS network online
+    /// or wake from sleep) without counting against consecutive death losses.
+    pub fn request_restart_now(&mut self, at: Instant) -> bool {
+        if !self.watching() || !self.connected || self.restart != Restart::None {
+            return false;
+        }
+        self.dead_since.get_or_insert(at);
+        self.restart = Restart::Wanted;
+        true
+    }
+
     /// RestartIce went out as `ticket`.
     pub fn asked(&mut self, ticket: Ticket) {
         if self.restart == Restart::Wanted {

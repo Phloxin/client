@@ -119,12 +119,15 @@ impl Sink {
 
 #[derive(Debug, Default)]
 pub struct Sinks {
+    /// Every other member's source currently present in the channel, whether watched yet or not.
+    known: BTreeMap<NodeId, Source>,
     /// The sources received: other members' microphones, and their sources of the kinds in
-    /// `watch`.
+    /// `watch` or explicitly watched via `explicit_streams`.
     wanted: BTreeMap<NodeId, Source>,
-    /// Kinds of other members' video sources received besides microphones (diagnostics:
-    /// `--watch`).
+    /// Kinds of other members' video sources received automatically (e.g. CLI `--watch`).
     watch: Vec<SourceType>,
+    /// Streams explicitly requested via `watch_stream` (survives reconnect and codec swap).
+    explicit_streams: BTreeSet<StreamKey>,
     /// Our sink of each source that has one, in whatever state.
     sinks: BTreeMap<NodeId, Sink>,
     /// The receive transport is connected, so sinks can be made.
@@ -152,13 +155,30 @@ impl Sinks {
         }
     }
 
+    /// Restores explicit stream watch intent across a session rebuild.
+    pub fn with_watched_streams(mut self, streams: BTreeSet<StreamKey>) -> Self {
+        self.explicit_streams = streams;
+        self
+    }
+
+    /// Current explicit stream watch intent (preserved across reconnects and codec swaps).
+    pub fn watched_streams(&self) -> BTreeSet<StreamKey> {
+        self.explicit_streams.clone()
+    }
+
     /// Whether this client receives `source`: another member's microphone, a video source of a
-    /// kind it watches, or a stream's sound when it watches streams.
+    /// kind it watches automatically, or a stream's video/audio whose key is explicitly watched.
     pub fn wants(&self, source: &Source, me: &Snowflake) -> bool {
         &source.owner != me
             && match source.kind {
                 SourceType::Microphone => true,
-                SourceType::StreamAudio => self.watch.contains(&SourceType::Stream),
+                SourceType::Stream | SourceType::StreamAudio => {
+                    self.watch.contains(&SourceType::Stream)
+                        || source
+                            .stream_key
+                            .as_ref()
+                            .is_some_and(|key| self.explicit_streams.contains(key))
+                }
                 kind => self.watch.contains(&kind),
             }
     }
@@ -168,8 +188,72 @@ impl Sinks {
         self.wanted.get(node)
     }
 
+    /// Explicitly starts watching a remote screen share by stream key (`op 9`).
+    ///
+    /// Intent is remembered even before the stream's sources arrive and survives reconnects and
+    /// codec swaps (`SourceReplaced`) until `stop_watching_stream` or a channel switch.
+    pub fn watch_stream(&mut self, key: StreamKey, me: &Snowflake) -> Vec<Step> {
+        if self.left {
+            return Vec::new();
+        }
+        self.explicit_streams.insert(key.clone());
+        for (node, source) in &self.known {
+            if of_a_stream(source)
+                && source.stream_key.as_ref() == Some(&key)
+                && self.wants(source, me)
+            {
+                self.wanted.insert(node.clone(), source.clone());
+            }
+        }
+        let mut steps = Vec::new();
+        if !self.grants.contains_key(&key) {
+            self.grants.insert(key.clone(), Grant::Asked);
+            steps.push(Step::Watch(key));
+        }
+        steps.extend(self.ensure());
+        steps
+    }
+
+    /// Stops explicitly watching a remote screen share: removes and closes its sinks and sends
+    /// `op 10` (`Step::StopWatching`).
+    pub fn stop_watching_stream(&mut self, key: &StreamKey) -> Vec<Step> {
+        self.explicit_streams.remove(key);
+        let mut steps = Vec::new();
+        if !self.watch.contains(&SourceType::Stream) {
+            let matching: Vec<NodeId> = self
+                .wanted
+                .iter()
+                .filter(|(_, src)| of_a_stream(src) && src.stream_key.as_ref() == Some(key))
+                .map(|(node, _)| node.clone())
+                .collect();
+            for node in matching {
+                self.wanted.remove(&node);
+                self.retries.remove(&node);
+                self.given_up.remove(&node);
+                if let Some((_, sink)) = self.sinks.get(&node).and_then(|s| s.made()) {
+                    let (local, sink_id) = self
+                        .sinks
+                        .remove(&node)
+                        .and_then(Sink::made)
+                        .unwrap_or((LocalId(0), sink));
+                    steps.push(Step::Remove(sink_id));
+                    steps.push(Step::Close(local));
+                }
+            }
+            let had_grant = self.grants.remove(key).is_some();
+            self.asked_again.remove(key);
+            if had_grant && !self.left {
+                steps.push(Step::StopWatching(key.clone()));
+            }
+        }
+        steps
+    }
+
     /// A source came into the channel.
     pub fn add(&mut self, source: &Source, me: &Snowflake) -> Vec<Step> {
+        if &source.owner != me {
+            self.known.insert(source.node.clone(), source.clone());
+        }
         if !self.wants(source, me) {
             return Vec::new();
         }
@@ -177,9 +261,24 @@ impl Sinks {
         self.ensure()
     }
 
+    /// Swaps a replaced source (`SourceReplaced`, e.g. codec switch) while preserving an active
+    /// stream watch grant so the new source creates its sink without re-requesting `op 9`.
+    pub fn replace(&mut self, old: &NodeId, new: &Source, me: &Snowflake) -> Vec<Step> {
+        if &new.owner != me {
+            self.known.insert(new.node.clone(), new.clone());
+        }
+        if self.wants(new, me) {
+            self.wanted.insert(new.node.clone(), new.clone());
+        }
+        let mut steps = self.remove(old);
+        steps.extend(self.ensure());
+        steps
+    }
+
     /// A source left the channel. The node closes our sink of it on its own, so only the
     /// receiving session lets go of it. A sink still being made is discarded when it lands.
     pub fn remove(&mut self, node: &NodeId) -> Vec<Step> {
+        self.known.remove(node);
         self.wanted.remove(node);
         self.retries.remove(node);
         self.given_up.remove(node);
@@ -200,6 +299,7 @@ impl Sinks {
     /// sinks itself, as it does for a removed source, so only the receiving session lets go of
     /// them; the Electron client too drops a sink only on SourcesRemoved or the node's Closed.
     pub fn member_left(&mut self, owner: &Snowflake) -> Vec<Step> {
+        self.known.retain(|_, src| &src.owner != owner);
         let theirs: Vec<NodeId> = self
             .wanted
             .iter()
@@ -217,6 +317,25 @@ impl Sinks {
             }
         }
         self.forget_gone_streams();
+        steps
+    }
+
+    /// Drops all channel sources, active sinks, and stream watch grants when switching channels
+    /// while keeping the receive transport open for the destination channel.
+    pub fn clear_channel(&mut self) -> Vec<Step> {
+        self.known.clear();
+        self.wanted.clear();
+        self.retries.clear();
+        self.given_up.clear();
+        self.explicit_streams.clear();
+        self.asked_again.clear();
+        self.grants.clear();
+        let mut steps = Vec::new();
+        for sink in std::mem::take(&mut self.sinks).into_values() {
+            if let Some((_, sink_id)) = sink.made() {
+                steps.push(Step::Remove(sink_id));
+            }
+        }
         steps
     }
 
@@ -272,11 +391,13 @@ impl Sinks {
                 .is_some_and(|key| self.grants.get(key) == Some(&Grant::Granted))
     }
 
-    /// Whether a wanted source belongs to the stream `key`.
+    /// Whether a wanted source or explicit watch intent belongs to the stream `key`.
     fn wants_stream(&self, key: &StreamKey) -> bool {
-        self.wanted
-            .values()
-            .any(|source| of_a_stream(source) && source.stream_key.as_ref() == Some(key))
+        self.explicit_streams.contains(key)
+            || self
+                .wanted
+                .values()
+                .any(|source| of_a_stream(source) && source.stream_key.as_ref() == Some(key))
     }
 
     /// A stream whose sources all went takes its grant with it: the backend ends it with them.
@@ -284,7 +405,12 @@ impl Sinks {
         let gone: Vec<StreamKey> = self
             .grants
             .keys()
-            .filter(|key| !self.wants_stream(key))
+            .filter(|key| {
+                !self.explicit_streams.contains(*key)
+                    && !self.wanted.values().any(|source| {
+                        of_a_stream(source) && source.stream_key.as_ref() == Some(*key)
+                    })
+            })
             .cloned()
             .collect();
         for key in gone {
@@ -418,6 +544,32 @@ impl Sinks {
     pub fn resuming(&mut self, source: NodeId, node: LocalId, sink: SinkId, ticket: Ticket) {
         self.sinks
             .insert(source, Sink::Resuming { node, sink, ticket });
+    }
+
+    /// Records a sink added to the receiving session while intentionally kept paused on the SFU
+    /// (for example a video sink gated on E2EE `media_ready` or assigned `ViewRole::Hidden`).
+    pub fn added_paused(&mut self, source: NodeId, node: LocalId, sink: SinkId) {
+        self.retries.remove(&source);
+        self.sinks.insert(source, Sink::Flowing { node, sink });
+    }
+
+    /// The receiving session has the sink of `source` under a new id: `sink`.
+    pub fn renumbered(&mut self, source: &NodeId, sink: SinkId) {
+        match self.sinks.get_mut(source) {
+            Some(Sink::Resuming { sink: id, .. } | Sink::Flowing { sink: id, .. }) => *id = sink,
+            Some(Sink::Creating(_)) | None => {}
+        }
+    }
+
+    /// Video can be shown again: the sinks of video sources that failed meanwhile, those given up
+    /// on among them, are no longer waited with. `ensure` makes them.
+    pub fn forgive_video(&mut self) {
+        for (node, source) in &self.wanted {
+            if !source.kind.is_audio() {
+                self.retries.remove(node);
+                self.given_up.remove(node);
+            }
+        }
     }
 
     /// A ConfigureSink went through. Returns whether it was one of ours.
@@ -1069,5 +1221,70 @@ mod tests {
         ));
         sinks.member_left(&id("300"));
         assert_eq!(sinks.retry_deadline(), None);
+    }
+
+    #[test]
+    fn explicit_stream_watch_survives_codec_swap_and_sends_op_10_on_stop() {
+        let me = id(ME);
+        let mut tickets = Tickets::new();
+        let mut sinks = Sinks::default();
+        sinks.open();
+        let screen = key("200:3:screen");
+        let share_h264 = of_stream("a:3", "200", SourceType::Stream, "200:3:screen");
+        let sound = of_stream("a:4", "200", SourceType::StreamAudio, "200:3:screen");
+
+        // Sources arrive before explicit watch: ignored until watched.
+        assert!(sinks.add(&share_h264, &me).is_empty());
+        assert!(sinks.add(&sound, &me).is_empty());
+
+        // Explicit watch sends op 9, and grant creates both video and audio sinks.
+        assert_eq!(
+            sinks.watch_stream(screen.clone(), &me),
+            vec![Step::Watch(screen.clone())]
+        );
+        assert_eq!(
+            sinks.granted(&screen),
+            vec![Step::Create(node("a:3")), Step::Create(node("a:4"))]
+        );
+        let (local_v, sink_v) = make(&mut sinks, &mut tickets, "a:3", 11, 1);
+        let (local_a, sink_a) = make(&mut sinks, &mut tickets, "a:4", 12, 2);
+
+        // Codec swap replaces a:3 with a:9 while keeping the stream grant without re-asking op 9.
+        let share_vp9 = of_stream("a:9", "200", SourceType::Stream, "200:3:screen");
+        assert_eq!(
+            sinks.replace(&node("a:3"), &share_vp9, &me),
+            vec![Step::Remove(sink_v), Step::Create(node("a:9"))]
+        );
+        let (local_v2, sink_v2) = make(&mut sinks, &mut tickets, "a:9", 13, 3);
+        let _ = local_v;
+
+        // Intent is preserved for session rebuilds.
+        assert!(sinks.watched_streams().contains(&screen));
+
+        // Stopping watch removes and closes both sinks and sends op 10.
+        let stop_steps = sinks.stop_watching_stream(&screen);
+        assert!(stop_steps.contains(&Step::Remove(sink_a)));
+        assert!(stop_steps.contains(&Step::Close(local_a)));
+        assert!(stop_steps.contains(&Step::Remove(sink_v2)));
+        assert!(stop_steps.contains(&Step::Close(local_v2)));
+        assert!(stop_steps.contains(&Step::StopWatching(screen)));
+        assert!(sinks.watched_streams().is_empty());
+    }
+
+    #[test]
+    fn clear_channel_drops_sinks_and_keeps_transport_open_for_new_channel() {
+        let me = id(ME);
+        let mut tickets = Tickets::new();
+        let mut sinks = Sinks::default();
+        sinks.open();
+        sinks.add(&mic("a:1", "200"), &me);
+        let (_, sink) = make(&mut sinks, &mut tickets, "a:1", 9, 1);
+        assert_eq!(sinks.clear_channel(), vec![Step::Remove(sink)]);
+        assert_eq!(sinks.receiving(), 0);
+        // New channel's mic gets a sink immediately without reopening the receive transport.
+        assert_eq!(
+            sinks.add(&mic("b:1", "300"), &me),
+            vec![Step::Create(node("b:1"))]
+        );
     }
 }

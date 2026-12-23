@@ -889,6 +889,18 @@ fn attempts_are_dense_while_the_node_holds_the_session_and_none_comes_after_the_
 }
 
 #[test]
+fn once_the_hold_has_run_out_a_new_session_is_tried_from_the_first_delay_again() {
+    // The resumes used up the node's hold at 22 s. The session is gone there, and a new one must
+    // not wait out the delay the failed resumes grew to: it would be tried once, a second before
+    // the give-up, and a network that came back at 24 s would stay silent for 15 s more.
+    let fresh: Vec<f64> = schedule_until_given_up(1.0)
+        .iter()
+        .filter(|(_, kind)| *kind == Attempt::Fresh)
+        .map(|(at, _)| at.as_secs_f64())
+        .collect();
+    assert_eq!(fresh, [23.0, 25.0, 29.0, 37.0, 39.0]);
+}
+#[test]
 fn fresh_attempts_inside_the_hold_back_off_past_four_seconds_while_resumes_stay_capped_at_four() {
     let secs = Duration::from_secs;
     let start = Instant::now();

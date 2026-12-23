@@ -4,7 +4,6 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
-use pylon_voice_signal::events::{self, API_VERSION, API_VERSION_HEADER, Login, LoginRequest};
 use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream,
@@ -41,20 +40,23 @@ pub fn tls_config() -> rustls::ClientConfig {
 
 /// The REST client. It follows no redirect: the login carries the password, which goes to the
 /// host asked for and nowhere else, and a redirect from the API is no answer this client knows.
-fn http_client(tls: &rustls::ClientConfig) -> Result<reqwest::Client, String> {
+pub(crate) fn http_client(
+    tls: &rustls::ClientConfig,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
     let mut tls = tls.clone();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .user_agent(CLIENT_NAME)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(CONNECT_TIMEOUT)
+        .timeout(timeout)
         .build()
         .map_err(|error| format!("HTTP client: {error}"))
 }
 
 /// A redirect is an error naming its status, and where it pointed.
-fn refuse_redirect(what: &str, response: &reqwest::Response) -> Result<(), String> {
+pub(crate) fn refuse_redirect(what: &str, response: &reqwest::Response) -> Result<(), String> {
     let status = response.status();
     if !status.is_redirection() {
         return Ok(());
@@ -68,40 +70,6 @@ fn refuse_redirect(what: &str, response: &reqwest::Response) -> Result<(), Strin
     Err(format!(
         "{what} answered with a redirect, HTTP {status}{location}, which is not followed"
     ))
-}
-
-/// Logs in over REST.
-pub async fn login(
-    tls: &rustls::ClientConfig,
-    host: &str,
-    user: &str,
-    password: &str,
-) -> Result<Login, String> {
-    let client = http_client(tls)?;
-    let response = client
-        .post(format!("{}/auth/login", events::api_base(host)))
-        .header(API_VERSION_HEADER, API_VERSION.to_string())
-        .json(&LoginRequest {
-            username: user,
-            password,
-            device_name: CLIENT_NAME,
-        })
-        .send()
-        .await
-        .map_err(|error| format!("login request: {error}"))?;
-    refuse_redirect("login", &response)?;
-    let status = response.status();
-    if !status.is_success() {
-        // The server's errors are `{ code, message }`; neither carries the password.
-        let body: serde_json::Value = response.json().await.unwrap_or_default();
-        let code = body["code"].as_str().unwrap_or("?");
-        let message = body["message"].as_str().unwrap_or("");
-        return Err(format!("login refused: HTTP {status} {code}: {message}"));
-    }
-    response
-        .json::<Login>()
-        .await
-        .map_err(|error| format!("login answer: {error}"))
 }
 
 /// Opens a websocket over the shared TLS configuration, within `CONNECT_TIMEOUT`.

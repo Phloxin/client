@@ -63,8 +63,9 @@ pub(crate) enum WriteError {
     /// Its keyed mutex was not given within `KEYED_MUTEX_WAIT_MS`: an importer keeps it. Only this
     /// picture fails; the pool goes on (the texture is let go).
     KeyHeld(String),
-    /// The upload's staging texture was still in use by the GPU after `STAGING_BUSY_BOUND`. Only
-    /// this picture fails; the pool goes on.
+    /// The upload's staging texture was still in use by the GPU after `STAGING_BUSY_BOUND`, or
+    /// FFmpeg's context lock was busy past `CONTEXT_LOCK_TIMEOUT`. Only this picture is dropped;
+    /// the pool goes on.
     StillBusy(String),
     /// The device could not make or write the texture.
     Failed(Error),
@@ -85,8 +86,37 @@ impl From<WriteError> for Error {
     }
 }
 
-/// How long a pool copy or upload waits for FFmpeg's context lock before failing the picture (M20).
+/// How long a pool copy or upload waits for FFmpeg's context lock before dropping the picture.
 const CONTEXT_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Classifies a timed-out `try_submit_timeout` on the pool's device: a removed device fails the
+/// pool; a busy context lock on a live device drops only this picture.
+fn on_lock_timeout(lost: Option<String>, timeout: Duration) -> WriteError {
+    match lost {
+        Some(lost) => WriteError::Failed(Error::Media(lost)),
+        None => WriteError::StillBusy(format!("the D3D11 context lock was busy for {} ms", timeout.as_millis())),
+    }
+}
+
+/// Finishes the unmap-and-copy submission of an upload: if the staging texture was never unmapped
+/// (because the context lock timed out or an error happened before `Unmap`), clears `staging` so
+/// the next upload allocates a fresh unmapped staging texture instead of mapping an already-mapped
+/// one.
+fn finish_upload_submit<T>(
+    unmapped: bool,
+    staging: &RefCell<Option<T>>,
+    submitted: Result<Option<u64>, WriteError>,
+    lost: impl FnOnce() -> Option<String>,
+    timeout: Duration,
+) -> Result<u64, WriteError> {
+    if !unmapped {
+        *staging.borrow_mut() = None;
+    }
+    match submitted? {
+        Some(value) => Ok(value),
+        None => Err(on_lock_timeout(lost(), timeout)),
+    }
+}
 
 /// One NV12 texture: its id on the device, its size, an optional NT handle (shared sidecar path),
 /// and its keyed mutex when the device's textures carry one.
@@ -251,13 +281,17 @@ impl TexturePool {
         let texture = self.take()?;
         // NV12 copies take even sizes, which the pool's are.
         let area = D3D11_BOX { left: 0, top: 0, front: 0, right: self.width, bottom: self.height, back: 1 };
-        let value = self.device.submit_timeout(CONTEXT_LOCK_TIMEOUT, |context| {
+        #[cfg(test)]
+        self.device.hold_copy_lock_as_told();
+        let Some(value) = self.device.try_submit_timeout(CONTEXT_LOCK_TIMEOUT, |context| {
             texture.accessed(&self.device, || {
                 // SAFETY: both textures are NV12 on this device; the box is inside the source's
                 // slice and the size of the destination.
                 unsafe { context.CopySubresourceRegion(&texture.texture, 0, 0, 0, 0, source, slice, Some(&area)) }
             })
-        })?;
+        })? else {
+            return Err(on_lock_timeout(self.device.lost(), CONTEXT_LOCK_TIMEOUT));
+        };
         self.wait(value)?;
         Ok(self.lease(texture))
     }
@@ -338,12 +372,17 @@ impl TexturePool {
         for (row, line) in to_uv.chunks_mut(pitch).enumerate() {
             line[..w].copy_from_slice(&uv[row * uv_stride..][..w]);
         }
-        let value = self.device.submit_timeout(CONTEXT_LOCK_TIMEOUT, |context| {
+        #[cfg(test)]
+        self.device.hold_upload_lock_as_told();
+        let mut unmapped = false;
+        let submitted = self.device.try_submit_timeout(CONTEXT_LOCK_TIMEOUT, |context| {
             // SAFETY: the staging texture was mapped above; both textures are NV12 of one size on
             // this device.
             unsafe { context.Unmap(&staging, 0) };
+            unmapped = true;
             texture.accessed(&self.device, || unsafe { context.CopySubresourceRegion(&texture.texture, 0, 0, 0, 0, &staging, 0, None) })
-        })?;
+        });
+        let value = finish_upload_submit(unmapped, &self.staging, submitted, || self.device.lost(), CONTEXT_LOCK_TIMEOUT)?;
         self.wait(value)?;
         Ok(self.lease(texture))
     }
@@ -451,5 +490,41 @@ impl Leased {
         // SAFETY: mapped above, and nothing reads it any more.
         self.device.with_context(|context| unsafe { context.Unmap(&staging, 0) });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timed_out_context_lock_is_still_busy_unless_the_device_was_removed() {
+        let busy = on_lock_timeout(None, CONTEXT_LOCK_TIMEOUT);
+        assert!(matches!(busy, WriteError::StillBusy(ref why) if why.contains("100 ms")));
+        let removed = on_lock_timeout(Some("device removed".into()), CONTEXT_LOCK_TIMEOUT);
+        assert!(matches!(removed, WriteError::Failed(Error::Media(ref why)) if why == "device removed"));
+    }
+
+    #[test]
+    fn an_upload_whose_context_lock_times_out_before_unmap_clears_its_staging_texture_and_drops_only_that_picture() {
+        let staging = RefCell::new(Some(1u32));
+        let got = finish_upload_submit(false, &staging, Ok(None), || None, CONTEXT_LOCK_TIMEOUT);
+        assert!(matches!(got, Err(WriteError::StillBusy(ref why)) if why.contains("100 ms")));
+        assert!(staging.borrow().is_none(), "mapped staging texture must be dropped");
+
+        let staging = RefCell::new(Some(2u32));
+        let got = finish_upload_submit(false, &staging, Ok(None), || Some("device removed".into()), CONTEXT_LOCK_TIMEOUT);
+        assert!(matches!(got, Err(WriteError::Failed(Error::Media(ref why))) if why == "device removed"));
+        assert!(staging.borrow().is_none(), "mapped staging texture must be dropped");
+
+        let staging = RefCell::new(Some(3u32));
+        let got = finish_upload_submit(true, &staging, Err(WriteError::KeyHeld("key held".into())), || None, CONTEXT_LOCK_TIMEOUT);
+        assert!(matches!(got, Err(WriteError::KeyHeld(ref why)) if why == "key held"));
+        assert_eq!(*staging.borrow(), Some(3), "unmapped staging texture stays reusable");
+
+        let staging = RefCell::new(Some(4u32));
+        let got = finish_upload_submit(true, &staging, Ok(Some(99)), || None, CONTEXT_LOCK_TIMEOUT);
+        assert!(matches!(got, Ok(99)));
+        assert_eq!(*staging.borrow(), Some(4), "unmapped staging texture stays reusable");
     }
 }

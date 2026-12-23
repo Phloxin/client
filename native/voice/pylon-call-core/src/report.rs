@@ -25,11 +25,15 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use pylon_voice_audio::{CallbackCounts, Feeder, FeederCounts, Report};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::emit;
 
 /// How often each sink's line is printed.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often the playback feeder is polled for `Report::Talking` updates (at most 40 ms).
+const TALK_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// The dump file's first line, naming its format.
 pub const DUMP_HEADER: &str = "pylon-voice-cli opus-lp 1: Opus packets at 48 kHz, each a u16 big-endian length then the packet\n";
@@ -56,6 +60,10 @@ enum Control {
     Remove(SinkId),
     Stats(RecvStats),
     Deafen(bool),
+    MasterVolume(f32),
+    PeerAudio { sender: u64, gain: f32, muted: bool },
+    StreamAudio { sender: u64, gain: f32, muted: bool },
+    StreamBus { gain: f32, ramp: Duration },
 }
 
 /// One sink's counts.
@@ -351,32 +359,53 @@ impl Dumps {
 /// The reporter's thread and what feeds it besides the packets.
 pub struct Reporter {
     control: Sender<Control>,
+    talking: Option<UnboundedReceiver<(u64, bool)>>,
     thread: Option<JoinHandle<Option<Feeder>>>,
 }
 
 impl Reporter {
     /// Starts draining `packets`. With `dump`, each sender's packets go to a file in that
     /// directory; with `feeder`, every sink is played: its stream is added and removed with it,
-    /// its packets handed to the playback, and the playback's figures printed each second. The
-    /// thread ends once the receiving session has closed and the last packet is in.
+    /// its packets handed to the playback, and the playback's figures printed each second.
+    /// `peer_overrides` and `stream_overrides` seed initial per-sender `(gain, muted)` overrides
+    /// applied to every future sink added. The thread ends once the receiving session has closed
+    /// and the last packet is in.
     pub fn start(
         packets: Receiver<ReceivedAudio>,
         dump: Option<PathBuf>,
         feeder: Option<Feeder>,
+        peer_overrides: HashMap<u64, (f32, bool)>,
+        stream_overrides: HashMap<u64, (f32, bool)>,
     ) -> Result<Self, String> {
         let (control, controls) = mpsc::channel();
+        let (talking_tx, talking_rx) = unbounded_channel();
         let dumps = dump.map(|dir| Dumps {
             dir,
             files: HashMap::new(),
         });
         let thread = std::thread::Builder::new()
             .name("pylon-voice-cli report".into())
-            .spawn(move || run(packets, controls, dumps, feeder))
+            .spawn(move || {
+                run(
+                    packets,
+                    controls,
+                    dumps,
+                    feeder,
+                    peer_overrides,
+                    stream_overrides,
+                    talking_tx,
+                )
+            })
             .map_err(|error| format!("report thread: {error}"))?;
         Ok(Self {
             control,
+            talking: Some(talking_rx),
             thread: Some(thread),
         })
+    }
+
+    pub fn take_talking(&mut self) -> Option<UnboundedReceiver<(u64, bool)>> {
+        self.talking.take()
     }
 
     /// Counting starts with `info.sink`'s next packet. Tell it before the sink's packets can
@@ -395,6 +424,30 @@ impl Reporter {
 
     pub fn set_deafened(&self, deafened: bool) {
         let _ = self.control.send(Control::Deafen(deafened));
+    }
+
+    pub fn set_master_volume(&self, volume: f32) {
+        let _ = self.control.send(Control::MasterVolume(volume));
+    }
+
+    pub fn set_peer_audio(&self, sender: u64, gain: f32, muted: bool) {
+        let _ = self.control.send(Control::PeerAudio {
+            sender,
+            gain,
+            muted,
+        });
+    }
+
+    pub fn set_stream_audio(&self, sender: u64, gain: f32, muted: bool) {
+        let _ = self.control.send(Control::StreamAudio {
+            sender,
+            gain,
+            muted,
+        });
+    }
+
+    pub fn set_stream_bus(&self, gain: f32, ramp: Duration) {
+        let _ = self.control.send(Control::StreamBus { gain, ramp });
     }
 
     /// Waits for the thread, which ends once the receiving session is closed, and hands back the
@@ -462,17 +515,54 @@ pub fn speaker_line(counts: &CallbackCounts, fed: &FeederCounts) -> Value {
     })
 }
 
+fn collect_feeder(
+    feeder: &mut Option<Feeder>,
+    tallies: &[Tally],
+    talking_tx: &UnboundedSender<(u64, bool)>,
+) {
+    let Some(feeder) = feeder else {
+        return;
+    };
+    for report in feeder.collect() {
+        match report {
+            Report::Stream { sink, stats } => {
+                let info = tallies.iter().find(|t| t.info.sink.0 == sink);
+                emit(playout_line(info.map(|t| &t.info), sink, &stats));
+            }
+            Report::Callback(counts) => emit(speaker_line(&counts, &feeder.counts)),
+            Report::Talking { sender, talking } => {
+                let _ = talking_tx.send((sender, talking));
+            }
+        }
+    }
+}
+
 fn run(
     packets: Receiver<ReceivedAudio>,
     controls: Receiver<Control>,
     mut dumps: Option<Dumps>,
     mut feeder: Option<Feeder>,
+    mut peer_overrides: HashMap<u64, (f32, bool)>,
+    mut stream_overrides: HashMap<u64, (f32, bool)>,
+    talking_tx: UnboundedSender<(u64, bool)>,
 ) -> Option<Feeder> {
     let mut tallies: Vec<Tally> = Vec::new();
-    let mut next_report = Instant::now() + REPORT_INTERVAL;
+    let now = Instant::now();
+    let mut next_report = now + REPORT_INTERVAL;
+    let mut next_talk_poll = now + TALK_POLL_INTERVAL;
     loop {
-        control(&controls, &mut tallies, &mut feeder);
+        control(
+            &controls,
+            &mut tallies,
+            &mut feeder,
+            &mut peer_overrides,
+            &mut stream_overrides,
+        );
         let now = Instant::now();
+        if now >= next_talk_poll {
+            collect_feeder(&mut feeder, &tallies, &talking_tx);
+            next_talk_poll = crate::timers::next_report(next_talk_poll, now, TALK_POLL_INTERVAL);
+        }
         if now >= next_report {
             for tally in &mut tallies {
                 emit(tally.line());
@@ -480,27 +570,23 @@ fn run(
             if let Some(dumps) = &mut dumps {
                 dumps.flush();
             }
-            if let Some(feeder) = &mut feeder {
-                for report in feeder.collect() {
-                    match report {
-                        Report::Stream { sink, stats } => {
-                            let info = tallies.iter().find(|t| t.info.sink.0 == sink);
-                            emit(playout_line(info.map(|t| &t.info), sink, &stats));
-                        }
-                        Report::Callback(counts) => emit(speaker_line(&counts, &feeder.counts)),
-                        Report::Talking { .. } => {}
-                    }
-                }
-            }
+            collect_feeder(&mut feeder, &tallies, &talking_tx);
             next_report = crate::timers::next_report(next_report, now, REPORT_INTERVAL);
         }
-        let packet = match packets.recv_timeout(next_report.saturating_duration_since(now)) {
+        let next_wake = next_report.min(next_talk_poll);
+        let packet = match packets.recv_timeout(next_wake.saturating_duration_since(now)) {
             Ok(packet) => packet,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
         // A sink is announced before its packets can come; take any announcement now.
-        control(&controls, &mut tallies, &mut feeder);
+        control(
+            &controls,
+            &mut tallies,
+            &mut feeder,
+            &mut peer_overrides,
+            &mut stream_overrides,
+        );
         // A sink already removed: its stragglers are not counted, nor played.
         let Some(tally) = tallies.iter_mut().find(|t| t.info.sink == packet.sink) else {
             continue;
@@ -530,17 +616,32 @@ fn run(
     feeder
 }
 
-fn control(controls: &Receiver<Control>, tallies: &mut Vec<Tally>, feeder: &mut Option<Feeder>) {
+fn control(
+    controls: &Receiver<Control>,
+    tallies: &mut Vec<Tally>,
+    feeder: &mut Option<Feeder>,
+    peer_overrides: &mut HashMap<u64, (f32, bool)>,
+    stream_overrides: &mut HashMap<u64, (f32, bool)>,
+) {
     loop {
         match controls.try_recv() {
             Ok(Control::Add(info)) => {
                 if let Some(feeder) = feeder {
                     let sender = info.sender.as_u64().unwrap_or_default();
-                    // A stream's sound is played as the sidecar plays it: on the playout's
-                    // settings for a stream's sound, at full gain, unmuted.
                     let added = match info.stream_key {
-                        Some(_) => feeder.add_stream_audio(info.sink.0, sender, 1.0, false),
-                        None => feeder.add(info.sink.0, sender),
+                        Some(_) => {
+                            let (gain, muted) = stream_overrides
+                                .get(&sender)
+                                .copied()
+                                .unwrap_or((1.0, false));
+                            feeder.add_stream_audio(info.sink.0, sender, gain, muted)
+                        }
+                        None => match peer_overrides.get(&sender).copied() {
+                            Some((gain, muted)) => {
+                                feeder.add_with(info.sink.0, sender, gain, muted)
+                            }
+                            None => feeder.add(info.sink.0, sender),
+                        },
                     };
                     if let Err(error) = added {
                         warn!(sink = info.sink.0, "the sink is not played: {error}");
@@ -566,6 +667,36 @@ fn control(controls: &Receiver<Control>, tallies: &mut Vec<Tally>, feeder: &mut 
             Ok(Control::Deafen(deafened)) => {
                 if let Some(feeder) = feeder {
                     feeder.set_deafened(deafened);
+                }
+            }
+            Ok(Control::MasterVolume(volume)) => {
+                if let Some(feeder) = feeder {
+                    feeder.set_master(volume);
+                }
+            }
+            Ok(Control::PeerAudio {
+                sender,
+                gain,
+                muted,
+            }) => {
+                peer_overrides.insert(sender, (gain, muted));
+                if let Some(feeder) = feeder {
+                    feeder.set_sender(sender, Some(gain), Some(muted));
+                }
+            }
+            Ok(Control::StreamAudio {
+                sender,
+                gain,
+                muted,
+            }) => {
+                stream_overrides.insert(sender, (gain, muted));
+                if let Some(feeder) = feeder {
+                    feeder.set_stream_audio_sender(sender, Some(gain), Some(muted));
+                }
+            }
+            Ok(Control::StreamBus { gain, ramp }) => {
+                if let Some(feeder) = feeder {
+                    feeder.set_stream_bus(gain, ramp);
                 }
             }
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
@@ -605,9 +736,17 @@ mod tests {
             stream_key: Some("383686472366030848:3:screen".into()),
             ..info()
         };
+        let mut peer_overrides = HashMap::new();
+        let mut stream_overrides = HashMap::new();
         control_tx.send(Control::Add(info())).unwrap();
         control_tx.send(Control::Add(sound)).unwrap();
-        control(&controls, &mut tallies, &mut feeder);
+        control(
+            &controls,
+            &mut tallies,
+            &mut feeder,
+            &mut peer_overrides,
+            &mut stream_overrides,
+        );
         let feeder = feeder.unwrap();
         assert_eq!(feeder.kind_of(3), Some(StreamKind::Microphone));
         assert_eq!(feeder.kind_of(4), Some(StreamKind::StreamAudio));
@@ -806,7 +945,8 @@ mod tests {
     #[test]
     fn the_thread_ends_once_the_session_lets_go_of_its_packets() {
         let (packets_tx, packets) = mpsc::channel();
-        let mut reporter = Reporter::start(packets, None, None).unwrap();
+        let mut reporter =
+            Reporter::start(packets, None, None, HashMap::new(), HashMap::new()).unwrap();
         reporter.add(info());
         let packet = |sink: u64, seq: u64| ReceivedAudio {
             sink: SinkId(sink),

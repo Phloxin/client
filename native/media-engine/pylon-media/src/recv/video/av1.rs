@@ -296,7 +296,7 @@ impl Depacketizer for Av1Depacketizer {
             }
         }
         frame.last_seq = packet.seq;
-        frame.last_arrival = packet.arrival;
+        frame.last_arrival = frame.last_arrival.max(packet.arrival);
         if packet.marker {
             let frame = self.frame.take().expect("a unit being built");
             if frame.fragment_open {
@@ -311,6 +311,10 @@ impl Depacketizer for Av1Depacketizer {
     fn gap(&mut self) {
         let avoid = self.frame.take().map(|frame| frame.rtp_time);
         self.skip = Skip::UntilStart(avoid);
+    }
+
+    fn unfinished(&self) -> bool {
+        self.frame.is_some()
     }
 }
 

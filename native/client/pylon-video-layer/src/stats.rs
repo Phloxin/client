@@ -56,6 +56,15 @@ pub struct VideoLayerStats {
     pub wl_buffer_imports: u64,
     pub wl_buffer_releases: u64,
     pub deferred_shrink_commits: u64,
+    /// Pictures shown because their tile became visible, not because they came (in
+    /// `frames_presented` too).
+    pub kept_frames_shown: u64,
+    /// Linux: how often the compositor was found not to read its socket any more.
+    pub socket_full: u64,
+    /// Windows: views and textures made to show pictures.
+    pub views_created: u64,
+    /// Windows: composition surface handles that are open.
+    pub surface_handles_open: u64,
     pub recovery_count: u64,
     pub active_tier: PresentTier,
     pub adapter_name: String,
@@ -77,6 +86,10 @@ pub(crate) struct AtomicStats {
     pub wl_buffer_imports: AtomicU64,
     pub wl_buffer_releases: AtomicU64,
     pub deferred_shrink_commits: AtomicU64,
+    pub kept_frames_shown: AtomicU64,
+    pub socket_full: AtomicU64,
+    pub views_created: AtomicU64,
+    pub surface_handles_open: AtomicU64,
     pub recovery_count: AtomicU64,
     pub panicked: AtomicBool,
     pub meta: Mutex<StatsMeta>,
@@ -105,6 +118,10 @@ impl AtomicStats {
             wl_buffer_imports: self.wl_buffer_imports.load(Ordering::Relaxed),
             wl_buffer_releases: self.wl_buffer_releases.load(Ordering::Relaxed),
             deferred_shrink_commits: self.deferred_shrink_commits.load(Ordering::Relaxed),
+            kept_frames_shown: self.kept_frames_shown.load(Ordering::Relaxed),
+            socket_full: self.socket_full.load(Ordering::Relaxed),
+            views_created: self.views_created.load(Ordering::Relaxed),
+            surface_handles_open: self.surface_handles_open.load(Ordering::Relaxed),
             recovery_count: self.recovery_count.load(Ordering::Relaxed),
             active_tier: meta.active_tier,
             adapter_name: meta.adapter_name.clone(),
@@ -112,6 +129,14 @@ impl AtomicStats {
             nv12_overlay_flags: meta.nv12_overlay_flags,
             last_error: meta.last_error.clone(),
             panicked: self.panicked.load(Ordering::Acquire),
+        }
+    }
+
+    /// A picture was shown; `kept` when its tile had been hidden since it came.
+    pub(crate) fn count_shown(&self, kept: bool) {
+        self.frames_presented.fetch_add(1, Ordering::Relaxed);
+        if kept {
+            self.kept_frames_shown.fetch_add(1, Ordering::Relaxed);
         }
     }
 

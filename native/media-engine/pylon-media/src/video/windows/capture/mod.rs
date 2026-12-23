@@ -6,8 +6,15 @@
 // (`session.rs`) and then waits for the stop. Frames arrive on the pool's own threads (it is free
 // threaded) and wait, newest first, until the pipeline takes one, as on Linux. A frame holds the
 // capture's frame object, so its buffer goes back to the pool when the pipeline drops the frame.
+//
+// Two kinds of producer hand the frames on. The protocol's (`CaptureProducer`) takes the newest
+// frame out: one at a time on a capture. A share's (`ShareProducer`) looks at the newest and leaves
+// it, so that each of several has every frame, and one that begins on a still screen has the frame
+// that stands there: a share changes its encoder, its size or its rate by building another source on
+// the capture that runs.
 
 mod session;
+pub mod sources;
 
 use std::{
     sync::{
@@ -18,7 +25,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{D3d11Encoder, D3d11Frame, device::Device};
+use super::{
+    D3d11Encoder, D3d11Frame, Hold,
+    device::{self, Device, Need},
+    share::ShareFrame,
+};
 use crate::{
     Error,
     source::{CaptureReport, SourceControl, check_fps},
@@ -29,6 +40,7 @@ use crate::{
 };
 
 pub use session::{init_runtime, make_dpi_aware};
+pub use sources::{Source, Thumbnail, list_sources};
 
 /// What to capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +85,11 @@ pub struct CaptureInfo {
 /// The frame waiting for the pipeline, and the counters.
 #[derive(Default)]
 pub(crate) struct State {
+    /// The newest frame, until a pipeline has it.
     pub pending: Option<D3d11Frame>,
+    /// The frame a share's producer had last, which stays for the others. A newer one may be
+    /// `pending`.
+    shown: Option<Shown>,
     pub ended: bool,
     pub delivered: u64,
     pub taken: u64,
@@ -83,6 +99,29 @@ pub(crate) struct State {
     /// Gaps between the pool's frames over 25 ms, and the longest gap.
     pub late_gaps: u64,
     pub longest_gap: Duration,
+}
+
+/// A frame several producers hand on.
+struct Shown {
+    /// Which frame of the capture it is, from 1.
+    number: u64,
+    frame: Arc<D3d11Frame>,
+}
+
+impl State {
+    /// The number of the newest frame a share's producer can have, `None` before the first.
+    fn newest(&self) -> Option<u64> {
+        // Every frame that comes is counted as it becomes the pending one.
+        self.pending.as_ref().map(|_| self.delivered).or(self.shown.as_ref().map(|shown| shown.number))
+    }
+
+    /// Takes the newest frame over as the one that is shown. Returns the one shown before, whose
+    /// buffer may go back to the pool with it: to be dropped once the state is unlocked.
+    fn show(&mut self) -> Option<Shown> {
+        let frame = self.pending.take()?;
+        self.taken += 1;
+        self.shown.replace(Shown { number: self.delivered, frame: Arc::new(frame) })
+    }
 }
 
 /// Between the capture's threads and the pipeline.
@@ -107,11 +146,26 @@ impl ScreenCapture {
     /// Starts capturing `target` (the primary monitor when `None`), at most `max_fps` frames a
     /// second where Windows can limit it. A target that does not exist is an error here.
     /// `events` hears the outcome and what follows, from the capture's threads.
+    ///
+    /// On an adapter without an encoder it fails: its frames are for the GPU's encoder.
     pub fn start(
         target: Option<CaptureTarget>,
         max_fps: Option<u32>,
         events: impl Fn(CaptureEvent) + Send + Sync + 'static,
     ) -> Result<ScreenCapture, Error> {
+        Self::open(target, max_fps, Need::Encoder, Arc::new(events))
+    }
+
+    /// As `start`, for `share_source`, which can encode on the CPU what any adapter captured.
+    pub fn start_on_any_adapter(
+        target: Option<CaptureTarget>,
+        max_fps: Option<u32>,
+        events: impl Fn(CaptureEvent) + Send + Sync + 'static,
+    ) -> Result<ScreenCapture, Error> {
+        Self::open(target, max_fps, Need::AnyAdapter, Arc::new(events))
+    }
+
+    fn open(target: Option<CaptureTarget>, max_fps: Option<u32>, need: Need, events: Events) -> Result<ScreenCapture, Error> {
         if let Some(fps) = max_fps {
             check_fps(fps)?;
         }
@@ -119,11 +173,10 @@ impl ScreenCapture {
         init_runtime();
         let resolved = session::resolve(target).map_err(Error::invalid)?;
         let shared = Arc::new(Shared::default());
-        let events: Events = Arc::new(events);
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("pylon-media capture".into())
-            .spawn(move || session::run(resolved, max_fps, thread_shared, events))
+            .spawn(move || device::needing(need, || session::run(resolved, max_fps, thread_shared, events)))
             .map_err(|e| Error::io("capture thread", e))?;
         Ok(ScreenCapture { shared, thread: Some(thread) })
     }
@@ -141,16 +194,46 @@ impl ScreenCapture {
     /// The hardware encoder on the capture's device in `codec`, for frames up to `max_width` by
     /// `max_height`, opened for the item's size. Only once the capture has started.
     pub fn encoder(&self, fps: u32, max_width: u32, max_height: u32, max_bitrate: u64, codec: crate::VideoCodec) -> Result<D3d11Encoder, Error> {
-        let started = self.shared.started.lock().map_err(|_| Error::Media("capture state poisoned".into()))?.clone();
-        let (device, size) = started.ok_or_else(|| Error::Media("the capture has not started".into()))?;
+        let (device, size) = self.on()?;
         let config = EncoderConfig { width: max_width, height: max_height, fps, start_bitrate: max_bitrate, filler: false };
         D3d11Encoder::new(config, device, size, codec)
+    }
+
+    /// The device the capture's textures are on, and the item's size when it started. Only once it has
+    /// started.
+    pub(super) fn on(&self) -> Result<(Arc<Device>, (u32, u32)), Error> {
+        let started = self.shared.started.lock().map_err(|_| Error::Media("capture state poisoned".into()))?.clone();
+        started.ok_or_else(|| Error::Media("the capture has not started".into()))
+    }
+
+    /// The frames for a share's pipeline at `fps`: no more than that many a second, the newest
+    /// first, and all of them whatever other producers of shares take.
+    pub(super) fn share_producer(&self, fps: u32) -> Result<ShareProducer, Error> {
+        check_fps(fps)?;
+        Ok(ShareProducer {
+            shared: self.shared.clone(),
+            interval: Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+            bucket: TokenBucket::new(fps),
+            began: None,
+            last: None,
+            taken: 0,
+        })
     }
 
     /// Tells the capture to stop without waiting for it. Its producers end at their next call.
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl ScreenCapture {
+    /// A capture of an item of `size` without its thread, and what it shares with it: a test stands in
+    /// for Windows.
+    pub(crate) fn fake(device: Arc<Device>, size: (u32, u32)) -> (ScreenCapture, Arc<Shared>) {
+        let shared = Arc::new(Shared { started: Mutex::new(Some((device, size))), ..Shared::default() });
+        (ScreenCapture { shared: shared.clone(), thread: None }, shared)
     }
 }
 
@@ -173,16 +256,17 @@ fn failed(shared: &Shared, events: &Events, message: String) {
     events(CaptureEvent::Failed(message));
 }
 
-/// Marks the capture over for the pipeline. The waiting frame goes back.
-fn finish(shared: &Shared) {
-    let pending = match shared.state.lock() {
+/// Marks the capture over for the pipeline. The waiting frame goes back, and the one kept for the
+/// shares.
+pub(super) fn finish(shared: &Shared) {
+    let frames = match shared.state.lock() {
         Ok(mut state) => {
             state.ended = true;
-            state.pending.take()
+            (state.pending.take(), state.shown.take())
         }
-        Err(_) => None,
+        Err(_) => (None, None),
     };
-    drop(pending);
+    drop(frames);
     shared.changed.notify_all();
 }
 
@@ -229,6 +313,104 @@ impl FrameProducer for CaptureProducer {
                     Self::report(&state, control);
                     drop(state);
                     return Ok(Produced::Frame(frame));
+                }
+                Pace::Idle => return Ok(Produced::Idle),
+                Pace::Wait(wait) => wait,
+            };
+            state = shared
+                .changed
+                .wait_timeout(state, wait)
+                .map_err(|_| Error::Media("capture state poisoned".into()))?
+                .0;
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    fn captures(&self) -> bool {
+        true
+    }
+}
+
+/// The capture's frames for a share's pipeline: the newest wins, no more than `fps` a second. The
+/// frames stay for the other producers on the capture.
+pub(super) struct ShareProducer {
+    shared: Arc<Shared>,
+    interval: Duration,
+    bucket: TokenBucket,
+    /// The capture's count of frames when the first one was asked for: a frame up to that number
+    /// stood on the screen already.
+    began: Option<Began>,
+    /// The number of the frame handed over last.
+    last: Option<u64>,
+    taken: u64,
+}
+
+/// Where a producer came in.
+#[derive(Clone, Copy)]
+struct Began {
+    /// The newest frame then, 0 for none.
+    newest: u64,
+    /// The frames before those the producer could have.
+    before: u64,
+}
+
+impl ShareProducer {
+    /// The capture's counters as this producer sees them: the frames since it began.
+    fn report(&self, state: &State, control: &SourceControl) {
+        let delivered = state.delivered - self.began.map_or(0, |began| began.before);
+        let waiting = u64::from(self.last != state.newest());
+        let report = CaptureReport {
+            frames_delivered: delivered,
+            frames_taken: self.taken,
+            frames_dropped_rate: delivered.saturating_sub(self.taken + waiting),
+            buffer_path: "d3d11",
+            frames_untimed: state.untimed,
+        };
+        control.update_report(|r| r.capture = Some(report));
+    }
+
+    /// The frame shown, which stays in `state`: the same texture, whose buffer goes back to the pool
+    /// once every producer and the state have let go of it.
+    fn frame(&mut self, state: &State) -> Result<D3d11Frame, Error> {
+        let Some(Shown { number, frame }) = &state.shown else {
+            return Err(Error::Media("no frame to take".into()));
+        };
+        // A frame from before this producer began has stood on the screen until now, and another
+        // source may have sent it with a later time already.
+        let stood = self.began.is_some_and(|began| *number <= began.newest);
+        let capture_time = if stood { frame.capture_time.max(Instant::now()) } else { frame.capture_time };
+        self.last = Some(*number);
+        self.taken += 1;
+        Ok(D3d11Frame { texture: frame.texture.clone(), width: frame.width, height: frame.height, capture_time, hold: Some(Hold(Box::new(frame.clone()))) })
+    }
+}
+
+impl FrameProducer for ShareProducer {
+    type Frame = ShareFrame;
+    fn next_frame(&mut self, control: &SourceControl, until: Instant) -> Result<Produced<ShareFrame>, Error> {
+        let shared = self.shared.clone();
+        let mut state = shared.state.lock().map_err(|_| Error::Media("capture state poisoned".into()))?;
+        self.began.get_or_insert_with(|| {
+            let newest = state.newest();
+            Began { newest: newest.unwrap_or(0), before: state.delivered - u64::from(newest.is_some()) }
+        });
+        loop {
+            self.report(&state, control);
+            if control.stopped() || state.ended || shared.stop.load(Ordering::Relaxed) {
+                return Ok(Produced::End);
+            }
+            let has_new = state.newest().is_some_and(|newest| self.last != Some(newest));
+            let wait = match self.bucket.pace(Instant::now(), has_new, until) {
+                Pace::Take => {
+                    let before = state.show();
+                    let frame = self.frame(&state);
+                    self.report(&state, control);
+                    drop(state);
+                    drop(before);
+                    return frame.map(|frame| Produced::Frame(ShareFrame::Texture(frame)));
                 }
                 Pace::Idle => return Ok(Produced::Idle),
                 Pace::Wait(wait) => wait,

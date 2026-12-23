@@ -26,7 +26,7 @@ fn sw_format(fourcc: u32) -> Option<ff::AVPixelFormat> {
     })
 }
 
-pub(super) struct Upload {
+pub(crate) struct Upload {
     /// The surfaces for the current kind of frame. They go before the display.
     surfaces: Option<((u32, u32, u32), Buffer)>,
     display: Buffer,

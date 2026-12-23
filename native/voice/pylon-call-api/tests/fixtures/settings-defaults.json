@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "audio": {
+    "input_device": "default",
+    "output_device": "default",
+    "echo_reference": "own",
+    "master_volume": 1.0,
+    "input_mode": "voice_activity",
+    "profile": "speech",
+    "echo_cancellation": false,
+    "noise_suppression": "rnnoise",
+    "gain_control": false,
+    "gate": false,
+    "gate_threshold": 15.0,
+    "mic_gain_db": 0.0,
+    "attenuation": {
+      "enabled": false,
+      "amount": 50.0,
+      "others": true,
+      "self_speaking": false
+    }
+  },
+  "video": {
+    "decode_adapter": null,
+    "software_only": false,
+    "share_fps": 60,
+    "share_max_bitrate_kbps": 10000,
+    "share_prefer_motion": false,
+    "camera_device": null
+  },
+  "per_server": {}
+}

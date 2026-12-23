@@ -39,6 +39,7 @@ mod drift;
 mod echo;
 mod gate;
 mod level;
+mod ptt;
 mod settings;
 mod switch;
 
@@ -57,6 +58,7 @@ pub use level::{
     LevelActivity, Reading, SOUND_MIN_ON_LEVEL, SoundActivity, SpeakingActivity, SpeechLevelReader,
     TALKING_MIN_ON_LEVEL, db_of_level, level_of_db,
 };
+pub use ptt::{InputMode, PTT_RAMP_MS, PTT_RELEASE_HOLD_MS, PttGate};
 pub use settings::{NoiseSuppression, Profile, Settings, Stages};
 pub use switch::StageState;
 
@@ -166,28 +168,28 @@ pub struct MicChain {
     settings: Settings,
     echo: Switch,
     canceller: echo::EchoCanceller,
-    drift: DriftEstimator,
+    drift: Box<DriftEstimator>,
     noise: Switch,
     denoise: Box<DenoiseState<'static>>,
     standard: Switch,
-    standard_apm: AudioProcessing,
+    standard_apm: Box<AudioProcessing>,
     agc: Switch,
-    agc_apm: AudioProcessing,
+    agc_apm: Box<AudioProcessing>,
     gain: Ramp,
     gate_on: bool,
     gate: Gate,
-    input_reader: SpeechLevelReader,
-    level_reader: SpeechLevelReader,
-    output_reader: SpeechLevelReader,
+    input_reader: Box<SpeechLevelReader>,
+    level_reader: Box<SpeechLevelReader>,
+    output_reader: Box<SpeechLevelReader>,
     sound: SoundActivity,
     talking: SpeakingActivity,
     blocks: u64,
     counts: ChainCounts,
-    dry: [f32; BLOCK],
-    wet: [f32; BLOCK],
-    scaled: [f32; BLOCK],
+    dry: Box<[f32; BLOCK]>,
+    wet: Box<[f32; BLOCK]>,
+    scaled: Box<[f32; BLOCK]>,
     /// A stereo block folded to mono, for the readers.
-    folded: [f32; BLOCK],
+    folded: Box<[f32; BLOCK]>,
     /// The last block was stereo: the speech stages were stopped for it.
     stereo: bool,
 }
@@ -210,28 +212,32 @@ impl MicChain {
             },
             ..Default::default()
         };
-        let agc_apm = AudioProcessing::builder()
-            .config(agc_config)
-            .capture_config(StreamConfig::new(RATE, 1))
-            .render_config(StreamConfig::new(RATE, 1))
-            .build();
+        let agc_apm = Box::new(
+            AudioProcessing::builder()
+                .config(agc_config)
+                .capture_config(StreamConfig::new(RATE, 1))
+                .render_config(StreamConfig::new(RATE, 1))
+                .build(),
+        );
         // WebRTC's suppressor alone in an APM of its own, as the gain control has one: switched
         // in and out like the other stages, its state kept while it is off.
-        let standard_apm = AudioProcessing::builder()
-            .config(Config {
-                noise_suppression: Some(Ns {
-                    level: STANDARD_NS_LEVEL,
+        let standard_apm = Box::new(
+            AudioProcessing::builder()
+                .config(Config {
+                    noise_suppression: Some(Ns {
+                        level: STANDARD_NS_LEVEL,
+                        ..Default::default()
+                    }),
+                    pipeline: Pipeline {
+                        maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                }),
-                pipeline: Pipeline {
-                    maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .capture_config(StreamConfig::new(RATE, 1))
-            .render_config(StreamConfig::new(RATE, 1))
-            .build();
+                })
+                .capture_config(StreamConfig::new(RATE, 1))
+                .render_config(StreamConfig::new(RATE, 1))
+                .build(),
+        );
         let gate = if stages.gate {
             Gate::default()
         } else {
@@ -241,7 +247,7 @@ impl MicChain {
             settings,
             echo: Switch::new(stages.echo_cancellation),
             canceller: echo::EchoCanceller::new(),
-            drift: DriftEstimator::new(),
+            drift: Box::new(DriftEstimator::new()),
             noise: Switch::new(stages.noise_suppression),
             denoise: DenoiseState::new(),
             standard: Switch::new(stages.standard_noise_suppression),
@@ -251,17 +257,17 @@ impl MicChain {
             gain: Ramp::new(gain_of_db(settings.mic_gain_db)),
             gate_on: stages.gate,
             gate,
-            input_reader: SpeechLevelReader::new(f64::from(RATE)),
-            level_reader: SpeechLevelReader::new(f64::from(RATE)),
-            output_reader: SpeechLevelReader::new(f64::from(RATE)),
+            input_reader: Box::new(SpeechLevelReader::new(f64::from(RATE))),
+            level_reader: Box::new(SpeechLevelReader::new(f64::from(RATE))),
+            output_reader: Box::new(SpeechLevelReader::new(f64::from(RATE))),
             sound: SoundActivity::default(),
             talking: SpeakingActivity::default(),
             blocks: 0,
             counts: ChainCounts::default(),
-            dry: [0.0; BLOCK],
-            wet: [0.0; BLOCK],
-            scaled: [0.0; BLOCK],
-            folded: [0.0; BLOCK],
+            dry: Box::new([0.0; BLOCK]),
+            wet: Box::new([0.0; BLOCK]),
+            scaled: Box::new([0.0; BLOCK]),
+            folded: Box::new([0.0; BLOCK]),
             stereo: false,
         }
     }
@@ -326,16 +332,16 @@ impl MicChain {
     /// canceller's, the suppressor's and the gain control's state stays. Allocates nothing.
     pub fn restart_alignment(&mut self) {
         self.canceller.restart();
-        self.drift = DriftEstimator::new();
+        *self.drift = DriftEstimator::new();
     }
 
     /// The input was lost: the speech-band readings and the two speaking decisions start again
     /// from silence, so neither a hold nor a smoothed level from before the loss is carried into
     /// the next device's first blocks. Allocates nothing.
     pub fn restart_readings(&mut self) {
-        self.input_reader = SpeechLevelReader::new(f64::from(RATE));
-        self.level_reader = SpeechLevelReader::new(f64::from(RATE));
-        self.output_reader = SpeechLevelReader::new(f64::from(RATE));
+        *self.input_reader = SpeechLevelReader::new(f64::from(RATE));
+        *self.level_reader = SpeechLevelReader::new(f64::from(RATE));
+        *self.output_reader = SpeechLevelReader::new(f64::from(RATE));
         self.sound = SoundActivity::default();
         self.talking = SpeakingActivity::default();
     }
@@ -379,7 +385,7 @@ impl MicChain {
         let mut echo = None;
         if self.echo.running() {
             let (facts, cancelled) = self.canceller.process(block, &mut self.wet, capture_time);
-            if !cancelled || !all_finite(&self.wet) {
+            if !cancelled || !all_finite(self.wet.as_slice()) {
                 self.counts.echo_failures += 1;
                 self.wet.copy_from_slice(block);
             }
@@ -395,11 +401,13 @@ impl MicChain {
             for (s, &v) in self.scaled.iter_mut().zip(block.iter()) {
                 *s = v * I16_SCALE;
             }
-            let vad = self.denoise.process_frame(&mut self.wet, &self.scaled);
+            let vad = self
+                .denoise
+                .process_frame(self.wet.as_mut_slice(), self.scaled.as_slice());
             for w in self.wet.iter_mut() {
                 *w /= I16_SCALE;
             }
-            if vad.is_finite() && all_finite(&self.wet) {
+            if vad.is_finite() && all_finite(self.wet.as_slice()) {
                 voice_probability = Some(vad);
             } else {
                 self.counts.noise_failures += 1;
@@ -413,9 +421,9 @@ impl MicChain {
                 .standard_apm
                 .process_capture_f32(&[&self.dry[..]], &mut [&mut self.wet[..]])
                 .is_ok();
-            if !suppressed || !all_finite(&self.wet) {
+            if !suppressed || !all_finite(self.wet.as_slice()) {
                 self.counts.standard_noise_failures += 1;
-                self.wet.copy_from_slice(&self.dry);
+                self.wet.copy_from_slice(self.dry.as_slice());
             }
             self.standard.mix(block, &self.wet);
         }
@@ -427,10 +435,10 @@ impl MicChain {
                 .agc_apm
                 .process_capture_f32(&[&self.dry[..]], &mut [&mut self.wet[..]])
                 .is_ok();
-            if !controlled || !all_finite(&self.wet) {
+            if !controlled || !all_finite(self.wet.as_slice()) {
                 // The output buffer would still hold an earlier block.
                 self.counts.gain_control_failures += 1;
-                self.wet.copy_from_slice(&self.dry);
+                self.wet.copy_from_slice(self.dry.as_slice());
             }
             self.agc.mix(block, &self.wet);
         }
@@ -461,7 +469,7 @@ impl MicChain {
         let input_dbfs = rms_dbfs(block);
         self.drift.microphone(capture_time);
         self.fold(block);
-        self.input_reader.push(&self.folded);
+        self.input_reader.push(self.folded.as_slice());
         for stage in [
             &mut self.echo,
             &mut self.noise,
@@ -475,10 +483,10 @@ impl MicChain {
         self.gain.apply_frames(block, 2);
         self.counts.output_non_finite += clean(block);
         self.fold(block);
-        self.level_reader.push(&self.folded);
+        self.level_reader.push(self.folded.as_slice());
         self.gate.apply_frames(block, 2);
         self.fold(block);
-        self.output_reader.push(&self.folded);
+        self.output_reader.push(self.folded.as_slice());
         let output_dbfs = rms_dbfs(block);
         self.finish_block(input_dbfs, output_dbfs, None, None)
     }
@@ -540,11 +548,26 @@ mod tests {
     /// An APM set up for a rate it does not take (7.9 kHz): it refuses each block with an error.
     /// sonora copies the input to the output when it does; a library that left the output as it
     /// was would be caught the same way.
-    fn refusing_apm() -> AudioProcessing {
-        AudioProcessing::builder()
-            .capture_config(StreamConfig::new(7_900, 1))
-            .render_config(StreamConfig::new(7_900, 1))
-            .build()
+    fn refusing_apm() -> Box<AudioProcessing> {
+        Box::new(
+            AudioProcessing::builder()
+                .capture_config(StreamConfig::new(7_900, 1))
+                .render_config(StreamConfig::new(7_900, 1))
+                .build(),
+        )
+    }
+
+    #[test]
+    fn mic_chain_keeps_large_processing_state_off_the_stack() {
+        let chain_size = std::mem::size_of::<MicChain>();
+        let apm_size = std::mem::size_of::<AudioProcessing>();
+        eprintln!(
+            "size_of::<AudioProcessing>() = {apm_size}, size_of::<MicChain>() = {chain_size}"
+        );
+        assert!(
+            chain_size <= 4_096,
+            "MicChain should heap-allocate APM instances and scratch blocks: got {chain_size} bytes"
+        );
     }
 
     fn tone(n: u64, amplitude: f32) -> [f32; BLOCK] {

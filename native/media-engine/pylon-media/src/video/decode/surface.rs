@@ -146,8 +146,8 @@ pub(crate) fn next_pool_generation() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Read-only view of CPU-backed NV12 planes (`wl_shm` path on `nvidia-vaapi-driver` and minimal
-/// Wayland compositors).
+/// Read-only view of CPU-backed NV12 planes (the `wl_shm` path: pictures decoded in software, or on
+/// an NVIDIA GPU under Linux).
 #[derive(Clone, Copy)]
 pub struct Nv12PlanesRef<'a> {
     pub y: &'a [u8],
@@ -414,6 +414,11 @@ impl Surface {
 
 #[cfg(test)]
 impl Surface {
+    /// The same lease, as one of a pool numbered `generation`.
+    pub(crate) fn of_generation(self, generation: u64) -> Surface {
+        Surface { pool_generation: generation, ..self }
+    }
+
     /// A surface with nothing behind it, for tests that move pictures without a GPU: `id` names
     /// it, `width` by `height` is its size, and `out`, when given, counts it as a lease out of a
     /// pool until it is dropped (one more now, one fewer then).
@@ -675,6 +680,8 @@ impl UploadPool {
             }
             #[cfg(target_os = "windows")]
             Kind::D3d11(device) => Ok(PoolBackend::D3d11(TexturePool::new(device.clone(), width, height))),
+            #[cfg(target_os = "linux")]
+            Kind::Nvdec(_) => Ok(PoolBackend::Cpu(Arc::default())),
             Kind::Cpu => Ok(PoolBackend::Cpu(Arc::default())),
             #[cfg(test)]
             Kind::Memory(_) => Ok(PoolBackend::Cpu(Arc::default())),
@@ -761,6 +768,63 @@ impl UploadPool {
         }
     }
 
+    /// Copies the hardware picture `frame` (one of FFmpeg's NVDEC decoder, in the GPU's memory, its
+    /// size rounded up to even the pool's) into a free surface in memory and leases it out; `None`
+    /// while every lease is out.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn copy_out(&self, frame: &ff::AVFrame) -> Result<Option<Surface>, PlaceError> {
+        let Some(counted) = self.leases.take() else {
+            return Ok(None);
+        };
+        // A failure counts the lease back by dropping `counted`.
+        match self.backend {
+            PoolBackend::Cpu(ref pool) => {
+                let surface = self.fill_in_memory(pool, counted, |picture| {
+                    let source = Frame::alloc()?;
+                    // SAFETY: both frames are valid; the new one takes a reference to the picture,
+                    // whose memory has the even size, and the picture it is copied into is the
+                    // surface's own and of that size.
+                    unsafe {
+                        check(ff::av_frame_ref(source.0, frame), "the picture in the GPU's memory")?;
+                        (*source.0).height = self.height as i32;
+                        check(ff::av_frame_make_writable(picture.frame.0), "NV12 picture")?;
+                        check(ff::av_hwframe_transfer_data(picture.frame.0, source.0, 0), "copy the picture out of the GPU")?;
+                    }
+                    Ok(())
+                })?;
+                Ok(Some(surface))
+            }
+            PoolBackend::Va(_) => Err(PlaceError::Surfaces(Error::Media("a pool of VA surfaces takes no picture of NVDEC's".into()))),
+        }
+    }
+
+    /// A free surface of the pool in memory `pool`, or a new one, written by `fill`, leased.
+    fn fill_in_memory(
+        &self,
+        pool: &Arc<Mutex<CpuPool>>,
+        counted: Counted,
+        fill: impl FnOnce(&mut Nv12Picture) -> Result<(), Error>,
+    ) -> Result<Surface, Error> {
+        let reused = pool.lock().unwrap_or_else(|e| e.into_inner()).free.pop();
+        let (id, picture) = match reused {
+            Some(free) => free,
+            None => {
+                let id = {
+                    let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.next += 1;
+                    pool.next
+                };
+                (id, Nv12Picture::new(self.width, self.height)?)
+            }
+        };
+        // Goes back to the pool when `fill` fails.
+        let mut slot = CpuSlot { picture: Some(picture), id, pool: pool.clone() };
+        if let Some(picture) = &mut slot.picture {
+            fill(picture)?;
+        }
+        Ok(Surface { backing: Backing::Cpu(slot), pool_generation: self.pool_generation, id, width: self.width, height: self.height, _counted: Some(counted) })
+    }
+
     /// A free surface of the pool, or a new one, with `picture` in it, leased. A function of its
     /// own for the reason `backend` is.
     fn fill(&self, picture: &Nv12Picture, counted: Counted) -> Result<Surface, PlaceError> {
@@ -792,23 +856,7 @@ impl UploadPool {
                     _counted: Some(counted),
                 })
             }
-            PoolBackend::Cpu(ref pool) => {
-                let reused = pool.lock().unwrap_or_else(|e| e.into_inner()).free.pop();
-                let (id, mut slot) = match reused {
-                    Some(free) => free,
-                    None => {
-                        let id = {
-                            let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
-                            pool.next += 1;
-                            pool.next
-                        };
-                        (id, Nv12Picture::new(self.width, self.height)?)
-                    }
-                };
-                slot.copy_from(picture)?;
-                let backing = Backing::Cpu(CpuSlot { picture: Some(slot), id, pool: pool.clone() });
-                Ok(Surface { backing, pool_generation: self.pool_generation, id, width: self.width, height: self.height, _counted: Some(counted) })
-            }
+            PoolBackend::Cpu(ref pool) => Ok(self.fill_in_memory(pool, counted, |slot| slot.copy_from(picture))?),
         }
     }
 }

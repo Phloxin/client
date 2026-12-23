@@ -10,7 +10,84 @@
 //   socket's read event until the deadline.
 // The default is `DEFAULT` below.
 
-use std::{net::UdpSocket, time::Instant};
+use std::{
+    net::UdpSocket,
+    time::{Duration, Instant},
+};
+
+/// Sleeps for `wait`, using a high-resolution waitable timer on Windows so frame and audio pacing
+/// loops do not oversleep to the 15.6 ms system timer tick.
+pub(crate) fn sleep_for(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    sleep_win::sleep_for(wait);
+    #[cfg(not(windows))]
+    std::thread::sleep(wait);
+}
+
+#[cfg(windows)]
+mod sleep_win {
+    use std::{
+        cell::RefCell,
+        ptr::null,
+        time::Duration,
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+            TIMER_ALL_ACCESS, WaitForSingleObject,
+        },
+    };
+
+    struct Timer(HANDLE);
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            // SAFETY: handle owned by this thread-local timer.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    thread_local! {
+        static TIMER: RefCell<Option<Result<Timer, ()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn sleep_for(wait: Duration) {
+        TIMER.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                // SAFETY: plain timer creation; handle owned by `Timer` when non-null.
+                let h = unsafe {
+                    CreateWaitableTimerExW(
+                        null(),
+                        null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                };
+                *slot = Some(if h.is_null() { Err(()) } else { Ok(Timer(h)) });
+            }
+            match slot {
+                Some(Ok(timer)) => {
+                    let due = -((wait.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64);
+                    let bound = wait.as_millis().min(u128::from(u32::MAX - 2)) as u32 + 2;
+                    // SAFETY: thread-local handle owned by `timer`, stack-owned due time.
+                    let ok = unsafe { SetWaitableTimer(timer.0, &due, 0, None, null(), 0) != 0 };
+                    if ok {
+                        // SAFETY: thread-local handle owned by `timer`.
+                        unsafe { WaitForSingleObject(timer.0, bound) };
+                        return;
+                    }
+                    std::thread::sleep(wait);
+                }
+                _ => std::thread::sleep(wait),
+            }
+        });
+    }
+}
 
 /// Waits until `deadline`, or on Windows (`event`, `spin`) until a packet comes on `socket` if
 /// that is sooner.

@@ -31,10 +31,14 @@
 # one fails, then one table is printed and the exit status is 1 if any step failed. Logs of the
 # steps are kept in a temporary folder whose path is printed (removed when everything passed).
 #
-# pylon-media is built with its `audio` and `decode` features: the decode tests run FFmpeg's software
-# decoders from the dev shell. native/voice builds it with the same two (pylon-voice-cli decodes the
-# video it watches), so FFmpeg and libva are linked there too. The `encode` and `capture` features
-# open the GPU and are not built.
+# The media engine is built as it is shipped: pylon-media with `audio`, `decode`, `encode` and
+# `capture`, the sidecar with `capture`, `voice` and `video`. FFmpeg, libva, PipeWire and libEGL come
+# from the dev shell. None of its tests that run here captures a screen or the desktop's sound or asks
+# a portal; those that drive the GPU's encoder are #[ignore]. The sidecar's unit tests run a second time
+# without `encode` and `capture` (test:media-engine:bare-host): the refusals such a build answers
+# with exist only there, and so does hello_first_and_protocol_checked here, whose last lines open
+# the GPU's VA-API driver in a build with an encoder. native/voice builds pylon-media with all four
+# features too: the call core watches video and sends a share and a camera.
 #
 # Re-enters the repository's nix dev shell when it is not in one, so it can be called from
 # anywhere. Never runs #[ignore] tests (those of native/media-engine touch the GPU).
@@ -104,9 +108,32 @@ fi
 ROWS=()
 FAILED=0
 NOTE=""
+SKIPPED_LINES=""
+
+# show_failed_tests <log>: what failed in a test step. Such a log ends with the results of the
+# test binaries that ran after the failing one, so the lines are picked out instead: each failed
+# test, its output up to the blank line that follows its panic message (40 lines of at most 10
+# tests), and cargo's errors. Exits 1 when the log names no failed test.
+show_failed_tests() {
+  awk '
+    { sub(/\r$/, "") }
+    /^---- .* stdout ----$/ { block = blocks < 10; blocks++; lines = 0; panicked = 0; found = 1 }
+    /^failures:$/ { block = 0 }
+    block {
+      print
+      if (++lines >= 40 || (panicked && $0 == "")) block = 0
+      if (/panicked at /) panicked = 1
+      next
+    }
+    /^test .* \.\.\. FAILED$/ { print; found = 1; next }
+    /^error:/ { print }
+    END { exit !found }
+  ' "$1"
+}
 
 # step <name> <selected 0|1> <function>: the function returns 0 for PASS, 1 for FAIL, 2 for
-# SKIP, and may set NOTE. Its output goes to the step's log; the tail of a failing log is shown.
+# SKIP, and may set NOTE. Its output goes to the step's log; what failed is shown: the failed
+# tests of a test step, otherwise the log's end.
 step() {
   local name=$1 selected=$2 fn=$3 log status t0 t1 rc
   log="$LOGS/${name//[: ]/_}.log"
@@ -116,6 +143,7 @@ step() {
   fi
   echo ">> $name" >&2
   NOTE=""
+  SKIPPED_LINES=""
   t0=$(date +%s.%N)
   "$fn" > "$log" 2>&1
   rc=$?
@@ -126,8 +154,16 @@ step() {
     *) status=FAIL; FAILED=1 ;;
   esac
   if [ "$status" = FAIL ]; then
-    echo "---- $name failed, last lines of $log" >&2
-    tail -n 25 "$log" >&2
+    echo "---- $name failed, log in $log" >&2
+    # A test step that names no failed test (a build that failed, a test binary that died) says
+    # why at its end.
+    if [[ $name != test:* ]] || ! show_failed_tests "$log" >&2; then
+      echo "---- $name, last lines of the log" >&2
+      tail -n 25 "$log" >&2
+    fi
+  elif [ "$status" = PASS ] && [ -n "$SKIPPED_LINES" ]; then
+    echo "---- $name skipped:" >&2
+    printf '%s\n' "$SKIPPED_LINES" >&2
   fi
   ROWS+=("$(printf '%-28s %-5s %6.1fs  %s' "$name" "$status" "$(awk "BEGIN{print $t1-$t0}")" "$NOTE")")
 }
@@ -213,13 +249,19 @@ PY
 }
 
 clippy_voice() { clippy_ws voice --workspace; }
-clippy_engine() { clippy_ws media-engine -p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count; }
+ENGINE_ARGS=(-p pylon-media --features audio,decode,encode,capture
+  -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video
+  -p pylon-video-output -p pylon-video-count)
+
+clippy_engine() { clippy_ws media-engine "${ENGINE_ARGS[@]}"; }
 clippy_core() { clippy_ws audio-capture-core; }
 clippy_client() { clippy_ws client --workspace; }
 
 # ---- tests -------------------------------------------------------------------------------
 
 SKIPS=()
+# More arguments for the test programs of one step.
+HARNESS=()
 if [ "$MODE" = quick ] && [ -f "$SLOW" ]; then
   while IFS= read -r name; do
     [ -n "$name" ] && SKIPS+=(--skip "$name")
@@ -231,10 +273,12 @@ fi
 tests_ws() {
   local ws=$1; shift
   local log="$LOGS/test_$ws.raw"
-  (cd "$NATIVE/$ws" && cargo test "$@" -- "${SKIPS[@]}") > "$log" 2>&1
+  # Without --no-fail-fast cargo stops at the first failing test binary: the ones after it do
+  # not run, and the sums below miss them.
+  (cd "$NATIVE/$ws" && cargo test --no-fail-fast "$@" -- "${SKIPS[@]}" "${HARNESS[@]}") > "$log" 2>&1
   local rc=$?
   cat "$log"
-  local sums
+  local sums skipped_n
   sums=$(awk '/^test result:/ {
       for (i = 1; i <= NF; i++) {
         if ($i == "passed;") p += $(i-1)
@@ -243,12 +287,25 @@ tests_ws() {
         if ($i == "out;") o += $(i-2)
       }
     } END { printf "%d passed, %d failed, %d ignored, %d filtered out", p, f, g, o }' "$log")
+  skipped_n=$(awk '/^skipped:/ { n++ } END { print n + 0 }' "$log")
+  if [ "$skipped_n" -gt 0 ]; then
+    sums="$sums, $skipped_n skipped"
+    SKIPPED_LINES=$(awk '/^skipped:/ { sub(/\r$/, ""); if (!seen[$0]++) print "  " $0 }' "$log")
+  fi
   NOTE="$sums"
   return $rc
 }
 
-tests_voice() { tests_ws voice; }
-tests_engine() { tests_ws media-engine -p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count; }
+# Every target: an example of the workspace (the relay that live checks put between a client and
+# the node) has tests of its own, and plain `cargo test` builds examples without running them.
+tests_voice() { tests_ws voice --all-targets; }
+tests_engine() {
+  # In a build with an encoder this test ends by asking the GPU's driver what it encodes.
+  local HARNESS=(--skip tests::hello_first_and_protocol_checked)
+  tests_ws media-engine "${ENGINE_ARGS[@]}"
+}
+# The sidecar without `encode` and `capture`: what such a build refuses, and the test skipped above.
+tests_engine_bare_host() { tests_ws media-engine -p pylon-media-host --features pylon-media-host/video --bins; }
 tests_core() { tests_ws audio-capture-core; }
 tests_client() { tests_ws client --workspace; }
 
@@ -290,6 +347,7 @@ step "clippy:audio-capture-core" $SEL_CORE clippy_core
 step "clippy:client" $SEL_CLIENT clippy_client
 step "test:voice" $SEL_VOICE tests_voice
 step "test:media-engine" $SEL_ENGINE tests_engine
+step "test:media-engine:bare-host" $SEL_ENGINE tests_engine_bare_host
 step "test:audio-capture-core" $SEL_CORE tests_core
 step "test:client" $SEL_CLIENT tests_client
 step "js" $SEL_JS js_checks

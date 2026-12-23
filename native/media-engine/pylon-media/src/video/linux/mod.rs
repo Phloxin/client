@@ -7,10 +7,16 @@
 pub mod capture;
 #[cfg(feature = "encode")]
 mod encoder;
+#[cfg(feature = "decode")]
+pub(crate) mod nvdec;
+#[cfg(feature = "encode")]
+pub(crate) mod nvenc;
 #[cfg(feature = "encode")]
 mod pattern;
 #[cfg(feature = "encode")]
 mod preview;
+#[cfg(feature = "encode")]
+pub mod share;
 pub(crate) mod va;
 
 use std::{os::fd::OwnedFd, time::Instant};
@@ -20,6 +26,8 @@ use crate::{Error, VideoCodec, source::Source};
 
 #[cfg(feature = "encode")]
 pub use encoder::VaapiEncoder;
+#[cfg(feature = "encode")]
+pub use nvenc::NvencEncoder;
 #[cfg(feature = "encode")]
 pub use pattern::PatternProducer;
 
@@ -96,20 +104,27 @@ pub fn av1_encode_available() -> bool {
     *AVAILABLE.get_or_init(|| encode_available(VideoCodec::Av1, "AV1"))
 }
 
-/// Whether this build on this machine encodes H264 High: FFmpeg has `h264_vaapi` and the driver
-/// an H264 High encode config. No encoder is opened. Asked once per process.
+/// Whether this build on this machine encodes H264 High: FFmpeg has `h264_vaapi` (or `h264_nvenc`
+/// on an NVIDIA GPU unless disabled via `PYLON_MEDIA_NVENC`) and the driver an H264 High encode
+/// config. No encoder is opened. Asked once per process.
 #[cfg(feature = "encode")]
 pub fn h264_high_encode_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| encode_available(VideoCodec::H264High, "H264 High"))
 }
 
-/// Whether FFmpeg has the VA-API encoder of `codec` and the driver an encode config for it, the
-/// latter logged as `label`.
+/// Whether FFmpeg has the hardware encoder of `codec` and the driver supports it, logged as
+/// `label`. On NVIDIA's proprietary driver VA-API is skipped and `h264_nvenc` is used by default
+/// (disable with `PYLON_MEDIA_NVENC=0`/`off`/`false`).
 #[cfg(feature = "encode")]
 fn encode_available(codec: VideoCodec, label: &str) -> bool {
     use ffmpeg_sys_next as ff;
     super::ffi::quiet_logs();
+    if nvenc::is_nvidia_gpu() {
+        let available = nvenc::encode_available(codec);
+        tracing::info!(available, "{label} encode (nvenc)");
+        return available;
+    }
     if encoder::check_encoder(codec).is_err() {
         return false;
     }

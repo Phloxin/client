@@ -5,6 +5,12 @@
 // One thread of its own runs the portal calls (on a small executor that stays in this module)
 // and then PipeWire's loop. Frames wait there, newest first, until the pipeline takes one. A
 // DMA-BUF taken goes back to the compositor when the pipeline asks for the next.
+//
+// Two kinds of producer hand the frames on. The protocol's (`CaptureProducer`) takes the newest
+// frame out: one at a time on a capture. A share's (`ShareProducer`) looks at the newest and leaves
+// it, so that each of several has every frame, and one that begins on a still screen has the frame
+// that stands there: a share changes its encoder, its size or its rate by building another source on
+// the capture that runs.
 
 mod egl;
 mod portal;
@@ -21,17 +27,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::DmaBufFrame;
+use super::{DmaBufFrame, DmaBufObject, share::ShareFrame};
 use crate::{
     Error,
     source::{CaptureReport, SourceControl, check_fps},
     video::{
         FrameProducer, Produced,
         bucket::{Pace, TokenBucket},
+        software::picture::{MemoryFrame, PackedFormat, PicturePool},
     },
 };
 
 pub use super::fourcc_text;
+pub(crate) use upload::Upload;
 
 /// What the capture reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,20 +105,49 @@ pub(crate) enum ToLoop {
     /// A buffer the pipeline is done with.
     Release(BufferId),
     Stop,
-    /// The DMA-BUF import failed, ask for memory buffers.
+    /// Ask for memory buffers: the DMA-BUF import failed, or a share is encoded on the CPU.
     Memory,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
+    /// The newest frame, until a newer one comes or the protocol's producer takes it out.
     pub pending: Option<Held>,
+    /// A share's producer has had `pending`.
+    pub shown: bool,
+    /// The buffers the shares' producers hold, one entry for each that holds it: such a buffer goes
+    /// back to the compositor when the last of them lets go and a newer frame has come.
+    pub held: Vec<BufferId>,
     pub ended: bool,
+    /// The frames so far, which is the number of the newest.
     pub delivered: u64,
     pub taken: u64,
     pub dropped: u64,
     pub path: &'static str,
     /// Frames timed by their arrival, in all.
     pub untimed: u64,
+}
+
+impl State {
+    /// `held` is the newest frame now. The buffer of the one before, unless a producer holds it: it
+    /// is to go back to the compositor.
+    pub fn offer(&mut self, held: Held) -> Option<BufferId> {
+        self.delivered += 1;
+        let shown = std::mem::take(&mut self.shown);
+        let replaced = self.pending.replace(held)?;
+        self.dropped += u64::from(!shown);
+        replaced.buffer.filter(|buffer| !self.held.contains(buffer))
+    }
+
+    /// A share's producer is done with `buffer`. The buffer, when it is to go back to the
+    /// compositor: nobody else holds it and a newer frame has come.
+    fn let_go(&mut self, buffer: BufferId) -> Option<BufferId> {
+        if let Some(at) = self.held.iter().position(|held| *held == buffer) {
+            self.held.swap_remove(at);
+        }
+        let newest = self.pending.as_ref().and_then(|pending| pending.buffer);
+        (newest != Some(buffer) && !self.held.contains(&buffer)).then_some(buffer)
+    }
 }
 
 /// Between the PipeWire loop and the pipeline.
@@ -120,6 +157,9 @@ pub(crate) struct Shared {
     pub changed: Condvar,
     pub to_loop: Mutex<Option<pipewire::channel::Sender<ToLoop>>>,
     pub stop: AtomicBool,
+    /// Pictures are wanted in memory: only memory buffers are offered, or asked for once the loop
+    /// runs.
+    pub memory: AtomicBool,
     /// What was sent toward the loop, for the tests.
     #[cfg(test)]
     pub sent: Mutex<Vec<ToLoop>>,
@@ -135,6 +175,14 @@ impl Shared {
             && let Some(to_loop) = to_loop.as_ref()
         {
             let _ = to_loop.send(message);
+        }
+    }
+
+    /// Asks the compositor for memory buffers from now on, once for a capture.
+    pub fn ask_for_memory(&self) {
+        // Before the loop is there to be told, it finds the flag when it starts.
+        if !self.memory.swap(true, Ordering::SeqCst) {
+            self.send(ToLoop::Memory);
         }
     }
 }
@@ -157,11 +205,25 @@ impl ScreenCapture {
         max_fps: Option<u32>,
         events: impl Fn(CaptureEvent) + Send + Sync + 'static,
     ) -> Result<ScreenCapture, Error> {
+        Self::open(restore_token, max_fps, false, Arc::new(events))
+    }
+
+    /// As `start`, for a share that will be encoded on the CPU: the compositor is offered memory
+    /// buffers only, and the GPU is not asked anything. `share_source` changes a capture made with
+    /// `start` over when it has to; this one is right from its first frame.
+    pub fn start_in_memory(
+        restore_token: Option<String>,
+        max_fps: Option<u32>,
+        events: impl Fn(CaptureEvent) + Send + Sync + 'static,
+    ) -> Result<ScreenCapture, Error> {
+        Self::open(restore_token, max_fps, true, Arc::new(events))
+    }
+
+    fn open(restore_token: Option<String>, max_fps: Option<u32>, memory: bool, events: Events) -> Result<ScreenCapture, Error> {
         if let Some(fps) = max_fps {
             check_fps(fps)?;
         }
-        let shared = Arc::new(Shared::default());
-        let events: Events = Arc::new(events);
+        let shared = Arc::new(Shared { memory: AtomicBool::new(memory), ..Shared::default() });
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("pylon-media capture".into())
@@ -181,6 +243,17 @@ impl ScreenCapture {
             upload: None,
         })
     }
+
+    /// The frames for a share's pipeline at `fps`: no more than that many a second, the newest
+    /// first, and all of them whatever other producers of shares take. With `memory` only pictures
+    /// in memory, which the compositor is asked for now if it was not before.
+    pub(crate) fn share_producer(&self, fps: u32, memory: bool) -> Result<ShareProducer, Error> {
+        check_fps(fps)?;
+        if memory {
+            self.shared.ask_for_memory();
+        }
+        Ok(ShareProducer::new(self.shared.clone(), fps, memory))
+    }
 }
 
 impl ScreenCapture {
@@ -189,6 +262,15 @@ impl ScreenCapture {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.send(ToLoop::Stop);
         self.shared.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl ScreenCapture {
+    /// A capture without its thread, and what it shares with it: a test stands in for the compositor.
+    pub(crate) fn fake() -> (ScreenCapture, Arc<Shared>) {
+        let shared = Arc::new(Shared::default());
+        (ScreenCapture { shared: shared.clone(), thread: None }, shared)
     }
 }
 
@@ -383,6 +465,219 @@ impl FrameProducer for CaptureProducer {
 }
 
 impl Drop for CaptureProducer {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// How long the compositor may go on with DMA-BUFs after it was asked for memory buffers, counted
+/// from when a share on the CPU first wants a picture.
+const MEMORY_WITHIN: Duration = Duration::from_secs(3);
+
+/// The capture's frames for a share's pipeline: the newest wins, no more than `fps` a second. The
+/// frames stay for the other producers on the capture.
+pub(crate) struct ShareProducer {
+    shared: Arc<Shared>,
+    interval: Duration,
+    bucket: TokenBucket,
+    /// DMA-BUFs are passed over: the encoder reads pictures in memory only.
+    memory: bool,
+    memory_within: Duration,
+    /// Since when a picture is wanted and the capture runs with DMA-BUFs, with `memory`.
+    waiting: Option<Instant>,
+    /// When the first frame was asked for, and the number of the frame before those it could have.
+    began: Option<(Instant, u64)>,
+    /// The number of the frame handed over last.
+    last: Option<u64>,
+    taken: u64,
+    /// The DMA-BUF handed over last, held until a newer frame is: the pipeline may encode it again.
+    held: Option<BufferId>,
+    /// The memory of the copies.
+    pool: PicturePool,
+}
+
+impl ShareProducer {
+    fn new(shared: Arc<Shared>, fps: u32, memory: bool) -> ShareProducer {
+        ShareProducer {
+            shared,
+            interval: Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+            bucket: TokenBucket::new(fps),
+            memory,
+            memory_within: MEMORY_WITHIN,
+            waiting: None,
+            began: None,
+            last: None,
+            taken: 0,
+            held: None,
+            pool: PicturePool::new(),
+        }
+    }
+
+    /// Whether the newest frame is one to hand over: not had yet, and readable here.
+    fn has_new(&self, state: &State) -> bool {
+        self.last != Some(state.delivered)
+            && state.pending.as_ref().is_some_and(|pending| !self.memory || matches!(pending.raw, Raw::Memory { .. }))
+    }
+
+    /// The capture's counters as this producer sees them: the frames since it began.
+    fn report(&self, state: &State, control: &SourceControl) {
+        let delivered = state.delivered - self.began.map_or(0, |(_, before)| before);
+        let report = CaptureReport {
+            frames_delivered: delivered,
+            frames_taken: self.taken,
+            frames_dropped_rate: delivered.saturating_sub(self.taken + u64::from(self.last != Some(state.delivered))),
+            buffer_path: state.path,
+            frames_untimed: state.untimed,
+        };
+        control.update_report(|r| r.capture = Some(report));
+    }
+
+    /// An error once a picture in memory has been waited for too long. A capture that has changed to
+    /// memory and has no new picture is a still screen, which may take its time.
+    fn check_memory(&mut self, state: &State, now: Instant) -> Result<(), Error> {
+        if !self.memory || state.path != "dmabuf" {
+            self.waiting = None;
+            return Ok(());
+        }
+        let waited = now.saturating_duration_since(*self.waiting.get_or_insert(now));
+        if waited < self.memory_within {
+            return Ok(());
+        }
+        Err(Error::Media(format!("the desktop gave no pictures in memory within {:.0} s, which an encoder on the CPU needs", waited.as_secs_f64())))
+    }
+
+    /// The newest frame, which stays in `state`: a DMA-BUF with file descriptors of its own, a
+    /// memory frame copied.
+    fn frame(&mut self, state: &mut State) -> Result<ShareFrame, Error> {
+        let Some(newest) = &state.pending else {
+            return Err(Error::Media("no frame to take".into()));
+        };
+        // A frame from before this producer began has stood on the screen until now, and another
+        // source may have sent it with a later time already.
+        let now = Instant::now();
+        let captured = match self.began {
+            Some((began, _)) if newest.arrived < began => now,
+            _ => newest.arrived,
+        };
+        let frame = match &newest.raw {
+            Raw::DmaBuf(frame) => ShareFrame::DmaBuf(shared_dmabuf(frame, captured)?),
+            // SAFETY: pending in the state, which is borrowed from its lock.
+            raw @ Raw::Memory { .. } => ShareFrame::Memory(unsafe { memory_picture(raw, &self.pool, captured) }?),
+        };
+        // A copy needs its buffer no longer; it stays for the other producers until a newer frame
+        // comes.
+        let buffer = newest.buffer.filter(|_| matches!(frame, ShareFrame::DmaBuf(_)));
+        state.held.extend(buffer);
+        state.shown = true;
+        self.last = Some(state.delivered);
+        self.taken += 1;
+        // The one before goes now that there is a newer one.
+        if let Some(before) = std::mem::replace(&mut self.held, buffer)
+            && let Some(back) = state.let_go(before)
+        {
+            self.shared.send(ToLoop::Release(back));
+        }
+        Ok(frame)
+    }
+
+    fn release(&mut self) {
+        let Some(buffer) = self.held.take() else { return };
+        let back = self.shared.state.lock().ok().and_then(|mut state| state.let_go(buffer));
+        if let Some(back) = back {
+            self.shared.send(ToLoop::Release(back));
+        }
+    }
+}
+
+#[cfg(test)]
+impl ShareProducer {
+    pub(crate) fn limit(&self) -> Duration {
+        self.memory_within
+    }
+
+    pub(crate) fn set_limit(&mut self, limit: Duration) {
+        self.memory_within = limit;
+    }
+}
+
+/// `frame` with file descriptors of its own for the same buffers.
+fn shared_dmabuf(frame: &DmaBufFrame, capture_time: Instant) -> Result<DmaBufFrame, Error> {
+    let objects = frame.objects.iter().map(|object| {
+        let fd = object.fd.try_clone().map_err(|e| Error::io("duplicate DMA-BUF", e))?;
+        Ok(DmaBufObject { fd, size: object.size, modifier: object.modifier })
+    });
+    Ok(DmaBufFrame {
+        width: frame.width,
+        height: frame.height,
+        fourcc: frame.fourcc,
+        objects: objects.collect::<Result<_, Error>>()?,
+        planes: frame.planes.clone(),
+        capture_time,
+    })
+}
+
+/// A copy of the memory frame `raw` points to, in memory from `pool`.
+///
+/// # Safety
+/// As for `copy_memory`.
+unsafe fn memory_picture(raw: &Raw, pool: &PicturePool, capture_time: Instant) -> Result<MemoryFrame, Error> {
+    let &Raw::Memory { width, height, fourcc, stride, data } = raw else {
+        return Err(Error::Media("a DMA-BUF is not in memory".into()));
+    };
+    let format = match &fourcc.to_le_bytes() {
+        b"XR24" | b"AR24" => PackedFormat::Bgrx,
+        b"XB24" | b"AB24" => PackedFormat::Rgbx,
+        _ => return Err(Error::Media(format!("memory format {} is not supported", fourcc_text(fourcc)))),
+    };
+    let mut picture = MemoryFrame::new(pool, width, height, format, stride, capture_time)?;
+    // SAFETY: the stream checked that `height` lines of `stride` bytes fit the mapped buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, stride * height as usize) };
+    picture.bytes_mut().copy_from_slice(bytes);
+    Ok(picture)
+}
+
+impl FrameProducer for ShareProducer {
+    type Frame = ShareFrame;
+    fn next_frame(&mut self, control: &SourceControl, until: Instant) -> Result<Produced<ShareFrame>, Error> {
+        let shared = self.shared.clone();
+        let mut state = shared.state.lock().map_err(|_| Error::Media("capture state poisoned".into()))?;
+        self.began.get_or_insert_with(|| (Instant::now(), state.delivered.saturating_sub(u64::from(state.pending.is_some()))));
+        loop {
+            self.report(&state, control);
+            if control.stopped() || state.ended || shared.stop.load(Ordering::Relaxed) {
+                drop(state);
+                self.release();
+                return Ok(Produced::End);
+            }
+            let now = Instant::now();
+            self.check_memory(&state, now)?;
+            let wait = match self.bucket.pace(now, self.has_new(&state), until) {
+                Pace::Take => {
+                    let frame = self.frame(&mut state)?;
+                    self.report(&state, control);
+                    return Ok(Produced::Frame(frame));
+                }
+                Pace::Idle => return Ok(Produced::Idle),
+                Pace::Wait(wait) => wait,
+            };
+            state = shared
+                .changed
+                .wait_timeout(state, wait)
+                .map_err(|_| Error::Media("capture state poisoned".into()))?
+                .0;
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    fn captures(&self) -> bool {
+        true
+    }
+}
+
+impl Drop for ShareProducer {
     fn drop(&mut self) {
         self.release();
     }

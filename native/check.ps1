@@ -20,8 +20,17 @@
 #                 target folders are kept.
 #   -FfmpegDir    the install prefix of native/media-engine/windows/ffmpeg-build.sh (FFmpeg with the
 #                 decoders: pylon-media's `decode` feature links it and its tests load its DLLs),
-#                 default C:\Users\Chris\pylon\ffmpeg-9.0.2-engine. Its bin folder goes on PATH
+#                 default C:\Users\Chris\pylon\ffmpeg-9.0.2-n5. Its bin folder goes on PATH
 #                 for every step. LIBCLANG_PATH defaults to C:\Program Files\LLVM\bin when unset.
+#
+# The media engine is built as it is shipped, like check.sh builds it: pylon-media with `audio`,
+# `decode`, `encode` and `capture`, the sidecar with `capture`, `voice` and `video`. FFmpeg's
+# encoders come from -FfmpegDir, the libopus of `audio` is built with CMake. No test run here
+# captures a screen or the desktop's sound; the tests that drive the GPU or the desktop are
+# #[ignore]. Every example of pylon-media is built: those for Linux alone have a main here that
+# says so. The sidecar's unit tests run a
+# second time without `encode` and `capture` (test:media-engine:bare-host): the refusals such a
+# build answers with exist only there.
 #
 # The js step does not exist here (the copy holds no renderer sources) and says so. Clippy runs
 # only when the toolchain has it and is judged like on Linux: any warning not listed in
@@ -35,7 +44,7 @@ param(
   [ValidateSet('quick', 'full')][string]$Mode = 'quick',
   [string]$Root = 'C:\Users\Chris\pylon\client-native-voice',
   [string]$Archive = '',
-  [string]$FfmpegDir = 'C:\Users\Chris\pylon\ffmpeg-9.0.2-engine',
+  [string]$FfmpegDir = 'C:\Users\Chris\pylon\ffmpeg-9.0.2-n5',
   [string]$Select = 'all'
 )
 $ErrorActionPreference = 'Continue'
@@ -49,6 +58,7 @@ $started = Get-Date
 $rows = @()
 $failed = $false
 $script:note = ''
+$script:skippedLines = @()
 
 $selectAll = ($Select -eq '' -or $Select -eq 'all')
 $selectedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -209,6 +219,28 @@ function Invoke-Logged([string]$Line, [string]$Log) {
   return $LASTEXITCODE
 }
 
+# What failed in a test step. Such a log ends with the results of the test binaries that ran after
+# the failing one, so the lines are picked out instead: each failed test, its output up to the
+# blank line that follows its panic message (40 lines of at most 10 tests), and cargo's errors.
+# Returns $false when the log names no failed test.
+function Show-FailedTests([string]$Log) {
+  $found = $false; $block = $false; $blocks = 0; $lines = 0; $panicked = $false
+  foreach ($line in Get-Content $Log) {
+    if ($line -cmatch '^---- .* stdout ----$') { $block = $blocks -lt 10; $blocks++; $lines = 0; $panicked = $false; $found = $true }
+    if ($line -ceq 'failures:') { $block = $false }
+    if ($block) {
+      Write-Host $line
+      $lines++
+      if ($lines -ge 40 -or ($panicked -and $line -eq '')) { $block = $false }
+      if ($line -cmatch 'panicked at ') { $panicked = $true }
+      continue
+    }
+    if ($line -cmatch '^test .* \.\.\. FAILED$') { Write-Host $line; $found = $true; continue }
+    if ($line -cmatch '^error:') { Write-Host $line }
+  }
+  return $found
+}
+
 # A step's body returns 0 (PASS), 1 (FAIL) or 2 (SKIP) and may set $script:note.
 function Step([string]$Name, [bool]$Selected, [scriptblock]$Body) {
   if (-not $Selected) {
@@ -217,6 +249,7 @@ function Step([string]$Name, [bool]$Selected, [scriptblock]$Body) {
   }
   Write-Host ">> $Name"
   $script:note = ''
+  $script:skippedLines = @()
   $t0 = Get-Date
   $rc = & $Body
   $secs = ((Get-Date) - $t0).TotalSeconds
@@ -224,8 +257,18 @@ function Step([string]$Name, [bool]$Selected, [scriptblock]$Body) {
   if ($rc -eq 2) { $status = 'SKIP' } elseif ($rc -ne 0) { $status = 'FAIL'; $script:failed = $true }
   if ($status -eq 'FAIL') {
     $log = Join-Path $logs (($Name -replace '[: ]', '_') + '.log')
-    Write-Host "---- $Name failed, last lines of $log"
-    if (Test-Path $log) { Get-Content $log -Tail 25 }
+    Write-Host "---- $Name failed, log in $log"
+    if (Test-Path $log) {
+      # A test step that names no failed test (a build that failed, a test binary that died) says
+      # why at its end.
+      if ($Name -notlike 'test:*' -or -not (Show-FailedTests $log)) {
+        Write-Host "---- $Name, last lines of the log"
+        Get-Content $log -Tail 25
+      }
+    }
+  } elseif ($status -eq 'PASS' -and $script:skippedLines.Count -gt 0) {
+    Write-Host "---- $Name skipped:"
+    foreach ($s in $script:skippedLines) { Write-Host "  $s" }
   }
   $script:rows += ('{0,-28} {1,-5} {2,6:N1}s  {3}' -f $Name, $status, $secs, $script:note)
 }
@@ -260,12 +303,12 @@ Step 'fmt:client' (Is-Selected 'fmt:client') {
 cmd /c "cargo clippy --version > nul 2>&1"
 $haveClippy = ($LASTEXITCODE -eq 0)
 
-# clippy <step name> <workspace dir name> <cargo arguments>
-function Clippy([string]$Name, [string]$Ws, [string]$CargoArgs) {
+# clippy <step name> <workspace dir name> <cargo arguments> [<cargo target selection>]
+function Clippy([string]$Name, [string]$Ws, [string]$CargoArgs, [string]$Targets = '--all-targets') {
   Step $Name (Is-Selected $Ws) {
     if (-not $haveClippy) { $script:note = 'clippy is not installed on this machine'; return 2 }
     $json = Join-Path $logs "clippy-$Ws.json"
-    $line = "cd /d `"$native\$Ws`" && set CARGO_TARGET_DIR=$Root\target-clippy&& cargo clippy $CargoArgs --all-targets --no-deps --message-format=json"
+    $line = "cd /d `"$native\$Ws`" && set CARGO_TARGET_DIR=$Root\target-clippy&& cargo clippy $CargoArgs $Targets --no-deps --message-format=json"
     $cargoRc = Invoke-Logged $line $json
     # Same judgement as on Linux: a warning is identified by file and lint, counted once per
     # source position because a library and its test build report the same one.
@@ -319,8 +362,12 @@ function Clippy([string]$Name, [string]$Ws, [string]$CargoArgs) {
   }
 }
 
+$engine = '-p pylon-media --features audio,decode,encode,capture -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count'
+# Every target: the examples that are for Linux alone compile to an empty main here.
+$engineTargets = '--all-targets'
+
 Clippy 'clippy:voice' 'voice' '--workspace'
-Clippy 'clippy:media-engine' 'media-engine' '-p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count'
+Clippy 'clippy:media-engine' 'media-engine' $engine $engineTargets
 Clippy 'clippy:audio-capture-core' 'audio-capture-core' ''
 Clippy 'clippy:client' 'client' '--workspace'
 
@@ -331,7 +378,9 @@ Clippy 'clippy:client' 'client' '--workspace'
 function Tests([string]$Name, [string]$Ws, [string]$CargoArgs) {
   Step $Name (Is-Selected $Ws) {
     $log = Logfile $Name
-    $rc = Invoke-Logged "cd /d `"$native\$Ws`" && cargo test $CargoArgs -- $skipArgs" $log
+    # Without --no-fail-fast cargo stops at the first failing test binary: the ones after it do
+    # not run, and the sums below miss them.
+    $rc = Invoke-Logged "cd /d `"$native\$Ws`" && cargo test --no-fail-fast $CargoArgs -- $skipArgs" $log
     $p = 0; $f = 0; $g = 0; $o = 0
     foreach ($m in Select-String -Path $log -Pattern '^test result: .*') {
       if ($m.Line -match '(\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out') {
@@ -339,12 +388,20 @@ function Tests([string]$Name, [string]$Ws, [string]$CargoArgs) {
       }
     }
     $script:note = "$p passed, $f failed, $g ignored, $o filtered out"
+    $skipMatches = @(Select-String -Path $log -Pattern '^skipped:' -CaseSensitive | ForEach-Object { $_.Line.TrimEnd("`r") })
+    if ($skipMatches.Count -gt 0) {
+      $script:note += ", $($skipMatches.Count) skipped"
+      $script:skippedLines = @($skipMatches | Select-Object -Unique)
+    }
     return $rc
   }
 }
 
-Tests 'test:voice' 'voice' ''
-Tests 'test:media-engine' 'media-engine' '-p pylon-media --features audio,decode -p pylon-media-host --features pylon-media-host/video -p pylon-video-output -p pylon-video-count'
+# Every target: the relay example has tests of its own, which plain cargo test only builds.
+Tests 'test:voice' 'voice' '--all-targets'
+Tests 'test:media-engine' 'media-engine' "$engine $engineTargets"
+# The sidecar without `encode` and `capture`: what such a build refuses.
+Tests 'test:media-engine:bare-host' 'media-engine' '-p pylon-media-host --features pylon-media-host/video --bins'
 Tests 'test:audio-capture-core' 'audio-capture-core' ''
 Tests 'test:client' 'client' '--workspace'
 

@@ -7,9 +7,10 @@ publish = false
 # Headless call orchestration shared by `pylon-voice-cli` (counting output, JSON lines on stdout)
 # and `pylon-native-viewer` (custom native video layer output, typed events, runtime commands).
 [dependencies]
+pylon-call-api = { path = "../pylon-call-api" }
 pylon-voice-signal = { path = "../pylon-voice-signal" }
 pylon-voice-e2ee = { path = "../pylon-voice-e2ee" }
-pylon-media = { path = "../../media-engine/pylon-media", features = ["audio", "decode"] }
+pylon-media = { path = "../../media-engine/pylon-media", features = ["audio", "decode", "encode", "capture"] }
 pylon-video-output = { path = "../../media-engine/pylon-video-output" }
 pylon-video-count = { path = "../../media-engine/pylon-video-count" }
 serde = { version = "1", features = ["derive"] }
@@ -26,3 +27,8 @@ pylon-voice-audio = { path = "../pylon-voice-audio" }
 pylon-voice-playout = { path = "../pylon-voice-playout" }
 audio-capture-core = { path = "../../audio-capture-core" }
 pylon-voice-capture = { path = "../pylon-voice-capture" }
+
+[dev-dependencies]
+# The stand-in for the node that a share's engine sends to in the tests.
+pylon-media = { path = "../../media-engine/pylon-media", features = ["stand-in"] }
+opusic-sys = "=0.6.0"

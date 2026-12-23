@@ -40,7 +40,7 @@ use audio_capture_core::{
     OutputConfig, OutputStream, StreamEvent, StreamInfo, open_input, open_output,
 };
 use pylon_media::audio::{PcmAudioSource, PcmCounts, PcmQueueCounts, pcm_queue};
-use pylon_voice_capture::{BLOCK, Profile, Settings};
+use pylon_voice_capture::{BLOCK, InputMode, Profile, Settings};
 use pylon_voice_playout::PlayoutConfig;
 use rtrb::Producer;
 use tracing::{info, warn};
@@ -51,6 +51,7 @@ use crate::{
         BlockSink, ChainCommand, ChainHandle, ChainSetup, ChainWorker, RawCounts, RawProducer,
         Speaking,
     },
+    cue::{CueClip, CueSender},
     playback::{AudioSide, Feeder, MonitorSwitch, OutputState, playback},
     reference::{
         DeviceChanges, EchoReference, ReferenceBlock, ReferenceDrops, ReferenceTap, reference_ring,
@@ -511,10 +512,15 @@ struct Inner {
     speaker: Option<Speaker>,
     /// The output device noted while no output is open.
     output_device: Device,
+    /// What of the output's side outlives a close: its generation, so nothing an earlier stream
+    /// says or brings is taken for the next one's, whether an open is still under way, and the
+    /// reopens.
+    closed_side: SideState,
     /// The playback's real-time side, at home while no output holds it.
     side: Arc<Mutex<Option<AudioSide>>>,
     output_state: OutputState,
     monitor: MonitorSwitch,
+    cues: Arc<Mutex<CueSender>>,
     loopback: Option<Loopback>,
     chain: Option<ChainHandle>,
     settings: Settings,
@@ -545,6 +551,9 @@ pub struct VoiceAudio {
     inner: Arc<Mutex<Inner>>,
     notes: Sender<Note>,
     worker: Option<JoinHandle<()>>,
+    /// Not under the lock of `inner`, which is held while a device stops: a cue never waits for
+    /// one.
+    cues: Arc<Mutex<CueSender>>,
 }
 
 /// Opens the microphone on `device` with `channels`, its blocks into the raw producer lent from
@@ -734,6 +743,8 @@ impl VoiceAudio {
         let (feeder, mut side) = playback(config.playout, config.volume, config.gains.clone());
         let output_state = side.output_state();
         let monitor = side.monitor_switch();
+        let cues = side.take_cue_sender().ok_or("the cues are taken")?;
+        let cues = Arc::new(Mutex::new(cues));
 
         let mut chain = None;
         let mut loopback = None;
@@ -795,9 +806,11 @@ impl VoiceAudio {
             capture,
             speaker,
             output_device: config.output,
+            closed_side: SideState::default(),
             side: home(side),
             output_state,
             monitor,
+            cues: cues.clone(),
             loopback,
             chain,
             settings,
@@ -838,6 +851,7 @@ impl VoiceAudio {
                 inner,
                 notes,
                 worker: Some(worker),
+                cues,
             },
             feeder,
             events_rx,
@@ -923,6 +937,20 @@ impl VoiceAudio {
         }
     }
 
+    /// Selects whether the microphone transmits via voice activity or Push-to-Talk.
+    pub fn set_input_mode(&self, mode: InputMode) {
+        if let Some(chain) = &self.inner().chain {
+            chain.switches.set_input_mode(mode);
+        }
+    }
+
+    /// Sets whether the Push-to-Talk key is currently held (`InputMode::PushToTalk`).
+    pub fn set_ptt_active(&self, active: bool) {
+        if let Some(chain) = &self.inner().chain {
+            chain.switches.ptt_active.store(active, Ordering::Release);
+        }
+    }
+
     /// The monitor (Test Mic): the processed microphone into the mixer as a local stream, and
     /// nothing handed to the encoder while it is on. On opens the output if it is not open.
     pub fn set_monitor(&self, on: bool) {
@@ -933,7 +961,7 @@ impl VoiceAudio {
         // Off, the speaker's callback fades out what the monitor still holds.
         inner.monitor.set(on);
         if on {
-            inner.ensure_output(Instant::now());
+            inner.ensure_output(Instant::now(), "opened for the monitor");
         }
         drop(inner);
         self.wake();
@@ -1000,8 +1028,35 @@ impl VoiceAudio {
 
     /// Opens the output, if it is not open, on the device noted.
     pub fn open_output(&self) {
-        self.inner().ensure_output(Instant::now());
+        self.inner()
+            .ensure_output(Instant::now(), "opened when asked for");
         self.wake();
+    }
+
+    /// Closes the output, which fades out first, and gives up the cues still waiting or playing;
+    /// the device stays noted, and `open_output` opens it again. The sound of others is discarded
+    /// and a monitor that is on plays nothing meanwhile. Nothing is told: a device the host lets go
+    /// of is not lost. Returns once the stream has stopped.
+    pub fn close_output(&self) {
+        self.inner().close_output();
+        self.wake();
+    }
+
+    /// Follows the OS's device list with no device open, as an open device makes it be followed:
+    /// `AudioEvent::DeviceList` once at the start and on each change.
+    pub fn follow_devices(&self) {
+        self.inner().start_watch();
+        self.wake();
+    }
+
+    /// Plays `clip` at `gain` (0 to 1) from the output's next pull on, mixed into what else plays,
+    /// after the output volume and outside deafen. The same clip (the same `Arc`) played again while
+    /// it plays starts again; at most `cue::MAX_CUES` play at once, and one more takes the place of
+    /// the one that has played longest. It opens no output: with none running the clip waits, and is
+    /// not played once it is 2 s late.
+    /// False when so many wait already that this one was not taken, or the clip is empty.
+    pub fn play_cue(&self, clip: CueClip, gain: f32) -> bool {
+        lock(&self.cues).play(clip, gain, Instant::now())
     }
 
     /// Whether an output stream is open now.
@@ -1436,7 +1491,7 @@ impl Inner {
     }
 
     /// The output opened on the device noted, if it is not open.
-    fn ensure_output(&mut self, now: Instant) {
+    fn ensure_output(&mut self, now: Instant, reason: &str) {
         if self.speaker.is_some() {
             return;
         }
@@ -1444,16 +1499,42 @@ impl Inner {
         if let Some(list) = self.list() {
             revival.listed(&list, now);
         }
-        revival.ended(now, "opened for the monitor".into());
+        revival.ended(now, reason.into());
         self.speaker = Some(Speaker {
             stream: None,
             chosen: self.output_device.clone(),
             revival,
             last: Arc::new(Mutex::new(None)),
-            side: SideState::default(),
+            side: std::mem::take(&mut self.closed_side),
         });
         self.start_watch();
         self.maintain(now);
+    }
+
+    /// Lets go of the output. An open still under way is not waited for: what it brings belongs to
+    /// a generation gone by and is stopped as it comes.
+    fn close_output(&mut self) {
+        let Some(mut speaker) = self.speaker.take() else {
+            return;
+        };
+        if let Some(mut stream) = speaker.stream.take() {
+            // Joins its thread: the mixer is home again.
+            stream.stop();
+            info!("playback closed");
+        }
+        self.output_state.stopped();
+        if let Some(side) = lock(&self.side).as_mut() {
+            side.drop_waiting_packets();
+            side.drop_cues();
+        }
+        self.output_device = speaker.chosen;
+        self.closed_side = SideState {
+            generation: speaker.side.generation + 1,
+            in_flight: speaker.side.in_flight,
+            reopens: speaker.side.reopens,
+            ..SideState::default()
+        };
+        self.follow_output();
     }
 
     /// Keeps the loopback on the device the output plays on while it is wanted, and the chain
@@ -1733,10 +1814,12 @@ impl Inner {
                     }
                 }
                 Opened::Output(..) => {
-                    if let Some(speaker) = &mut self.speaker {
-                        speaker.side.in_flight = false;
-                        speaker.side.first = false;
-                    }
+                    let side = match &mut self.speaker {
+                        Some(speaker) => &mut speaker.side,
+                        None => &mut self.closed_side,
+                    };
+                    side.in_flight = false;
+                    side.first = false;
                 }
                 Opened::Reference(_) | Opened::Watch(_) => {}
             }
@@ -1842,6 +1925,8 @@ impl Inner {
     fn report(&mut self, now: Instant) {
         self.maintain(now);
         self.follow_output();
+        // The clips that have played are let go of here, off the audio thread.
+        lock(&self.cues).collect();
         if now < self.next_report {
             return;
         }
@@ -2372,6 +2457,96 @@ mod test_device_tests {
                 AudioEvent::Reopen(ReopenNote { device, .. }) if *device == usb
             )),
             "{got:?}"
+        );
+        audio.stop();
+    }
+
+    fn no_mic() -> VoiceAudio {
+        let (audio, _feeder, _events) =
+            VoiceAudio::open_with(AudioConfig::default(), Devices::Test).unwrap();
+        audio
+    }
+
+    #[test]
+    fn an_output_closed_and_opened_again_while_its_first_open_is_under_way_ends_up_open() {
+        let mut audio = no_mic();
+        {
+            let mut inner = lock(&audio.inner);
+            // Nothing takes in what the first open brings before this lock is let go of.
+            inner.ensure_output(Instant::now(), "first");
+            assert!(inner.speaker.as_ref().unwrap().side.in_flight);
+            inner.close_output();
+            assert!(inner.speaker.is_none() && inner.closed_side.in_flight);
+            inner.ensure_output(Instant::now(), "second");
+            let side = &inner.speaker.as_ref().unwrap().side;
+            assert!(side.in_flight && side.generation == 1);
+        }
+        audio.wake();
+        assert!(soon(|| audio.output_open()));
+        assert!(soon(|| lock(&audio.inner).output_state.running()));
+        // The first open's word that it runs, come late, is not this stream's.
+        {
+            let mut inner = lock(&audio.inner);
+            inner.output_state.stopped();
+            let event = StreamEvent::Opened {
+                device_id: TEST_OUTPUT.into(),
+            };
+            inner.on_stream(Way::Output, 0, event.clone());
+            assert!(!inner.output_state.running());
+            inner.on_stream(Way::Output, 1, event);
+            assert!(inner.output_state.running());
+        }
+        audio.stop();
+    }
+
+    #[test]
+    fn a_closed_output_is_gone_until_it_is_opened_again_on_the_device_noted() {
+        let mut audio = no_mic();
+        audio.set_output_device(Device::Id(TEST_OUTPUT.into()));
+        audio.open_output();
+        assert!(soon(|| audio.output_open()));
+        audio.close_output();
+        assert!(!audio.output_open() && audio.output_device().is_none());
+        assert!(!lock(&audio.inner).output_state.running());
+        assert!(
+            lock(&lock(&audio.inner).side).is_some(),
+            "no callback holds the mixer"
+        );
+        assert_eq!(
+            lock(&audio.inner).output_device,
+            Device::Id(TEST_OUTPUT.into())
+        );
+        audio.close_output();
+        audio.open_output();
+        assert!(soon(|| audio.output_open()));
+        audio.stop();
+    }
+
+    #[test]
+    fn a_cue_asked_for_before_the_output_opens_plays_once_it_does_and_its_clip_is_let_go_of() {
+        let mut audio = no_mic();
+        let clip: CueClip = vec![0.1; 480].into();
+        assert!(audio.play_cue(clip.clone(), 1.0));
+        assert_eq!(Arc::strong_count(&clip), 2);
+        audio.open_output();
+        // The devices' thread lets go of it, a second later at most.
+        assert!(soon(|| Arc::strong_count(&clip) == 1) || soon(|| Arc::strong_count(&clip) == 1));
+        // Closed, what waits is given up.
+        audio.close_output();
+        assert!(audio.play_cue(clip.clone(), 1.0));
+        assert!(!audio.output_open());
+        audio.stop();
+    }
+
+    #[test]
+    fn the_device_list_is_told_with_no_device_open() {
+        let (mut audio, _feeder, events) =
+            VoiceAudio::open_with(AudioConfig::default(), Devices::Test).unwrap();
+        assert!(events_for(&events, 50).is_empty());
+        audio.follow_devices();
+        let told = events_for(&events, 200);
+        assert!(
+            matches!(&told[..], [AudioEvent::DeviceList(list)] if *list == test_devices::test_device_list())
         );
         audio.stop();
     }

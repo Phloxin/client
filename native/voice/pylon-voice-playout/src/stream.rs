@@ -56,6 +56,24 @@ const DEFAULT_FRAME: usize = SAMPLE_RATE as usize / 50;
 const FADE_IN: usize = STEP;
 /// The crossfade where a frame was taken out: 5 ms.
 const SPLICE: usize = STEP / 2;
+/// Samples per channel crossfaded from the extrapolated concealment tail into the next real
+/// frame: 5 ms (covers libopus's 2.5 ms MDCT overlap plus a 2.5 ms blend).
+const PLC_MERGE: usize = STEP / 2;
+/// Entry crossfade from libopus's initial concealment samples into synthesized PCM: 1.25 ms.
+const PLC_ENTRY_FADE: usize = MIN_FRAME_SAMPLES / 2;
+/// Fallback OLA period when history is unpitched or weakly correlated: 10 ms.
+const PLC_FALLBACK_LAG: usize = STEP;
+/// Minimum normalised cross-correlation to adopt a detected pitch lag for concealment synthesis.
+const PLC_MIN_CORRELATION: f32 = 0.60;
+/// Maximum overlap-add crossfade inside the periodic concealment template: 5 ms.
+const PLC_MAX_OVERLAP: usize = STEP / 2;
+/// Mean-square ratio below which libopus's concealed tail counts as an energy collapse: -18 dB.
+const PLC_COLLAPSE_RATIO: f32 = 0.015_848_932;
+/// Per-sample amplitude decay matching -2.0 dB per 20 ms (`10^(-2/20)^(1/960)`).
+const PLC_STEP_DECAY: f32 = 0.999_760_15;
+/// Mean-square decay per 20 ms for tracking cumulative collapse across consecutive lost frames:
+/// -3.0 dB per 20 ms.
+const PLC_EXPECTED_ENERGY_DECAY: f32 = 0.501_187_2;
 /// The frames decoded ahead to find the quietest to drop: 120 ms at the most.
 const LOOKAHEAD_FRAMES: usize = 6;
 const LOOKAHEAD_SAMPLES: usize = MAX_PACKET_SAMPLES;
@@ -554,9 +572,22 @@ pub struct PlayoutStream {
     /// The window started afresh after a latency step: its first second is not held up to the
     /// initial target, which is for a path nothing is known of yet.
     rebased: bool,
-    /// The last samples handed out, for expand to repeat a period from.
+    /// The last samples handed out, for expand to repeat a period from and for concealment
+    /// collapse detection and synthesis.
     history: Box<[f32]>,
     history_len: usize,
+    /// Per-channel periodic PCM template (each channel owns `MAX_LAG` samples) synthesized when
+    /// libopus concealment collapses in energy, plus its playback phase, decay gain, and whether
+    /// the next real decoded frame must crossfade out of it (`Merge`).
+    plc_template: Box<[f32]>,
+    plc_active: [bool; CHANNELS],
+    plc_lag: [usize; CHANNELS],
+    plc_phase: [usize; CHANNELS],
+    plc_gain: [f32; CHANNELS],
+    plc_tmpl_energy: [f32; CHANNELS],
+    merge_pending: [bool; CHANNELS],
+    merge_extended: [bool; CHANNELS],
+    pre_conceal_energy: [f32; CHANNELS],
 
     output: Box<[f32]>,
     output_pos: usize,
@@ -622,6 +653,18 @@ fn mean_square(samples: &[f32]) -> f32 {
     samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32
 }
 
+fn channel_mean_square(interleaved: &[f32], start: usize, end: usize, channel: usize) -> f32 {
+    if end <= start {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for i in start..end {
+        let s = interleaved[i * CHANNELS + channel];
+        sum += s * s;
+    }
+    sum / (end - start) as f32
+}
+
 impl PlayoutStream {
     pub fn new(config: PlayoutConfig) -> Result<Self, OpusError> {
         Ok(PlayoutStream {
@@ -674,6 +717,15 @@ impl PlayoutStream {
             analysis: Analysis::new(),
             history: vec![0.0; HISTORY * CHANNELS].into_boxed_slice(),
             history_len: 0,
+            plc_template: vec![0.0; CHANNELS * MAX_LAG].into_boxed_slice(),
+            plc_active: [false; CHANNELS],
+            plc_lag: [0; CHANNELS],
+            plc_phase: [0; CHANNELS],
+            plc_gain: [1.0; CHANNELS],
+            plc_tmpl_energy: [0.0; CHANNELS],
+            merge_pending: [false; CHANNELS],
+            merge_extended: [false; CHANNELS],
+            pre_conceal_energy: [0.0; CHANNELS],
             last_pull_us: None,
             gap_ended_us: None,
             pull_now_us: 0,
@@ -938,6 +990,7 @@ impl PlayoutStream {
         self.comfort = false;
         self.faded = false;
         self.conceal_run = 0;
+        self.reset_plc_fallback();
         self.waiting_samples = 0;
         self.waiting_frames = 0;
         self.silence_from = None;
@@ -1250,6 +1303,7 @@ impl PlayoutStream {
         self.silence_from = Some(self.play_ts);
         self.comfort = !self.faded;
         self.conceal_run = 0;
+        self.reset_plc_fallback();
         self.over_since_us = None;
         self.stop_accelerating();
         self.mode = Mode::Silent;
@@ -1450,6 +1504,9 @@ impl PlayoutStream {
                 if self.faded {
                     fade_in(&mut self.output[..len * CHANNELS], FADE_IN);
                     self.faded = false;
+                    self.reset_plc_fallback();
+                } else {
+                    self.apply_merge(0, len, false);
                 }
                 self.commit(
                     len,
@@ -1477,12 +1534,13 @@ impl PlayoutStream {
         if silent {
             self.output[..len * CHANNELS].fill(0.0);
         } else {
-            self.conceal_into(0, len);
+            self.conceal_with_fallback(0, len);
             let fade_after =
                 self.config.conceal_fade_after_ms as usize * SAMPLE_RATE as usize / 1000;
             if self.conceal_run >= fade_after {
                 fade_out(&mut self.output[..len * CHANNELS]);
                 self.faded = true;
+                self.reset_plc_fallback();
             }
         }
         self.conceal_run += len;
@@ -1491,6 +1549,261 @@ impl PlayoutStream {
         if silent && let Some(segment) = self.last_segment() {
             // Silence in place of lost frames plays nothing of the sender's.
             segment.ts = None;
+        }
+    }
+
+    fn reset_plc_fallback(&mut self) {
+        self.plc_active = [false; CHANNELS];
+        self.plc_tmpl_energy = [0.0; CHANNELS];
+        self.merge_pending = [false; CHANNELS];
+        self.merge_extended = [false; CHANNELS];
+        self.pre_conceal_energy = [0.0; CHANNELS];
+    }
+
+    /// Runs libopus concealment so its internal decoder state advances normally, then checks each
+    /// channel independently for a sudden energy collapse (such as CELT's LPC explosion-guard
+    /// zeroing or Hybrid/SILK PLC collapse). Any collapsed audible channel is replaced in the PCM
+    /// domain by pitch-synchronous overlap-add from recent history with a gentle decay, and
+    /// flagged so the next real frame crossfades cleanly out of it.
+    fn conceal_with_fallback(&mut self, offset: usize, len: usize) {
+        self.conceal_into(offset, len);
+        if len == 0 {
+            return;
+        }
+        let (before_out, after_out) = self.output.split_at_mut(offset * CHANNELS);
+        let hist: &[f32] = if offset == 0 {
+            &self.history[..self.history_len * CHANNELS]
+        } else {
+            let take = offset.min(HISTORY);
+            &before_out[(offset - take) * CHANNELS..]
+        };
+        let hist_len = hist.len() / CHANNELS;
+        let conceal_run = self.conceal_run;
+        let silence_threshold = self.silence_threshold;
+
+        for c in 0..CHANNELS {
+            let last_10ms = channel_mean_square(hist, hist_len.saturating_sub(STEP), hist_len, c);
+            let last_5ms =
+                channel_mean_square(hist, hist_len.saturating_sub(STEP / 2), hist_len, c);
+
+            if conceal_run == 0 {
+                self.pre_conceal_energy[c] = if last_5ms > silence_threshold {
+                    last_10ms
+                } else {
+                    0.0
+                };
+                self.plc_active[c] = false;
+                self.merge_extended[c] = false;
+            }
+
+            let mut entry_fade = false;
+            let mut entry_pitched = false;
+
+            if !self.plc_active[c] {
+                if hist_len < MIN_FRAME_SAMPLES
+                    || last_5ms <= silence_threshold
+                    || last_10ms <= silence_threshold
+                {
+                    continue;
+                }
+                let plc_tail_ms = channel_mean_square(after_out, len / 2, len, c);
+                let expected_pre = if conceal_run > 0
+                    && self.pre_conceal_energy[c] > silence_threshold
+                {
+                    self.pre_conceal_energy[c]
+                        * PLC_EXPECTED_ENERGY_DECAY.powf(conceal_run as f32 / DEFAULT_FRAME as f32)
+                } else {
+                    0.0
+                };
+                let collapsed = plc_tail_ms < last_10ms * PLC_COLLAPSE_RATIO
+                    || (expected_pre > silence_threshold
+                        && plc_tail_ms < expected_pre * PLC_COLLAPSE_RATIO);
+                if !collapsed {
+                    continue;
+                }
+
+                // Choose a pitch-synchronous period from this channel's history, falling back to a
+                // ~10 ms period when the signal is unpitched or weakly correlated.
+                let max_lag = (hist_len / 2).min(MAX_LAG);
+                let (mut lag, mut pitched) = if max_lag >= MIN_LAG {
+                    self.analysis.load_channel(hist, c);
+                    match self.analysis.period(hist_len, Shape::Before, max_lag) {
+                        Some(period) if period.correlation >= PLC_MIN_CORRELATION => {
+                            (period.lag, true)
+                        }
+                        _ => (PLC_FALLBACK_LAG.min(hist_len), false),
+                    }
+                } else {
+                    (PLC_FALLBACK_LAG.min(hist_len), false)
+                };
+
+                // Build a click-free periodic template from the tail of history by overlap-adding
+                // the segment preceding the period into the end of the period. If a short pitch
+                // period landed in a momentary quiet dip at the end of history, widen to the
+                // ~10 ms fallback period so the template preserves the recent energy level.
+                let build_template = |tmpl_all: &mut [f32], lag: usize| -> f32 {
+                    let tmpl = &mut tmpl_all[c * MAX_LAG..c * MAX_LAG + lag];
+                    for (k, slot) in tmpl.iter_mut().enumerate() {
+                        *slot = hist[(hist_len - lag + k) * CHANNELS + c];
+                    }
+                    let overlap = (lag / 2).min(PLC_MAX_OVERLAP).min(hist_len - lag);
+                    for j in 0..overlap {
+                        let g = ramp(j, overlap);
+                        let b = hist[(hist_len - overlap + j) * CHANNELS + c];
+                        let a = hist[(hist_len - lag - overlap + j) * CHANNELS + c];
+                        tmpl[lag - overlap + j] = b * (1.0 - g) + a * g;
+                    }
+                    mean_square(tmpl)
+                };
+
+                let mut tmpl_energy = build_template(&mut self.plc_template, lag);
+                let fallback_lag = PLC_FALLBACK_LAG.min(hist_len);
+                if tmpl_energy < last_10ms * 0.25 && lag != fallback_lag {
+                    lag = fallback_lag;
+                    pitched = false;
+                    tmpl_energy = build_template(&mut self.plc_template, lag);
+                }
+
+                // If fallback activated on a later frame of a burst after libopus had already
+                // decayed far below the pre-loss level, match the template gain gently toward the
+                // expected pre-loss decay envelope (capped at +12 dB and below full scale) so the
+                // burst stays audible without clipping.
+                let mut init_gain = 1.0f32;
+                if expected_pre > silence_threshold && tmpl_energy > silence_threshold {
+                    let target_energy = expected_pre.max(last_10ms);
+                    if tmpl_energy < target_energy * 0.5 {
+                        init_gain = (target_energy / tmpl_energy).sqrt().min(4.0);
+                        let peak = self.plc_template[c * MAX_LAG..c * MAX_LAG + lag]
+                            .iter()
+                            .fold(0.0f32, |m, s| m.max(s.abs()));
+                        if peak > 1e-6 {
+                            init_gain = init_gain.min(0.99 / peak).max(1.0);
+                        }
+                    }
+                }
+
+                self.plc_active[c] = true;
+                self.plc_lag[c] = lag;
+                self.plc_phase[c] = 0;
+                self.plc_gain[c] = init_gain;
+                self.plc_tmpl_energy[c] = tmpl_energy;
+                entry_fade = true;
+                entry_pitched = pitched;
+            }
+
+            let lag = self.plc_lag[c];
+            let tmpl = &self.plc_template[c * MAX_LAG..c * MAX_LAG + lag];
+            let mut phase = self.plc_phase[c];
+            let mut gain = self.plc_gain[c];
+
+            if entry_fade {
+                let edge = PLC_ENTRY_FADE.min(len);
+                let orig_entry_ms = channel_mean_square(after_out, 0, edge, c);
+                let orig_entry_active = orig_entry_ms > last_10ms * 0.1;
+                for i in 0..len {
+                    let synth = tmpl[phase] * gain;
+                    phase += 1;
+                    if phase == lag {
+                        phase = 0;
+                    }
+                    gain *= PLC_STEP_DECAY;
+                    let dst = &mut after_out[i * CHANNELS + c];
+                    if i < edge {
+                        if orig_entry_active {
+                            let g = ramp(i, edge);
+                            *dst = *dst * (1.0 - g) + synth * g;
+                        } else if !entry_pitched && i < hist_len {
+                            let g = ramp(i, edge);
+                            let mirror = hist[(hist_len - 1 - i) * CHANNELS + c];
+                            *dst = mirror * (1.0 - g) + synth * g;
+                        } else {
+                            *dst = synth;
+                        }
+                    } else {
+                        *dst = synth;
+                    }
+                }
+            } else {
+                for i in 0..len {
+                    after_out[i * CHANNELS + c] = tmpl[phase] * gain;
+                    phase += 1;
+                    if phase == lag {
+                        phase = 0;
+                    }
+                    gain *= PLC_STEP_DECAY;
+                }
+            }
+
+            self.plc_phase[c] = phase;
+            self.plc_gain[c] = gain;
+            self.merge_pending[c] = true;
+        }
+    }
+
+    /// Crossfades the extrapolated continuation of any fallback-synthesized concealment channels
+    /// into the start of a newly decoded or FEC-recovered frame, eliminating both boundary clicks
+    /// and libopus's zeroed 2.5 ms MDCT overlap notch. If the first real non-DTX frame after a
+    /// zeroed burst still decodes collapsed (due to CELT inter-frame band-energy prediction from
+    /// zeroed state), bridges that single frame and merges on the next frame.
+    fn apply_merge(&mut self, offset: usize, samples: usize, dtx: bool) {
+        for c in 0..CHANNELS {
+            if !self.merge_pending[c] {
+                self.plc_active[c] = false;
+                self.merge_extended[c] = false;
+                continue;
+            }
+            let lag = self.plc_lag[c];
+            if lag == 0 || samples == 0 {
+                self.merge_pending[c] = false;
+                self.plc_active[c] = false;
+                self.merge_extended[c] = false;
+                continue;
+            }
+
+            let expected_ms = self.plc_tmpl_energy[c] * self.plc_gain[c] * self.plc_gain[c];
+            let decoded_tail_ms =
+                channel_mean_square(&self.output, offset + samples / 2, offset + samples, c);
+            if !dtx
+                && !self.merge_extended[c]
+                && expected_ms > self.silence_threshold
+                && decoded_tail_ms < expected_ms * PLC_COLLAPSE_RATIO
+            {
+                let tmpl = &self.plc_template[c * MAX_LAG..c * MAX_LAG + lag];
+                let mut phase = self.plc_phase[c];
+                let mut gain = self.plc_gain[c];
+                for i in 0..samples {
+                    self.output[(offset + i) * CHANNELS + c] = tmpl[phase] * gain;
+                    phase += 1;
+                    if phase == lag {
+                        phase = 0;
+                    }
+                    gain *= PLC_STEP_DECAY;
+                }
+                self.plc_phase[c] = phase;
+                self.plc_gain[c] = gain;
+                self.merge_extended[c] = true;
+                self.plc_active[c] = false;
+                continue;
+            }
+
+            self.merge_pending[c] = false;
+            self.plc_active[c] = false;
+            self.merge_extended[c] = false;
+            let merge_len = PLC_MERGE.min(samples);
+            let tmpl = &self.plc_template[c * MAX_LAG..c * MAX_LAG + lag];
+            let mut phase = self.plc_phase[c];
+            let mut gain = self.plc_gain[c];
+            for i in 0..merge_len {
+                let cont = tmpl[phase] * gain;
+                phase += 1;
+                if phase == lag {
+                    phase = 0;
+                }
+                gain *= PLC_STEP_DECAY;
+                let g = ramp(i, merge_len);
+                let dst = &mut self.output[(offset + i) * CHANNELS + c];
+                *dst = cont * (1.0 - g) + *dst * g;
+            }
         }
     }
 
@@ -1982,7 +2295,8 @@ impl PlayoutStream {
             self.note_loss(at);
             self.counters.concealed += samples as u64;
             self.last_was_dtx = false;
-            self.conceal_into(offset, samples);
+            self.conceal_with_fallback(offset, samples);
+            self.conceal_run += samples;
             return Some(Decoded {
                 offset,
                 samples,
@@ -1996,6 +2310,9 @@ impl PlayoutStream {
         if self.faded {
             fade_in(&mut self.output[range.clone()], FADE_IN);
             self.faded = false;
+            self.reset_plc_fallback();
+        } else {
+            self.apply_merge(offset, samples, dtx);
         }
         Some(Decoded {
             offset,

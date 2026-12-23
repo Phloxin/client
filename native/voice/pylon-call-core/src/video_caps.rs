@@ -438,6 +438,11 @@ mod tests {
             stated_set(false, Some(&probe)),
             VideoSet::Decoded(vec!["H264", "VP9"])
         );
+        // An output that needs no surface of a GPU's takes what software decodes.
+        assert_eq!(
+            stated_set(false, Some(&pylon_media::video::decode::probe_software())),
+            VideoSet::Decoded(vec!["H264", "H264High", "VP9", "AV1"])
+        );
         let no_surfaces = DecodeProbe {
             surfaces: false,
             ..probe

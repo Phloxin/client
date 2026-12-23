@@ -18,16 +18,22 @@ use super::{
     DecodeFailure, DecodeNotice, DecodePolicy, DecodeStage, DecodedFrame, DecoderInfo, GpuDevice, Rect, SINK_SURFACES,
     SurfaceLayout,
     TestFailure,
-    decoder::{Software, TestHardware},
+    decoder::{Software, TestHardware, frames_generation, number_frames_context},
     tests::{annex_b_packets, clip, decoder, ivf_frames},
 };
 use crate::{
     LayerSpan, PlayedClocks, ReceivedFrame, RecvCodec, SenderReports, SinkId,
     video::{
-        ffi::{Frame, Packet, check},
+        ffi::{Buffer, Frame, Packet, check},
         present::{Follow, FrameOutput, PictureSender, PresentedFrame, Presenter, SyncInputs},
     },
 };
+
+#[cfg(target_os = "linux")]
+mod nvidia;
+mod size_changes;
+#[cfg(target_os = "linux")]
+mod slow_frees;
 
 const SINK: SinkId = SinkId(7);
 /// Longer than anything here takes: a wait that runs out is a failure.
@@ -392,10 +398,10 @@ fn sizes_off_key_pictures() -> Vec<(u32, u32)> {
     sizes
 }
 
-// Only where the build links libvpx: the Windows FFmpeg build has no libvpx decoder. That FFmpeg's
-// own VP9 decoder gives libvpx's pictures is a property of FFmpeg's decoder and holds on every
-// system; the stage's software pictures against FFmpeg's own decoder are checked everywhere by the
-// test after this one.
+// Only where the build links libvpx: the Windows FFmpeg build has no libvpx decoder, and on Linux
+// this returns early where FFmpeg was built without one. That FFmpeg's own VP9 decoder gives
+// libvpx's pictures is a property of FFmpeg's decoder and holds on every system; the stage's
+// software pictures against FFmpeg's own decoder are checked everywhere by the test after this one.
 #[cfg(target_os = "linux")]
 #[test]
 fn in_software_a_vp9_size_change_on_a_picture_that_is_not_a_key_picture_comes_out_as_libvpx_decodes_it() {
@@ -405,7 +411,10 @@ fn in_software_a_vp9_size_change_on_a_picture_that_is_not_a_key_picture_comes_ou
     let packets: Vec<Vec<u8>> = stream.iter().map(|(_, data)| data.clone()).collect();
     // libvpx is VP9's reference decoder: FFmpeg's own predicts from references of another size by
     // scaling them, and must give the same pictures.
-    assert!(super::decoder::has_decoder(c"libvpx-vp9"), "this FFmpeg has no libvpx VP9 decoder");
+    if !super::decoder::has_decoder(c"libvpx-vp9") {
+        eprintln!("skipped the comparison with libvpx: this FFmpeg has no libvpx VP9 decoder");
+        return;
+    }
     let libvpx = reference(c"libvpx-vp9", &packets);
     let sizes: Vec<(u32, u32)> = libvpx.iter().map(|got| got.as_ref().map(|(w, h, _)| (*w, *h)).expect("a picture for each frame")).collect();
     assert_eq!(sizes, sizes_off_key_pictures());
@@ -953,6 +962,162 @@ fn a_hardware_decoder_that_refuses_the_stream_gives_way_on_the_same_key_picture(
 }
 
 #[test]
+fn a_key_picture_that_hardware_refuses_comes_out_of_a_software_decode_longer_than_a_hardware_decode_may_take() {
+    let packets = ivf("vp9-profile0-320x180.ivf");
+    let want = reference(c"vp9", &packets);
+    for at_opening in [false, true] {
+        let test = Arc::new(TestHardware::default());
+        let device = GpuDevice::memory_with_hardware(SurfaceLayout::Linear, test.clone());
+        let mut rig = rig_on(RecvCodec::Vp9, 2, device.clone(), true);
+        let refuse = if at_opening { &test.refuse_open } else { &test.refuse_stream };
+        refuse.store(true, Ordering::Release);
+        // Taken in the decoder that decodes the picture: the software one.
+        test.stall_ms.store(400, Ordering::Release);
+        rig.send(true, 0, &packets[0]);
+        let picture = match rig.pictures.recv_timeout(WAIT) {
+            Ok(picture) => picture,
+            Err(e) => panic!("refused at opening {at_opening}: no picture ({e:?}), told {:?}", rig.notices()),
+        };
+        assert_eq!(picture.rtp_time, 0);
+        assert!(picture.decode_time >= Duration::from_millis(400), "{:?}", picture.decode_time);
+        assert!(bytes(&picture) == want[0].clone().unwrap().2);
+        drop(picture);
+        rig.send(false, 1, &packets[1]);
+        assert!(bytes(&rig.picture()) == want[1].clone().unwrap().2);
+        assert_eq!(told(rig.notices()), vec![opened("vp9", false)], "no key frame asked for");
+        assert_eq!(rig.stage.stats().frames_dropped_decode, 0);
+        assert!(!device.stuck());
+        rig.stage.stop();
+    }
+}
+
+/// The decoder and the video layer share one D3D11 device and the lock of its context: a layer that
+/// draws for longer than a picture waits for the lock costs that picture, nothing more.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_direct_hardware_picture_that_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_no_key_frame_is_asked_for() {
+    let packets = h264("h264-constrained-baseline-320x180.h264");
+    let device = match GpuDevice::open_native(SurfaceLayout::DriverDefault, &super::DecodeAdapter::System) {
+        Ok(device) => device,
+        Err(e) => {
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("skipped: a_direct_hardware_picture_that_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_no_key_frame_is_asked_for: no D3D11 device here ({e:?})\n"));
+            return;
+        }
+    };
+    let mut rig = rig_on(RecvCodec::H264, 2, device.clone(), true);
+    for (n, data) in packets.iter().enumerate().take(5) {
+        rig.send(clip_key(n), n, data);
+        assert_eq!(rig.picture().rtp_time, n as u32 * 3000);
+    }
+    let first = told(rig.notices());
+    if !matches!(&first[..], [Told::Opened(_, true)]) {
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("skipped: a_direct_hardware_picture_that_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_no_key_frame_is_asked_for: no hardware H264 decoder here ({first:?})\n"));
+        rig.stage.stop();
+        return;
+    }
+    super::stage::HOLD_THE_CONTEXT_LOCK_MS.store(150, Ordering::Release);
+    rig.send(false, 5, &packets[5]);
+    rig.until(|s| s.frames_decoded == 6);
+    assert_eq!(super::stage::HOLD_THE_CONTEXT_LOCK_MS.load(Ordering::Acquire), 0, "the lock was held");
+    for (n, data) in packets.iter().enumerate().take(12).skip(6) {
+        rig.send(false, n, data);
+        assert_eq!(rig.picture().rtp_time, n as u32 * 3000, "the pictures after it go on");
+    }
+    let stats = rig.stage.stats();
+    assert_eq!((stats.frames_decoded, stats.frames_dropped_late, stats.frames_dropped_decode), (12, 1, 0), "{stats:?}");
+    let after = rig.notices();
+    assert!(after.is_empty(), "{after:?}");
+    assert!(!device.unusable());
+    rig.stage.stop();
+}
+
+/// When a hardware picture is copied into a pool texture, finding the D3D11 context lock held past
+/// its 100 ms wait drops that picture alone without counting a decode failure or asking for a key
+/// frame.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_copied_hardware_picture_that_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_no_key_frame_is_asked_for() {
+    let packets = h264("h264-constrained-baseline-320x180.h264");
+    let device = match GpuDevice::open(SurfaceLayout::DriverDefault) {
+        Ok(device) => device,
+        Err(e) => {
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("skipped: a_copied_hardware_picture_that_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_no_key_frame_is_asked_for: no D3D11 device here ({e:?})\n"));
+            return;
+        }
+    };
+    let mut rig = rig_on(RecvCodec::H264, 2, device.clone(), true);
+    for (n, data) in packets.iter().enumerate().take(5) {
+        rig.send(clip_key(n), n, data);
+        assert_eq!(rig.picture().rtp_time, n as u32 * 3000);
+    }
+    let first = told(rig.notices());
+    if !matches!(&first[..], [Told::Opened(_, true)]) {
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("skipped: a_copied_hardware_picture_that_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_no_key_frame_is_asked_for: no hardware H264 decoder here ({first:?})\n"));
+        rig.stage.stop();
+        return;
+    }
+    let d3d11 = device.d3d11().expect("D3D11 device");
+    d3d11.hold_next_copy_lock(150);
+    rig.send(false, 5, &packets[5]);
+    rig.until(|s| s.frames_decoded == 6);
+    assert_eq!(d3d11.copy_lock_hold_pending(), 0, "the lock was held");
+    assert!(d3d11.try_with_context(Duration::from_secs(2), |_| ()).is_some(), "the context lock was released");
+    for (n, data) in packets.iter().enumerate().take(12).skip(6) {
+        rig.send(false, n, data);
+        assert_eq!(rig.picture().rtp_time, n as u32 * 3000, "the pictures after it go on");
+    }
+    let stats = rig.stage.stats();
+    assert_eq!((stats.frames_decoded, stats.frames_dropped_late, stats.frames_dropped_decode), (12, 1, 0), "{stats:?}");
+    let after = rig.notices();
+    assert!(after.is_empty(), "{after:?}");
+    assert!(!device.unusable());
+    rig.stage.stop();
+}
+
+/// When a software picture's upload finds the D3D11 context lock held past its 100 ms wait after
+/// mapping its staging texture, that picture alone is dropped, the mapped staging texture is
+/// discarded, and later pictures upload cleanly on a fresh staging texture.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_software_picture_whose_upload_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_later_uploads_go_on() {
+    let packets = ivf("vp9-profile0-320x180.ivf");
+    let want = reference(c"vp9", &packets);
+    let device = match GpuDevice::open(SurfaceLayout::DriverDefault) {
+        Ok(device) => device,
+        Err(e) => {
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("skipped: a_software_picture_whose_upload_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_later_uploads_go_on: no D3D11 device here ({e:?})\n"));
+            return;
+        }
+    };
+    let mut rig = rig_on(RecvCodec::Vp9, 2, device.clone(), false);
+    for (n, data) in packets.iter().enumerate().take(5) {
+        rig.send(clip_key(n), n, data);
+        let picture = rig.picture();
+        assert_eq!(picture.rtp_time, n as u32 * 3000);
+        assert!(bytes(&picture) == want[n].clone().unwrap().2, "picture {n}");
+    }
+    assert_eq!(told(rig.notices()), vec![opened("vp9", false)]);
+    let d3d11 = device.d3d11().expect("D3D11 device");
+    d3d11.hold_next_upload_lock(150);
+    rig.send(false, 5, &packets[5]);
+    rig.until(|s| s.frames_decoded == 6);
+    assert_eq!(d3d11.upload_lock_hold_pending(), 0, "the lock was held");
+    assert!(d3d11.try_with_context(Duration::from_secs(2), |_| ()).is_some(), "the context lock was released");
+    for (n, data) in packets.iter().enumerate().take(12).skip(6) {
+        rig.send(false, n, data);
+        let picture = rig.picture();
+        assert_eq!(picture.rtp_time, n as u32 * 3000, "the pictures after it go on");
+        assert!(bytes(&picture) == want[n].clone().unwrap().2, "picture {n}");
+    }
+    let stats = rig.stage.stats();
+    assert_eq!((stats.frames_decoded, stats.frames_dropped_late, stats.frames_dropped_decode), (12, 1, 0), "{stats:?}");
+    let after = rig.notices();
+    assert!(after.is_empty(), "{after:?}");
+    assert!(!device.unusable());
+    rig.stage.stop();
+}
+
+#[test]
 fn three_hardware_failures_in_a_row_give_way_to_software_from_the_next_key_picture() {
     let packets = ivf("vp9-profile0-320x180.ivf");
     let want = reference(c"vp9", &packets);
@@ -1012,6 +1177,23 @@ fn a_hardware_decode_that_does_not_return_in_time_gives_way_to_software_on_a_new
     // The stuck picture never came out: it is neither decoded nor dropped as late.
     let stats = rig.until(|s| s.frames_decoded == 2);
     assert_eq!((stats.frames_dropped_late, stats.surfaces_held), (0, 1), "{stats:?}");
+    rig.stage.stop();
+}
+
+#[test]
+fn a_picture_a_hardware_decoder_does_not_give_back_in_time_is_counted_as_dropped() {
+    let packets = ivf("vp9-profile0-320x180.ivf");
+    let (mut rig, test) = rig_with_hardware(RecvCodec::Vp9);
+    rig.send(true, 0, &packets[0]);
+    drop(rig.picture());
+    test.stall_ms.store(600, Ordering::Release);
+    rig.send(false, 1, &packets[1]);
+    // Skipped: only a key picture goes to software.
+    rig.send(false, 2, &packets[2]);
+    rig.send(true, 30, &packets[30]);
+    drop(rig.picture());
+    let stats = rig.until(|s| s.frames_decoded == 2);
+    assert_eq!(stats.frames_dropped_decode, 2, "{stats:?}");
     rig.stage.stop();
 }
 
@@ -1498,4 +1680,130 @@ fn decoder_worker_panic_is_caught_and_fails_only_that_sink() {
         "expected caught worker panic failure, got {got:?}"
     );
     rig.stage.stop();
+}
+
+/// The generation the stage gives `frame`.
+fn generation_of(frame: &Frame) -> Option<u64> {
+    // SAFETY: the frame is valid.
+    frames_generation(unsafe { &*frame.0 })
+}
+
+/// A frame with a reference of its own to the frames context `frames`, as `av_hwframe_get_buffer`
+/// gives each picture.
+fn frame_of(frames: &Buffer) -> Frame {
+    let frame = Frame::alloc().unwrap();
+    // SAFETY: the frame is empty and owns the new reference.
+    unsafe { (*frame.0).hw_frames_ctx = frames.new_ref() };
+    frame
+}
+
+/// A frames context with nothing behind it, made in `memory` as a decoder's format setup makes one.
+///
+/// # Safety
+/// `memory` outlives the context and holds no other one that is still referred to.
+unsafe fn frames_context_in(memory: *mut ff::AVHWFramesContext) -> Buffer {
+    unsafe extern "C" fn keep(_: *mut std::ffi::c_void, _: *mut u8) {}
+    // SAFETY: the memory is a whole context, valid when all zero, and is not freed by FFmpeg.
+    unsafe {
+        memory.write(std::mem::zeroed());
+        let frames = Buffer(ff::av_buffer_create(memory.cast(), std::mem::size_of::<ff::AVHWFramesContext>(), Some(keep), std::ptr::null_mut(), 0));
+        assert!(!frames.0.is_null());
+        number_frames_context(&frames);
+        frames
+    }
+}
+
+#[test]
+fn pictures_with_references_of_their_own_to_one_frames_context_are_of_one_generation() {
+    let mut memory = Box::new(std::mem::MaybeUninit::uninit());
+    // SAFETY: the memory outlives the context, the only one made in it.
+    let frames = unsafe { frames_context_in(memory.as_mut_ptr()) };
+    let (one, two) = (frame_of(&frames), frame_of(&frames));
+    // SAFETY: both frames are valid.
+    assert_ne!(unsafe { (*one.0).hw_frames_ctx }, unsafe { (*two.0).hw_frames_ctx }, "each picture has a reference of its own");
+    let got = [&one, &two].map(generation_of);
+    assert!(got[0].is_some());
+    assert_eq!(got[0], got[1]);
+}
+
+#[test]
+fn a_frames_context_made_at_the_address_of_a_freed_one_is_of_a_new_generation() {
+    let mut memory = Box::new(std::mem::MaybeUninit::uninit());
+    let mut got = Vec::new();
+    let mut at = Vec::new();
+    for _ in 0..2 {
+        // SAFETY: the memory outlives both contexts, and the first is gone when the second is made.
+        let frames = unsafe { frames_context_in(memory.as_mut_ptr()) };
+        // SAFETY: the reference is valid.
+        at.push(unsafe { (*frames.0).data });
+        got.push(generation_of(&frame_of(&frames)));
+    }
+    assert_eq!(at[0], at[1]);
+    assert!(got[0].is_some() && got[1].is_some());
+    assert_ne!(got[0], got[1]);
+}
+
+/// Freed as FFmpeg frees one, at a change of picture size and with its decoder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_numbered_frames_context_asked_in_one_layout_keeps_its_number_and_can_be_freed() {
+    let mut memory = Box::new(std::mem::MaybeUninit::<ff::AVHWFramesContext>::uninit());
+    // SAFETY: both contexts are valid when all zero and outlive every use; the modifiers are asked
+    // for before the context is numbered, as a decoder's format setup does, and `free` runs once,
+    // as FFmpeg runs it, with the device's own part still there.
+    unsafe {
+        let frames = frames_context_in(memory.as_mut_ptr());
+        let mut hardware: ff::AVVAAPIFramesContext = std::mem::zeroed();
+        let context = (*frames.0).data as *mut ff::AVHWFramesContext;
+        (*context).user_opaque = std::ptr::null_mut();
+        (*context).hwctx = (&raw mut hardware).cast();
+        crate::video::linux::va::ask_modifiers(context, SurfaceLayout::Linear.modifiers());
+        assert_eq!(hardware.nb_attributes, 1);
+        number_frames_context(&frames);
+        assert!(generation_of(&frame_of(&frames)).is_some());
+        (*context).free.expect("the modifiers are freed with the context")(context);
+    }
+}
+
+/// The generations of the surfaces of `packets`' pictures, `rounds` times over through one stage
+/// whose fake hardware decoder's pictures refer to frames contexts, with the three newest pictures
+/// held as a screen holds them: how many pictures came out, and each change of generation.
+fn generations_through_the_stage(codec: RecvCodec, packets: &[Vec<u8>], rounds: usize) -> (usize, Vec<u64>) {
+    let test = Arc::new(TestHardware::default());
+    test.frames_contexts.store(true, Ordering::Release);
+    let rig = rig_on(codec, 2, GpuDevice::memory_with_hardware(SurfaceLayout::Linear, test), true);
+    let mut held = std::collections::VecDeque::new();
+    let mut generations = Vec::new();
+    let mut pictures = 0;
+    for n in 0..rounds * packets.len() {
+        rig.send(clip_key(n % packets.len()), n, &packets[n % packets.len()]);
+        let picture = rig.picture();
+        pictures += 1;
+        generations.push(picture.surface.pool_generation());
+        held.push_back(picture);
+        if held.len() > 3 {
+            held.pop_front();
+        }
+    }
+    assert!(rig.notices().iter().all(|n| matches!(n, DecodeNotice::Opened { decoder: DecoderInfo { hardware: true, .. }, .. })));
+    rig.stage.stop();
+    generations.dedup();
+    (pictures, generations)
+}
+
+#[test]
+fn three_hundred_pictures_of_one_frames_context_are_of_one_generation() {
+    let clips = [(RecvCodec::Vp9, ivf("vp9-profile0-320x180.ivf")), (RecvCodec::H264, h264("h264-constrained-baseline-320x180.h264"))];
+    let got = clips.map(|(codec, packets)| {
+        let (pictures, generations) = generations_through_the_stage(codec, &packets, 5);
+        (codec, pictures, generations.len())
+    });
+    assert_eq!(got, [(RecvCodec::Vp9, 300, 1), (RecvCodec::H264, 300, 1)], "(codec, pictures, generations)");
+}
+
+#[test]
+fn a_change_of_picture_size_is_one_change_of_generation() {
+    let packets = h264("h264-size-change-320x180-to-256x144.h264");
+    let (pictures, generations) = generations_through_the_stage(RecvCodec::H264High, &packets, 1);
+    assert_eq!((pictures, generations.len()), (60, 2), "(pictures, generations)");
 }

@@ -68,6 +68,24 @@ impl ToneAudioSource {
     }
 }
 
+/// Clock and wait seam so pacing and packet content can be tested without real-time scheduling.
+trait ToneClock {
+    fn now(&self) -> Instant;
+    fn wait_until(&mut self, at: Instant, control: &AudioControl) -> bool;
+}
+
+struct RealClock;
+
+impl ToneClock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wait_until(&mut self, at: Instant, control: &AudioControl) -> bool {
+        wait_until(at, control)
+    }
+}
+
 /// Sleeps until `at` in short steps. False if the source was stopped meanwhile.
 fn wait_until(at: Instant, control: &AudioControl) -> bool {
     loop {
@@ -78,7 +96,7 @@ fn wait_until(at: Instant, control: &AudioControl) -> bool {
         if now >= at {
             return true;
         }
-        std::thread::sleep((at - now).min(Duration::from_millis(10)));
+        crate::wait::sleep_for((at - now).min(Duration::from_millis(10)));
     }
 }
 
@@ -86,8 +104,8 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-impl AudioSource for ToneAudioSource {
-    fn run(&mut self, mut sink: AudioFrameSink, control: &AudioControl) {
+impl ToneAudioSource {
+    fn run_with_clock(&mut self, mut sink: AudioFrameSink, control: &AudioControl, clock: &mut impl ToneClock) {
         let samples = control.frame_samples();
         let settings = control.opus_settings();
         let channels = usize::from(settings.channels);
@@ -102,14 +120,14 @@ impl AudioSource for ToneAudioSource {
         tracing::info!(libopus = %opus::version(), bitrate = control.bitrate(), ptime_ms = control.ptime_ms(), channels, dtx = settings.dtx, hz = self.hz, on_ms = self.on_samples * 1000 / u64::from(SAMPLE_RATE), "tone audio source");
         // The source starts once the transport connects, after the epoch: from the frame due then
         // on, so the pulses stay on the epoch's seconds.
-        let elapsed = Instant::now().saturating_duration_since(self.epoch).as_nanos() as u64;
+        let elapsed = clock.now().saturating_duration_since(self.epoch).as_nanos() as u64;
         let mut after_stale = false;
         for n in elapsed / frame_ns.. {
             let at = self.epoch + Duration::from_nanos(n * frame_ns);
-            if !wait_until(at + self.delay, control) {
+            if !clock.wait_until(at + self.delay, control) {
                 return;
             }
-            let began = Instant::now();
+            let began = clock.now();
             // A thread that woke too late skips ahead, as the capture's framer does.
             if began.saturating_duration_since(at) > STALE {
                 after_stale = true;
@@ -118,6 +136,7 @@ impl AudioSource for ToneAudioSource {
             }
             let pcm = self.pcm(n * u64::from(samples), samples, channels);
             let silence = pcm.iter().all(|s| *s == 0.0);
+            let encode_began = Instant::now();
             let data = match encoder.set_loss_perc(control.loss_perc()).and_then(|()| encoder.encode(&pcm)) {
                 Ok(data) => data,
                 Err(error) => {
@@ -125,7 +144,7 @@ impl AudioSource for ToneAudioSource {
                     return;
                 }
             };
-            let encode_ms = ms(began.elapsed());
+            let encode_ms = ms(encode_began.elapsed());
             control.update_report(|report| {
                 report.encode_ms.push(encode_ms);
                 report.capture_delay_ms.push(ms(began.saturating_duration_since(at)));
@@ -136,6 +155,12 @@ impl AudioSource for ToneAudioSource {
                 return;
             }
         }
+    }
+}
+
+impl AudioSource for ToneAudioSource {
+    fn run(&mut self, sink: AudioFrameSink, control: &AudioControl) {
+        self.run_with_clock(sink, control, &mut RealClock);
     }
 }
 
@@ -168,22 +193,42 @@ mod tests {
         assert_eq!(pulse().pcm(5 * 48_000 + 960, 480, CHANNELS), pulse().pcm(960, 480, CHANNELS));
     }
 
+    struct FakeClock {
+        now: Instant,
+        max_waits: usize,
+        waits: usize,
+    }
+
+    impl ToneClock for FakeClock {
+        fn now(&self) -> Instant {
+            self.now
+        }
+
+        fn wait_until(&mut self, at: Instant, control: &AudioControl) -> bool {
+            if self.waits >= self.max_waits || control.stopped() {
+                return false;
+            }
+            self.waits += 1;
+            if at > self.now {
+                self.now = at;
+            }
+            true
+        }
+    }
+
     #[test]
     fn the_tone_sends_50_packets_a_second_that_decode_to_the_pulse() {
         let control = Arc::new(AudioControl::new(128_000, 20));
         let (sink, frames, dropped) = audio_frame_channel(64);
         let epoch = Instant::now();
-        let running = {
-            let control = control.clone();
-            std::thread::spawn(move || ToneAudioSource::new(epoch).run(sink, &control))
-        };
-        let packets: Vec<EncodedAudioFrame> = (0..60).map(|_| frames.recv_timeout(Duration::from_secs(2)).expect("a packet")).collect();
-        let elapsed = epoch.elapsed();
-        control.stop();
-        running.join().unwrap();
+        let mut clock = FakeClock { now: epoch, max_waits: 60, waits: 0 };
+        ToneAudioSource::new(epoch).run_with_clock(sink, &control, &mut clock);
+        let packets: Vec<EncodedAudioFrame> = frames.try_iter().collect();
+        assert_eq!(packets.len(), 60);
+        let elapsed = clock.now - epoch;
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
-        // 60 packets take 1.18 s (the first is due at once): 50 a second, on time.
-        assert!(elapsed >= Duration::from_millis(1180) && elapsed < Duration::from_millis(1400), "{elapsed:?}");
+        // 60 packets take 1.18 s on virtual time (the first is due at once): 50 a second, on time.
+        assert_eq!(elapsed, Duration::from_millis(1180));
         for (n, packet) in packets.iter().enumerate() {
             assert_eq!(packet.capture_time - epoch, Duration::from_millis(20 * n as u64));
             assert_eq!(packet.samples, 960);
@@ -294,15 +339,14 @@ mod tests {
         let control = Arc::new(AudioControl::with_settings(settings));
         let (sink, frames, _) = audio_frame_channel(128);
         let epoch = Instant::now();
-        let running = {
-            let control = control.clone();
-            std::thread::spawn(move || ToneAudioSource::new(epoch).beeps(440.0, Duration::from_millis(300)).run(sink, &control))
-        };
-        let packets: Vec<EncodedAudioFrame> = (0..60).map(|_| frames.recv_timeout(Duration::from_secs(2)).expect("a packet")).collect();
-        control.stop();
-        running.join().unwrap();
+        let mut clock = FakeClock { now: epoch, max_waits: 60, waits: 0 };
+        ToneAudioSource::new(epoch).beeps(440.0, Duration::from_millis(300)).run_with_clock(sink, &control, &mut clock);
+        let packets: Vec<EncodedAudioFrame> = frames.try_iter().collect();
+        assert_eq!(packets.len(), 60);
         let mut decoder = OpusDecoder::new();
-        for (n, packet) in packets.iter().enumerate() {
+        for (i, packet) in packets.iter().enumerate() {
+            let n = ((packet.capture_time - epoch).as_nanos() / 20_000_000) as usize;
+            assert_eq!(n, i);
             assert_eq!(packet.samples, 960);
             let beeping = n % 50 < 15;
             assert_eq!(packet.silence, !beeping, "packet {n}");

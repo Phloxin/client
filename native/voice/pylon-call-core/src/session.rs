@@ -16,33 +16,40 @@
 // is not found dead: new sessions made along the way do not end it. Its backoff grows and its
 // give-up clock runs until then; at the give-up the stay ends, whatever is under way.
 //
+// Our share and our camera are part of the session too (`sending`). A resume keeps them as it keeps
+// the microphone, a new session has them published anew, a confirmed move to another channel ends
+// them. What goes wrong with one of them never ends the session.
+//
 // Nothing the loop awaits holds the event socket's heartbeat, which runs in a task of its own
 // (`events`), nor waits on a device, whose opens run on threads of their own (`audio`).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, VecDeque},
     future::{Future, pending},
     net::SocketAddr,
     path::PathBuf,
-    time::{Duration, Instant as StdInstant},
+    time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH},
 };
 
 use pylon_media::{
-    MicEvent,
+    MicEvent, SinkId,
     video::{
-        decode::DecodeProbe,
-        watch::{GPU_DEADLINE, open_error_within},
+        decode::{DecodeAdapter, DecodeProbe, probe_software},
+        watch::{GPU_DEADLINE, open_error_within, probe_within},
     },
 };
-use pylon_voice_audio::{AudioEvent, EchoReference, VoiceAudio};
+use pylon_voice_audio::{
+    AudioEvent, Device, DeviceLists, Devices as AudioBackend, EchoReference, InputMode, Profile,
+    Settings as MicSettings, VoiceAudio,
+};
 use pylon_voice_signal::{
-    Attempt, ChannelSnapshot, ErrorObject, Handled, LocalId, Loss, Next, Outcome, Plan, Recovery,
-    Request, RequestMatcher, Resumable, ServerMessage, Snowflake, Socket, StreamKey, Ticket,
-    Verdict, VoiceChannelState, classify_close, decode_frame,
+    Attempt, ChannelSnapshot, ErrorObject, GroupEvent, Handled, LocalId, Loss, Next, Outcome, Plan,
+    Recovery, Request, RequestMatcher, Resumable, ServerMessage, Snowflake, Socket, StreamKey,
+    Ticket, Verdict, VoiceChannelState, classify_close, decode_frame,
     events::{
-        self, Channel, ErrorData, EventFrame, Identified, Ready, StreamWatching, VoiceState,
-        VoiceTicket, VoiceTicketError, find_voice_channel, is_ticket_request_op, op,
-        voice_socket_url, voice_ticket_error,
+        self, CallRingEnded, Channel, ChannelType, ErrorData, EventFrame, Ready, ReadyRing,
+        ReadyStream, StreamWatching, VoiceState, VoiceTicket, VoiceTicketError,
+        find_callable_channel, is_ticket_request_op, op, voice_socket_url, voice_ticket_error,
     },
     life::{self, ESTABLISH_TIMEOUT, RESUME_TIMEOUT},
     matcher::MatcherError,
@@ -50,31 +57,67 @@ use pylon_voice_signal::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    sync::{mpsc::UnboundedReceiver, watch},
+    sync::{mpsc::UnboundedReceiver, oneshot, watch},
     time::{Instant, sleep_until, timeout_at},
 };
 use tracing::{debug, error, info, warn};
 
+use self::sending::{Sending, SendingInput, Setup, Sides};
 use crate::{
-    CallCommand, CallEvent, CallEventSink, CallHooks, MemberSummary, QuietGuard,
+    AuthCredential, CallCommand, CallEvent, CallEventSink, CallHooks, MemberSummary, QuietGuard,
+    VideoDevice,
     args::{Join, WatchVideo},
-    audio::{self, MicSetup, event_line},
+    attenuation::{AttenuationController, AttenuationSettings},
+    audio::{self, DeviceNotice, MicSetup, event_line},
+    auth::{AccountSession, ProactiveRefreshGuard},
     dial,
     e2ee::{Call, Effect},
     emit,
-    events::{EventSocket, Received},
-    media::{Media, MediaInput, SharedVideoOutputBuilder, WatchRequest},
+    event_bus::{BusConfig, BusEvent, BusSnapshot, EventBus},
+    media::{Media, MediaInput, SharedVideoOutputBuilder, WatchRequest, decode_adapter},
     mic::{Mic, MicInput, SharedSource},
     net::{self, CLIENT_NAME, Heard, Incoming, Ws},
     path::{Flow, PathWatch},
+    rings::{RING_TICK_INTERVAL_MS, RingNotification, RingTracker},
+    settings::{
+        CaptureSettings, NativeSettings, SettingsFile, capture_echo_reference, capture_input_mode,
+        stored_echo_reference, stored_input_mode,
+    },
     timers::{Pending, Phase, Timer, Timers},
+    transports::TransportBudget,
     video_caps,
+    view_roles::ViewRole,
 };
 
-/// The E2EE frame formats this client names in SetCapabilities: the ones the Electron client's
-/// pylon-e2ee build supports (`Format::SUPPORTED`). The node refuses a client without its own
-/// format, so this has to follow that list.
-const E2EE_FORMATS: &[u8] = &[1];
+mod sending;
+#[cfg(test)]
+mod sending_tests;
+
+/// Returns the current Unix wall-clock timestamp in milliseconds (used for ring deadlines).
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Whether our own `channel_id` going `None` is only the first half of a two-step move into a
+/// private DM call.
+///
+/// DM calls are private, so when moving from a public voice channel into a DM the backend first
+/// broadcasts `channel_id: null` to everyone who could see the old channel (including us), then
+/// immediately sends the DM's `channel_id`. Treating that first update as a kick would wrongly
+/// tear down the call.
+pub(crate) fn is_dm_move_first_half(
+    old_channel: Option<&Snowflake>,
+    new_channel: Option<&Snowflake>,
+    declared_channel: Option<&Snowflake>,
+    declared_is_dm: bool,
+) -> bool {
+    new_channel.is_none()
+        && old_channel.is_some()
+        && declared_channel != old_channel
+        && declared_is_dm
+}
 
 /// How long a pushed voice ticket may take, as the Electron client waits for one.
 const TICKET_WAIT: Duration = Duration::from_secs(10);
@@ -128,7 +171,7 @@ fn ms_between(from: StdInstant, to: StdInstant) -> u64 {
 /// How a long await on the loop ended.
 enum Awaited<T> {
     Done(T),
-    /// Ctrl-C or `--for`: the loop stops at its next turn.
+    /// Ctrl-C, `--for` or the host's `Leave`: the loop stops at its next turn.
     Stopped,
     /// The outage reached its give-up meanwhile.
     GaveUp,
@@ -139,6 +182,7 @@ enum Awaited<T> {
 enum Stop {
     Interrupted,
     TimeUp,
+    Left,
 }
 
 impl Stop {
@@ -146,14 +190,14 @@ impl Stop {
         match self {
             Stop::Interrupted => "interrupted",
             Stop::TimeUp => "--for elapsed",
+            Stop::Left => "told to leave",
         }
     }
 }
 
 /// What the event loop hands on.
 enum Input {
-    Event(EventFrame),
-    EventsClosed(Option<(u16, String)>),
+    Bus(BusEvent),
     Voice(String),
     /// The voice socket closed, with the node's code and reason, or without (a dropped
     /// connection or a read error).
@@ -169,10 +213,12 @@ enum Input {
     Mic(MicEvent),
     /// Something happened to a device stream.
     Device(AudioEvent),
-    /// The microphone chain's speaking decision changed.
-    Speaking,
+    /// The microphone chain's `(sound, talking)` decisions changed.
+    Speaking(bool, bool),
     /// A runtime command from a GUI host.
     Command(CallCommand),
+    /// News of our share, our camera or a look at the system.
+    Sending(SendingInput),
 }
 
 /// Why the voice session can't go on as it is.
@@ -189,21 +235,22 @@ fn broken(reason: impl Into<String>) -> Fault {
     Fault::Lost(Loss::Broken, reason.into())
 }
 
-/// The event socket (its task keeps the heartbeat), the voice socket once there is one, the
-/// receiving and microphone sessions' events once they are open, and what ends the stay on our
-/// side: Ctrl-C and `--for`.
+/// The persistent event bus (reconnecting and keeping the heartbeat), the voice socket once there
+/// is one, the receiving and microphone sessions' events once they are open, and what ends the
+/// stay on our side: Ctrl-C and `--for`.
 struct Link {
-    events: EventSocket,
+    events: EventBus,
+    proactive_refresh: Option<ProactiveRefreshGuard>,
     voice: Option<Ws>,
     /// When the voice socket last brought anything, and how many of the node's pings.
     voice_heard: Heard,
     media: Option<UnboundedReceiver<MediaInput>>,
     mic: Option<UnboundedReceiver<MicEvent>>,
     device: Option<UnboundedReceiver<AudioEvent>>,
-    /// A wake-up for each change of the microphone chain's speaking decision.
-    speaking: Option<UnboundedReceiver<bool>>,
+    /// A wake-up for each change of the microphone chain's `(sound, talking)` decisions.
+    speaking: Option<UnboundedReceiver<(bool, bool)>>,
     /// Runtime commands from a GUI host.
-    commands: Option<UnboundedReceiver<CallCommand>>,
+    commands: Commands,
     interrupt: watch::Receiver<bool>,
     stop_at: Option<Instant>,
     nonces: u64,
@@ -211,34 +258,121 @@ struct Link {
     declared: bool,
 }
 
-pub async fn join_with_hooks(args: Join, password: String, hooks: CallHooks) -> Result<(), String> {
+/// The host's commands. Whatever the call waits for reads them, so that a `Leave` is heard at
+/// once; the others are kept, in order, until the session is there to act on them.
+#[derive(Default)]
+struct Commands {
+    received: Option<UnboundedReceiver<CallCommand>>,
+    kept: VecDeque<CallCommand>,
+    /// `Leave` came: the stay stops as an interrupt stops it.
+    leave: bool,
+}
+
+impl Commands {
+    fn new(received: Option<UnboundedReceiver<CallCommand>>) -> Self {
+        Self {
+            received,
+            ..Self::default()
+        }
+    }
+
+    fn keep(&mut self, command: CallCommand) {
+        match command {
+            CallCommand::Leave => self.leave = true,
+            command => self.kept.push_back(command),
+        }
+    }
+
+    /// Keeps what comes, until a `Leave` does.
+    async fn leave_asked(&mut self) {
+        while !self.leave {
+            match receive_media(&mut self.received).await {
+                Some(command) => self.keep(command),
+                None => self.received = None,
+            }
+        }
+    }
+
+    /// The oldest kept. None once `Leave` came, which goes before all of them.
+    fn next_kept(&mut self) -> Option<CallCommand> {
+        if self.leave {
+            return None;
+        }
+        self.kept.pop_front()
+    }
+}
+
+pub async fn join_with_credential(
+    args: Join,
+    credential: AuthCredential,
+    hooks: CallHooks,
+) -> Result<(), String> {
     let CallHooks {
         video_output,
+        video_device,
         commands,
+        start_muted,
+        start_deafened,
         events,
+        on_refresh_token,
+        settings_path,
         quiet_stdout,
     } = hooks;
+    let host = Host {
+        video_output: video_output.map(|b| std::sync::Arc::new(std::sync::Mutex::new(b))),
+        video_device,
+        events,
+        settings_path,
+        start_muted,
+        start_deafened,
+        machine: Machine::default(),
+    };
     let _quiet = QuietGuard::set(quiet_stdout);
+    // Before the login: what the GPU encodes is asked meanwhile, and is known before a share starts.
+    let sides = Sides::new();
     let mut interrupt = watch_interrupts();
+    let mut commands = Commands::new(commands);
     let tls = net::tls_config();
-    let login = net::login(&tls, &args.host, &args.user, &password);
-    let Some(login) = until_interrupted(&mut interrupt, login).await else {
-        info!("interrupted while logging in");
-        return Ok(());
-    };
-    let login = login?;
-    drop(password);
-    let me = login.client.id.clone();
-    info!(client = %me, user = %args.user, "logged in");
 
-    let url = events::event_socket_url(&args.host);
-    let connecting = net::connect(&tls, &url);
-    let Some(events_ws) = until_interrupted(&mut interrupt, connecting).await else {
-        info!("interrupted while connecting the event socket");
+    let auth_fut = async {
+        match credential {
+            AuthCredential::Password(password) => {
+                AccountSession::login(&tls, &args.host, &args.user, &password, CLIENT_NAME).await
+            }
+            AuthCredential::RefreshToken(token) => {
+                AccountSession::from_refresh_token(&tls, &args.host, token).await
+            }
+        }
+    };
+    let auth_fut = until_interrupted(&mut interrupt, auth_fut);
+    let account = tokio::select! {
+        biased;
+        () = commands.leave_asked() => None,
+        account = auth_fut => account,
+    };
+    let Some(account) = account else {
+        info!("stopped while authenticating");
         return Ok(());
     };
-    let mut link = Link {
-        events: EventSocket::start(events_ws?),
+    let account = account.map_err(|err| format!("login refused: {err}"))?;
+    if let Some(sink) = on_refresh_token {
+        account.set_refresh_token_sink(sink);
+    }
+    let me = account
+        .client()
+        .ok_or_else(|| "authentication answer carried no client record".to_string())?
+        .id;
+    info!(client = %me, user = %args.user, "authenticated");
+
+    let proactive_refresh = Some(account.start_proactive_refresh());
+    let bus = EventBus::start(
+        tls.clone(),
+        account.clone(),
+        BusConfig::for_host(&args.host),
+    );
+    let link = Link {
+        events: bus,
+        proactive_refresh,
         voice: None,
         voice_heard: Heard::now(),
         media: None,
@@ -251,22 +385,88 @@ pub async fn join_with_hooks(args: Join, password: String, hooks: CallHooks) -> 
         nonces: 0,
         declared: false,
     };
-    // From here every way out leaves through `leave`, whatever stopped the session.
+    Box::pin(stay_with(link, &tls, account, &args, &me, host, sides)).await
+}
+
+/// What the host gives a stay, and is told of it.
+struct Host {
+    video_output: Option<SharedVideoOutputBuilder>,
+    video_device: Option<VideoDevice>,
+    events: Option<CallEventSink>,
+    settings_path: Option<PathBuf>,
+    start_muted: bool,
+    start_deafened: bool,
+    machine: Machine,
+}
+
+/// What a join asks of the machine it runs on.
+struct Machine {
+    audio: AudioBackend,
+    /// Asks the GPU an adapter names what it decodes.
+    ask_gpu: AskGpu,
+    #[cfg(test)]
+    feeds: Option<crate::media::tests::Feeds>,
+}
+
+type AskGpu = Box<dyn FnOnce(&DecodeAdapter) -> GpuAnswer + Send>;
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self {
+            audio: AudioBackend::Os,
+            ask_gpu: Box::new(ask_gpu),
+            #[cfg(test)]
+            feeds: None,
+        }
+    }
+}
+
+/// What a GPU said it decodes: nothing when it did not answer in time.
+struct GpuAnswer {
+    probe: Option<DecodeProbe>,
+    /// Why no surface can be made on it, if none can.
+    error: Option<String>,
+}
+
+/// `stay_with` media sides that ask no GPU, for a stay that sends no video.
+#[cfg(test)]
+async fn stay(
+    link: Link,
+    tls: &rustls::ClientConfig,
+    account: AccountSession,
+    args: &Join,
+    me: &Snowflake,
+    host: Host,
+) -> Result<(), String> {
+    stay_with(link, tls, account, args, me, host, Sides::on_the_cpu()).await
+}
+
+/// One stay on an event bus that is starting: every way out leaves through `leave`, whatever
+/// stopped the session. A share and a camera are captured and encoded by `sides`.
+async fn stay_with(
+    mut link: Link,
+    tls: &rustls::ClientConfig,
+    account: AccountSession,
+    args: &Join,
+    me: &Snowflake,
+    host: Host,
+    sides: Sides,
+) -> Result<(), String> {
     let mut channel = None;
-    let video_output = video_output.map(|b| std::sync::Arc::new(std::sync::Mutex::new(b)));
-    let outcome = session(
+    let outcome = Box::pin(session(
         &mut link,
-        &tls,
-        &args,
-        &login.access_token,
-        &me,
+        tls,
+        account,
+        args,
+        me,
         &mut channel,
-        video_output,
-        events,
-    )
+        host,
+        sides,
+    ))
     .await;
-    link.leave(&me).await;
+    link.leave(me).await;
     link.events.close(CLOSE_WAIT).await;
+    drop(link.proactive_refresh.take());
     if let Some(channel) = channel {
         emit(json!({
             "event": "left",
@@ -278,20 +478,19 @@ pub async fn join_with_hooks(args: Join, password: String, hooks: CallHooks) -> 
     outcome
 }
 
-/// Identifies on the event socket, finds the channel (into `found`) and holds its voice session.
+/// Waits for the event bus's initial `Ready`, finds the callable channel (`voice` or `dm`, into
+/// `found`), and holds its voice session.
 #[allow(clippy::too_many_arguments)]
 async fn session(
     link: &mut Link,
     tls: &rustls::ClientConfig,
+    account: AccountSession,
     args: &Join,
-    token: &str,
     me: &Snowflake,
     found: &mut Option<Channel>,
-    video_output: Option<SharedVideoOutputBuilder>,
-    ui_events: Option<CallEventSink>,
+    host: Host,
+    sides: Sides,
 ) -> Result<(), String> {
-    link.send_events(events::identify(token, Some(CLIENT_NAME)))
-        .await?;
     let ready = match link.ready().await? {
         Ok(ready) => ready,
         Err(stop) => {
@@ -299,54 +498,163 @@ async fn session(
             return Ok(());
         }
     };
-    let channel = find_voice_channel(&ready.channels, &args.channel)
-        .ok_or_else(|| format!("no voice channel {:?} on {}", args.channel, args.host))?;
-    info!(channel = %channel.id, name = %channel.name, "voice channel");
+    let channel = find_callable_channel(&ready.channels, &args.channel)
+        .ok_or_else(|| format!("no callable channel {:?} on {}", args.channel, args.host))?;
+    info!(
+        channel = %channel.id,
+        name = %channel.name,
+        kind = ?channel.channel_type,
+        "joining channel"
+    );
     let channel = found.insert(channel.clone());
-    in_channel(
-        link,
-        tls,
-        &ready,
-        me,
-        channel,
-        args,
-        video_output,
-        ui_events,
-    )
-    .await
+    let entered = Box::pin(enter_with(
+        link, tls, account, &ready, me, channel, args, host, sides,
+    ))
+    .await?;
+    let Some((mut voice, ticket)) = entered else {
+        return Ok(());
+    };
+    Box::pin(voice.hold(link, ticket, args.stay)).await
 }
 
-/// Joins `channel`, holds its voice session as `args` ask (how long, the dump, the tone), and
-/// returns once we stop or the stay ends.
+/// `enter_with` media sides that ask no GPU, for a session that sends no video.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-async fn in_channel(
+async fn enter(
     link: &mut Link,
     tls: &rustls::ClientConfig,
+    account: AccountSession,
     ready: &Ready,
     me: &Snowflake,
     channel: &Channel,
     args: &Join,
-    video_output: Option<SharedVideoOutputBuilder>,
-    ui_events: Option<CallEventSink>,
-) -> Result<(), String> {
-    let (stay, dump, tone) = (args.stay, args.dump_opus.clone(), args.tone);
-    // The devices first: one that cannot be opened ends the run before it joins.
-    let mic_setup = args.mic.as_deref().map(|device| MicSetup {
-        device,
-        settings: args.processing,
-        reference: args.echo_reference,
+    host: Host,
+) -> Result<Option<(VoiceSession, VoiceTicket)>, String> {
+    let sides = Sides::on_the_cpu();
+    enter_with(link, tls, account, ready, me, channel, args, host, sides)
+        .await
+        .map(|entered| entered.map(|(voice, ticket)| (*voice, ticket)))
+}
+
+/// Declares us into `channel` with what `args` ask for (the dump, the tone, the devices): the
+/// voice session to open and its ticket, or nothing when we were stopped first.
+#[allow(clippy::too_many_arguments)]
+async fn enter_with(
+    link: &mut Link,
+    tls: &rustls::ClientConfig,
+    account: AccountSession,
+    ready: &Ready,
+    me: &Snowflake,
+    channel: &Channel,
+    args: &Join,
+    host: Host,
+    sides: Sides,
+) -> Result<Option<(Box<VoiceSession>, VoiceTicket)>, String> {
+    let Host {
+        video_output,
+        video_device,
+        events: ui_events,
+        settings_path,
+        start_muted,
+        start_deafened,
+        machine,
+    } = host;
+    let (dump, tone) = (args.dump_opus.clone(), args.tone);
+    let persisted = match &settings_path {
+        Some(path) => match NativeSettings::load(path) {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(path = %path.display(), %err, "failed to load settings.json; using defaults");
+                NativeSettings::default()
+            }
+        },
+        None => NativeSettings::default(),
+    };
+    let master_volume = args.volume.unwrap_or(persisted.audio.master_volume);
+    let mut peer_overrides: HashMap<u64, (f32, bool)> = persisted
+        .per_server
+        .get(&args.host)
+        .map(|srv| {
+            srv.peers
+                .iter()
+                .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, (v.gain, v.muted))))
+                .collect()
+        })
+        .unwrap_or_default();
+    for &(id, gain) in &args.gains {
+        peer_overrides.insert(id, (gain, false));
+    }
+    let stream_overrides: HashMap<u64, (f32, bool)> = persisted
+        .per_server
+        .get(&args.host)
+        .map(|srv| {
+            srv.streams
+                .iter()
+                .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, (v.gain, v.muted))))
+                .collect()
+        })
+        .unwrap_or_default();
+    let initial_gains: HashMap<u64, f32> = peer_overrides
+        .iter()
+        .map(|(&id, &(gain, _))| (id, gain))
+        .collect();
+    let mic_settings = if settings_path.is_some() {
+        persisted.audio.to_capture_settings()
+    } else {
+        args.processing
+    };
+    let echo_reference = if settings_path.is_some() {
+        capture_echo_reference(persisted.audio.echo_reference)
+    } else {
+        args.echo_reference
+    };
+    let input_mode: InputMode = capture_input_mode(persisted.audio.input_mode);
+    let mic_device_str = args.mic.as_deref().or_else(|| {
+        settings_path
+            .as_ref()
+            .map(|_| persisted.audio.input_device.as_str())
     });
-    let opened = audio::open(
+    let speaker_str = args.speaker.as_deref().or_else(|| {
+        settings_path
+            .as_ref()
+            .map(|_| persisted.audio.output_device.as_str())
+    });
+    let self_vs = ready
+        .voice_states
+        .iter()
+        .find(|state| &state.client_id == me);
+    let already = self_vs.and_then(|state| state.channel_id.clone());
+    let server_mute = self_vs.is_some_and(|state| state.server_mute);
+    let server_deaf = self_vs.is_some_and(|state| state.server_deaf);
+    // Told to the microphone as it is made: a command could only follow its first blocks.
+    let muted = silences_microphone(start_muted, start_deafened, server_mute, server_deaf);
+    let mic_setup = mic_device_str.map(|device| MicSetup {
+        device,
+        settings: mic_settings,
+        reference: echo_reference,
+    });
+    // Waits for no device: each is opened on a thread of its own.
+    let opened = audio::open_on(
+        machine.audio,
         mic_setup,
-        args.speaker.as_deref(),
-        args.volume.unwrap_or(1.0),
-        args.gains.iter().copied().collect(),
+        muted,
+        speaker_str,
+        master_volume,
+        initial_gains,
     )?;
-    let (audio, feeder) = (opened.audio, opened.feeder);
+    let (audio, feeder) = (Devices(Some(opened.audio)), opened.feeder);
+    audio.set_input_mode(input_mode);
     link.device = Some(opened.notes);
-    let decodes = (!args.watch.kinds.is_empty())
-        .then(|| probe(&args.watch))
-        .flatten();
+    let decodes = if args.watch.kinds.is_empty() {
+        None
+    } else {
+        let probing = probe(&args.watch, video_device.as_ref(), machine.ask_gpu);
+        let Awaited::Done(decodes) = link.until_stopped(probing, None).await else {
+            info!("stopped before it was known what is decoded here");
+            return Ok(None);
+        };
+        decodes
+    };
     let watch = video_caps::watched(args.watch.clone(), decodes.as_ref());
     if watch.kinds.is_empty() && !args.watch.kinds.is_empty() {
         warn!("nothing is decoded here and nothing is captured: no video is received");
@@ -367,20 +675,15 @@ async fn in_channel(
 
     // The join from no channel mints the first ticket. A join while the backend already has us
     // in voice (another device, an earlier run) mints none, so that one asks with op 14 too.
-    let already = ready
-        .voice_states
-        .iter()
-        .find(|state| &state.client_id == me)
-        .and_then(|state| state.channel_id.clone());
     // Without a tone or a captured microphone there is no microphone: in muted, so nobody waits
-    // on a voice that cannot come. With one, unmuted, so the node lets the microphone through.
-    // Never deafened, since the session receives.
+    // on a voice that cannot come. With one, as the host starts, so that the node lets the
+    // microphone through only when it may be heard.
     let join_nonce = link.nonce();
-    let self_mute = tone.is_none() && captured.is_none();
+    let self_mute = start_muted || tone.is_none() && captured.is_none();
     link.send_events(events::join_voice(
         &channel.id,
         self_mute,
-        false,
+        start_deafened,
         &join_nonce,
     ))
     .await?;
@@ -404,7 +707,7 @@ async fn in_channel(
         Ok(ticket) => ticket,
         Err(stop) => {
             info!("{} before the voice ticket came", stop.describe());
-            return Ok(());
+            return Ok(None);
         }
     };
 
@@ -421,6 +724,12 @@ async fn in_channel(
         }),
         (None, None) => None,
     };
+    let bus_snapshot = BusSnapshot::from_ready(ready);
+    let mut rings = RingTracker::new();
+    let initial_ring_notes = rings.apply_ready(&ready.rings, unix_now_ms(), Some(&channel.id));
+    let ring_tick_at = rings
+        .has_active()
+        .then(|| StdInstant::now() + Duration::from_millis(RING_TICK_INTERVAL_MS));
     if let Some(sink) = &ui_events {
         sink(CallEvent::Joined {
             channel_id: channel.id.as_str().to_string(),
@@ -429,10 +738,38 @@ async fn in_channel(
         });
         sink(CallEvent::AudioState {
             muted: self_mute,
-            deafened: false,
+            deafened: start_deafened,
+            server_muted: server_mute,
+            server_deafened: server_deaf,
         });
+        for note in initial_ring_notes {
+            sink(CallEvent::RingEvent(note));
+        }
     }
-    let mut voice = VoiceSession {
+    let mut attenuation = AttenuationController::new(persisted.audio.attenuation);
+    let now_std = StdInstant::now();
+    for (&sender, &(gain, muted)) in &peer_overrides {
+        let _ = attenuation.set_peer_audio(sender, gain, muted, now_std);
+    }
+    let _ = attenuation.set_deafened(start_deafened || server_deaf, now_std);
+    let sending = Sending::new(Setup {
+        sides,
+        video: persisted.video.clone(),
+        test_sources: args.sends.test_sources,
+        ui: ui_events.clone(),
+        client: client_id,
+        media_via: args.media_via,
+    });
+    let mut voice = Box::new(VoiceSession {
+        host: args.host.clone(),
+        settings_path,
+        settings: persisted,
+        attenuation,
+        account: Some(account),
+        bus_snapshot,
+        rings,
+        ring_tick_at,
+        transports: TransportBudget::new(),
         matcher: RequestMatcher::default(),
         life: Resumable::new(),
         recovery: Recovery::new(),
@@ -440,6 +777,7 @@ async fn in_channel(
         names: names.clone(),
         me: me.clone(),
         channel: channel.id.clone(),
+        declared_channel: Some(channel.id.clone()),
         identify: None,
         capabilities: None,
         ready_at: None,
@@ -448,23 +786,50 @@ async fn in_channel(
         media: Media::new(me.clone(), dump.clone(), feeder)
             .with_media_via(args.media_via)
             .with_watch(watch.clone())
+            .with_device(video_device.clone())
             .with_decoding(decodes.clone())
-            .with_hooks(video_output.clone(), ui_events.clone(), names, false),
+            .with_audio_overrides(
+                master_volume,
+                peer_overrides.clone(),
+                stream_overrides.clone(),
+            )
+            .with_hooks(
+                video_output.clone(),
+                ui_events.clone(),
+                names,
+                start_deafened || server_deaf,
+            ),
         mic: None,
+        sending,
         microphone,
-        audio,
-        echo_reference: args.echo_reference,
+        mic_profile: mic_settings.profile,
+        audio: audio.keep(),
+        echo_reference,
+        input_mode,
+        ptt_active: false,
+        monitoring: false,
+        local_talking: false,
+        master_volume,
+        peer_overrides,
+        stream_overrides,
         dump,
         tls: tls.clone(),
         via: args.voice_via.clone(),
         media_via: args.media_via,
         watch,
+        video_device,
         decodes,
+        regrouping: None,
         watch_nonces: HashMap::new(),
+        watched_streams: BTreeSet::new(),
+        view_roles: HashMap::new(),
+        view_roles_explicit: false,
         video_output,
         ui_events,
         muted: self_mute,
-        deafened: false,
+        deafened: start_deafened,
+        server_mute,
+        server_deaf,
         url: None,
         live: false,
         next: None,
@@ -475,31 +840,94 @@ async fn in_channel(
         sessions: 0,
         timers: Timers::default(),
         acted: Vec::new(),
-    };
+    });
+    voice.emit_stream_directory();
     voice.mic = voice.new_mic();
 
-    let outcome = match voice.open_session(link, ticket).await {
-        Ok(()) => Ok(()),
-        Err(fault) => voice.fault(link, fault).await,
-    };
-    let outcome = match outcome {
-        Ok(()) => voice.run(link, stay).await,
-        Err(error) => Err(error),
-    };
-    voice.shutdown(link).await;
-    outcome
+    #[cfg(test)]
+    voice.media.feed_from(machine.feeds);
+    Ok(Some((voice, ticket)))
 }
 
-/// What this machine decodes on the GPU `watch` names, asked once before joining and waited for
-/// within the GPU's deadline, said as a line; `None` when it did not answer in time, and then
-/// nothing is decoded and no video codec is stated.
-fn probe(watch: &WatchVideo) -> Option<DecodeProbe> {
-    let adapter = watch.decode_adapter.clone().map_or(
-        pylon_media::video::decode::DecodeAdapter::System,
-        pylon_media::video::decode::DecodeAdapter::Named,
-    );
-    let answer =
-        pylon_media::video::watch::probe_within(crate::watch::LAYOUT, &adapter, GPU_DEADLINE);
+/// Whether the microphone may not be heard: muted, or deafened, which silences it too, by us or by
+/// a moderator. The node forwards it on the same terms.
+fn silences_microphone(muted: bool, deafened: bool, server_mute: bool, server_deaf: bool) -> bool {
+    muted || deafened || server_mute || server_deaf
+}
+
+/// The devices of a join that has not become a session yet. Let go on a thread when it never does:
+/// closing them waits for the OS, and a join that is left ends at once.
+struct Devices(Option<VoiceAudio>);
+
+impl Devices {
+    fn keep(mut self) -> VoiceAudio {
+        self.0.take().expect("the devices are taken once")
+    }
+}
+
+impl std::ops::Deref for Devices {
+    type Target = VoiceAudio;
+
+    fn deref(&self) -> &VoiceAudio {
+        self.0.as_ref().expect("the devices are there until taken")
+    }
+}
+
+impl Drop for Devices {
+    fn drop(&mut self) {
+        if let Some(audio) = self.0.take() {
+            let closing = std::thread::Builder::new().name("pylon-voice audio close".into());
+            // Without a thread the closure is dropped here, and the devices with it.
+            let _ = closing.spawn(move || drop(audio));
+        }
+    }
+}
+
+/// `work`'s result, worked out on a thread of its own: what may wait for a driver or a device
+/// does so without holding the call's task, which goes on telling that it is alive.
+async fn off_task<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (done, answer) = oneshot::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || done.send(work()).is_ok())
+        .map_err(|error| format!("no thread for {name}: {error}"))?;
+    answer
+        .await
+        .map_err(|_| format!("{name} ended without an answer"))
+}
+
+/// What is decoded here for an output on `device`, asked once before joining and said as a line:
+/// what the GPU says, waited for within its deadline, or what software decodes when there is none
+/// to ask. `None` when the GPU did not answer in time, and then nothing is decoded and no video
+/// codec is stated.
+async fn probe(
+    watch: &WatchVideo,
+    device: Option<&VideoDevice>,
+    ask_gpu: AskGpu,
+) -> Option<DecodeProbe> {
+    let adapter = decode_adapter(watch, device);
+    let software_only = device == Some(&VideoDevice::SoftwareOnly);
+    info!(?device, %adapter, "asking what is decoded here");
+    let answer = if software_only {
+        GpuAnswer {
+            probe: Some(probe_software()),
+            error: None,
+        }
+    } else {
+        let asked = adapter.clone();
+        let answer = off_task("pylon-voice decode probe", move || ask_gpu(&asked)).await;
+        answer.unwrap_or_else(|error| GpuAnswer {
+            probe: None,
+            error: Some(error),
+        })
+    };
+    let GpuAnswer {
+        probe: answer,
+        error,
+    } = answer;
     let decode: Vec<Value> = answer
         .iter()
         .flat_map(|probe| &probe.decode)
@@ -517,21 +945,33 @@ fn probe(watch: &WatchVideo) -> Option<DecodeProbe> {
             "the decode probe did not answer in time: no watched video is decoded"
         );
     }
-    // A probe that found no surface says why only in the log; the device's own refusal names what
-    // is wrong with the adapter (a path or name that is none, the adapters DXGI lists).
-    let error = answer
-        .as_ref()
-        .filter(|probe| !probe.surfaces)
-        .and_then(|_| open_error_within(crate::watch::LAYOUT, &adapter, GPU_DEADLINE));
     emit(json!({
         "event": "video_decode_probe",
-        "adapter": watch.decode_adapter,
+        "adapter": match &adapter {
+            DecodeAdapter::System => None,
+            DecodeAdapter::Named(name) => Some(name.clone()),
+            luid => Some(luid.to_string()),
+        },
+        "software_only": software_only,
         "answered": answer.is_some(),
         "decode": decode,
         "surfaces": answer.as_ref().map(|probe| probe.surfaces),
         "error": error,
     }));
     answer
+}
+
+/// What the GPU `adapter` names decodes. Waits for the driver, up to `GPU_DEADLINE` for each of two
+/// questions.
+fn ask_gpu(adapter: &DecodeAdapter) -> GpuAnswer {
+    let probe = probe_within(crate::watch::LAYOUT, adapter, GPU_DEADLINE);
+    // A probe that found no surface says why only in the log; the device's own refusal names what
+    // is wrong with the adapter (a path or name that is none, the adapters DXGI lists).
+    let error = probe
+        .as_ref()
+        .filter(|probe| !probe.surfaces)
+        .and_then(|_| open_error_within(crate::watch::LAYOUT, adapter, GPU_DEADLINE));
+    GpuAnswer { probe, error }
 }
 
 /// An event socket frame while the voice session runs.
@@ -593,6 +1033,32 @@ impl Outage {
     }
 }
 
+/// How far a new session has come in taking its place in the group it was in before. The keys kept
+/// from before may be older than the ones the others send under by now, made while we were out, so
+/// a key picture asked for on the way back could not be opened, and nothing would ask for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Regroup {
+    /// The key package went, or goes, to the node.
+    Asked,
+    /// We are in from this epoch on, which the others send under from its Execute.
+    In(u64),
+}
+
+impl Regroup {
+    /// Where it stands after `event`, given whether we are `in_group` now; `None` once every key
+    /// in use is one we have.
+    fn after(self, event: &GroupEvent, in_group: bool) -> Option<Regroup> {
+        match (event, self) {
+            _ if !in_group => Some(Regroup::Asked),
+            // Founded anew with us alone in it.
+            (GroupEvent::CreateGroup { .. }, _) => None,
+            (GroupEvent::Welcome { epoch, .. }, _) => Some(Regroup::In(*epoch)),
+            (GroupEvent::Execute { epoch }, Regroup::In(joined)) if *epoch >= joined => None,
+            _ => Some(self),
+        }
+    }
+}
+
 /// What a turn of the loop did to the outage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutageTurn {
@@ -638,6 +1104,24 @@ fn request_timeout(life: &mut Resumable, request: &'static str) -> Fault {
 
 /// The voice socket's side of the stay: the current session, and what outlives it.
 struct VoiceSession {
+    /// Server host name (scopes per-server audio overrides in `settings.json`).
+    host: String,
+    /// Optional path to `<data_dir>/settings.json` for atomic persistence.
+    settings_path: Option<PathBuf>,
+    /// In-memory mirror of persisted native audio/video settings.
+    settings: NativeSettings,
+    /// Stream attenuation state machine driven by `Report::Talking` and `MicSpeaking`.
+    attenuation: AttenuationController,
+    /// Authenticated account session for DM call & moderation REST helpers (`None` in unit tests).
+    account: Option<AccountSession>,
+    /// Authoritative server state kept in sync with `Ready` and event-socket dispatches.
+    bus_snapshot: BusSnapshot,
+    /// Incoming and outgoing DM call ring tracker.
+    rings: RingTracker,
+    /// Next 1-second ring expiry tick deadline while rings are active.
+    ring_tick_at: Option<StdInstant>,
+    /// Enforces the SFU's 4-transport ceiling (`recv` + `mic` + `share` + `camera`).
+    transports: TransportBudget,
     matcher: RequestMatcher,
     /// The session's id, resume token and place in its event stream.
     life: Resumable,
@@ -647,6 +1131,8 @@ struct VoiceSession {
     names: HashMap<Snowflake, String>,
     me: Snowflake,
     channel: Snowflake,
+    /// The channel we last declared via `op 5` (used to identify two-step DM moves).
+    declared_channel: Option<Snowflake>,
     identify: Option<Ticket>,
     capabilities: Option<Ticket>,
     /// When the first Channel snapshot came, until `take_ready` hands it on.
@@ -660,12 +1146,23 @@ struct VoiceSession {
     media: Media,
     /// The microphone, with `--tone` or `--mic`. A new one for each session.
     mic: Option<Mic>,
+    /// Our share and our camera, and what belongs to them. For the whole stay.
+    sending: Sending,
     /// What the microphone sends, for each session's microphone to send in turn.
     microphone: Option<MicInput>,
+    /// Active microphone Opus profile (`Speech` mono 96k DTX vs `HiFi` stereo 128k no-DTX).
+    mic_profile: Profile,
     /// The devices, with `--mic` or `--speaker`. Open for the whole stay.
     audio: VoiceAudio,
     /// The echo reference the chain was opened with, for its lines.
     echo_reference: EchoReference,
+    input_mode: InputMode,
+    ptt_active: bool,
+    monitoring: bool,
+    local_talking: bool,
+    master_volume: f32,
+    peer_overrides: HashMap<u64, (f32, bool)>,
+    stream_overrides: HashMap<u64, (f32, bool)>,
     dump: Option<PathBuf>,
     tls: rustls::ClientConfig,
     via: Option<String>,
@@ -673,15 +1170,26 @@ struct VoiceSession {
     media_via: Option<SocketAddr>,
     /// Other members' video received (`--watch`).
     watch: WatchVideo,
+    /// What the host shows it from, as it said before the join.
+    video_device: Option<VideoDevice>,
     /// What this machine decodes, asked once before joining when watching.
     decodes: Option<DecodeProbe>,
+    /// In a session that replaced one with media flowing, until the group has us in it again.
+    regrouping: Option<Regroup>,
     /// The op 9s of this session waiting for their answer, by nonce: the stream each asked to
     /// watch.
     watch_nonces: HashMap<String, StreamKey>,
+    /// Explicitly watched streams, preserved across reconnects and codec swaps.
+    watched_streams: BTreeSet<StreamKey>,
+    /// Per-sink view roles assigned by the host.
+    view_roles: HashMap<SinkId, ViewRole>,
+    view_roles_explicit: bool,
     video_output: Option<SharedVideoOutputBuilder>,
     ui_events: Option<CallEventSink>,
     muted: bool,
     deafened: bool,
+    server_mute: bool,
+    server_deaf: bool,
     /// The voice socket's URL, from the current session's ticket: a Resume goes back to it.
     url: Option<String>,
     /// The session has media built for it that a new session would have to tear down.
@@ -704,6 +1212,25 @@ struct VoiceSession {
 }
 
 impl VoiceSession {
+    /// Opens the session on `ticket` and holds the stay until we stop or it ends.
+    async fn hold(
+        &mut self,
+        link: &mut Link,
+        ticket: VoiceTicket,
+        stay: Option<Duration>,
+    ) -> Result<(), String> {
+        let outcome = match self.open_session(link, ticket).await {
+            Ok(()) => Ok(()),
+            Err(fault) => self.fault(link, fault).await,
+        };
+        let outcome = match outcome {
+            Ok(()) => self.run(link, stay).await,
+            Err(error) => Err(error),
+        };
+        self.shutdown(link).await;
+        outcome
+    }
+
     /// Holds the stay until we stop or it ends.
     async fn run(&mut self, link: &mut Link, stay: Option<Duration>) -> Result<(), String> {
         loop {
@@ -712,7 +1239,18 @@ impl VoiceSession {
                 .timers
                 .next(&self.pending(), phase)
                 .map(Instant::from_std);
-            let step = match link.next(deadline).await? {
+            let can_send = phase.attached && phase.ready && self.call.media_ready();
+            let kept = self.sending.next_early(can_send);
+            let input = match kept.or_else(|| link.commands.next_kept()) {
+                Some(command) => Input::Command(command),
+                // What the sockets bring goes first.
+                None => tokio::select! {
+                    biased;
+                    input = link.next(deadline) => input?,
+                    news = self.sending.next() => Input::Sending(news),
+                },
+            };
+            let step = match input {
                 Input::Voice(text) => self.on_voice(link, &text, stay).await,
                 Input::VoiceClosed(close) => {
                     let code = close.as_ref().map(|(code, _)| *code);
@@ -728,13 +1266,7 @@ impl VoiceSession {
                         format!("the voice node sent nothing for {silent} s"),
                     ))
                 }
-                Input::Event(frame) => self.on_event(link, &frame).await,
-                Input::EventsClosed(close) => {
-                    return Err(format!(
-                        "event socket closed: {}",
-                        describe_close(Socket::Events, close)
-                    ));
-                }
+                Input::Bus(bus_event) => self.on_bus(link, bus_event).await,
                 Input::Deadline => self.on_deadline(link).await,
                 // A path that died is restarted from `flush`; one lost for good ends the session.
                 Input::Media(MediaInput::Received(event)) => match self.media.event(event) {
@@ -742,22 +1274,39 @@ impl VoiceSession {
                     Err(lost) => Err(broken(lost)),
                 },
                 Input::Media(MediaInput::Video(notice)) => {
-                    self.media.video_notice(notice);
-                    Ok(())
-                }
-                Input::Mic(event) => match self.mic.as_mut().map(|mic| mic.event(event)) {
-                    Some(Err(lost)) => Err(broken(lost)),
-                    _ => self.paths_changed(link).await,
-                },
-                Input::Device(note) => {
-                    // The devices act on it themselves (the echo reference following the output,
-                    // a lost device reopened): never a reason for a new voice session.
-                    if let Some(line) = event_line(&note, self.echo_reference) {
-                        emit(line);
+                    if let Some(news) = self.media.video_notice(notice) {
+                        self.send(|sending, cx| sending.preview_news(news, cx));
                     }
                     Ok(())
                 }
-                Input::Speaking => {
+                Input::Media(MediaInput::Talking { sender, talking }) => {
+                    if let Some(bus) =
+                        self.attenuation
+                            .set_remote_talking(sender, talking, StdInstant::now())
+                    {
+                        self.media.set_stream_bus(bus.gain, bus.ramp);
+                    }
+                    Ok(())
+                }
+                Input::Mic(event) => {
+                    if let MicEvent::Stats(stats) = &event {
+                        self.sending.mic_stats(stats, StdInstant::now());
+                    }
+                    match self.mic.as_mut().map(|mic| mic.event(event)) {
+                        Some(Err(lost)) => Err(broken(lost)),
+                        _ => self.paths_changed(link).await,
+                    }
+                }
+                Input::Sending(news) => {
+                    self.send(|sending, cx| sending.input(news, cx));
+                    self.flush(link).await
+                }
+                Input::Device(note) => {
+                    self.on_device_event(note);
+                    Ok(())
+                }
+                Input::Speaking(_sound, talking) => {
+                    self.on_local_speaking(talking);
                     if let Some(mic) = &mut self.mic {
                         mic.speak(&mut self.matcher, Instant::now(), false);
                     }
@@ -772,31 +1321,169 @@ impl VoiceSession {
                         info!("command: leaving");
                         return Ok(());
                     }
-                    CallCommand::SetMuted(muted) => {
-                        self.muted = muted;
-                        self.audio.set_muted(muted);
-                        self.emit_ui(CallEvent::AudioState {
-                            muted: self.muted,
-                            deafened: self.deafened,
-                        });
+                    CallCommand::SetMuted(muted) => self.on_set_muted(link, muted).await,
+                    CallCommand::SetDeafened(deafened) => {
+                        self.on_set_deafened(link, deafened).await
+                    }
+                    CallCommand::SetInputMode(mode) => {
+                        self.on_set_input_mode(mode);
                         Ok(())
                     }
-                    CallCommand::SetDeafened(deafened) => {
-                        self.deafened = deafened;
-                        self.media.set_deafened(deafened);
-                        self.emit_ui(CallEvent::AudioState {
-                            muted: self.muted,
-                            deafened: self.deafened,
-                        });
+                    CallCommand::SetPttActive(active) => {
+                        self.on_set_ptt_active(active);
                         Ok(())
+                    }
+                    CallCommand::SetInputDevice(device) => {
+                        self.on_set_input_device(device);
+                        Ok(())
+                    }
+                    CallCommand::SetOutputDevice(device) => {
+                        self.on_set_output_device(device);
+                        Ok(())
+                    }
+                    CallCommand::SetEchoReference(reference) => {
+                        self.on_set_echo_reference(reference);
+                        Ok(())
+                    }
+                    CallCommand::SetMicSettings(settings) => {
+                        self.on_set_mic_settings(link, settings).await
+                    }
+                    CallCommand::SetMonitor(on) => {
+                        self.on_set_monitor(on);
+                        Ok(())
+                    }
+                    CallCommand::SetMasterVolume(volume) => {
+                        self.on_set_master_volume(volume);
+                        Ok(())
+                    }
+                    CallCommand::SetPeerAudio {
+                        client_id,
+                        gain,
+                        muted,
+                    } => {
+                        self.on_set_peer_audio(&client_id, gain, muted);
+                        Ok(())
+                    }
+                    CallCommand::SetStreamAudio {
+                        client_id,
+                        gain,
+                        muted,
+                    } => {
+                        self.on_set_stream_audio(&client_id, gain, muted);
+                        Ok(())
+                    }
+                    CallCommand::SetStreamAttenuation(settings) => {
+                        self.on_set_stream_attenuation(settings);
+                        Ok(())
+                    }
+                    CallCommand::SwitchChannel(target) => {
+                        self.on_switch_channel(link, target).await
+                    }
+                    CallCommand::SwitchChannelNamed(wanted) => {
+                        self.on_switch_channel_named(link, &wanted).await
+                    }
+                    CallCommand::WatchStream(key) => {
+                        self.watched_streams.insert(key.clone());
+                        self.media.watch_stream(key, &mut self.matcher);
+                        self.flush(link).await
+                    }
+                    CallCommand::StopWatchingStream(key) => {
+                        self.watched_streams.remove(&key);
+                        self.media.stop_watching_stream(&key, &mut self.matcher);
+                        self.flush(link).await
+                    }
+                    CallCommand::SetVideoViewRoles(roles) => {
+                        self.view_roles = roles.clone();
+                        self.view_roles_explicit = true;
+                        self.media.set_view_roles(roles, &mut self.matcher);
+                        self.flush(link).await
+                    }
+                    CallCommand::RestartVideo => {
+                        self.media.restart_video(&mut self.matcher);
+                        self.flush(link).await
+                    }
+                    CallCommand::RingParticipants {
+                        channel_id,
+                        recipient_ids,
+                    } => {
+                        self.on_ring_participants(channel_id, recipient_ids).await;
+                        Ok(())
+                    }
+                    CallCommand::DeclineCall { channel_id } => {
+                        self.on_decline_call(channel_id).await;
+                        Ok(())
+                    }
+                    CallCommand::NetworkOffline => self.on_network_offline(link).await,
+                    CallCommand::NetworkOnline => self.on_network_online(link).await,
+                    CallCommand::SystemWake => self.on_system_wake(link).await,
+                    command @ (CallCommand::StartShare(_)
+                    | CallCommand::RetuneShare(_)
+                    | CallCommand::PauseShare(_)
+                    | CallCommand::StopShare
+                    | CallCommand::StartCamera
+                    | CallCommand::PauseCamera(_)
+                    | CallCommand::StopCamera
+                    | CallCommand::SetVideo(_)
+                    | CallCommand::SetPreview { .. }
+                    | CallCommand::ListShareSources(_)
+                    | CallCommand::ListSoundApps(_)
+                    | CallCommand::ListCameras(_)) => {
+                        if let CallCommand::SetVideo(video) = &command {
+                            self.settings.video = video.clone();
+                            self.persist_settings();
+                        }
+                        self.send(|sending, cx| sending.command(command, cx));
+                        self.flush(link).await
                     }
                 },
             };
             if let Err(fault) = step {
                 self.fault(link, fault).await?;
             }
+            if let Err(fault) = self.settle_sending(link).await {
+                self.fault(link, fault).await?;
+            }
             self.after_deadlines(link);
             self.settle_outage(link);
+        }
+    }
+
+    /// One entry into what we send, with the parts of the session it works with.
+    fn send<T>(&mut self, entry: impl FnOnce(&mut Sending, &mut sending::Cx<'_>) -> T) -> T {
+        let mut cx = sending::Cx {
+            now: StdInstant::now(),
+            matcher: &mut self.matcher,
+            budget: &mut self.transports,
+            call: &mut self.call,
+            media: &mut self.media,
+        };
+        entry(&mut self.sending, &mut cx)
+    }
+
+    /// Once a turn: brings the previews and the division of the uplink up to date with it, and
+    /// sends what an entry into the share or the camera left to send, to the node first.
+    async fn settle_sending(&mut self, link: &mut Link) -> Result<(), Fault> {
+        let mic = self.mic_profile;
+        self.send(|sending, cx| sending.settle(mic, cx));
+        let flushed = match self.sending.take_unsent() {
+            true => self.flush(link).await,
+            false => Ok(()),
+        };
+        self.send_stream_requests(link).await;
+        flushed
+    }
+
+    /// Sends on the event socket what our share asks of the backend: a stream (op 8), or its giving
+    /// back (op 11). What cannot go out waits for the socket to be up again.
+    async fn send_stream_requests(&mut self, link: &mut Link) {
+        let mut requests = self.sending.take_requests();
+        while let Some(request) = requests.front() {
+            if let Err(error) = link.send_events(request.frame()).await {
+                warn!(%error, "our share's request waits for the event socket");
+                self.sending.put_back(requests);
+                return;
+            }
+            requests.pop_front();
         }
     }
 
@@ -839,6 +1526,11 @@ impl VoiceSession {
                 .and_then(Mic::deadline)
                 .map(Instant::into_std),
         );
+        pending.set(Timer::RingExpiry, self.ring_tick_at);
+        pending.set(Timer::Attenuation, self.attenuation.deadline());
+        for timer in [Timer::Share, Timer::Camera, Timer::Lists, Timer::Uplink] {
+            pending.set(timer, self.sending.deadline(timer));
+        }
         pending
     }
 
@@ -891,6 +1583,10 @@ impl VoiceSession {
                 if how == "resumed" {
                     line["last_seq"] = json!(self.life.last_seq());
                     line["replayed"] = json!(self.replayed);
+                }
+                let out = self.sending.out();
+                if !out.is_empty() {
+                    line["not_back_yet"] = json!(out);
                 }
                 emit(line);
             }
@@ -1059,7 +1755,7 @@ impl VoiceSession {
                 let nonce = link.nonce();
                 link.send_events(events::request_voice_ticket(&nonce))
                     .await
-                    .map_err(Fault::Fatal)?;
+                    .map_err(|err| Fault::Lost(Loss::Unreachable, err))?;
                 info!("asking for a ticket for a new voice session (op 14)");
                 self.ticket_wait = Some((nonce, now + TICKET_WAIT));
                 Ok(())
@@ -1109,6 +1805,402 @@ impl VoiceSession {
         self.flush(link).await
     }
 
+    fn microphone_silenced(&self) -> bool {
+        silences_microphone(
+            self.muted,
+            self.deafened,
+            self.server_mute,
+            self.server_deaf,
+        )
+    }
+
+    /// Applies effective mute/deafen (combining self and server flags) to local audio while
+    /// keeping the local mic meter running when muted, and emits `CallEvent::AudioState`.
+    fn sync_audio_state(&mut self) {
+        let silent = self.microphone_silenced();
+        self.audio.set_muted(silent);
+        if let Some(mic) = &mut self.mic {
+            mic.set_muted(silent);
+            mic.speak(&mut self.matcher, Instant::now(), false);
+        }
+        let eff_deaf = self.deafened || self.server_deaf;
+        self.media.set_deafened(eff_deaf);
+        let now = StdInstant::now();
+        if let Some(bus) = self.attenuation.set_deafened(eff_deaf, now) {
+            self.media.set_stream_bus(bus.gain, bus.ramp);
+        }
+        self.sync_self_talking_attenuation(now);
+        self.emit_ui(CallEvent::AudioState {
+            muted: self.muted,
+            deafened: self.deafened,
+            server_muted: self.server_mute,
+            server_deafened: self.server_deaf,
+        });
+    }
+
+    fn persist_settings(&self) {
+        if let Some(path) = &self.settings_path
+            && let Err(err) = self.settings.save_atomic(path)
+        {
+            warn!(path = %path.display(), %err, "failed to save settings.json");
+        }
+    }
+
+    fn sync_self_talking_attenuation(&mut self, now: StdInstant) {
+        let can_transmit = !self.microphone_silenced()
+            && !self.monitoring
+            && (self.input_mode == InputMode::VoiceActivity || self.ptt_active);
+        let effective = self.local_talking && can_transmit;
+        if let Some(bus) = self.attenuation.set_self_talking(effective, now) {
+            self.media.set_stream_bus(bus.gain, bus.ramp);
+        }
+    }
+
+    fn on_local_speaking(&mut self, talking: bool) {
+        if self.local_talking != talking {
+            self.local_talking = talking;
+            self.emit_ui(CallEvent::LocalTalking(talking));
+        }
+        self.sync_self_talking_attenuation(StdInstant::now());
+    }
+
+    fn on_device_event(&self, note: AudioEvent) {
+        if let Some(line) = event_line(&note, self.echo_reference) {
+            emit(line);
+        }
+        match note {
+            AudioEvent::MicLevel(level) => self.emit_ui(CallEvent::MicLevel(level)),
+            AudioEvent::DeviceList(list) => {
+                self.emit_ui(CallEvent::DeviceList(DeviceLists::from(&list)))
+            }
+            AudioEvent::Device {
+                way,
+                state,
+                id,
+                name,
+                ..
+            } => self.emit_ui(CallEvent::DeviceNotice(DeviceNotice::DeviceState {
+                way,
+                state,
+                id,
+                name,
+            })),
+            AudioEvent::Reopen(reopen) => {
+                self.emit_ui(CallEvent::DeviceNotice(DeviceNotice::Reopen(reopen)))
+            }
+            AudioEvent::Stream { way, event, name } => {
+                self.emit_ui(CallEvent::DeviceNotice(DeviceNotice::Stream {
+                    way,
+                    event,
+                    name,
+                }))
+            }
+            AudioEvent::EchoReference(loopback) => self.emit_ui(CallEvent::DeviceNotice(
+                DeviceNotice::EchoReference(loopback),
+            )),
+            AudioEvent::MicSpeaking { .. } | AudioEvent::Figures(_) | AudioEvent::Chain(_) => {}
+        }
+    }
+
+    fn on_set_input_mode(&mut self, mode: InputMode) {
+        self.input_mode = mode;
+        self.audio.set_input_mode(mode);
+        self.settings.audio.input_mode = stored_input_mode(mode);
+        self.persist_settings();
+        self.sync_self_talking_attenuation(StdInstant::now());
+    }
+
+    fn on_set_ptt_active(&mut self, active: bool) {
+        self.ptt_active = active;
+        self.audio.set_ptt_active(active);
+        self.sync_self_talking_attenuation(StdInstant::now());
+    }
+
+    fn on_set_input_device(&mut self, device: Device) {
+        self.settings.audio.input_device = device.to_string();
+        self.audio.set_input_device(device);
+        self.persist_settings();
+    }
+
+    fn on_set_output_device(&mut self, device: Device) {
+        self.settings.audio.output_device = device.to_string();
+        self.audio.set_output_device(device);
+        self.persist_settings();
+    }
+
+    fn on_set_echo_reference(&mut self, reference: EchoReference) {
+        self.echo_reference = reference;
+        self.settings.audio.echo_reference = stored_echo_reference(reference);
+        self.audio.set_echo_reference(reference);
+        self.persist_settings();
+    }
+
+    async fn on_set_mic_settings(
+        &mut self,
+        link: &mut Link,
+        settings: MicSettings,
+    ) -> Result<(), Fault> {
+        self.audio.set_settings(settings);
+        self.settings.audio.apply_capture_settings(settings);
+        self.persist_settings();
+        if settings.profile != self.mic_profile {
+            self.mic_profile = settings.profile;
+            let channels = match settings.profile {
+                Profile::Speech => 1,
+                Profile::HiFi => 2,
+            };
+            let new_source = if matches!(self.microphone, Some(MicInput::Captured { .. })) {
+                match self.audio.encoder_source(channels) {
+                    Ok(pcm) => {
+                        let shared = SharedSource::new(pcm);
+                        if let Some(MicInput::Captured { source, .. }) = &mut self.microphone {
+                            *source = shared.clone();
+                        }
+                        Some(shared)
+                    }
+                    Err(err) => {
+                        warn!(%err, "failed to allocate encoder source for profile swap");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(mic) = &mut self.mic {
+                mic.switch_profile(settings.profile, new_source, &mut self.matcher)
+                    .map_err(broken)?;
+                return self.flush(link).await;
+            }
+        }
+        Ok(())
+    }
+
+    fn on_set_monitor(&mut self, on: bool) {
+        self.monitoring = on;
+        self.audio.set_monitor(on);
+        self.sync_self_talking_attenuation(StdInstant::now());
+    }
+
+    fn on_set_master_volume(&mut self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.master_volume = clamped;
+        self.settings.audio.master_volume = clamped;
+        self.media.set_master_volume(clamped);
+        self.persist_settings();
+    }
+
+    fn on_set_peer_audio(&mut self, client_id: &Snowflake, gain: f32, muted: bool) {
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.settings
+            .set_peer_audio(&self.host, client_id.as_str(), clamped, muted);
+        self.persist_settings();
+        if let Some(id_u64) = client_id.as_u64() {
+            self.peer_overrides.insert(id_u64, (clamped, muted));
+            self.media.set_peer_audio(id_u64, clamped, muted);
+            if let Some(bus) =
+                self.attenuation
+                    .set_peer_audio(id_u64, clamped, muted, StdInstant::now())
+            {
+                self.media.set_stream_bus(bus.gain, bus.ramp);
+            }
+        }
+    }
+
+    fn on_set_stream_audio(&mut self, client_id: &Snowflake, gain: f32, muted: bool) {
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.settings
+            .set_stream_audio(&self.host, client_id.as_str(), clamped, muted);
+        self.persist_settings();
+        if let Some(id_u64) = client_id.as_u64() {
+            self.stream_overrides.insert(id_u64, (clamped, muted));
+            self.media.set_stream_audio(id_u64, clamped, muted);
+        }
+    }
+
+    fn on_set_stream_attenuation(&mut self, settings: AttenuationSettings) {
+        let normalized = settings.normalized();
+        self.settings.audio.attenuation = normalized;
+        self.persist_settings();
+        if let Some(bus) = self.attenuation.set_settings(normalized, StdInstant::now()) {
+            self.media.set_stream_bus(bus.gain, bus.ramp);
+        }
+    }
+
+    async fn on_set_muted(&mut self, link: &mut Link, muted: bool) -> Result<(), Fault> {
+        self.muted = muted;
+        self.sync_audio_state();
+        self.send_voice_state_update(link).await;
+        self.emit_members();
+        self.flush(link).await
+    }
+
+    async fn on_set_deafened(&mut self, link: &mut Link, deafened: bool) -> Result<(), Fault> {
+        self.deafened = deafened;
+        self.sync_audio_state();
+        self.send_voice_state_update(link).await;
+        self.emit_members();
+        self.flush(link).await
+    }
+
+    async fn send_voice_state_update(&mut self, link: &mut Link) {
+        let nonce = link.nonce();
+        let frame = events::join_voice(&self.channel, self.muted, self.deafened, &nonce);
+        if let Err(err) = link.send_events(frame).await {
+            warn!(%err, "op 5 mute/deafen update deferred while event bus is down");
+        }
+    }
+
+    /// Switches to `target` channel via `op 5` while keeping the `/voice` WebSocket open,
+    /// immediately dropping old channel tiles, stream watches, and speaking rings.
+    async fn on_switch_channel(&mut self, link: &mut Link, target: Snowflake) -> Result<(), Fault> {
+        if target == self.channel {
+            return Ok(());
+        }
+        let nonce = link.nonce();
+        link.send_events(events::join_voice(
+            &target,
+            self.muted,
+            self.deafened,
+            &nonce,
+        ))
+        .await
+        .map_err(|err| Fault::Lost(Loss::Unreachable, err))?;
+        link.declared = true;
+        self.declared_channel = Some(target.clone());
+        self.clear_old_channel_media(&target);
+        self.flush(link).await
+    }
+
+    /// `on_switch_channel` for the channel a person names, by its id or its name.
+    async fn on_switch_channel_named(
+        &mut self,
+        link: &mut Link,
+        wanted: &str,
+    ) -> Result<(), Fault> {
+        let channels: Vec<Channel> = self.bus_snapshot.channels.values().cloned().collect();
+        let Some(channel) = find_callable_channel(&channels, wanted) else {
+            warn!(
+                wanted,
+                "no callable channel of that name: staying in this one"
+            );
+            return Ok(());
+        };
+        self.on_switch_channel(link, channel.id.clone()).await
+    }
+
+    /// Immediately clears tiles, watched streams, speaking rings, and answered rings for a
+    /// channel switch while keeping `/voice` and the receive transport open.
+    fn clear_old_channel_media(&mut self, next_channel: &Snowflake) {
+        self.media.on_channel_switch(&mut self.matcher);
+        self.watched_streams.clear();
+        self.watch_nonces.clear();
+        self.state.speakers.clear();
+        self.emit_ui(CallEvent::Speaking(Vec::new()));
+        if let Some(bus) = self.attenuation.clear_remote_talkers(StdInstant::now()) {
+            self.media.set_stream_bus(bus.gain, bus.ramp);
+        }
+        let notes = self.rings.on_joined_channel(next_channel);
+        self.emit_ring_notifications(notes);
+        pylon_media::memory::reclaim_unused_heap();
+    }
+
+    async fn on_ring_participants(
+        &mut self,
+        channel_id: Snowflake,
+        recipient_ids: Option<Vec<Snowflake>>,
+    ) {
+        let Some(account) = self.account.clone() else {
+            return;
+        };
+        match account
+            .ring_call(&channel_id, recipient_ids.as_deref())
+            .await
+        {
+            Ok(rung) => {
+                if let Some(note) = self.rings.start_outgoing(channel_id, &rung, unix_now_ms()) {
+                    self.emit_ring_notifications(vec![note]);
+                }
+            }
+            Err(err) => warn!(%channel_id, %err, "POST /call/ring failed"),
+        }
+    }
+
+    async fn on_decline_call(&mut self, channel_id: Snowflake) {
+        let notes = self.rings.on_ring_ended(&CallRingEnded {
+            channel_id: channel_id.clone(),
+            reason: "declined".into(),
+        });
+        self.emit_ring_notifications(notes);
+        if let Some(account) = self.account.clone()
+            && let Err(err) = account.decline_call(&channel_id).await
+        {
+            warn!(%channel_id, %err, "POST /call/decline failed");
+        }
+    }
+
+    fn emit_ring_notifications(&mut self, notes: Vec<RingNotification>) {
+        for note in notes {
+            self.emit_ui(CallEvent::RingEvent(note));
+        }
+        self.refresh_ring_timer();
+    }
+
+    fn refresh_ring_timer(&mut self) {
+        if self.rings.has_active() {
+            if self.ring_tick_at.is_none() {
+                self.ring_tick_at =
+                    Some(StdInstant::now() + Duration::from_millis(RING_TICK_INTERVAL_MS));
+            }
+        } else {
+            self.ring_tick_at = None;
+        }
+    }
+
+    fn in_call_member_set(&self) -> BTreeSet<Snowflake> {
+        let mut ids = BTreeSet::new();
+        ids.insert(self.me.clone());
+        for client in &self.state.clients {
+            ids.insert(client.clone());
+        }
+        for vs in self.bus_snapshot.voice_states.values() {
+            if vs.channel_id.as_ref() == Some(&self.channel) {
+                ids.insert(vs.client_id.clone());
+            }
+        }
+        ids
+    }
+
+    fn channel_name_for(&self, id: &Snowflake) -> String {
+        self.bus_snapshot
+            .channels
+            .get(id)
+            .map(|c| c.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn emit_stream_directory(&self) {
+        let streams: Vec<ReadyStream> = self
+            .bus_snapshot
+            .streams
+            .values()
+            .filter(|s| s.channel_id == self.channel)
+            .cloned()
+            .collect();
+        self.emit_ui(CallEvent::StreamDirectory(streams));
+    }
+
     /// Tears the current session down without its socket, and readies a new one in its place:
     /// the transports, sinks and microphone go (the node already ended the session, or holds one
     /// we no longer take up); the playback, the devices and the call's member stay, and the new
@@ -1126,7 +2218,9 @@ impl VoiceSession {
             mic.close(&mut self.call);
         }
         link.media = None;
+        self.watched_streams = self.media.watched_streams();
         let feeder = self.media.close();
+        self.transports.reset();
         let effects = self.call.session_ended();
         // Nothing of the old session is left to take these: the new one starts from the cache.
         drop(effects);
@@ -1137,36 +2231,58 @@ impl VoiceSession {
         self.capabilities = None;
         self.ready_at = None;
         self.became_ready = None;
+        self.regrouping = self.call.media_ready().then_some(Regroup::Asked);
         self.media = Media::new(self.me.clone(), self.dump.clone(), feeder)
             .with_media_via(self.media_via)
             .with_watch(self.watch.clone())
+            .with_device(self.video_device.clone())
+            .with_watch_state(
+                self.watched_streams.clone(),
+                self.video_ready(),
+                self.view_roles.clone(),
+                self.view_roles_explicit,
+            )
             .with_decoding(self.decodes.clone())
+            .with_audio_overrides(
+                self.master_volume,
+                self.peer_overrides.clone(),
+                self.stream_overrides.clone(),
+            )
             .with_hooks(
                 self.video_output.clone(),
                 self.ui_events.clone(),
                 self.names.clone(),
-                self.deafened,
+                self.deafened || self.server_deaf,
             );
+        let _ = self.attenuation.clear_remote_talkers(StdInstant::now());
         // The new session asks for its watches again. A grant still on its way for the old one
         // is taken as one nothing waits for; a refusal of then is not the new session's.
         self.watch_nonces.clear();
         for key in self.call.receive_keys() {
             self.media.key(key);
         }
+        self.send(|sending, cx| sending.session_ended(cx));
         emit(json!({ "event": "voice_session_ended", "reason": reason }));
         self.mic = self.new_mic();
         Ok(())
     }
 
-    /// The microphone for a new session, seeded with the member's sending key.
+    /// Whether a video sink may flow: the keys its pictures are sealed with are here.
+    fn video_ready(&self) -> bool {
+        self.call.media_ready() && self.regrouping.is_none()
+    }
+
+    /// The microphone for a new session, seeded with the member's sending key and muted as we are.
     /// The old one is closed first: the captured source runs in one session at a time.
     fn new_mic(&self) -> Option<Mic> {
-        let mut mic = Mic::new(self.microphone.clone()?).with_media_via(self.media_via);
+        let mut mic = Mic::with_profile(self.microphone.clone()?, self.mic_profile)
+            .with_media_via(self.media_via);
         let (sending, media_ready) = self.call.sending();
         if sending.is_some() {
             mic.sending_key(sending);
         }
         mic.media_ready(media_ready);
+        mic.set_muted(self.microphone_silenced());
         Some(mic)
     }
 
@@ -1238,13 +2354,228 @@ impl VoiceSession {
                 }
                 Ok(None)
             }
+            Timer::RingExpiry => {
+                self.ring_tick_at = None;
+                let in_call = self.in_call_member_set();
+                let notes = self.rings.tick_expire(&in_call, unix_now_ms());
+                self.emit_ring_notifications(notes);
+                Ok(None)
+            }
+            Timer::Attenuation => {
+                if let Some(bus) = self.attenuation.poll(now) {
+                    self.media.set_stream_bus(bus.gain, bus.ramp);
+                }
+                Ok(None)
+            }
+            Timer::Share | Timer::Camera | Timer::Lists | Timer::Uplink => {
+                self.send(|sending, cx| sending.tick(timer, cx));
+                Ok(None)
+            }
         }
     }
 
-    /// An event socket frame: a stream's watch granted or refused, a new session's ticket, or the
-    /// backend's word on our voice state.
+    /// Handles an event from the persistent `/ws` event bus while in a call.
+    async fn on_bus(&mut self, link: &mut Link, event: BusEvent) -> Result<(), Fault> {
+        match event {
+            BusEvent::Connected {
+                session_id,
+                resumed,
+            } => {
+                info!(%session_id, resumed, "event bus connected");
+                self.sending.set_events_up(true);
+                self.emit_ui(CallEvent::EventsState {
+                    connected: true,
+                    resumed: Some(resumed),
+                });
+                // A stalled voice reconnect sitting in backoff (e.g. waiting for op 14 while /ws
+                // was down) is woken immediately once the event bus is back.
+                if let Some((at, _)) = &mut self.next {
+                    let now = StdInstant::now();
+                    if *at > now {
+                        info!("event bus restored: waking stalled voice reconnect");
+                        *at = now;
+                    }
+                }
+                Ok(())
+            }
+            BusEvent::Ready {
+                ready,
+                was_resync,
+                snapshot,
+            } => {
+                self.bus_snapshot = *snapshot;
+                for client in &ready.clients {
+                    self.names.insert(client.id.clone(), client.name.clone());
+                }
+                let ring_notes =
+                    self.rings
+                        .apply_ready(&ready.rings, unix_now_ms(), Some(&self.channel));
+                self.emit_ring_notifications(ring_notes);
+                self.emit_stream_directory();
+                if let Some(vs) = ready.voice_states.iter().find(|vs| vs.client_id == self.me)
+                    && (vs.server_mute != self.server_mute || vs.server_deaf != self.server_deaf)
+                {
+                    self.server_mute = vs.server_mute;
+                    self.server_deaf = vs.server_deaf;
+                    self.sync_audio_state();
+                }
+                if was_resync {
+                    // If the channel itself was deleted or hidden from us, end cleanly rather
+                    // than trying to rejoin a channel we can no longer enter.
+                    if !ready.channels.iter().any(|ch| ch.id == self.channel) {
+                        warn!(
+                            channel = %self.channel,
+                            "fresh Ready no longer includes our voice channel; leaving"
+                        );
+                        link.declared = false;
+                        return Err(Fault::Fatal(
+                            "the voice channel was deleted or is no longer visible".into(),
+                        ));
+                    }
+                    let in_voice = ready
+                        .voice_states
+                        .iter()
+                        .find(|vs| vs.client_id == self.me)
+                        .and_then(|vs| vs.channel_id.as_ref());
+                    if in_voice != Some(&self.channel) {
+                        warn!(
+                            expected = %self.channel,
+                            server = ?in_voice,
+                            "fresh Ready dropped our voice membership; re-declaring op 5"
+                        );
+                        return self.rejoin_after_ready_drop(link).await;
+                    }
+                }
+                self.emit_members();
+                Ok(())
+            }
+            BusEvent::Frame(frame) => self.on_event(link, &frame).await,
+            BusEvent::Reconnecting { attempt, reason } => {
+                warn!(attempt, %reason, "event bus reconnecting while call continues");
+                self.sending.set_events_up(false);
+                self.emit_ui(CallEvent::EventsState {
+                    connected: false,
+                    resumed: None,
+                });
+                Ok(())
+            }
+            BusEvent::Offline => {
+                info!("event bus offline");
+                self.sending.set_events_up(false);
+                self.emit_ui(CallEvent::EventsState {
+                    connected: false,
+                    resumed: None,
+                });
+                Ok(())
+            }
+            BusEvent::SessionExpired(msg) => {
+                self.emit_ui(CallEvent::SessionExpired(msg.clone()));
+                link.declared = false;
+                Err(Fault::Fatal(format!("session expired: {msg}")))
+            }
+            BusEvent::UpdateRequired(msg) => {
+                self.emit_ui(CallEvent::UpdateRequired(msg.clone()));
+                link.declared = false;
+                Err(Fault::Fatal(format!("update required: {msg}")))
+            }
+            BusEvent::ClosedFatal { code, reason } => {
+                link.declared = false;
+                Err(Fault::Fatal(format!(
+                    "event socket ended ({} {}): {reason}",
+                    code.code(),
+                    code.name()
+                )))
+            }
+        }
+    }
+
+    /// Re-declares `op 5` into `self.channel` after a fresh `Ready` reports that the backend no
+    /// longer has us in voice, tearing down the stale voice session so the pushed ticket opens a
+    /// new one.
+    async fn rejoin_after_ready_drop(&mut self, link: &mut Link) -> Result<(), Fault> {
+        if let Some(mut voice) = link.voice.take() {
+            net::close(&mut voice, Duration::ZERO).await;
+        }
+        self.handshake = None;
+        self.next = None;
+        if self.live {
+            self.end_session(link, "fresh Ready did not list us in voice")?;
+        }
+        let nonce = link.nonce();
+        link.send_events(events::join_voice(
+            &self.channel,
+            self.muted,
+            self.deafened,
+            &nonce,
+        ))
+        .await
+        .map_err(|err| Fault::Lost(Loss::Unreachable, err))?;
+        link.declared = true;
+        self.ticket_wait = Some((nonce, StdInstant::now() + TICKET_WAIT));
+        Ok(())
+    }
+
+    /// OS reported network offline: close the event bus and drop the voice socket so resume
+    /// recovery begins cleanly when connectivity returns.
+    async fn on_network_offline(&mut self, link: &mut Link) -> Result<(), Fault> {
+        info!("network offline: closing event bus and voice socket");
+        link.events.notify_offline();
+        if link.voice.is_some() {
+            return Err(Fault::Lost(Loss::Closed(None), "network offline".into()));
+        }
+        Ok(())
+    }
+
+    /// OS reported network online: reconnect `/ws` immediately; on a healthy voice session
+    /// restart ICE on all active transports, and on a disconnected one kick immediate retry.
+    async fn on_network_online(&mut self, link: &mut Link) -> Result<(), Fault> {
+        info!("network online: waking event bus and voice recovery");
+        link.events.notify_online();
+        let now = StdInstant::now();
+        if let Some((at, _)) = &mut self.next {
+            *at = now;
+        }
+        if link.voice.is_some() && !self.matcher.is_detached() && self.matcher.is_ready() {
+            let mut restarted = self.media.path().1.request_restart_now(now);
+            if let Some(mic) = &mut self.mic {
+                restarted |= mic.path().1.request_restart_now(now);
+            }
+            restarted |= self.send(|sending, cx| sending.restart_paths(cx));
+            if restarted {
+                return self.flush(link).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// OS resumed from sleep: check/refresh tokens, reset stale `/ws` and `/voice` sockets, and
+    /// kick immediate recovery.
+    async fn on_system_wake(&mut self, link: &mut Link) -> Result<(), Fault> {
+        info!("system wake: refreshing session and resetting stale sockets");
+        if let Some(guard) = &link.proactive_refresh {
+            guard.wake();
+        }
+        link.events.notify_wake();
+        let now = StdInstant::now();
+        if let Some((at, _)) = &mut self.next {
+            *at = now;
+        }
+        if link.voice.is_some() {
+            return Err(Fault::Lost(
+                Loss::Closed(None),
+                "system woke from sleep".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An event socket frame: a stream's watch granted or refused, our own stream granted or refused,
+    /// a new session's ticket, or the backend's word on our voice state.
     async fn on_event(&mut self, link: &mut Link, frame: &EventFrame) -> Result<(), Fault> {
         if self.watch_answer(frame) {
+            return self.flush(link).await;
+        }
+        if self.send(|sending, cx| sending.event_answer(frame, cx)) {
             return self.flush(link).await;
         }
         if let Some((nonce, _)) = &self.ticket_wait {
@@ -1274,7 +2605,147 @@ impl VoiceSession {
                 TicketStep::Other => {}
             }
         }
-        on_dispatch_in_voice(frame, &self.me).map_err(Fault::Fatal)
+        self.on_dispatch_frame(link, frame)
+    }
+
+    /// Processes an event-socket dispatch while in a call: voice state updates (mute/deafen,
+    /// server mute/deafen, moderator moves, two-step DM moves), deleted channels, streams, and
+    /// DM call rings.
+    fn on_dispatch_frame(&mut self, link: &mut Link, frame: &EventFrame) -> Result<(), Fault> {
+        if frame.op != op::DISPATCH {
+            return on_dispatch_in_voice(frame, &self.me).map_err(Fault::Fatal);
+        }
+        let Some(ev_name) = frame.event.as_deref() else {
+            return Ok(());
+        };
+        self.bus_snapshot.apply_dispatch(ev_name, &frame.data);
+        match ev_name {
+            "VoiceStateUpdate" => {
+                let Ok(state) = serde_json::from_value::<VoiceState>(frame.data.clone()) else {
+                    return Ok(());
+                };
+                if state.client_id == self.me {
+                    info!(
+                        channel = ?state.channel_id.as_ref().map(Snowflake::as_str),
+                        connected = state.connected,
+                        self_mute = state.self_mute,
+                        self_deaf = state.self_deaf,
+                        server_mute = state.server_mute,
+                        server_deaf = state.server_deaf,
+                        "the backend's voice state for us"
+                    );
+                    if state.server_mute != self.server_mute
+                        || state.server_deaf != self.server_deaf
+                    {
+                        self.server_mute = state.server_mute;
+                        self.server_deaf = state.server_deaf;
+                        self.sync_audio_state();
+                    }
+                    match state.channel_id {
+                        None => {
+                            let declared_is_dm = self
+                                .declared_channel
+                                .as_ref()
+                                .and_then(|id| self.bus_snapshot.channels.get(id))
+                                .is_some_and(|ch| ch.channel_type == ChannelType::Dm);
+                            if is_dm_move_first_half(
+                                Some(&self.channel),
+                                None,
+                                self.declared_channel.as_ref(),
+                                declared_is_dm,
+                            ) {
+                                info!(
+                                    from = %self.channel,
+                                    to = ?self.declared_channel,
+                                    "ignoring first-half null during DM channel move"
+                                );
+                                return Ok(());
+                            }
+                            link.declared = false;
+                            return Err(Fault::Fatal("the backend took us out of voice".into()));
+                        }
+                        Some(new_ch) if new_ch != self.channel => {
+                            info!(from = %self.channel, to = %new_ch, "voice channel changed");
+                            self.channel = new_ch.clone();
+                            self.declared_channel = Some(new_ch.clone());
+                            self.clear_old_channel_media(&new_ch);
+                            self.send(|sending, cx| sending.set_channel(&new_ch, cx));
+                            let channel_name = self.channel_name_for(&new_ch);
+                            self.emit_ui(CallEvent::ChannelSwitched {
+                                channel_id: new_ch.as_str().to_string(),
+                                channel_name,
+                            });
+                            self.emit_stream_directory();
+                            self.emit_members();
+                        }
+                        Some(_) => {
+                            self.emit_members();
+                        }
+                    }
+                } else {
+                    if state.channel_id.as_ref() == Some(&self.channel) {
+                        let in_call = self.in_call_member_set();
+                        if let Some(note) = self.rings.settle_outgoing(&in_call, unix_now_ms()) {
+                            self.emit_ring_notifications(vec![note]);
+                        }
+                    }
+                    self.emit_members();
+                }
+            }
+            "ChannelDeleted" => {
+                if let Some(id) = frame.data["id"].as_str().or_else(|| frame.data.as_str())
+                    && let Some(sf) = Snowflake::parse(id)
+                    && sf == self.channel
+                {
+                    link.declared = false;
+                    return Err(Fault::Fatal("the voice channel was deleted".into()));
+                }
+            }
+            "NewUser" | "ClientModified" => {
+                if let Ok(client) = serde_json::from_value::<events::Client>(frame.data.clone()) {
+                    self.names.insert(client.id, client.name);
+                    self.emit_members();
+                }
+            }
+            "StreamStarted" | "StreamEnded" => {
+                self.emit_stream_directory();
+            }
+            "StreamViewersUpdated" => {
+                if let Ok(upd) =
+                    serde_json::from_value::<events::StreamViewersUpdated>(frame.data.clone())
+                    && upd.channel_id == self.channel
+                {
+                    let viewers = self
+                        .bus_snapshot
+                        .streams
+                        .get(&upd.stream_key)
+                        .map(|s| s.viewers.clone())
+                        .unwrap_or_default();
+                    self.emit_ui(CallEvent::StreamViewers {
+                        stream_key: upd.stream_key,
+                        viewers,
+                    });
+                    self.emit_stream_directory();
+                }
+            }
+            "CallRinging" => {
+                if let Ok(raw) = serde_json::from_value::<ReadyRing>(frame.data.clone())
+                    && let Some(note) =
+                        self.rings
+                            .on_ringing(&raw, unix_now_ms(), Some(&self.channel))
+                {
+                    self.emit_ring_notifications(vec![note]);
+                }
+            }
+            "CallRingEnded" => {
+                if let Ok(ended) = serde_json::from_value::<CallRingEnded>(frame.data.clone()) {
+                    let notes = self.rings.on_ring_ended(&ended);
+                    self.emit_ring_notifications(notes);
+                }
+            }
+            _ => debug!(event = ev_name, "dispatch"),
+        }
+        Ok(())
     }
 
     /// A voice socket frame.
@@ -1355,29 +2826,40 @@ impl VoiceSession {
         }
     }
 
-    /// Pauses the microphone and reports it not speaking; then closes it and the send transport,
-    /// then the sinks and the receive transport on the node while the voice socket is still
-    /// there, waiting up to `CLOSE_WAIT` for each TransportClosed; then the sessions, the
-    /// microphone's kid, and the call's keys.
+    /// Pauses the microphone and reports it not speaking, and has our share and our camera send and
+    /// capture nothing more; then closes them and the send transports, then the sinks and the
+    /// receive transport on the node while the voice socket is still there, gives our stream back
+    /// while the event socket is, and waits up to `CLOSE_WAIT` for each TransportClosed and as long
+    /// for the engines; then the sessions, the microphone's kid, and the call's keys.
     async fn shutdown(&mut self, link: &mut Link) {
         // Before anything closes: the microphone sends nothing more, and is not speaking.
         if let Some(mic) = &mut self.mic {
             mic.silence(&mut self.matcher);
         }
+        self.send(|sending, cx| sending.silence(cx));
         // The devices stop before the transports close: the capture first, then the playback,
         // which fades out.
         self.audio.stop();
         link.device = None;
+        let sent = self.send(|sending, cx| sending.shutdown(cx));
+        // Counted from here: an engine that has not closed by then is left behind.
+        let sent_until = Instant::now() + CLOSE_WAIT;
         if link.voice.is_some() && !self.matcher.is_detached() {
             let mut closing = Vec::new();
             if let Some(mic) = &mut self.mic {
-                closing.extend(mic.shutdown(&mut self.matcher));
+                closing.extend(mic.shutdown(&mut self.matcher, &mut self.transports));
             }
-            closing.extend(self.media.shutdown(&mut self.matcher));
-            if self.flush_leaving(link).await.is_ok() && !closing.is_empty() {
+            closing.extend(self.media.shutdown(&mut self.matcher, &mut self.transports));
+            closing.extend(sent);
+            let flushed = self.flush_leaving(link).await;
+            self.send_stream_requests(link).await;
+            if flushed.is_ok() && !closing.is_empty() {
                 self.wait_settled(link, closing).await;
             }
+        } else {
+            self.send_stream_requests(link).await;
         }
+        self.wait_sent(sent_until).await;
         if let Some(mic) = &mut self.mic {
             mic.close(&mut self.call);
             info!("sending stopped");
@@ -1387,6 +2869,23 @@ impl VoiceSession {
         let _ = self.media.close();
         self.call.leave();
         info!("receiving stopped");
+    }
+
+    /// Waits until what our share and our camera were sent with is closed, or `until`. Nothing to
+    /// wait for in a stay that sent neither.
+    async fn wait_sent(&mut self, until: Instant) {
+        /// How often it is looked at: a capture's end is told by nobody.
+        const LOOK_EVERY: Duration = Duration::from_millis(5);
+        while !self.sending.is_over() && Instant::now() < until {
+            let look = until.min(Instant::now() + LOOK_EVERY);
+            if let Ok(news) = timeout_at(look, self.sending.next()).await {
+                self.send(|sending, cx| sending.input(news, cx));
+            }
+        }
+        if !self.sending.is_over() {
+            warn!("what the share or the camera was sent with does not close: it is left behind");
+        }
+        self.send(|sending, cx| sending.end(cx));
     }
 
     /// Reads the voice socket until every one of `tickets` settles, it closes, or `CLOSE_WAIT`
@@ -1410,6 +2909,11 @@ impl VoiceSession {
             };
             self.matcher.handle(&frame.message);
             for settled in self.matcher.take_settled() {
+                if let Outcome::Answered(ServerMessage::TransportClosed { transport }) =
+                    &settled.outcome
+                {
+                    self.transports.mark_closed_by_id(*transport);
+                }
                 if tickets.contains(&settled.ticket) {
                     tickets.retain(|ticket| *ticket != settled.ticket);
                     info!(?settled.outcome, "transport closed");
@@ -1442,7 +2946,8 @@ impl VoiceSession {
         // While in the channel: the microphone begins once it may, and reports its speaking.
         if interruptible && let Some(mic) = &mut self.mic {
             let call = &mut self.call;
-            mic.begin(&mut self.matcher, || call.register_engine())
+            let transports = &mut self.transports;
+            mic.begin(&mut self.matcher, transports, || call.register_engine())
                 .map_err(broken)?;
             mic.speak(&mut self.matcher, Instant::now(), false);
             if let Some(events) = mic.take_events() {
@@ -1453,7 +2958,9 @@ impl VoiceSession {
         if interruptible {
             self.request_restarts();
             self.check_paths()?;
+            self.media.flush_recovery_key_frames(&mut self.matcher);
         }
+        let _ = self.sending.take_unsent();
         for request in self.matcher.take_outgoing() {
             debug!(request = request.name(), "voice request");
             link.send_voice(request.to_json(), interruptible)
@@ -1462,6 +2969,7 @@ impl VoiceSession {
         }
         if let Some(line) = self.call.status_line() {
             emit(line);
+            self.emit_ui(CallEvent::E2eeStatus(self.call.status()));
         }
         Ok(())
     }
@@ -1474,17 +2982,19 @@ impl VoiceSession {
             match request {
                 WatchRequest::Watch(key) => {
                     let nonce = link.nonce();
-                    link.send_events(events::watch_stream(&key, &nonce))
-                        .await
-                        .map_err(Fault::Fatal)?;
+                    if let Err(err) = link.send_events(events::watch_stream(&key, &nonce)).await {
+                        warn!(stream_key = %key, %err, "op 9 watch request deferred while event bus is down");
+                        continue;
+                    }
                     info!(stream_key = %key, %nonce, "asking to watch the stream (op 9)");
                     emit(json!({ "event": "stream_watch_asked", "stream_key": key }));
                     self.watch_nonces.insert(nonce, key);
                 }
                 WatchRequest::StopWatching(key) => {
-                    link.send_events(events::stop_watching_stream(&key))
-                        .await
-                        .map_err(Fault::Fatal)?;
+                    if let Err(err) = link.send_events(events::stop_watching_stream(&key)).await {
+                        warn!(stream_key = %key, %err, "op 10 stop-watch dropped while event bus is down");
+                        continue;
+                    }
                     info!(stream_key = %key, "giving the stream's watch back (op 10)");
                     emit(json!({ "event": "stream_watch_given_back", "stream_key": key }));
                 }
@@ -1581,6 +3091,11 @@ impl VoiceSession {
             Handled::Answer => {}
         }
         for settled in self.matcher.take_settled() {
+            if let Outcome::Answered(ServerMessage::TransportClosed { transport }) =
+                &settled.outcome
+            {
+                self.transports.mark_closed_by_id(*transport);
+            }
             if self.life.settled(&settled) {
                 self.resumed()?;
             } else if Some(settled.ticket) == self.identify {
@@ -1588,12 +3103,21 @@ impl VoiceSession {
             } else if Some(settled.ticket) == self.capabilities {
                 self.on_capabilities(settled.outcome)?;
             } else if let Some(mic) = &mut self.mic
-                && mic.settled(&settled, &mut self.matcher).map_err(broken)?
+                && mic
+                    .settled(&settled, &mut self.matcher, &mut self.transports)
+                    .map_err(broken)?
             {
                 // The microphone's own request, taken.
+            } else if self.send(|sending, cx| sending.settled(&settled, cx)) {
+                // The share's or the camera's.
             } else if !self
                 .media
-                .settled(&settled, &mut self.matcher, &self.names)
+                .settled(
+                    &settled,
+                    &mut self.matcher,
+                    &mut self.transports,
+                    &self.names,
+                )
                 .map_err(broken)?
             {
                 match self.call.settled(settled.ticket, &settled.outcome) {
@@ -1624,6 +3148,7 @@ impl VoiceSession {
             mic.speak(&mut self.matcher, Instant::now(), true);
         }
         self.media.ensure(&mut self.matcher);
+        self.send(|sending, cx| sending.attached(cx));
         info!(replayed = self.replayed, "voice session resumed");
         Ok(())
     }
@@ -1646,14 +3171,23 @@ impl VoiceSession {
                 }
                 Effect::Key(change) => self.media.key(change),
                 Effect::SendingKey(key) => {
+                    self.send(|sending, cx| sending.sending_key(key.as_ref(), cx));
                     if let Some(mic) = &mut self.mic {
                         mic.sending_key(key);
                     }
                 }
                 Effect::MediaReady(ready) => {
+                    self.send(|sending, cx| sending.media_ready(ready, cx));
                     if let Some(mic) = &mut self.mic {
                         mic.media_ready(ready);
                     }
+                    self.media
+                        .set_media_ready(self.video_ready(), &mut self.matcher);
+                }
+                Effect::SendKeyFrames => {
+                    emit(json!({ "event": "e2ee_send_keyframes" }));
+                    self.emit_ui(CallEvent::SendKeyFramesRequested);
+                    self.send(|sending, cx| sending.send_key_frames(cx));
                 }
                 Effect::Fatal(fatal) => {
                     warn!(reason = %fatal.reason, detail = %fatal.detail, "encryption failed");
@@ -1693,11 +3227,13 @@ impl VoiceSession {
         if let Some(mic) = &mut self.mic {
             mic.set_router_capabilities(router_capabilities.clone());
         }
+        self.send(|sending, cx| sending.set_router_capabilities(&router_capabilities, cx));
         self.media.set_router_capabilities(router_capabilities);
+        let e2ee_formats = pylon_voice_e2ee::supported_formats();
         info!(
             codecs = capabilities["codecs"].as_array().map_or(0, Vec::len),
             header_extensions = capabilities["headerExtensions"].as_array().map_or(0, Vec::len),
-            e2ee_formats = ?E2EE_FORMATS,
+            ?e2ee_formats,
             video = ?set,
             "sending SetCapabilities"
         );
@@ -1706,7 +3242,7 @@ impl VoiceSession {
             self.matcher
                 .request(Request::SetCapabilities {
                     capabilities,
-                    e2ee_formats: E2EE_FORMATS.to_vec(),
+                    e2ee_formats,
                 })
                 .map_err(|error| broken(error.to_string()))?,
         );
@@ -1727,10 +3263,12 @@ impl VoiceSession {
                 if let Some(outage) = &mut self.outage {
                     outage.how = Some("fresh");
                 }
+                self.send(|sending, cx| sending.attached(cx));
                 Ok(())
             }
             Outcome::Failed(error) if error.update_required() => Err(Fault::Fatal(format!(
-                "the node's E2EE frame format is not in {E2EE_FORMATS:?}: update required ({error})"
+                "the node's E2EE frame format is not in {:?}: update required ({error})",
+                pylon_voice_e2ee::supported_formats()
             ))),
             other => Err(broken(format!("SetCapabilities failed: {other:?}"))),
         }
@@ -1750,6 +3288,7 @@ impl VoiceSession {
             .chain(self.state.clients.iter())
             .map(|id| {
                 let is_me = id == &self.me;
+                let vs = self.bus_snapshot.voice_states.get(id);
                 MemberSummary {
                     client_id: id.as_str().to_string(),
                     display_name: self
@@ -1757,8 +3296,27 @@ impl VoiceSession {
                         .get(id)
                         .cloned()
                         .unwrap_or_else(|| id.as_str().to_string()),
-                    muted: is_me && self.muted,
-                    deafened: is_me && self.deafened,
+                    muted: if is_me {
+                        self.muted
+                    } else {
+                        vs.is_some_and(|v| v.self_mute)
+                    },
+                    deafened: if is_me {
+                        self.deafened
+                    } else {
+                        vs.is_some_and(|v| v.self_deaf)
+                    },
+                    server_muted: if is_me {
+                        self.server_mute
+                    } else {
+                        vs.is_some_and(|v| v.server_mute)
+                    },
+                    server_deafened: if is_me {
+                        self.server_deaf
+                    } else {
+                        vs.is_some_and(|v| v.server_deaf)
+                    },
+                    speaking: self.state.speakers.contains(id),
                 }
             })
             .collect();
@@ -1829,31 +3387,65 @@ impl VoiceSession {
             ServerMessage::SourceReplaced { old, new } => {
                 let replacement = self.state.replace_source(old, Some(new));
                 info!(%old, new = %new.node, "source replaced");
-                if let Some(removed) = replacement.removed {
-                    self.media.sources_removed(&[removed], &mut self.matcher);
-                }
-                if let Some(added) = replacement.added {
-                    self.media.sources_added(&[added], &mut self.matcher);
+                match (replacement.removed, replacement.added) {
+                    (Some(_), Some(added)) => {
+                        self.media.source_replaced(old, &added, &mut self.matcher);
+                    }
+                    (Some(removed), None) => {
+                        self.media.sources_removed(&[removed], &mut self.matcher);
+                    }
+                    (None, Some(added)) => {
+                        self.media.sources_added(&[added], &mut self.matcher);
+                    }
+                    (None, None) => {}
                 }
             }
             ServerMessage::SourceUpdated { source } => {
-                self.state.update_source(source);
+                if let Some(updated) = self.state.update_source(source) {
+                    self.emit_ui(CallEvent::SourcePaused {
+                        node: updated.node,
+                        owner: updated.owner,
+                        paused: updated.paused,
+                    });
+                }
             }
-            ServerMessage::Codecs { codecs } => self.state.set_codecs(Some(codecs.clone())),
+            ServerMessage::Codecs { codecs } => {
+                self.state.set_codecs(Some(codecs.clone()));
+                self.send(|sending, cx| sending.set_codecs(Some(codecs), cx));
+                self.emit_ui(CallEvent::ChannelCodecs(codecs.clone()));
+            }
             ServerMessage::Speakers { speakers } => {
                 let diff = self.state.set_speakers(speakers);
                 debug!(started = ?diff.started, stopped = ?diff.stopped, "speakers");
+                if !diff.started.is_empty() || !diff.stopped.is_empty() {
+                    self.emit_ui(CallEvent::Speaking(
+                        self.state
+                            .speakers
+                            .iter()
+                            .map(|id| id.as_str().to_string())
+                            .collect(),
+                    ));
+                    self.emit_members();
+                }
             }
             ServerMessage::Group(event) => {
                 debug!(event = ?event, "group event");
                 let effects = self.call.event(event);
+                if let Some(regroup) = self.regrouping {
+                    let in_group = self.call.status().epoch.is_some();
+                    self.regrouping = regroup.after(event, in_group);
+                }
                 self.apply_effects(effects)?;
+                // After the keys that came with it.
+                self.media
+                    .set_media_ready(self.video_ready(), &mut self.matcher);
             }
             ServerMessage::Closed { nodes } => {
                 debug!(?nodes, "closed");
                 if let Some(mic) = &mut self.mic {
                     mic.closed(nodes).map_err(broken)?;
                 }
+                self.send(|sending, cx| sending.closed(nodes, cx));
                 self.media.closed(nodes, &mut self.matcher);
             }
             ServerMessage::Error(error) => return unclaimed(error),
@@ -1878,6 +3470,17 @@ impl VoiceSession {
         let previous = self.state.channel_id.clone();
         let diff = self.state.apply_snapshot(snapshot);
         let moved = previous.is_some_and(|previous| previous != snapshot.channel_id);
+        if moved && snapshot.channel_id != self.channel {
+            self.channel = snapshot.channel_id.clone();
+            self.declared_channel = Some(self.channel.clone());
+            self.clear_old_channel_media(&snapshot.channel_id);
+            let channel_name = self.channel_name_for(&snapshot.channel_id);
+            self.emit_ui(CallEvent::ChannelSwitched {
+                channel_id: snapshot.channel_id.as_str().to_string(),
+                channel_name,
+            });
+            self.emit_stream_directory();
+        }
         info!(
             channel = %snapshot.channel_id,
             clients = snapshot.clients.len(),
@@ -1892,11 +3495,29 @@ impl VoiceSession {
             "channel_id": snapshot.channel_id,
             "members": self.members(),
         }));
+        if let Some(codecs) = &snapshot.codecs {
+            self.emit_ui(CallEvent::ChannelCodecs(codecs.clone()));
+        }
+        self.emit_ui(CallEvent::Speaking(
+            self.state
+                .speakers
+                .iter()
+                .map(|id| id.as_str().to_string())
+                .collect(),
+        ));
         self.emit_members();
         if first {
             // The transport first, so the node has it before any key reaches us.
-            self.media.start(&mut self.matcher).map_err(broken)?;
+            self.media
+                .start(&mut self.matcher, &mut self.transports)
+                .map_err(broken)?;
         }
+        // A move ends what we send before the new channel's group takes its keys.
+        let channel = self.channel.clone();
+        self.send(|sending, cx| {
+            sending.set_channel(&channel, cx);
+            sending.set_codecs(snapshot.codecs.as_ref(), cx);
+        });
         if first || moved {
             let effects = self.call.join(snapshot.group.as_ref(), moved);
             self.apply_effects(effects)?;
@@ -2027,8 +3648,8 @@ impl Link {
             .unwrap_or(Ok(()))
     }
 
-    /// `work`'s result, unless Ctrl-C or `--for` comes first (the loop stops on either at its
-    /// next turn), or the outage's give-up.
+    /// `work`'s result, unless Ctrl-C, `--for` or the host's `Leave` comes first (the loop stops
+    /// on each at its next turn), or the outage's give-up. The host's other commands are kept.
     async fn until_stopped<T>(
         &mut self,
         work: impl Future<Output = T>,
@@ -2039,6 +3660,7 @@ impl Link {
             biased;
             () = interrupted(&mut self.interrupt) => Awaited::Stopped,
             () = sleep_until_some(stop_at) => Awaited::Stopped,
+            () = self.commands.leave_asked() => Awaited::Stopped,
             () = sleep_until_some(give_up.map(Instant::from_std)) => Awaited::GaveUp,
             done = work => Awaited::Done(done),
         }
@@ -2051,15 +3673,18 @@ impl Link {
             TimeUp,
             Deadline,
             Silent,
-            Events(Received),
+            Bus(Option<BusEvent>),
             Voice(Result<Incoming, String>),
             Media(Option<MediaInput>),
             Mic(Option<MicEvent>),
             Device(Option<AudioEvent>),
-            Speaking(Option<bool>),
+            Speaking(Option<(bool, bool)>),
             Command(Option<CallCommand>),
         }
         loop {
+            if self.commands.leave {
+                return Ok(Input::Stop(Stop::Left));
+            }
             let silent_at = self
                 .voice
                 .as_ref()
@@ -2073,13 +3698,13 @@ impl Link {
                 let mic = &mut self.mic;
                 let device = &mut self.device;
                 let speaking = &mut self.speaking;
-                let commands = &mut self.commands;
+                let commands = &mut self.commands.received;
                 tokio::select! {
                     biased;
                     () = interrupted(interrupt) => Got::Interrupted,
                     () = sleep_until_some(self.stop_at) => Got::TimeUp,
                     () = sleep_until_some(deadline) => Got::Deadline,
-                    received = events.receive() => Got::Events(received),
+                    received = events.recv() => Got::Bus(received),
                     incoming = receive_some(voice, heard) => Got::Voice(incoming),
                     event = receive_media(media) => Got::Media(event),
                     event = receive_media(mic) => Got::Mic(event),
@@ -2096,11 +3721,8 @@ impl Link {
                 // A read in this same turn may have just noted the socket: only real silence ends.
                 Got::Silent if !voice_is_silent(self.voice_heard.at, Instant::now()) => {}
                 Got::Silent => return Ok(Input::VoiceSilent),
-                Got::Events(received) => match received {
-                    Received::Frame(frame) => return Ok(Input::Event(frame)),
-                    Received::Closed(close) => return Ok(Input::EventsClosed(close)),
-                    Received::Failed(error) => return Err(error),
-                },
+                Got::Bus(Some(event)) => return Ok(Input::Bus(event)),
+                Got::Bus(None) => return Err("event bus stopped unexpectedly".into()),
                 // The receiving session's threads are gone: nothing more comes.
                 Got::Media(None) => self.media = None,
                 Got::Media(Some(event)) => return Ok(Input::Media(event)),
@@ -2112,8 +3734,10 @@ impl Link {
                 Got::Device(Some(note)) => return Ok(Input::Device(note)),
                 // The microphone's source is gone: no more changes come.
                 Got::Speaking(None) => self.speaking = None,
-                Got::Speaking(Some(_)) => return Ok(Input::Speaking),
-                Got::Command(None) => self.commands = None,
+                Got::Speaking(Some((sound, talking))) => {
+                    return Ok(Input::Speaking(sound, talking));
+                }
+                Got::Command(None) => self.commands.received = None,
                 Got::Command(Some(cmd)) => return Ok(Input::Command(cmd)),
                 Got::Voice(incoming) => match incoming {
                     Ok(Incoming::Text(text)) => return Ok(Input::Voice(text)),
@@ -2132,36 +3756,31 @@ impl Link {
         }
     }
 
-    /// Op 15, then the Ready dispatch, within `READY_WAIT`; or why we stopped first. The event
-    /// socket's task starts the heartbeat on op 15.
+    /// Waits for the event bus's initial `Ready` dispatch within `READY_WAIT`, or why we stopped
+    /// first.
     async fn ready(&mut self) -> Result<Result<Ready, Stop>, String> {
         let deadline = Instant::now() + READY_WAIT;
         loop {
             match self.next(Some(deadline)).await? {
-                Input::Event(frame) if frame.op == op::IDENTIFIED => {
-                    let identified: Identified = serde_json::from_value(frame.data)
-                        .map_err(|error| format!("op 15 does not read: {error}"))?;
-                    info!(
-                        session = %identified.session_id,
-                        heartbeat_ms = identified.heartbeat_interval_ms,
-                        "event socket identified"
-                    );
-                }
-                Input::Event(frame)
-                    if frame.op == op::DISPATCH && frame.event.as_deref() == Some("Ready") =>
-                {
-                    return serde_json::from_value(frame.data)
-                        .map(Ok)
-                        .map_err(|error| format!("Ready does not read: {error}"));
-                }
-                Input::Event(frame) if frame.op == op::ERROR => {
+                Input::Bus(BusEvent::Ready { ready, .. }) => return Ok(Ok(*ready)),
+                Input::Bus(
+                    BusEvent::Connected { .. } | BusEvent::Reconnecting { .. } | BusEvent::Offline,
+                ) => {}
+                Input::Bus(BusEvent::Frame(frame)) if frame.op == op::ERROR => {
                     return Err(format!("event socket refused us: {}", frame.data));
                 }
-                Input::Event(_) => {}
-                Input::EventsClosed(close) => {
+                Input::Bus(BusEvent::Frame(_)) => {}
+                Input::Bus(BusEvent::SessionExpired(msg)) => {
+                    return Err(format!("session expired: {msg}"));
+                }
+                Input::Bus(BusEvent::UpdateRequired(msg)) => {
+                    return Err(format!("update required: {msg}"));
+                }
+                Input::Bus(BusEvent::ClosedFatal { code, reason }) => {
                     return Err(format!(
-                        "event socket closed: {}",
-                        describe_close(Socket::Events, close)
+                        "event socket closed ({} {}): {reason}",
+                        code.code(),
+                        code.name()
                     ));
                 }
                 Input::Stop(stop) => return Ok(Err(stop)),
@@ -2175,9 +3794,10 @@ impl Link {
                 | Input::VoiceClosed(_)
                 | Input::VoiceSilent
                 | Input::Media(_)
-                | Input::Command(_)
                 | Input::Mic(_)
-                | Input::Speaking => {}
+                | Input::Sending(_)
+                | Input::Speaking(_, _) => {}
+                Input::Command(command) => self.commands.keep(command),
                 Input::Device(note) => {
                     if let Some(line) = event_line(&note, EchoReference::Own) {
                         emit(line);
@@ -2195,17 +3815,30 @@ impl Link {
         let deadline = Instant::now() + TICKET_WAIT;
         loop {
             match self.next(Some(deadline)).await? {
-                Input::Event(frame) => match wait.step(&frame)? {
+                Input::Bus(BusEvent::Frame(frame)) => match wait.step(&frame)? {
                     TicketStep::Ticket(ticket) => return Ok(Ok(ticket)),
                     TicketStep::Refused { message, .. } => return Err(message),
                     TicketStep::Other => {}
                 },
-                Input::EventsClosed(close) => {
+                Input::Bus(BusEvent::SessionExpired(msg)) => {
+                    return Err(format!("session expired: {msg}"));
+                }
+                Input::Bus(BusEvent::UpdateRequired(msg)) => {
+                    return Err(format!("update required: {msg}"));
+                }
+                Input::Bus(BusEvent::ClosedFatal { code, reason }) => {
                     return Err(format!(
-                        "event socket closed: {}",
-                        describe_close(Socket::Events, close)
+                        "event socket closed ({} {}): {reason}",
+                        code.code(),
+                        code.name()
                     ));
                 }
+                Input::Bus(
+                    BusEvent::Connected { .. }
+                    | BusEvent::Ready { .. }
+                    | BusEvent::Reconnecting { .. }
+                    | BusEvent::Offline,
+                ) => {}
                 Input::Stop(stop) => return Ok(Err(stop)),
                 Input::Deadline => {
                     return Err(format!(
@@ -2217,9 +3850,10 @@ impl Link {
                 | Input::VoiceClosed(_)
                 | Input::VoiceSilent
                 | Input::Media(_)
-                | Input::Command(_)
                 | Input::Mic(_)
-                | Input::Speaking => {}
+                | Input::Sending(_)
+                | Input::Speaking(_, _) => {}
+                Input::Command(command) => self.commands.keep(command),
                 Input::Device(note) => {
                     if let Some(line) = event_line(&note, EchoReference::Own) {
                         emit(line);
@@ -2250,36 +3884,42 @@ impl Link {
         }
         let deadline = Instant::now() + LEAVE_WAIT;
         loop {
-            let frame = match timeout_at(deadline, self.events.receive()).await {
+            let event = match timeout_at(deadline, self.events.recv()).await {
                 Err(_) => {
                     warn!("the backend did not confirm the leave within {LEAVE_WAIT:?}");
                     return;
                 }
-                Ok(Received::Failed(error)) => {
-                    warn!("event socket while leaving: {error}");
+                Ok(None) => {
+                    warn!("event bus stopped while leaving");
                     return;
                 }
-                Ok(Received::Closed(close)) => {
-                    warn!(
-                        "event socket closed while leaving: {}",
-                        describe_close(Socket::Events, close)
-                    );
-                    return;
-                }
-                Ok(Received::Frame(frame)) => frame,
+                Ok(Some(event)) => event,
             };
-            if frame.op == op::ERROR && frame.nonce.as_deref() == Some(nonce.as_str()) {
-                warn!(error = %frame.data, "the backend refused the leave");
-                return;
-            }
-            if frame.op == op::DISPATCH
-                && frame.event.as_deref() == Some("VoiceStateUpdate")
-                && let Ok(state) = serde_json::from_value::<VoiceState>(frame.data)
-                && &state.client_id == me
-                && state.channel_id.is_none()
-            {
-                info!("left the voice channel");
-                return;
+            match event {
+                BusEvent::Frame(frame) => {
+                    if frame.op == op::ERROR && frame.nonce.as_deref() == Some(nonce.as_str()) {
+                        warn!(error = %frame.data, "the backend refused the leave");
+                        return;
+                    }
+                    if frame.op == op::DISPATCH
+                        && frame.event.as_deref() == Some("VoiceStateUpdate")
+                        && let Ok(state) = serde_json::from_value::<VoiceState>(frame.data)
+                        && &state.client_id == me
+                        && state.channel_id.is_none()
+                    {
+                        info!("left the voice channel");
+                        return;
+                    }
+                }
+                BusEvent::SessionExpired(_)
+                | BusEvent::UpdateRequired(_)
+                | BusEvent::ClosedFatal { .. }
+                | BusEvent::Offline => {
+                    return;
+                }
+                BusEvent::Connected { .. }
+                | BusEvent::Ready { .. }
+                | BusEvent::Reconnecting { .. } => {}
             }
         }
     }
@@ -2422,8 +4062,20 @@ async fn receive_media<T>(events: &mut Option<UnboundedReceiver<T>>) -> Option<T
 }
 
 #[cfg(test)]
+mod join_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a test waits for what must come: past it the test fails and does not hang.
+    const SOON: Duration = Duration::from_secs(10);
+
+    async fn next(bus: &mut EventBus) -> Option<BusEvent> {
+        timeout_at(Instant::now() + SOON, bus.recv())
+            .await
+            .expect("the event bus said nothing for 10 s")
+    }
 
     fn frame(text: Value) -> EventFrame {
         EventFrame::parse(&text.to_string()).unwrap()
@@ -2532,6 +4184,32 @@ mod tests {
         assert_eq!(wait.step(&dispatch), Ok(TicketStep::Other));
     }
 
+    #[test]
+    fn a_new_session_is_back_in_the_group_at_the_execute_of_the_epoch_it_was_let_in_at() {
+        let welcome = |epoch| GroupEvent::Welcome {
+            epoch,
+            welcome: String::new(),
+            ratchet_tree: String::new(),
+        };
+        let execute = |epoch| GroupEvent::Execute { epoch };
+        let founded = GroupEvent::CreateGroup {
+            group_id: String::new(),
+        };
+        let (asked, joined) = (Regroup::Asked, Regroup::In(7));
+        // What the group did without us goes on arriving until we are let in.
+        assert_eq!(asked.after(&execute(5), false), Some(asked));
+        assert_eq!(asked.after(&execute(5), true), Some(asked));
+        assert_eq!(asked.after(&welcome(7), true), Some(joined));
+        assert_eq!(joined.after(&execute(6), true), Some(joined));
+        assert_eq!(joined.after(&execute(7), true), None);
+        // The next change may be made before ours is executed.
+        assert_eq!(joined.after(&execute(8), true), None);
+        // Put out again, or a welcome that could not be read: from the start.
+        assert_eq!(joined.after(&execute(7), false), Some(asked));
+        assert_eq!(asked.after(&welcome(7), false), Some(asked));
+        assert_eq!(asked.after(&founded, true), None);
+    }
+
     fn error(object: Value, code: &str) -> pylon_voice_signal::RequestError {
         serde_json::from_value(json!({ "object": object, "code": code, "message": "no" })).unwrap()
     }
@@ -2553,14 +4231,25 @@ mod tests {
     fn session() -> VoiceSession {
         let (audio, _, _) = VoiceAudio::open(pylon_voice_audio::AudioConfig::default()).unwrap();
         let me = Snowflake::parse("100").unwrap();
+        let channel = Snowflake::parse("383686472366030848").unwrap();
         VoiceSession {
+            host: "localhost".into(),
+            settings_path: None,
+            settings: NativeSettings::default(),
+            attenuation: AttenuationController::default(),
+            account: None,
+            bus_snapshot: BusSnapshot::default(),
+            rings: RingTracker::new(),
+            ring_tick_at: None,
+            transports: TransportBudget::new(),
             matcher: RequestMatcher::default(),
             life: Resumable::new(),
             recovery: Recovery::new(),
             state: VoiceChannelState::new(),
             names: HashMap::new(),
             me: me.clone(),
-            channel: Snowflake::parse("383686472366030848").unwrap(),
+            channel: channel.clone(),
+            declared_channel: Some(channel),
             identify: None,
             capabilities: None,
             ready_at: None,
@@ -2568,20 +4257,36 @@ mod tests {
             call: Call::new(100),
             media: Media::new(me, None, None),
             mic: None,
+            sending: Sending::new(Setup::for_tests()),
             microphone: None,
+            mic_profile: Profile::Speech,
             audio,
             echo_reference: EchoReference::Own,
+            input_mode: InputMode::VoiceActivity,
+            ptt_active: false,
+            monitoring: false,
+            local_talking: false,
+            master_volume: 1.0,
+            peer_overrides: HashMap::new(),
+            stream_overrides: HashMap::new(),
             dump: None,
             tls: net::tls_config(),
             via: None,
             media_via: None,
             watch: WatchVideo::default(),
+            video_device: None,
             decodes: None,
+            regrouping: None,
             watch_nonces: HashMap::new(),
+            watched_streams: BTreeSet::new(),
+            view_roles: HashMap::new(),
+            view_roles_explicit: false,
             video_output: None,
             ui_events: None,
             muted: false,
             deafened: false,
+            server_mute: false,
+            server_deaf: false,
             url: None,
             live: false,
             next: None,
@@ -2867,5 +4572,657 @@ mod tests {
         let after = voice.phase_with(true);
         assert!(after.attached);
         assert!(after.can(Timer::SinkRetry) && after.can(Timer::Speaking));
+    }
+
+    /// Helper: spawns a loopback WebSocket server accepting connections and sending `op 15` +
+    /// `Ready`, while forwarding every client text frame onto `received_tx`.
+    async fn spawn_mock_event_server() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{MaybeTlsStream, accept_async, tungstenite::Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut idx = 0u32;
+            while let Ok((stream, _)) = listener.accept().await {
+                idx += 1;
+                let tx = tx.clone();
+                let resumed = idx > 1;
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_async(MaybeTlsStream::Plain(stream)).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        let op_num = val["op"].as_u64().unwrap_or(999);
+                        let _ = tx.send(val);
+                        if op_num == op::IDENTIFY as u64 {
+                            let _ = ws
+                                .send(Message::text(
+                                    json!({
+                                        "op": op::IDENTIFIED,
+                                        "data": {
+                                            "session_id": "3001",
+                                            "resumed": resumed,
+                                            "heartbeat_interval_ms": 10_000
+                                        }
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                            if !resumed {
+                                let _ = ws
+                                    .send(Message::text(
+                                        json!({
+                                            "op": op::DISPATCH,
+                                            "seq": 1,
+                                            "event": "Ready",
+                                            "data": {
+                                                "clients": [{ "id": "100", "name": "alice" }],
+                                                "voice_states": [],
+                                                "channels": [{ "id": "383686472366030848", "name": "Lobby", "type": "voice" }]
+                                            }
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (format!("ws://{addr}/ws?v=1"), rx)
+    }
+
+    async fn spawn_mock_refresh_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>)
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_c = std::sync::Arc::clone(&count);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let count_c = std::sync::Arc::clone(&count_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let n = count_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    let body = json!({
+                        "access_token": format!("at-{n}"),
+                        "access_expires_at": now + 120,
+                        "refresh_token": format!("rt-{n}"),
+                        "refresh_expires_at": now + 60_000,
+                        "server_time": now
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    async fn loopback_ws_pair() -> (Ws, Ws) {
+        use tokio_tungstenite::{MaybeTlsStream, accept_async, client_async};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            accept_async(MaybeTlsStream::Plain(s)).await.unwrap()
+        });
+        let client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (client_ws, _) = client_async(
+            format!("ws://{addr}/voice"),
+            MaybeTlsStream::Plain(client_stream),
+        )
+        .await
+        .unwrap();
+        (client_ws, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn mid_call_token_refresh_rotates_tokens_without_dropping_voice_or_events() {
+        let (http_base, refresh_calls) = spawn_mock_refresh_server().await;
+        let (ws_url, _ws_rx) = spawn_mock_event_server().await;
+        let tls = net::tls_config();
+        let timing = crate::auth::AuthTiming {
+            refresh_early: Duration::from_millis(60),
+            min_refresh_interval: Duration::from_millis(40),
+            retry_delay: Duration::from_millis(40),
+            request_timeout: Duration::from_secs(5),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let account = AccountSession::seeded_for_test(
+            &tls,
+            http_base,
+            "at-0".into(),
+            Some(now + 100),
+            Some("rt-0".into()),
+            Some(now),
+            timing,
+        );
+        let rotated = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rot_c = std::sync::Arc::clone(&rotated);
+        account.set_refresh_token_sink(std::sync::Arc::new(move |t| {
+            rot_c.lock().unwrap().push(t);
+        }));
+        let proactive = account.start_proactive_refresh();
+        let mut cfg = BusConfig::for_host("localhost");
+        cfg.ws_url = ws_url;
+        cfg.base_delay = Duration::from_millis(20);
+        let mut bus = EventBus::start(tls, account.clone(), cfg);
+        assert!(matches!(
+            next(&mut bus).await,
+            Some(BusEvent::Connected { resumed: false, .. })
+        ));
+        assert!(matches!(next(&mut bus).await, Some(BusEvent::Ready { .. })));
+
+        // Wait for at least two mid-call proactive rotations while /ws stays connected.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while refresh_calls.load(std::sync::atomic::Ordering::SeqCst) < 2
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        let seen = rotated.lock().unwrap().clone();
+        assert!(seen.len() >= 3 && seen[0] == "rt-0" && seen[1] == "rt-1" && seen[2] == "rt-2");
+        // No reconnect/disconnect event was emitted on the event bus.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), bus.recv())
+                .await
+                .is_err()
+        );
+        proactive.stop();
+        bus.close(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn events_reconnect_kicks_stalled_voice_backoff_and_fresh_ready_redeclares_op5() {
+        let (ws_url, mut ws_rx) = spawn_mock_event_server().await;
+        let tls = net::tls_config();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let account = AccountSession::seeded_for_test(
+            &tls,
+            "http://127.0.0.1:1".into(),
+            "at-0".into(),
+            Some(now + 900_000),
+            Some("rt-0".into()),
+            Some(now),
+            crate::auth::AuthTiming::default(),
+        );
+        let mut cfg = BusConfig::for_host("localhost");
+        cfg.ws_url = ws_url;
+        cfg.base_delay = Duration::from_millis(20);
+        let mut bus = EventBus::start(tls, account, cfg);
+        assert!(matches!(
+            next(&mut bus).await,
+            Some(BusEvent::Connected { .. })
+        ));
+        assert!(matches!(next(&mut bus).await, Some(BusEvent::Ready { .. })));
+        // Consume initial op 1 Identify from server capture.
+        let _ = timeout_at(Instant::now() + SOON, ws_rx.recv())
+            .await
+            .unwrap();
+
+        let (_tx_int, rx_int) = watch::channel(false);
+        let mut link = Link {
+            events: bus,
+            proactive_refresh: None,
+            voice: None,
+            voice_heard: Heard::now(),
+            media: None,
+            mic: None,
+            device: None,
+            speaking: None,
+            commands: Commands::default(),
+            interrupt: rx_int,
+            stop_at: None,
+            nonces: 0,
+            declared: true,
+        };
+        let mut voice = session();
+        // Voice reconnect sitting 30 s in backoff.
+        let far = StdInstant::now() + Duration::from_secs(30);
+        voice.next = Some((far, Attempt::Fresh));
+        voice
+            .on_bus(
+                &mut link,
+                BusEvent::Connected {
+                    session_id: Snowflake::from(3002u64),
+                    resumed: true,
+                },
+            )
+            .await
+            .unwrap();
+        let (kicked_at, _) = voice.next.unwrap();
+        assert!(
+            kicked_at < far - Duration::from_secs(25),
+            "event bus restore should wake stalled voice backoff immediately"
+        );
+
+        // Fresh Ready (was_resync: true) still listing our channel without us in voice_states ->
+        // re-declares op 5.
+        let ready = Ready {
+            clients: vec![events::Client {
+                id: voice.me.clone(),
+                name: "alice".into(),
+            }],
+            voice_states: vec![],
+            channels: vec![Channel {
+                id: voice.channel.clone(),
+                name: "Lobby".into(),
+                channel_type: ChannelType::Voice,
+            }],
+            streams: vec![],
+            rings: vec![],
+        };
+        voice
+            .on_bus(
+                &mut link,
+                BusEvent::Ready {
+                    ready: Box::new(ready),
+                    was_resync: true,
+                    snapshot: Box::new(crate::event_bus::BusSnapshot::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(voice.ticket_wait.is_some());
+        let sent = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent["op"], op::VOICE_STATE_UPDATE);
+        assert_eq!(sent["data"]["channel_id"], voice.channel.as_str());
+        link.events.close(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn offline_and_wake_give_the_voice_socket_up_and_online_and_wake_bring_the_event_bus_back_at_once()
+     {
+        let (http_base, refresh_calls) = spawn_mock_refresh_server().await;
+        let (ws_url, _ws_rx) = spawn_mock_event_server().await;
+        let tls = net::tls_config();
+        let timing = crate::auth::AuthTiming {
+            refresh_early: Duration::from_secs(90),
+            min_refresh_interval: Duration::from_millis(10),
+            retry_delay: Duration::from_millis(40),
+            request_timeout: Duration::from_secs(5),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let account = AccountSession::seeded_for_test(
+            &tls,
+            http_base,
+            "at-0".into(),
+            Some(now + 500),
+            Some("rt-0".into()),
+            Some(now),
+            timing,
+        );
+        let proactive = account.start_proactive_refresh();
+        let mut cfg = BusConfig::for_host("localhost");
+        cfg.ws_url = ws_url;
+        cfg.base_delay = Duration::from_millis(20);
+        let mut bus = EventBus::start(tls, account, cfg);
+        assert!(matches!(
+            next(&mut bus).await,
+            Some(BusEvent::Connected { .. })
+        ));
+        assert!(matches!(next(&mut bus).await, Some(BusEvent::Ready { .. })));
+
+        let (_tx_int, rx_int) = watch::channel(false);
+        let (voice_ws, _voice_srv) = loopback_ws_pair().await;
+        let mut link = Link {
+            events: bus,
+            proactive_refresh: Some(proactive),
+            voice: Some(voice_ws),
+            voice_heard: Heard::now(),
+            media: None,
+            mic: None,
+            device: None,
+            speaking: None,
+            commands: Commands::default(),
+            interrupt: rx_int,
+            stop_at: None,
+            nonces: 0,
+            declared: true,
+        };
+        let mut voice = session();
+
+        // Offline drops the voice socket into recovery and puts EventBus offline.
+        let err = voice.on_network_offline(&mut link).await.unwrap_err();
+        assert!(matches!(err, Fault::Lost(Loss::Closed(None), _)));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), link.events.recv())
+                .await
+                .unwrap(),
+            Some(BusEvent::Offline)
+        ));
+
+        // Online kicks stalled voice backoff immediately and reconnects EventBus.
+        let far = StdInstant::now() + Duration::from_secs(30);
+        voice.next = Some((far, Attempt::Resume));
+        voice.on_network_online(&mut link).await.unwrap();
+        assert!(voice.next.unwrap().0 < far - Duration::from_secs(25));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), link.events.recv())
+                .await
+                .unwrap(),
+            Some(BusEvent::Connected { resumed: true, .. })
+        ));
+
+        // System wake refreshes token, reconnects EventBus, and drops stale voice socket.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (voice_ws2, _voice_srv2) = loopback_ws_pair().await;
+        link.voice = Some(voice_ws2);
+        let wake_err = voice.on_system_wake(&mut link).await.unwrap_err();
+        assert!(matches!(wake_err, Fault::Lost(Loss::Closed(None), _)));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), link.events.recv())
+                .await
+                .unwrap(),
+            Some(BusEvent::Connected { resumed: true, .. })
+        ));
+        assert!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        link.events.close(Duration::from_millis(100)).await;
+    }
+
+    #[test]
+    fn dm_two_step_move_ignores_only_first_half_null_into_dm_channel() {
+        let lobby = Snowflake::parse("10").unwrap();
+        let other_voice = Snowflake::parse("11").unwrap();
+        let dm = Snowflake::parse("20").unwrap();
+
+        // Moving from lobby into DM: first-half null is ignored.
+        assert!(is_dm_move_first_half(Some(&lobby), None, Some(&dm), true));
+        // Already in the DM: null is a real leave/kick.
+        assert!(!is_dm_move_first_half(Some(&dm), None, Some(&dm), true));
+        // Moving to another voice channel (not DM): null is a real kick.
+        assert!(!is_dm_move_first_half(
+            Some(&lobby),
+            None,
+            Some(&other_voice),
+            false
+        ));
+        // Receiving a non-null channel id is not a first-half null.
+        assert!(!is_dm_move_first_half(
+            Some(&lobby),
+            Some(&dm),
+            Some(&dm),
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn mute_deafen_switch_channel_moderator_move_and_deleted_channel_state_transitions() {
+        let (ws_url, mut ws_rx) = spawn_mock_event_server().await;
+        let tls = net::tls_config();
+        let now = unix_now_ms();
+        let account = AccountSession::seeded_for_test(
+            &tls,
+            "http://127.0.0.1:1".into(),
+            "at-0".into(),
+            Some(now + 900_000),
+            Some("rt-0".into()),
+            Some(now),
+            crate::auth::AuthTiming::default(),
+        );
+        let mut cfg = BusConfig::for_host("localhost");
+        cfg.ws_url = ws_url;
+        cfg.base_delay = Duration::from_millis(20);
+        let mut bus = EventBus::start(tls, account, cfg);
+        assert!(matches!(
+            next(&mut bus).await,
+            Some(BusEvent::Connected { .. })
+        ));
+        assert!(matches!(next(&mut bus).await, Some(BusEvent::Ready { .. })));
+        // Identify.
+        let _ = timeout_at(Instant::now() + SOON, ws_rx.recv())
+            .await
+            .unwrap();
+
+        let (_tx_int, rx_int) = watch::channel(false);
+        let (voice_ws, _voice_srv) = loopback_ws_pair().await;
+        let mut link = Link {
+            events: bus,
+            proactive_refresh: None,
+            voice: Some(voice_ws),
+            voice_heard: Heard::now(),
+            media: None,
+            mic: None,
+            device: None,
+            speaking: None,
+            commands: Commands::default(),
+            interrupt: rx_int,
+            stop_at: None,
+            nonces: 0,
+            declared: true,
+        };
+
+        let events_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallEvent>::new()));
+        let ev_c = std::sync::Arc::clone(&events_log);
+        let mut voice = session();
+        voice.ui_events = Some(std::sync::Arc::new(move |e| ev_c.lock().unwrap().push(e)));
+        let ch_b = Snowflake::parse("500").unwrap();
+        let ch_dm = Snowflake::parse("600").unwrap();
+        voice.bus_snapshot.channels.insert(
+            ch_b.clone(),
+            Channel {
+                id: ch_b.clone(),
+                name: "Room B".into(),
+                channel_type: ChannelType::Voice,
+            },
+        );
+        voice.bus_snapshot.channels.insert(
+            ch_dm.clone(),
+            Channel {
+                id: ch_dm.clone(),
+                name: "DM Alice".into(),
+                channel_type: ChannelType::Dm,
+            },
+        );
+
+        // 1. SetMuted sends op 5 and updates AudioState.
+        voice.on_set_muted(&mut link, true).await.unwrap();
+        let op5_mute = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(op5_mute["op"], op::VOICE_STATE_UPDATE);
+        assert_eq!(op5_mute["data"]["self_mute"], true);
+        assert_eq!(op5_mute["data"]["self_deaf"], false);
+
+        // 2. Server mute/deafen arrives via VoiceStateUpdate and updates AudioState.
+        let srv_gag = frame(json!({
+            "op": op::DISPATCH,
+            "event": "VoiceStateUpdate",
+            "data": {
+                "client_id": "100",
+                "channel_id": voice.channel.as_str(),
+                "self_mute": true,
+                "self_deaf": false,
+                "server_mute": true,
+                "server_deaf": true,
+                "connected": true
+            }
+        }));
+        voice.on_event(&mut link, &srv_gag).await.unwrap();
+        assert!(voice.server_mute && voice.server_deaf);
+
+        // 3. SwitchChannel into DM sends op 5 while keeping `/voice` socket open, and tolerates
+        //    first-half `channel_id: null` before landing on the DM channel.
+        voice.state.speakers.push(Snowflake::parse("200").unwrap());
+        voice
+            .on_switch_channel(&mut link, ch_dm.clone())
+            .await
+            .unwrap();
+        assert!(
+            link.voice.is_some(),
+            "/voice socket must stay open across SwitchChannel"
+        );
+        assert!(
+            voice.state.speakers.is_empty(),
+            "old speaking rings must clear immediately on switch"
+        );
+        let op5_dm = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(op5_dm["op"], op::VOICE_STATE_UPDATE);
+        assert_eq!(op5_dm["data"]["channel_id"], "600");
+
+        let first_half_null = frame(json!({
+            "op": op::DISPATCH,
+            "event": "VoiceStateUpdate",
+            "data": {
+                "client_id": "100",
+                "channel_id": null,
+                "self_mute": true,
+                "self_deaf": false,
+                "server_mute": true,
+                "server_deaf": true,
+                "connected": true
+            }
+        }));
+        voice
+            .on_event(&mut link, &first_half_null)
+            .await
+            .expect("first-half null during DM move must not end the call");
+
+        let second_half_dm = frame(json!({
+            "op": op::DISPATCH,
+            "event": "VoiceStateUpdate",
+            "data": {
+                "client_id": "100",
+                "channel_id": "600",
+                "self_mute": true,
+                "self_deaf": false,
+                "server_mute": false,
+                "server_deaf": false,
+                "connected": true
+            }
+        }));
+        voice.on_event(&mut link, &second_half_dm).await.unwrap();
+        assert_eq!(voice.channel, ch_dm);
+
+        // 4. Moderator move to Room B updates channel and emits ChannelSwitched.
+        let mod_move = frame(json!({
+            "op": op::DISPATCH,
+            "event": "VoiceStateUpdate",
+            "data": {
+                "client_id": "100",
+                "channel_id": "500",
+                "self_mute": true,
+                "self_deaf": false,
+                "server_mute": false,
+                "server_deaf": false,
+                "connected": true
+            }
+        }));
+        voice.on_event(&mut link, &mod_move).await.unwrap();
+        assert_eq!(voice.channel, ch_b);
+        assert!(events_log.lock().unwrap().iter().any(
+            |e| matches!(e, CallEvent::ChannelSwitched { channel_id, .. } if channel_id == "500")
+        ));
+
+        // 5. ChannelDeleted for our active channel ends cleanly without leaving op 5 declared.
+        let deleted = frame(json!({
+            "op": op::DISPATCH,
+            "event": "ChannelDeleted",
+            "data": { "id": "500" }
+        }));
+        let err = voice.on_event(&mut link, &deleted).await.unwrap_err();
+        assert!(matches!(err, Fault::Fatal(_)));
+        assert!(!link.declared);
+
+        // 6. 4004 Replaced on /voice is a hard stop with leave: false (never sends op 5 null).
+        assert_eq!(
+            life::plan(&Loss::Closed(Some(4004)), true),
+            Plan::Stop { leave: false }
+        );
+
+        // 7. SetCapabilities uses pylon_voice_e2ee::supported_formats().
+        assert!(!pylon_voice_e2ee::supported_formats().is_empty());
+
+        link.events.close(Duration::from_millis(100)).await;
+    }
+
+    #[test]
+    fn audio_commands_persist_settings_and_drive_attenuation() {
+        let path = std::env::temp_dir().join(format!(
+            "pylon-session-settings-{}-{}.json",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut voice = session();
+        voice.host = "test.pylon.local".into();
+        voice.settings_path = Some(path.clone());
+
+        voice.on_set_master_volume(1.35);
+        voice.on_set_input_mode(InputMode::PushToTalk);
+        voice.on_set_ptt_active(false);
+        let peer = Snowflake::parse("200").unwrap();
+        voice.on_set_peer_audio(&peer, 0.75, false);
+        voice.on_set_stream_audio(&peer, 0.5, true);
+        voice.on_set_stream_attenuation(AttenuationSettings {
+            enabled: true,
+            amount: 50.0,
+            others: true,
+            self_speaking: true,
+        });
+
+        // Self talking while PTT is released does not duck stream audio.
+        voice.on_local_speaking(true);
+        assert!((voice.attenuation.bus_gain() - 1.0).abs() < 1e-6);
+
+        // Pressing PTT while talking ducks stream audio to (1 - 0.5)^2 = 0.25.
+        voice.on_set_ptt_active(true);
+        assert!((voice.attenuation.bus_gain() - 0.25).abs() < 1e-6);
+
+        // Atomic settings file persisted every change under the server host.
+        let saved = NativeSettings::load(&path).unwrap();
+        assert!((saved.audio.master_volume - 1.35).abs() < 1e-6);
+        assert_eq!(
+            saved.audio.input_mode,
+            crate::settings::StoredInputMode::PushToTalk
+        );
+        assert_eq!(saved.peer_audio("test.pylon.local", "200").gain, 0.75);
+        assert!(saved.stream_audio("test.pylon.local", "200").muted);
+        assert!(saved.audio.attenuation.enabled);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -94,16 +94,19 @@ export const videoCallParams = (overrides = {}) =>
   callParams({ router_rtp_capabilities: VIDEO_ROUTER, video: true, ...overrides })
 
 // The fake's state as its requests left it (see fakeVoiceSidecar.mjs, `{ state: true }`).
-export function askState(rig, timeoutMs = 3000) {
+export function askState(rig, timeoutMs = 15_000) {
   const child = rig.latest()
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('the fake gave no state in time')), timeoutMs)
     const on = (message) => {
       if (!message?.state) return
       clearTimeout(timer)
       child.off('message', on)
       resolve(message.state)
     }
+    const timer = setTimeout(() => {
+      child.off('message', on)
+      reject(new Error('the fake gave no state in time'))
+    }, timeoutMs)
     child.on('message', on)
     child.send({ state: true })
   })

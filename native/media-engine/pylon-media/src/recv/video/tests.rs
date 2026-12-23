@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use pylon_e2ee::{Codec, Encryptor, Format};
 
 use super::*;
-use super::vp9::{Vp9Depacketizer, testing::{Layout, packetize}};
+use super::{av1::Av1Depacketizer, depacketize::LONGEST_FRAME, h26x::{H264, H26xDepacketizer}, vp9::{Vp9Depacketizer, testing::{Layout, packetize}}};
 use crate::KEY_LEN;
 
 const SENDER: u64 = 77;
@@ -48,6 +48,10 @@ impl Depacketizer for OneFramePerPacket {
     }
 
     fn gap(&mut self) {}
+
+    fn unfinished(&self) -> bool {
+        false
+    }
 }
 
 fn v1() -> Format {
@@ -61,6 +65,7 @@ struct Rig {
     commands: Receiver<Command>,
     counters: Arc<VideoCounters>,
     gate: Gate,
+    keys: Arc<Keys>,
     sealer: Encryptor,
     seq: u64,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -75,6 +80,10 @@ impl Depacketizer for Panics {
     }
 
     fn gap(&mut self) {}
+
+    fn unfinished(&self) -> bool {
+        false
+    }
 }
 
 impl Rig {
@@ -84,8 +93,14 @@ impl Rig {
     }
 
     fn with(queue: usize, rtt: Duration, depacketizer: Box<dyn Depacketizer>) -> Rig {
+        let rig = Rig::keyless(queue, rtt, depacketizer);
+        rig.keys.set_key(SENDER, v1(), 0, [1; KEY_LEN]);
+        rig
+    }
+
+    /// The sender's key not set yet.
+    fn keyless(queue: usize, rtt: Duration, depacketizer: Box<dyn Depacketizer>) -> Rig {
         let keys = Arc::new(Keys::default());
-        keys.set_key(SENDER, v1(), 0, [1; KEY_LEN]);
         let (packets, packet_rx) = mpsc::sync_channel(64);
         let (frames, frame_rx) = mpsc::sync_channel(queue);
         let (commands, command_rx) = mpsc::channel();
@@ -97,7 +112,7 @@ impl Rig {
                 sink: SinkId(5),
                 codec: RecvCodec::Vp9,
                 depacketizer,
-                opener: Some(Opener { keys, sender: SENDER, source: Source::webcam() }),
+                opener: Some(Opener { keys: keys.clone(), sender: SENDER, source: Source::webcam() }),
                 frames,
                 gate: gate.clone(),
                 session: SessionLink { commands, wake: None },
@@ -110,7 +125,7 @@ impl Rig {
         .unwrap();
         let mut sealer = Encryptor::new(0, 0);
         sealer.set_key(v1(), 0, &[1; KEY_LEN]);
-        Rig { packets: Some(packets), frames: frame_rx, commands: command_rx, counters, gate, sealer, seq: 1000, worker: Some(worker) }
+        Rig { packets: Some(packets), frames: frame_rx, commands: command_rx, counters, gate, keys, sealer, seq: 1000, worker: Some(worker) }
     }
 
     /// Sends one layer frame of the picture at `rtp_time` as the next packet, sealed by the
@@ -175,6 +190,25 @@ impl Rig {
         (keys, failed)
     }
 
+    /// When each key frame request of the next `within` came, from now.
+    fn requests(&self, within: Duration) -> Vec<Duration> {
+        let from = Instant::now();
+        let mut at = Vec::new();
+        while let Some(left) = within.checked_sub(from.elapsed()) {
+            match self.commands.recv_timeout(left) {
+                Ok(Command::KeyFrame(SinkId(5))) => at.push(from.elapsed()),
+                Ok(_) => panic!("a command other than a key frame request"),
+                Err(_) => break,
+            }
+        }
+        at
+    }
+
+    /// Waits for the next key frame request, at most 10 s.
+    fn a_request(&self) {
+        assert!(matches!(self.commands.recv_timeout(Duration::from_secs(10)), Ok(Command::KeyFrame(SinkId(5)))), "no key frame asked for");
+    }
+
     fn count(&self, counter: &AtomicU64) -> u64 {
         counter.load(Ordering::Relaxed)
     }
@@ -187,6 +221,90 @@ impl Rig {
         while !done() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+}
+
+/// A worker of a sink in a session without E2EE, on no thread: packets given to it and the instants
+/// it looks at are the test's, in milliseconds from its start.
+struct Driven {
+    worker: Worker,
+    frames: Receiver<ReceivedFrame>,
+    commands: Receiver<Command>,
+    start: Instant,
+}
+
+impl Driven {
+    fn new(queue: usize, rtt: Duration, depacketizer: Box<dyn Depacketizer>) -> Driven {
+        let (frames, frame_rx) = mpsc::sync_channel(queue);
+        let (commands, command_rx) = mpsc::channel();
+        let counters = Arc::new(VideoCounters::default());
+        counters.rtt_micros.store(rtt.as_micros() as u64, Ordering::Relaxed);
+        let worker = Worker::new(WorkerParams {
+            sink: SinkId(5),
+            codec: RecvCodec::Vp9,
+            depacketizer,
+            opener: None,
+            frames,
+            gate: Arc::new(Mutex::new(true)),
+            session: SessionLink { commands, wake: None },
+            counters,
+            reports: SenderReports::default(),
+            tap: None,
+        });
+        Driven { worker, frames: frame_rx, commands: command_rx, start: Instant::now() }
+    }
+
+    fn at(&self, ms: u64) -> Instant {
+        self.start + Duration::from_millis(ms)
+    }
+
+    /// A packet that came at `ms`, into the worker's buffer.
+    fn packet(&mut self, ms: u64, seq: u64, rtp_time: u32, marker: bool, payload: &[u8]) {
+        let arrival = self.at(ms);
+        self.worker.arrived(VideoPacket { seq, rtp_time, marker, payload: Arc::from(payload), arrival });
+    }
+
+    /// The worker looks at what it has at `ms`.
+    fn look(&mut self, ms: u64) {
+        self.look_at(self.at(ms));
+    }
+
+    fn look_at(&mut self, now: Instant) {
+        self.worker.drain(now).unwrap();
+        self.worker.ask_again(now);
+    }
+
+    /// The worker looks whenever its own timers say, up to `ms`. When it asked for a key frame, in
+    /// milliseconds.
+    fn wait_until(&mut self, ms: u64) -> Vec<u64> {
+        let mut asked = Vec::new();
+        while let Some(next) = self.worker.buffer.deadline().into_iter().chain(self.worker.ask_again_at()).min() {
+            if next > self.at(ms) {
+                break;
+            }
+            self.look_at(next);
+            asked.extend(std::iter::repeat_n((next - self.start).as_millis() as u64, self.asked()));
+        }
+        asked
+    }
+
+    /// Every picture out, the queue emptied as a consumer does.
+    fn pictures(&mut self) -> Vec<ReceivedFrame> {
+        let mut got = Vec::new();
+        while let Ok(frame) = self.frames.try_recv() {
+            got.push(frame);
+            self.worker.feed();
+        }
+        got
+    }
+
+    /// The key frame requests since the last look.
+    fn asked(&self) -> usize {
+        self.commands.try_iter().filter(|command| matches!(command, Command::KeyFrame(SinkId(5)))).count()
+    }
+
+    fn count(&self, counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
     }
 }
 
@@ -256,8 +374,8 @@ fn a_layer_frame_that_does_not_open_drops_its_picture_and_the_next_that_opens_as
     // Picture 2 opens: dropped (it needs picture 1), and a key frame is asked for.
     rig.layer(6000, 0, 0, &plain(2, 0), None);
     rig.layer(6000, 1, END, &plain(2, 1), None);
+    rig.a_request();
     assert!(rig.pictures().is_empty());
-    assert_eq!(rig.asked(), (1, vec![]));
     // The key picture comes.
     rig.layer(9000, 0, KEY, &plain(3, 0), None);
     rig.layer(9000, 1, END, &plain(3, 1), None);
@@ -285,9 +403,8 @@ fn before_the_first_key_picture_nothing_goes_out_and_one_is_asked_for() {
     let mut rig = Rig::new(8);
     rig.layer(0, 0, END, &plain(0, 0), None);
     rig.layer(3000, 0, END, &plain(1, 0), None);
+    rig.a_request();
     assert!(rig.pictures().is_empty());
-    // Asked once: the second drop is inside the interval.
-    assert_eq!(rig.asked(), (1, vec![]));
     rig.layer(6000, 0, KEY | END, &plain(2, 0), None);
     assert_eq!(rig.pictures().len(), 1);
     assert_eq!(rig.count(&rig.counters.frames_dropped_incomplete), 2);
@@ -301,10 +418,10 @@ fn a_gap_given_up_asks_for_a_key_frame_and_only_a_key_picture_follows() {
     rig.seq += 1;
     rig.layer(3000, 0, END, &plain(1, 0), None);
     rig.layer(6000, 0, END, &plain(2, 0), None);
+    rig.a_request();
     let got = rig.pictures();
     assert_eq!(got.iter().map(|f| f.rtp_time).collect::<Vec<_>>(), vec![0]);
     assert_eq!(rig.count(&rig.counters.packets_lost), 1);
-    assert_eq!(rig.asked().0, 1);
     rig.layer(9000, 0, KEY | END, &plain(3, 0), None);
     assert_eq!(rig.pictures().iter().map(|f| f.rtp_time).collect::<Vec<_>>(), vec![9000]);
     // The gap's picture, and the two that came while waiting.
@@ -363,31 +480,37 @@ fn backlog_of_rig() -> usize {
 }
 
 #[test]
-fn a_gap_repaired_at_60_pictures_a_second_with_a_100_ms_round_trip_is_delivered_whole_and_asks_for_no_key_frame() {
-    let mut rig = Rig::with(VIDEO_FRAME_QUEUE, Duration::from_millis(100), Box::new(OneFramePerPacket));
+fn a_gap_repaired_130_ms_late_at_60_pictures_a_second_with_a_100_ms_round_trip_is_delivered_whole_and_asks_for_no_key_frame() {
+    let mut driven = Driven::new(VIDEO_FRAME_QUEUE, Duration::from_millis(100), Box::new(OneFramePerPacket));
     let tick = 1500;
-    rig.layer(0, 0, KEY | END, &plain(0, 0), None);
+    let picture = |n: u64| [&[0, if n == 0 { KEY | END } else { END }][..], &plain(n as u8, 0)].concat();
+    let shown = |n: u64| n * 1000 / 60;
+    driven.packet(shown(0), 1000, 0, false, &picture(0));
+    driven.look(shown(0));
     // Picture 1's packet lost on its way. Its repair comes a round trip and a NACK tick after the
-    // loss shows, some 130 ms: 8 pictures later at 60 a second, all of them held behind it.
-    let lost_seq = rig.seq;
-    let repair = [&[0, END][..], &rig.sealer.encrypt(Codec::Vp9, &Source::webcam(), &plain(1, 0)).unwrap()].concat();
-    rig.seq += 1;
-    for n in 2..10u8 {
-        rig.layer(tick * u32::from(n), 0, END, &plain(n, 0), None);
+    // loss shows, 130 ms: 8 pictures later at 60 a second, all of them held behind it.
+    let repaired = shown(2) + 130;
+    for n in 2..10u64 {
+        driven.packet(shown(n), 1000 + n, tick * n as u32, false, &picture(n));
+        driven.look(shown(n));
     }
-    rig.send(lost_seq, tick, repair);
-    for n in 10..12u8 {
-        rig.layer(tick * u32::from(n), 0, END, &plain(n, 0), None);
+    assert!(shown(9) < repaired && repaired < shown(10));
+    driven.look(repaired - 1);
+    assert_eq!(driven.count(&driven.worker.counters.frames_received), 1, "the rest is held behind the gap");
+    driven.packet(repaired, 1001, tick, false, &picture(1));
+    driven.look(repaired);
+    for n in 10..12u64 {
+        driven.packet(shown(n), 1000 + n, tick * n as u32, false, &picture(n));
+        driven.look(shown(n));
     }
-    // The consumer takes nothing until all of it is out: the queue's four and eight more.
-    rig.wait_for(|| rig.count(&rig.counters.frames_received) >= VIDEO_FRAME_QUEUE as u64);
-    let got = rig.pictures();
+    // The consumer took nothing until all of it was out: the queue's four and eight more.
+    let got = driven.pictures();
     assert_eq!(got.iter().map(|f| f.rtp_time).collect::<Vec<_>>(), (0..12).map(|n| tick * n).collect::<Vec<_>>());
     assert!(got.iter().enumerate().all(|(n, f)| f.data == plain(n as u8, 0)));
-    assert_eq!(rig.asked(), (0, vec![]));
-    let c = &rig.counters;
+    assert_eq!(driven.asked(), 0);
+    let c = &driven.worker.counters;
     assert_eq!(
-        (rig.count(&c.packets_lost), rig.count(&c.frames_dropped_incomplete), rig.count(&c.frames_dropped_behind), rig.count(&c.frames_received)),
+        (driven.count(&c.packets_lost), driven.count(&c.frames_dropped_incomplete), driven.count(&c.frames_dropped_behind), driven.count(&c.frames_received)),
         (0, 0, 0, 12)
     );
 }
@@ -476,8 +599,9 @@ fn a_malformed_packet_gives_up_its_picture_and_a_stream_not_received_fails_the_s
     rig.layer(0, 0, KEY | END, &plain(0, 0), None);
     rig.layer(3000, 0, MALFORMED, &plain(1, 0), None);
     rig.layer(6000, 0, END, &plain(2, 0), None);
+    rig.a_request();
     assert_eq!(rig.pictures().len(), 1);
-    assert_eq!(rig.asked().0, 1);
+    rig.asked();
     rig.layer(9000, 0, NOT_RECEIVED, &plain(3, 0), None);
     // The worker ends: its channel ends once drained, and the session is told why.
     assert_eq!(rig.frames.recv_timeout(Duration::from_secs(2)).map(|_| ()), Err(mpsc::RecvTimeoutError::Disconnected));
@@ -547,4 +671,280 @@ fn the_upper_layers_that_survive_the_loss_of_a_key_pictures_lower_layer_are_neve
         assert!(keys >= 1 && failed.is_empty(), "lost {lost:?}");
         assert_eq!((rig.count(&rig.counters.frames_received), rig.count(&rig.counters.key_frames), rig.count(&rig.counters.packets_lost)), (2, 2, 1), "lost {lost:?}");
     }
+}
+
+/// That `at` are the requests of a need that lasts, `within` long: the first within 300 ms, then
+/// 250 ms, 500 ms and every second after the one before.
+fn asked_by_the_backoff(at: &[Duration], within: Duration) {
+    println!("key frame requests at {at:?} in {within:?}");
+    assert!(at.first().is_some_and(|first| *first <= Duration::from_millis(300)), "{at:?}");
+    let waits: Vec<u128> = at.windows(2).map(|pair| (pair[1] - pair[0]).as_millis()).collect();
+    let wanted = [250, 500].into_iter().chain(std::iter::repeat(1000));
+    assert!(waits.len() >= 4, "{at:?}");
+    for (wait, wanted) in waits.iter().zip(wanted) {
+        // A request is told apart by when the test read it, which load delays.
+        assert!((wanted - 100..=wanted + 200).contains(wait), "{waits:?}");
+    }
+}
+
+/// The key picture at `rtp_time` whole, handed out, and nothing asked for the 3 s after it.
+fn a_key_picture_ends_it(rig: &mut Rig, rtp_time: u32) {
+    rig.vp9_picture(rtp_time, true, &[0], &[]);
+    loop {
+        let frame = rig.frames.recv_timeout(Duration::from_secs(5)).expect("the key picture");
+        if frame.rtp_time == rtp_time {
+            assert!(frame.key);
+            break;
+        }
+    }
+    // What was asked before it was handed out.
+    rig.asked();
+    assert_eq!(rig.requests(Duration::from_secs(3)), Vec::<Duration>::new(), "asked for after the key picture");
+}
+
+fn vp9_rig() -> Rig {
+    Rig::with(8, Duration::from_micros(1), Box::new(Vp9Depacketizer::default()))
+}
+
+/// Four waits of the backoff and what the first request takes.
+const BACKOFF: Duration = Duration::from_millis(3300);
+
+#[test]
+fn a_picture_whose_last_packet_is_lost_before_the_screen_goes_still_is_asked_for_again_until_a_key_picture_comes() {
+    let mut rig = vp9_rig();
+    rig.vp9_picture(0, true, &[0], &[]);
+    assert_eq!(rig.frames.recv_timeout(Duration::from_secs(5)).map(|f| f.rtp_time), Ok(0));
+    rig.vp9_picture(3000, false, &[0], &[(0, 2)]);
+    asked_by_the_backoff(&rig.requests(BACKOFF), BACKOFF);
+    a_key_picture_ends_it(&mut rig, 6000);
+}
+
+#[test]
+fn a_request_after_a_given_up_gap_that_nothing_answers_is_made_again_until_a_key_picture_comes() {
+    let mut rig = vp9_rig();
+    rig.vp9_picture(0, true, &[0], &[]);
+    assert_eq!(rig.frames.recv_timeout(Duration::from_secs(5)).map(|f| f.rtp_time), Ok(0));
+    rig.vp9_picture(3000, false, &[0], &[(0, 1)]);
+    asked_by_the_backoff(&rig.requests(BACKOFF), BACKOFF);
+    assert_eq!(rig.count(&rig.counters.packets_lost), 1);
+    a_key_picture_ends_it(&mut rig, 6000);
+}
+
+#[test]
+fn a_key_picture_whose_last_packet_is_lost_is_asked_for_again_until_a_whole_one_comes() {
+    let mut rig = vp9_rig();
+    rig.vp9_picture(0, true, &[0], &[]);
+    assert_eq!(rig.frames.recv_timeout(Duration::from_secs(5)).map(|f| f.rtp_time), Ok(0));
+    // A gap asks for a key picture, and the one that answers it loses its end.
+    rig.vp9_picture(3000, false, &[0], &[(0, 1)]);
+    assert!(!rig.requests(Duration::from_millis(200)).is_empty());
+    rig.vp9_picture(6000, true, &[0], &[(0, 2)]);
+    asked_by_the_backoff(&rig.requests(BACKOFF), BACKOFF);
+    a_key_picture_ends_it(&mut rig, 9000);
+}
+
+#[test]
+fn a_key_picture_dropped_for_want_of_its_key_is_asked_for_again_once_the_key_is_set() {
+    let mut rig = Rig::keyless(8, Duration::from_micros(1), Box::new(Vp9Depacketizer::default()));
+    rig.vp9_picture(0, true, &[0], &[]);
+    rig.wait_for(|| rig.counters.decrypt_drops().no_key == 1);
+    // Without the key another would not open either.
+    assert_eq!(rig.requests(Duration::from_millis(1500)), Vec::<Duration>::new());
+    // Another sender's key changes nothing for this one.
+    rig.keys.set_key(SENDER + 1, v1(), 0, [2; KEY_LEN]);
+    assert_eq!(rig.requests(Duration::from_millis(500)), Vec::<Duration>::new());
+    rig.keys.set_key(SENDER, v1(), 0, [1; KEY_LEN]);
+    asked_by_the_backoff(&rig.requests(BACKOFF), BACKOFF);
+    a_key_picture_ends_it(&mut rig, 3000);
+}
+
+#[test]
+fn a_sink_that_needs_nothing_does_not_wake_for_2_s() {
+    let mut rig = vp9_rig();
+    rig.vp9_picture(0, true, &[0], &[]);
+    rig.vp9_picture(3000, false, &[0], &[]);
+    assert_eq!(rig.pictures().len(), 2);
+    let before = rig.count(&rig.counters.passes);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(rig.count(&rig.counters.passes) - before, 0);
+    assert_eq!(rig.asked(), (0, vec![]));
+}
+
+#[test]
+fn an_h264_access_unit_that_never_ends_is_given_up_a_key_frame_asked_for_and_the_next_key_picture_goes_out() {
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(H26xDepacketizer::<H264>::default()));
+    let fragment = |header: u8| [vec![0x7c, header, 0x88], vec![0x55; 1100]].concat();
+    for seq in 0..60_000u64 {
+        driven.packet(0, seq, 0, false, &fragment(if seq == 0 { 0x85 } else { 0x05 }));
+        driven.look(0);
+    }
+    assert_eq!((driven.asked(), driven.count(&driven.worker.counters.frames_dropped_incomplete)), (1, 1));
+    // SPS 0, PPS 0 and an IDR slice of it, in one aggregation packet.
+    let key: [&[u8]; 3] = [&[0x67, 0x42, 0xc0, 0x1e, 0x80, 1], &[0x68, 0xe0, 1], &[0x65, 0x88, 0xc0, 1, 2, 3]];
+    let whole: Vec<u8> = std::iter::once(0x78).chain(key.iter().flat_map(|unit| [&(unit.len() as u16).to_be_bytes()[..], unit].concat())).collect();
+    driven.packet(1, 60_000, 3000, true, &whole);
+    driven.look(1);
+    assert_eq!(driven.pictures().iter().map(|f| (f.rtp_time, f.key)).collect::<Vec<_>>(), vec![(3000, true)]);
+}
+
+#[test]
+fn layer_frames_of_one_picture_without_its_end_are_given_up_past_the_layers_and_the_length_a_picture_has() {
+    // Whole layer frame after whole layer frame at one timestamp, never the marker: small ones, more
+    // than VP9 has spatial layers; and large ones, few but longer together than any picture.
+    let layout = Layout::chromium(1, 0, 0, true, false);
+    for (what, len, count) in [("small", 1000, 60_000u64), ("large", LONGEST_FRAME / 4, 20)] {
+        let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(Vp9Depacketizer::default()));
+        let whole = packetize(&vec![7; len], &layout, len + 100).remove(0);
+        let mut most = (0, 0);
+        for seq in 0..count {
+            driven.packet(0, seq, 0, false, &whole);
+            driven.look(0);
+            let held = driven.worker.picture.as_ref().map_or((0, 0), |picture| (picture.data.len(), picture.layers.len()));
+            most = (most.0.max(held.0), most.1.max(held.1));
+        }
+        assert!(most.0 <= LONGEST_FRAME && most.1 <= 8, "{what}: {} bytes in {} layer frames held", most.0, most.1);
+        assert_eq!((driven.asked(), driven.count(&driven.worker.counters.frames_dropped_incomplete)), (1, 1), "{what}");
+        // The rest of that picture is no picture, its marker or not; the next key picture is.
+        driven.packet(1, count, 0, true, &whole);
+        driven.packet(1, count + 1, 3000, true, &whole);
+        driven.look(1);
+        assert_eq!(driven.pictures().iter().map(|f| (f.rtp_time, f.key, f.data.len())).collect::<Vec<_>>(), vec![(3000, true, len)], "{what}");
+    }
+}
+
+#[test]
+fn a_picture_is_complete_when_the_last_of_its_packets_to_come_came() {
+    // The middle packet of three repaired 40 ms after the last came.
+    let layout = Layout::chromium(1, 0, 0, true, false);
+    let payloads = packetize(&[7; 2900], &layout, 1100);
+    assert_eq!(payloads.len(), 3);
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(Vp9Depacketizer::default()));
+    for (seq, ms) in [(0, 0), (2, 10), (1, 50)] {
+        driven.packet(ms, seq, 0, seq == 2, &payloads[seq as usize]);
+        driven.look(ms);
+    }
+    let got = driven.pictures();
+    assert_eq!(got.iter().map(|f| (f.arrival, f.complete)).collect::<Vec<_>>(), vec![(driven.at(0), driven.at(50))]);
+}
+
+/// A codec, its depacketizer, and the packets that begin a frame, go on with it and end it.
+type ThreePackets = (&'static str, Box<dyn Depacketizer>, [Vec<u8>; 3]);
+
+fn frames_of_three_packets() -> Vec<ThreePackets> {
+    let vp9 = packetize(&[7; 2900], &Layout::chromium(1, 0, 0, true, false), 1100);
+    // A key slice in three fragments (its sets not sent, so it is not taken for a key picture).
+    let h264 = [vec![0x7c, 0x85, 0x88, 0x80, 1], vec![0x7c, 0x05, 2], vec![0x7c, 0x45, 3]];
+    // An OBU of a new sequence in three fragments: Z and Y, one element, N on the first.
+    let av1 = [vec![0x58, 0x30, 1], vec![0xd0, 2], vec![0x90, 3]];
+    vec![
+        ("VP9", Box::new(Vp9Depacketizer::default()), vp9.try_into().unwrap()),
+        ("H264", Box::new(H26xDepacketizer::<H264>::default()), h264),
+        ("AV1", Box::new(Av1Depacketizer::default()), av1),
+    ]
+}
+
+#[test]
+fn a_frame_without_its_end_in_any_codec_asks_past_the_wait_for_a_packet_then_after_250_and_500_ms_and_every_second() {
+    for (codec, depacketizer, [begin, more, end]) in frames_of_three_packets() {
+        let mut driven = Driven::new(8, Duration::from_millis(1), depacketizer);
+        driven.packet(0, 1, 0, false, &begin);
+        driven.packet(10, 2, 0, false, &more);
+        driven.look(10);
+        // 91 ms at a 1 ms round trip, from the last packet that came.
+        assert_eq!(driven.wait_until(4000), vec![101, 351, 851, 1851, 2851, 3851], "{codec}");
+        // Its end comes after all: the frame is whole, and what is asked for then is what it needs.
+        driven.packet(4100, 3, 0, true, &end);
+        driven.look(4100);
+        assert!(!driven.worker.unfinished(), "{codec}");
+        assert_eq!(driven.count(&driven.worker.counters.packets_lost), 0);
+    }
+}
+
+#[test]
+fn a_picture_whose_lost_end_is_resent_late_goes_out_and_nothing_is_asked_for_after_it() {
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(Vp9Depacketizer::default()));
+    let key = packetize(&[7; 1000], &Layout::chromium(1, 0, 0, true, false), 1100);
+    let delta = packetize(&[8; 2900], &Layout::chromium(2, 0, 0, false, false), 1100);
+    driven.packet(0, 1, 0, true, &key[0]);
+    driven.packet(20, 2, 3000, false, &delta[0]);
+    driven.packet(20, 3, 3000, false, &delta[1]);
+    driven.look(20);
+    assert_eq!(driven.wait_until(400), vec![111, 361]);
+    driven.packet(400, 4, 3000, true, &delta[2]);
+    driven.look(400);
+    assert_eq!(driven.pictures().iter().map(|f| (f.rtp_time, f.key)).collect::<Vec<_>>(), vec![(0, true), (3000, false)]);
+    assert_eq!(driven.worker.ask_again_at(), None);
+    assert_eq!(driven.asked(), 0);
+}
+
+#[test]
+fn a_key_picture_is_not_asked_for_again_while_its_packets_still_come() {
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(Vp9Depacketizer::default()));
+    let delta = packetize(&[8; 100], &Layout::chromium(1, 0, 0, false, false), 1100);
+    driven.packet(0, 1, 0, true, &delta[0]);
+    driven.look(0);
+    assert_eq!(driven.asked(), 1);
+    // The answer over a slow path: 14 packets, one every 50 ms.
+    let key = packetize(&[7; 15_000], &Layout::chromium(2, 0, 0, true, false), 1100);
+    assert_eq!(key.len(), 14);
+    for (n, payload) in (0u64..).zip(&key) {
+        let ms = 100 + 50 * n;
+        assert_eq!(driven.wait_until(ms), Vec::<u64>::new());
+        driven.packet(ms, 2 + n, 3000, n == 13, payload);
+        driven.look(ms);
+    }
+    assert_eq!(driven.pictures().iter().map(|f| (f.rtp_time, f.key)).collect::<Vec<_>>(), vec![(3000, true)]);
+    assert_eq!((driven.asked(), driven.worker.ask_again_at()), (0, None));
+}
+
+#[test]
+fn nothing_is_asked_for_while_a_long_gap_inside_a_picture_is_being_repaired() {
+    // A key picture, then a delta of 60 packets whose middle 50 are lost in an 80 ms blackout, resent
+    // two every 10 ms from 21 ms after the first packet behind them. The wait for a single packet ends
+    // 91 ms after the last one before the blackout, when none of the 50 was resent yet.
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(Vp9Depacketizer::default()));
+    let key = packetize(&[7; 1000], &Layout::chromium(1, 0, 0, true, false), 1100);
+    let delta = packetize(&[8; 65_000], &Layout::chromium(2, 0, 0, false, false), 1100);
+    let count = delta.len() as u64;
+    assert_eq!(count, 60);
+    driven.packet(0, 1, 0, true, &key[0]);
+    for (ms, came) in [(10, 0..5), (90, 55..60)] {
+        for n in came {
+            driven.packet(ms, 2 + n, 3000, n + 1 == count, &delta[n as usize]);
+        }
+        driven.look(ms);
+    }
+    for pair in 0..25 {
+        let ms = 111 + 10 * pair;
+        assert_eq!(driven.wait_until(ms), Vec::<u64>::new());
+        for n in [5 + 2 * pair, 6 + 2 * pair] {
+            driven.packet(ms, 2 + n, 3000, false, &delta[n as usize]);
+        }
+        driven.look(ms);
+    }
+    assert_eq!(driven.pictures().iter().map(|f| f.rtp_time).collect::<Vec<_>>(), vec![0, 3000]);
+    assert_eq!((driven.asked(), driven.worker.ask_again_at()), (0, None));
+}
+
+#[test]
+fn a_sink_nothing_ever_came_for_asks_first_after_a_second() {
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(OneFramePerPacket));
+    // The worker's own start is a little before the test's.
+    let start = driven.worker.ask_at - KEY_FRAME_LONGEST_WAIT;
+    driven.start = start;
+    assert_eq!(driven.wait_until(4000), vec![1000, 1500, 2500, 3500]);
+}
+
+#[test]
+fn pictures_dropped_while_a_key_picture_is_waited_for_ask_at_most_every_250_ms() {
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(OneFramePerPacket));
+    let mut asked = Vec::new();
+    // 20 pictures a second, none of them a key picture.
+    for n in 0..20u64 {
+        asked.extend(driven.wait_until(50 * n));
+        driven.packet(50 * n, n, 4500 * n as u32, false, &[0, END, 1]);
+        driven.look(50 * n);
+        asked.extend(std::iter::repeat_n(50 * n, driven.asked()));
+    }
+    assert_eq!(asked, vec![0, 250, 500, 750]);
 }

@@ -49,12 +49,20 @@ capture = [
     "windows?/Win32_System_WinRT_Graphics_Capture",
     "windows?/Win32_UI_HiDpi",
     "windows?/Win32_UI_WindowsAndMessaging",
+    # Cameras (Media Foundation), and the list of what can be shared with its thumbnails.
+    "windows?/Win32_Media_MediaFoundation",
+    "windows?/Win32_System_Com_StructuredStorage",
+    "windows?/Win32_System_Variant",
+    "windows?/Win32_Graphics_Dwm",
+    "windows?/Win32_Storage_Xps",
 ]
 # Opus for the share's audio: the encoder, and the sources that encode (the test tone). libopus
 # 1.5.2 as opusic-sys carries it, built with cmake and linked statically (cmake in shell.nix, and
 # on Windows CMake with the Build Tools). No FFmpeg. With it too the source fed with PCM from a
 # real-time thread, through rtrb's wait-free ring buffer.
 audio = ["dep:opusic-sys", "dep:rtrb"]
+# The stand-in for the node on loopback (stand_in.rs), for the tests of the crates built on this one.
+stand-in = []
 
 [dependencies]
 str0m = { version = "=0.25.0", default-features = false }
@@ -72,7 +80,7 @@ audio-capture-core = { path = "../../audio-capture-core", optional = true }
 
 # Linux's screen capture.
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"], optional = true }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "camera", "screencast"], optional = true }
 pipewire = { version = "0.10.0", features = ["v0_3_44"], optional = true }
 async-io = { version = "2", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
@@ -127,3 +135,19 @@ required-features = ["capture"]
 [[example]]
 name = "decode_hardware"
 required-features = ["decode"]
+
+[[example]]
+name = "convert_bench"
+required-features = ["encode"]
+
+[[example]]
+name = "camera_publish"
+required-features = ["capture"]
+
+[[example]]
+name = "p3_sources"
+required-features = ["capture"]
+
+[[example]]
+name = "p3_camera"
+required-features = ["capture"]

@@ -77,11 +77,11 @@ pub struct ReferenceCounts {
 }
 
 pub struct EchoCanceller {
-    apm: AudioProcessing,
+    apm: Box<AudioProcessing>,
     slots: Box<[Slot]>,
     head: usize,
     len: usize,
-    render_out: [f32; BLOCK],
+    render_out: Box<[f32; BLOCK]>,
     /// The play time of the newest reference block fed.
     newest_fed: Option<Instant>,
     reported_delay_ms: i32,
@@ -128,11 +128,13 @@ impl EchoCanceller {
             },
             ..Default::default()
         };
-        let apm = AudioProcessing::builder()
-            .config(config)
-            .capture_config(StreamConfig::new(RATE, 1))
-            .render_config(StreamConfig::new(RATE, 1))
-            .build();
+        let apm = Box::new(
+            AudioProcessing::builder()
+                .config(config)
+                .capture_config(StreamConfig::new(RATE, 1))
+                .render_config(StreamConfig::new(RATE, 1))
+                .build(),
+        );
         let empty = Slot {
             samples: [0.0; BLOCK],
             play_time: Instant::now(),
@@ -142,7 +144,7 @@ impl EchoCanceller {
             slots: vec![empty; REFERENCE_SLOTS].into_boxed_slice(),
             head: 0,
             len: 0,
-            render_out: [0.0; BLOCK],
+            render_out: Box::new([0.0; BLOCK]),
             newest_fed: None,
             reported_delay_ms: 0,
             counts: ReferenceCounts::default(),
@@ -281,7 +283,7 @@ impl EchoCanceller {
     /// does not take).
     #[cfg(test)]
     pub(crate) fn refuse_capture(&mut self) {
-        self.apm = AudioProcessing::builder()
+        *self.apm = AudioProcessing::builder()
             .capture_config(StreamConfig::new(7_900, 1))
             .render_config(StreamConfig::new(7_900, 1))
             .build();

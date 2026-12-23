@@ -16,7 +16,10 @@
 // The hold is apart from the lock, one atomic any thread writes: the delay in microseconds with the
 // slot's generation beside it, the count of times the slot has changed hands. The audio thread
 // takes a hold only when its generation is the slot's own, so a hold written for a stream that has
-// left its slot never reaches the stream that comes after it.
+// left its slot never reaches the stream that comes after it. Its writer needs the slot's sink and
+// state alone, which are written in that order: with the state read first, the sink read after it is
+// the state's own or a newer one, whose generation is newer too. So it needs no whole read of the
+// slot, and no write of the audio thread under way makes it lose a hold.
 
 use std::{
     hint::spin_loop,
@@ -104,13 +107,20 @@ impl Slot {
         None
     }
 
+    /// The state of the slot while it is `sink`'s, whether or not the audio thread is writing it.
+    fn taken_by(&self, sink: u64) -> Option<u64> {
+        let state = self.state.load(Ordering::Acquire);
+        (state & TAKEN != 0 && self.sink.load(Ordering::Relaxed) == sink).then_some(state)
+    }
+
     /// Writes the locked fields. The audio thread's alone.
     fn write(&self, seen: Seen) {
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
         self.sink.store(seen.sink, Ordering::Relaxed);
-        self.state.store(seen.state, Ordering::Relaxed);
+        // After the sink, for `taken_by`.
+        self.state.store(seen.state, Ordering::Release);
         self.rtp_time.store(seen.rtp_time, Ordering::Relaxed);
         self.plays_at.store(seen.plays_at as u64, Ordering::Relaxed);
         self.delay_ns.store(seen.delay_ns, Ordering::Relaxed);
@@ -164,9 +174,9 @@ impl PlayedClocks {
         }
     }
 
-    /// The slot holding `sink`, read consistently: its index and what was read.
-    fn find(&self, sink: u64) -> Option<(usize, Seen)> {
-        self.slots.iter().enumerate().find_map(|(at, slot)| slot.read().filter(|seen| seen.holds(sink)).map(|seen| (at, seen)))
+    /// The slot holding `sink`, read consistently.
+    fn find(&self, sink: u64) -> Option<Seen> {
+        self.slots.iter().find_map(|slot| slot.read().filter(|seen| seen.holds(sink)))
     }
 
     // ---- Any thread -------------------------------------------------------------------------
@@ -176,7 +186,7 @@ impl PlayedClocks {
     /// consistent read was had in four tries. A played time is as old as its `plays_at` says: an
     /// output that does not run publishes nothing.
     pub fn get(&self, sink: u64) -> Option<Played> {
-        let (_, seen) = self.find(sink)?;
+        let seen = self.find(sink)?;
         if seen.state & PLAYING == 0 {
             return None;
         }
@@ -185,15 +195,14 @@ impl PlayedClocks {
 
     /// The least delay the stream's jitter buffer must have, to hold a stream's sound to its
     /// picture. `Duration::ZERO` lets it go. Taken by the audio thread at its next pull; ignored
-    /// for a microphone. Lost when the sink has no slot, or its slot could not be read in four
-    /// tries (written again by the caller).
+    /// for a microphone. Lost only when the sink has no slot (written again by the caller).
     pub fn hold(&self, sink: u64, delay: Duration) {
-        let Some((at, seen)) = self.find(sink) else {
+        let Some((slot, state)) = self.slots.iter().find_map(|slot| Some((slot, slot.taken_by(sink)?))) else {
             return;
         };
         let micros = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX).min(LOW);
-        let packed = (generation(seen.state) << GENERATION_SHIFT) | micros;
-        self.slots[at].hold.store(packed, Ordering::Release);
+        let packed = (generation(state) << GENERATION_SHIFT) | micros;
+        slot.hold.store(packed, Ordering::Release);
     }
 
     // ---- The audio thread, by the slot of its fixed stream table ------------------------------
@@ -314,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_gives_up_after_four_tries_while_the_writer_is_in_the_middle_of_a_write() {
+    fn while_the_writer_is_in_the_middle_of_a_write_a_reader_gives_up_after_four_tries_and_a_hold_still_reaches_its_stream() {
         let clocks = PlayedClocks::new(1);
         let at = Instant::now();
         let played = Played { rtp_time: 5, plays_at: at, delay: Duration::from_millis(45) };
@@ -325,9 +334,14 @@ mod tests {
         let seq = clocks.slots[0].seq.load(Ordering::Relaxed);
         clocks.slots[0].seq.store(seq + 1, Ordering::Relaxed);
         assert_eq!(clocks.get(7), None);
-        // A hold written meanwhile finds no slot it can read, and is lost.
+        // A hold written meanwhile is taken, its release above all: a presenter that ends releases
+        // once and never again. One for a sink without a slot goes nowhere.
         clocks.hold(7, Duration::from_millis(90));
-        assert_eq!(clocks.held(0), Duration::from_millis(30));
+        assert_eq!(clocks.held(0), Duration::from_millis(90));
+        clocks.hold(8, Duration::from_millis(20));
+        assert_eq!(clocks.held(0), Duration::from_millis(90));
+        clocks.hold(7, Duration::ZERO);
+        assert_eq!(clocks.held(0), Duration::ZERO);
         // The write ends: readers see the slot again.
         clocks.slots[0].seq.store(seq + 2, Ordering::Release);
         assert_eq!(clocks.get(7), Some(played));

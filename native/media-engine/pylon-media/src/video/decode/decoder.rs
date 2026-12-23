@@ -1,13 +1,16 @@
 // The decoders of a sink's pictures. Software: FFmpeg's own H264 and VP9 decoders and libdav1d
 // for AV1. Hardware: FFmpeg's H264, VP9 and AV1 decoders through VA-API on Linux, decoding into a
 // frames context of our own in the device's layout, and through D3D11VA on Windows, decoding into a
-// texture array of a frames context of our own. Each on one thread and with the low delay flag, so
+// texture array of a frames context of our own; and its H264 and VP9 decoders through NVDEC on an
+// NVIDIA GPU under Linux. Each on one thread and with the low delay flag, so
 // a picture comes out as soon as its packet has gone in.
 
 use std::ffi::CStr;
 
 use ffmpeg_sys_next as ff;
 
+#[cfg(target_os = "linux")]
+use crate::video::linux::nvdec::{Cuda, FreedElsewhere};
 use super::{ColorDescription, DecoderInfo, GpuDevice, MAX_PICTURE_SIZE, Rect, device::Kind};
 use crate::{
     RecvCodec,
@@ -93,6 +96,28 @@ fn vaapi_decoder(name: &CStr) -> Result<*const ff::AVCodec, String> {
 #[cfg(target_os = "linux")]
 pub(crate) fn decodes_through_vaapi(codec: RecvCodec) -> bool {
     hardware_decoder(codec).is_some_and(|name| vaapi_decoder(name).is_ok())
+}
+
+/// FFmpeg's decoder of `codec` that decodes through NVDEC; `None` where none does here. AV1 stays in
+/// software: FFmpeg is built without its NVDEC decoder.
+#[cfg(target_os = "linux")]
+fn nvdec_decoder(codec: RecvCodec) -> Option<&'static CStr> {
+    match codec {
+        RecvCodec::H264 | RecvCodec::H264High | RecvCodec::Vp9 => hardware_decoder(codec),
+        RecvCodec::Av1 | RecvCodec::H265 => None,
+    }
+}
+
+/// Whether this build's FFmpeg decodes `codec` through NVDEC (not whether the GPU does).
+#[cfg(target_os = "linux")]
+pub(crate) fn decodes_through_nvdec(codec: RecvCodec) -> bool {
+    nvdec_decoder(codec).is_some_and(|name| cuda_decoder(name).is_ok())
+}
+
+/// FFmpeg's decoder `name`, when this build has it and it decodes through a CUDA device.
+#[cfg(target_os = "linux")]
+fn cuda_decoder(name: &CStr) -> Result<*const ff::AVCodec, String> {
+    device_decoder(name, ff::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA, ff::AVPixelFormat::AV_PIX_FMT_CUDA, "NVDEC")
 }
 
 /// FFmpeg's decoder `name`, when this build has it and it decodes into D3D11 textures through a
@@ -612,6 +637,35 @@ fn check_hardware_frame_buffer(context: &ff::AVCodecContext, frame: &ff::AVFrame
     MAX_PICTURE_SIZE.check(width, height)
 }
 
+/// Gives the frames context `frames` its pool generation, which `frames_generation` reads from each
+/// of its pictures. It is a number kept in the context itself (FFmpeg leaves `user_opaque` to its
+/// user), not an address: every picture has an `AVBufferRef` of its own to the one context, and
+/// after a context is freed another can be made at its address.
+///
+/// # Safety
+/// `frames` refers to an `AVHWFramesContext` no other thread uses yet.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(super) unsafe fn number_frames_context(frames: &crate::video::ffi::Buffer) {
+    // SAFETY: the caller's.
+    unsafe {
+        let context = (*frames.0).data as *mut ff::AVHWFramesContext;
+        (*context).user_opaque = super::surface::next_pool_generation() as usize as *mut _;
+    }
+}
+
+/// The pool generation of the frames context `frame`'s surface is of: the same for every picture of
+/// one context, another for every other context. `None` for a picture in memory, and for one of a
+/// context that `number_frames_context` was not called for.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(super) fn frames_generation(frame: &ff::AVFrame) -> Option<u64> {
+    if frame.hw_frames_ctx.is_null() {
+        return None;
+    }
+    // SAFETY: a frame's `hw_frames_ctx` is a reference it owns, whose data is the frames context.
+    let number = unsafe { (*((*frame.hw_frames_ctx).data as *const ff::AVHWFramesContext)).user_opaque } as usize as u64;
+    (number != 0).then_some(number)
+}
+
 /// Post-decode backstop checking both the codec context's coded/visible dimensions and the
 /// received frame's dimensions against `MAX_PICTURE_SIZE`.
 fn check_frame_size(context: &ff::AVCodecContext, frame: &ff::AVFrame) -> Result<(), DecodeError> {
@@ -635,13 +689,34 @@ struct Context {
     /// For a VP9 decoder that reads its references only from the surfaces of its current size:
     /// what each reference slot holds, so that a frame naming one held elsewhere is refused.
     references: Option<Vp9References>,
+    /// For an AV1 decoder on a GPU, which would keep the surfaces of its first picture: it is told
+    /// to make them again for each new size.
+    follows_sizes: bool,
+    /// The size such a decoder's surfaces were last asked for: the largest a picture may have, as
+    /// the stream's last sequence header gives it.
+    sequence_size: Option<(u32, u32)>,
+    /// The decoder was told to make its surfaces again: for a fake one to see.
+    #[cfg(test)]
+    told_to_make_surfaces: bool,
 }
 
 impl Context {
     fn new(kind: RecvCodec, codec: Codec) -> Result<Context, String> {
         let alloc = || -> Result<(Packet, Frame, Frame), crate::Error> { Ok((Packet::alloc()?, Frame::alloc()?, Frame::alloc()?)) };
         let (packet, scratch, picture) = alloc().map_err(|e| e.to_string())?;
-        Ok(Context { kind, codec, packet, scratch, picture, has_picture: false, references: None })
+        Ok(Context {
+            kind,
+            codec,
+            packet,
+            scratch,
+            picture,
+            has_picture: false,
+            references: None,
+            follows_sizes: false,
+            sequence_size: None,
+            #[cfg(test)]
+            told_to_make_surfaces: false,
+        })
     }
 
     /// For a hardware decoder whose references must be in the surfaces of its current size: a VP9
@@ -653,10 +728,43 @@ impl Context {
         }
     }
 
+    /// For a hardware decoder: FFmpeg's AV1 decoder asks for the format, and so for the surfaces,
+    /// at its first picture only. At a later sequence header it finds the pixel format it already
+    /// has among those it would offer and goes on with the surfaces it has, whatever size the
+    /// header gives, where its H264 and VP9 decoders ask at every change of size. So each time a
+    /// sequence header gives another size than the last, the decoder is told to ask again. Nothing
+    /// changes for another codec.
+    fn make_surfaces_at_each_size(&mut self) {
+        self.follows_sizes = self.kind == RecvCodec::Av1;
+    }
+
+    /// Has the decoder make its surfaces again when `packet`, which it is fed next, begins a
+    /// sequence of another size. The pictures still held of the old surfaces keep them.
+    fn follow_size(&mut self, packet: &[u8]) {
+        if !self.follows_sizes {
+            return;
+        }
+        let Some(size) = av1_sequence_size(packet) else {
+            return;
+        };
+        if self.sequence_size.replace(size) == Some(size) {
+            return;
+        }
+        // SAFETY: the codec context is valid, and no FFmpeg call is running on it: every picture of
+        // the packets before was received. FFmpeg sets the field anew from the sequence header.
+        unsafe { (*self.codec.0).pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_NONE };
+        #[cfg(test)]
+        {
+            self.told_to_make_surfaces = true;
+        }
+    }
+
     /// Feeds the packets of one picture in order and keeps the last picture that passes `accept`.
     /// `callback_error` returns the error recorded by `get_format`, if any, when a decode call
     /// fails. On any error the decoder is flushed so no buffered packet, split superframe
-    /// remainder, or delayed frame can wedge the next key picture in `EAGAIN`.
+    /// remainder, or delayed frame can wedge the next key picture in `EAGAIN`; but not one that
+    /// refused the stream, which is let go: a flush would free what its last pictures hold here,
+    /// NVDEC's whole decoder with them.
     fn decode<'a>(
         &mut self,
         packets: impl IntoIterator<Item = &'a [u8]>,
@@ -664,7 +772,7 @@ impl Context {
         callback_error: impl FnMut() -> Option<DecodeError>,
     ) -> Result<bool, DecodeError> {
         let result = self.decode_packets(packets, accept, callback_error);
-        if result.is_err() {
+        if result.as_ref().is_err_and(|e| !matches!(e, DecodeError::Refused(_))) {
             // SAFETY: the codec context is valid; flushing clears internal buffers and bitstream
             // filters without freeing hardware contexts or parameter sets.
             unsafe { ff::avcodec_flush_buffers(self.codec.0) };
@@ -691,6 +799,7 @@ impl Context {
                 Some(references) => Some(references.after(data).map_err(DecodeError::Picture)?),
                 None => None,
             };
+            self.follow_size(data);
             let mut failed = |what: &str, code: i32| match callback_error() {
                 Some(err) => err,
                 None => DecodeError::Picture(format!("{what}: {} ({code})", av_error(code))),
@@ -868,9 +977,13 @@ pub(crate) enum Engine {
     Software(Software),
     #[cfg(target_os = "linux")]
     Vaapi(Vaapi),
+    #[cfg(target_os = "linux")]
+    Nvdec(Nvdec),
     #[cfg(target_os = "windows")]
     D3d11va(D3d11va),
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
+    Fake(FreedElsewhere<Fake>),
+    #[cfg(all(test, not(target_os = "linux")))]
     Fake(Fake),
 }
 
@@ -881,6 +994,9 @@ pub(crate) enum Output<'a> {
     /// A frame of a VA surface of the decoder's frames context.
     #[cfg(target_os = "linux")]
     Vaapi(&'a ff::AVFrame),
+    /// A frame in the GPU's memory, to be copied into memory.
+    #[cfg(target_os = "linux")]
+    Nvdec(&'a ff::AVFrame),
     /// A frame of a slice of the decoder's D3D11 texture array, to be copied into a shareable
     /// texture.
     #[cfg(target_os = "windows")]
@@ -893,10 +1009,14 @@ impl Engine {
         match device.kind() {
             #[cfg(target_os = "linux")]
             Kind::Va(va) => Ok(Engine::Vaapi(Vaapi::open(codec, &va.0, device.modifiers())?)),
+            #[cfg(target_os = "linux")]
+            Kind::Nvdec(nvdec) => Ok(Engine::Nvdec(Nvdec::open(codec, nvdec)?)),
             #[cfg(target_os = "windows")]
             Kind::D3d11(d3d11) => Ok(Engine::D3d11va(D3d11va::open(codec, &d3d11.ffmpeg)?)),
             Kind::Cpu => Err("a CPU-only device decodes in software only".into()),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
+            Kind::Memory(Some(test)) => Ok(Engine::Fake(FreedElsewhere::new(Fake::open(codec, test.clone())?, "fake decoder", test.freeing()))),
+            #[cfg(all(test, not(target_os = "linux")))]
             Kind::Memory(Some(test)) => Ok(Engine::Fake(Fake::open(codec, test.clone())?)),
             #[cfg(test)]
             Kind::Memory(None) => Err("a device in memory decodes in software only".into()),
@@ -912,6 +1032,8 @@ impl Engine {
             Engine::Software(software) => software.info(),
             #[cfg(target_os = "linux")]
             Engine::Vaapi(vaapi) => vaapi.info(),
+            #[cfg(target_os = "linux")]
+            Engine::Nvdec(nvdec) => nvdec.info(),
             #[cfg(target_os = "windows")]
             Engine::D3d11va(d3d11va) => d3d11va.info(),
             #[cfg(test)]
@@ -928,6 +1050,8 @@ impl Engine {
             Engine::Software(software) => software.decode(packets),
             #[cfg(target_os = "linux")]
             Engine::Vaapi(vaapi) => vaapi.decode(packets),
+            #[cfg(target_os = "linux")]
+            Engine::Nvdec(nvdec) => nvdec.decode(packets),
             #[cfg(target_os = "windows")]
             Engine::D3d11va(d3d11va) => d3d11va.decode(packets),
             #[cfg(test)]
@@ -940,6 +1064,8 @@ impl Engine {
             Engine::Software(software) => software.picture().map(Output::Planar),
             #[cfg(target_os = "linux")]
             Engine::Vaapi(vaapi) => vaapi.context.picture().map(Output::Vaapi),
+            #[cfg(target_os = "linux")]
+            Engine::Nvdec(nvdec) => nvdec.decoder.context.picture().map(Output::Nvdec),
             #[cfg(target_os = "windows")]
             Engine::D3d11va(d3d11va) => d3d11va.context.picture().map(Output::D3d11),
             #[cfg(test)]
@@ -1010,6 +1136,7 @@ impl Vaapi {
         // from it until the next key picture.
         let mut context = Context::new(codec, context)?;
         context.refuse_references_of_other_sizes();
+        context.make_surfaces_at_each_size();
         Ok(Vaapi { context, setup, name: format!("{} (vaapi)", name.to_string_lossy()) })
     }
 
@@ -1096,6 +1223,7 @@ unsafe extern "C" fn get_format(context: *mut ff::AVCodecContext, formats: *cons
         if code < 0 {
             return refuse(setup, format!("the decoder's surfaces cannot be made: {} ({code})", av_error(code)));
         }
+        number_frames_context(&frames);
         ff::av_buffer_unref(&mut (*context).hw_frames_ctx);
         (*context).hw_frames_ctx = frames.into_raw();
         AV_PIX_FMT_VAAPI
@@ -1116,6 +1244,194 @@ unsafe extern "C" fn vaapi_get_buffer2(
     unsafe {
         if let Err(why) = check_hardware_frame_buffer(&*context, &*frame) {
             let setup = &mut *((*context).opaque as *mut FormatSetup);
+            setup.oversized = Some(format!("{why} (at buffer setup)"));
+            return ff::AVERROR_INVALIDDATA;
+        }
+        ff::avcodec_default_get_buffer2(context, frame, flags)
+    }
+}
+
+/// What the format and buffer setup of an NVDEC decoder found: read and written by FFmpeg's
+/// `get_format` and `get_buffer2` callbacks, on the decoding thread.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct NvdecSetup {
+    /// Why the setup refused the stream for hardware, until the decode call that failed takes it.
+    refused: Option<String>,
+    /// Why the picture exceeded `MAX_PICTURE_SIZE` or its frames context's surfaces, until the
+    /// decode call that failed takes it.
+    oversized: Option<String>,
+    /// NVDEC was chosen: when FFmpeg asks again without it, its decoder could not be made.
+    chosen: bool,
+}
+
+/// A decoder through NVDEC: FFmpeg's decoder with the CUDA device. Each picture comes out in memory
+/// of the GPU's of its own, which the caller copies out of it.
+#[cfg(target_os = "linux")]
+pub(crate) struct Nvdec {
+    // Before `_cuda`: the device goes to the thread that frees after its decoder.
+    decoder: FreedElsewhere<NvdecDecoder>,
+    _cuda: std::sync::Arc<Cuda>,
+    name: String,
+}
+
+#[cfg(target_os = "linux")]
+struct NvdecDecoder {
+    // Before `setup`: the context points at it until it is freed.
+    context: Context,
+    setup: OwnedSetup<NvdecSetup>,
+}
+
+// SAFETY: the decoder's context, its frames and the setup it points at are owned by it alone and
+// used from one thread at a time; FFmpeg makes the CUDA context current on the thread of each call.
+#[cfg(target_os = "linux")]
+unsafe impl Send for NvdecDecoder {}
+
+#[cfg(target_os = "linux")]
+impl Nvdec {
+    fn open(codec: RecvCodec, device: &crate::video::linux::nvdec::NvdecDevice) -> Result<Nvdec, String> {
+        let name = nvdec_decoder(codec).ok_or_else(|| format!("{} is not decoded through NVDEC here", codec.name()))?;
+        let decoder = cuda_decoder(name)?;
+        let cuda = device.cuda()?;
+        let setup = OwnedSetup::new(NvdecSetup::default());
+        // SAFETY: the decoder's context is set up before it is opened, and freed by `Codec`'s drop
+        // on every path, before `setup`, which it points at.
+        let context = unsafe {
+            let context = ff::avcodec_alloc_context3(decoder);
+            if context.is_null() {
+                return Err("avcodec_alloc_context3 failed".into());
+            }
+            let context = Codec(context);
+            (*context.0).thread_count = 1;
+            (*context.0).max_pixels = MAX_PICTURE_SIZE.pixels as i64;
+            let low_delay: i32 = ff::AV_CODEC_FLAG_LOW_DELAY as _;
+            (*context.0).flags |= low_delay;
+            (*context.0).opaque = setup.as_ptr().cast();
+            (*context.0).get_format = Some(nvdec_get_format);
+            (*context.0).get_buffer2 = Some(nvdec_get_buffer2);
+            (*context.0).hw_device_ctx = cuda.context().new_ref();
+            if (*context.0).hw_device_ctx.is_null() {
+                return Err("av_buffer_ref failed".into());
+            }
+            check(ff::avcodec_open2(context.0, decoder, std::ptr::null_mut()), &format!("open decoder {}", name.to_string_lossy()))
+                .map_err(|e| e.to_string())?;
+            context
+        };
+        // FFmpeg names a VP9 reference to the driver by its index among the decoder's surfaces, and
+        // makes a new decoder at every change of size: a reference left in the older one would be
+        // read from the surface of that index in the new one.
+        let mut context = Context::new(codec, context)?;
+        context.refuse_references_of_other_sizes();
+        let decoder = FreedElsewhere::new(NvdecDecoder { context, setup }, "NVDEC decoder", crate::video::linux::nvdec::freeing());
+        Ok(Nvdec { decoder, _cuda: cuda, name: format!("{} (nvdec)", name.to_string_lossy()) })
+    }
+
+    fn info(&self) -> DecoderInfo {
+        DecoderInfo { name: self.name.clone(), hardware: true }
+    }
+
+    fn decode<'a>(&mut self, packets: impl IntoIterator<Item = &'a [u8]>) -> Result<bool, DecodeError> {
+        let setup = self.decoder.setup.as_ptr();
+        // SAFETY: no FFmpeg call is running on this thread.
+        unsafe {
+            (*setup).refused = None;
+            (*setup).oversized = None;
+        }
+        self.decoder.context.decode(
+            packets,
+            |frame| {
+                if frame.format == ff::AVPixelFormat::AV_PIX_FMT_CUDA as i32 {
+                    Ok(())
+                } else {
+                    Err(DecodeError::Refused(format!("FFmpeg gave a {} picture in memory: it fell back to software", format_name(frame.format))))
+                }
+            },
+            || {
+                // SAFETY: called only after FFmpeg returned from send/receive, so
+                // `nvdec_get_format` and `nvdec_get_buffer2` are not running; no `&mut` to the setup
+                // is live across the FFI call.
+                let setup = unsafe { &mut *setup };
+                setup.oversized.take().map(DecodeError::Stream).or_else(|| setup.refused.take().map(DecodeError::Refused))
+            },
+        )
+    }
+}
+
+/// Whether NVDEC gives the pictures of the stream `context` describes as they were coded: 8-bit
+/// 4:2:0 ones of an even size. An odd one, which VP9 allows, comes out wrong with no error (seen on
+/// a GTX 1080 Ti): a last column a little off, and at an odd height a wrong last line and the chroma
+/// off everywhere, which FFmpeg looks for right after an odd number of luma lines.
+#[cfg(target_os = "linux")]
+fn nvdec_takes(context: &ff::AVCodecContext) -> Result<(), String> {
+    use ff::AVPixelFormat::{AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUVJ420P};
+    let pictures = context.sw_pix_fmt;
+    if pictures != AV_PIX_FMT_YUV420P && pictures != AV_PIX_FMT_YUVJ420P {
+        return Err(format!("{} pictures are not decoded here", format_name(pictures as i32)));
+    }
+    let (width, height) = (context.coded_width, context.coded_height);
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(format!("{width}x{height} pictures, of an odd size, do not come out of NVDEC as they were coded"));
+    }
+    Ok(())
+}
+
+/// FFmpeg's `get_format` of an NVDEC decoder: pictures in the GPU's memory, whose frames contexts
+/// FFmpeg makes itself. Anything else is refused with `AV_PIX_FMT_NONE`, which fails the decode call,
+/// never handed to FFmpeg's own software fallback: a picture over `MAX_PICTURE_SIZE`, a stream NVDEC
+/// is not offered for, one `nvdec_takes` refuses.
+///
+/// The driver's decoder is made by FFmpeg after this returns; when that fails (a codec or a size the
+/// GPU does not decode), FFmpeg asks again without NVDEC, and the refusal says why.
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn nvdec_get_format(context: *mut ff::AVCodecContext, formats: *const ff::AVPixelFormat) -> ff::AVPixelFormat {
+    use ff::AVPixelFormat::{AV_PIX_FMT_CUDA, AV_PIX_FMT_NONE};
+    // SAFETY: FFmpeg calls this on the decoding thread with its context, whose opaque is the
+    // decoder's `NvdecSetup`, and a list ended by AV_PIX_FMT_NONE.
+    unsafe {
+        let setup = &mut *((*context).opaque as *mut NvdecSetup);
+        if let Err(why) = check_context_size(&*context) {
+            setup.oversized = Some(format!("{why} (at format setup)"));
+            return AV_PIX_FMT_NONE;
+        }
+        let mut offered = false;
+        let mut at = formats;
+        while *at != AV_PIX_FMT_NONE {
+            offered |= *at == AV_PIX_FMT_CUDA;
+            at = at.add(1);
+        }
+        let chosen = std::mem::take(&mut setup.chosen);
+        if !offered {
+            let why = if chosen {
+                "NVIDIA's driver made no decoder for the stream (its codec, profile or size)"
+            } else {
+                "NVDEC is not offered for the stream"
+            };
+            setup.refused = Some(why.into());
+            return AV_PIX_FMT_NONE;
+        }
+        if let Err(why) = nvdec_takes(&*context) {
+            setup.refused = Some(why);
+            return AV_PIX_FMT_NONE;
+        }
+        setup.chosen = true;
+        AV_PIX_FMT_CUDA
+    }
+}
+
+/// FFmpeg's `get_buffer2` of an NVDEC decoder: refuses a picture larger than `MAX_PICTURE_SIZE` or
+/// larger than the decoder's surfaces before the GPU is asked to decode it, and otherwise delegates
+/// to `avcodec_default_get_buffer2`.
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn nvdec_get_buffer2(
+    context: *mut ff::AVCodecContext,
+    frame: *mut ff::AVFrame,
+    flags: std::ffi::c_int,
+) -> std::ffi::c_int {
+    // SAFETY: FFmpeg calls this on the decoding thread with its context, whose opaque is the
+    // decoder's `NvdecSetup`, and the frame it is about to take a buffer for.
+    unsafe {
+        if let Err(why) = check_hardware_frame_buffer(&*context, &*frame) {
+            let setup = &mut *((*context).opaque as *mut NvdecSetup);
             setup.oversized = Some(format!("{why} (at buffer setup)"));
             return ff::AVERROR_INVALIDDATA;
         }
@@ -1195,6 +1511,7 @@ impl D3d11va {
         // would be read from the slice of that index in the new one.
         let mut context = Context::new(codec, context)?;
         context.refuse_references_of_other_sizes();
+        context.make_surfaces_at_each_size();
         Ok(D3d11va { context, setup, name: format!("{} (d3d11va)", name.to_string_lossy()) })
     }
 
@@ -1314,6 +1631,7 @@ unsafe extern "C" fn d3d11_get_format(context: *mut ff::AVCodecContext, formats:
             height,
             "the D3D11VA decoder's texture array"
         );
+        number_frames_context(&frames);
         ff::av_buffer_unref(&mut (*context).hw_frames_ctx);
         (*context).hw_frames_ctx = frames.into_raw();
         setup.chosen = true;
@@ -1370,6 +1688,31 @@ pub(crate) struct TestHardware {
     /// in the old set, read as blank (a new texture's slices before anything is decoded into them),
     /// with no error.
     pub(crate) lose_references_on_size_change: std::sync::atomic::AtomicBool,
+    /// The pictures of a decoder opened while this is set refer to a frames context, a new one
+    /// each time FFmpeg asks for the format, as a hardware decoder's pictures do.
+    pub(crate) frames_contexts: std::sync::atomic::AtomicBool,
+    /// A decoder opened while this is set behaves as FFmpeg's AV1 decoder does on a GPU: its
+    /// surfaces are made at its first picture, of the size the stream's sequence header gives, and
+    /// made again only when it is told to; a picture larger than they are is refused.
+    pub(crate) keep_surfaces: std::sync::atomic::AtomicBool,
+    /// How many times such decoders made their surfaces.
+    pub(crate) surfaces_made: std::sync::atomic::AtomicUsize,
+    /// Freeing a decoder takes this many ms, and none is opened meanwhile, as NVIDIA's driver has
+    /// it: the free holds `driver`, which an open takes.
+    pub(crate) free_ms: std::sync::atomic::AtomicU64,
+    pub(crate) driver: std::sync::Mutex<()>,
+    /// The name of the thread each free ended on.
+    pub(crate) freed_on: std::sync::Mutex<Vec<String>>,
+    /// Where the decoders are freed, as NVDEC's are.
+    #[cfg(target_os = "linux")]
+    freeing: std::sync::OnceLock<crate::video::linux::nvdec::Freeing>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl TestHardware {
+    pub(crate) fn freeing(&self) -> &crate::video::linux::nvdec::Freeing {
+        self.freeing.get_or_init(crate::video::linux::nvdec::Freeing::start)
+    }
 }
 
 #[cfg(test)]
@@ -1377,6 +1720,9 @@ pub(crate) struct Fake {
     // Before `_surfaces`: the context points at them until it is freed.
     software: Software,
     _surfaces: Option<OwnedSetup<FakeSurfaces>>,
+    /// It keeps its surfaces (`TestHardware::keep_surfaces`), and their size once they are made.
+    keeps_surfaces: bool,
+    kept: Option<(u32, u32)>,
     test: std::sync::Arc<TestHardware>,
 }
 
@@ -1385,12 +1731,28 @@ pub(crate) struct Fake {
 #[cfg(test)]
 unsafe impl Send for Fake {}
 
-/// The surface sets of a fake hardware decoder that loses its references at a size change: read
-/// and written by its `get_format` and `get_buffer2`, on the decoding thread.
+#[cfg(test)]
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let driver = self.test.driver.lock().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(self.test.free_ms.load(std::sync::atomic::Ordering::Acquire)));
+        drop(driver);
+        self.test.freed_on.lock().unwrap().push(std::thread::current().name().unwrap_or_default().to_owned());
+    }
+}
+
+/// The surface sets of a fake hardware decoder that loses its references at a size change, or whose
+/// pictures refer to a frames context: read and written by its `get_format` and `get_buffer2`, on
+/// the decoding thread.
 #[cfg(test)]
 struct FakeSurfaces {
     /// The software decoder's own setup, where a picture over `MAX_PICTURE_SIZE` is recorded.
     software: *mut SoftwareSetup,
+    /// The pictures of the sets before are blanked at a size change.
+    loses_references: bool,
+    /// The pictures refer to a frames context, `frames` once there is one.
+    frames_contexts: bool,
+    frames: Option<crate::video::ffi::Buffer>,
     /// Sets made so far: one at the first picture, one more at each change of size.
     sets: u32,
     /// A reference of our own to each buffer of a picture made, with the set it was made in, for
@@ -1408,10 +1770,27 @@ impl Drop for FakeSurfaces {
     }
 }
 
-/// `get_format` of a fake hardware decoder that loses its references at a size change: FFmpeg asks
-/// for the format again at each new picture size, and a D3D11VA decoder then makes a new texture
-/// array; the pictures held from the sets before are blanked, as the slices the driver reads them
-/// from in the new array would be.
+/// A frames context with nothing behind it, for pictures that only say which one they are of: its
+/// memory is FFmpeg's, all zero but for its number.
+#[cfg(test)]
+fn fake_frames_context() -> Option<crate::video::ffi::Buffer> {
+    // SAFETY: plain allocation; the buffer is large enough for the context, which is valid when
+    // all zero.
+    unsafe {
+        let buffer = ff::av_buffer_allocz(std::mem::size_of::<ff::AVHWFramesContext>());
+        if buffer.is_null() {
+            return None;
+        }
+        let frames = crate::video::ffi::Buffer(buffer);
+        number_frames_context(&frames);
+        Some(frames)
+    }
+}
+
+/// `get_format` of a fake hardware decoder: FFmpeg asks for the format again at each new picture
+/// size, and a hardware decoder then makes a new frames context. For one that loses its references
+/// at a size change the pictures held from the sets before are blanked, as the slices a D3D11VA
+/// driver reads them from in the new texture array would be.
 #[cfg(test)]
 unsafe extern "C" fn fake_get_format(context: *mut ff::AVCodecContext, formats: *const ff::AVPixelFormat) -> ff::AVPixelFormat {
     // SAFETY: FFmpeg calls this on the decoding thread with its context, whose opaque is the fake's
@@ -1421,6 +1800,12 @@ unsafe extern "C" fn fake_get_format(context: *mut ff::AVCodecContext, formats: 
         if let Err(why) = check_context_size(&*context) {
             (*surfaces.software).oversized = Some(format!("{why} (at format setup)"));
             return ff::AVPixelFormat::AV_PIX_FMT_NONE;
+        }
+        if surfaces.frames_contexts {
+            surfaces.frames = fake_frames_context();
+            if surfaces.frames.is_none() {
+                return ff::AVPixelFormat::AV_PIX_FMT_NONE;
+            }
         }
         surfaces.sets += 1;
         let newest = surfaces.sets;
@@ -1436,9 +1821,10 @@ unsafe extern "C" fn fake_get_format(context: *mut ff::AVCodecContext, formats: 
     }
 }
 
-/// `get_buffer2` of a fake hardware decoder that loses its references at a size change: FFmpeg's
-/// own buffer, of which a reference is kept with the set it was made in; those the decoder no
-/// longer holds are let go.
+/// `get_buffer2` of a fake hardware decoder: FFmpeg's own buffer, with a new reference to the
+/// frames context when there is one, as `av_hwframe_get_buffer` gives each picture. For a decoder
+/// that loses its references at a size change a reference to the buffer is kept with the set it was
+/// made in; those the decoder no longer holds are let go.
 #[cfg(test)]
 unsafe extern "C" fn fake_get_buffer2(context: *mut ff::AVCodecContext, frame: *mut ff::AVFrame, flags: std::ffi::c_int) -> std::ffi::c_int {
     // SAFETY: FFmpeg calls this on the decoding thread with its context, whose opaque is the fake's
@@ -1450,6 +1836,12 @@ unsafe extern "C" fn fake_get_buffer2(context: *mut ff::AVCodecContext, frame: *
             return code;
         }
         let surfaces = &mut *((*context).opaque as *mut FakeSurfaces);
+        if let Some(frames) = &surfaces.frames {
+            (*frame).hw_frames_ctx = frames.new_ref();
+        }
+        if !surfaces.loses_references {
+            return code;
+        }
         surfaces.held.retain_mut(|(_, buffer)| {
             if ff::av_buffer_get_ref_count(*buffer) > 1 {
                 return true;
@@ -1476,14 +1868,23 @@ impl Fake {
         if test.refuse_open.load(std::sync::atomic::Ordering::Acquire) {
             return Err("the fake hardware decoder refuses to open".into());
         }
+        drop(test.driver.lock().unwrap());
         let mut software = Software::open(codec)?;
         let loses_references = test.lose_references_on_size_change.load(std::sync::atomic::Ordering::Acquire);
         if loses_references {
             // As the hardware decoders that lose their references at a change of size do.
             software.context.refuse_references_of_other_sizes();
         }
-        let surfaces = loses_references.then(|| {
-            let surfaces = OwnedSetup::new(FakeSurfaces { software: software.setup.as_ptr(), sets: 0, held: Vec::new() });
+        let frames_contexts = test.frames_contexts.load(std::sync::atomic::Ordering::Acquire);
+        let surfaces = (loses_references || frames_contexts).then(|| {
+            let surfaces = OwnedSetup::new(FakeSurfaces {
+                software: software.setup.as_ptr(),
+                loses_references,
+                frames_contexts,
+                frames: None,
+                sets: 0,
+                held: Vec::new(),
+            });
             let context = software.context.codec.0;
             // SAFETY: no picture has been fed; `surfaces` outlives the context (declared after
             // `software` in `Fake`), and its `software` points at the decoder's own setup, freed
@@ -1495,7 +1896,12 @@ impl Fake {
             }
             surfaces
         });
-        Ok(Fake { software, _surfaces: surfaces, test })
+        let keeps_surfaces = test.keep_surfaces.load(std::sync::atomic::Ordering::Acquire);
+        if keeps_surfaces {
+            // As the hardware decoders that keep their surfaces do.
+            software.context.make_surfaces_at_each_size();
+        }
+        Ok(Fake { software, _surfaces: surfaces, keeps_surfaces, kept: None, test })
     }
 
     fn info(&self) -> DecoderInfo {
@@ -1513,7 +1919,22 @@ impl Fake {
         if self.test.swallow.load(Ordering::Acquire) {
             return Ok(false);
         }
-        self.software.decode(packets)
+        if !self.keeps_surfaces {
+            return self.software.decode(packets);
+        }
+        let packets: Vec<&[u8]> = packets.into_iter().collect();
+        let decoded = self.software.decode(packets.iter().copied())?;
+        let told = std::mem::take(&mut self.software.context.told_to_make_surfaces);
+        if (told || self.kept.is_none())
+            && let Some(size) = packets.iter().find_map(|packet| av1_sequence_size(packet))
+        {
+            self.kept = Some(size);
+            self.test.surfaces_made.fetch_add(1, Ordering::AcqRel);
+        }
+        if let (Some(picture), Some((width, height))) = (self.software.picture(), self.kept) {
+            check_hardware_buffer_size(picture.width as u32, picture.height as u32, width, height).map_err(DecodeError::Stream)?;
+        }
+        Ok(decoded)
     }
 }
 
@@ -1913,6 +2334,26 @@ mod tests {
         frame.height = 64;
         assert!(check_context_size(&ctx).is_ok());
         assert!(matches!(check_frame_size(&ctx, &frame), Err(DecodeError::Stream(_))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nvdec_takes_8_bit_420_pictures_of_an_even_size_only() {
+        use ff::AVPixelFormat::{AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUVJ420P};
+        let takes = |format, width, height| {
+            // SAFETY: a zero-initialized context is valid for reading its format and size.
+            let mut context: ff::AVCodecContext = unsafe { std::mem::zeroed() };
+            (context.sw_pix_fmt, context.coded_width, context.coded_height) = (format, width, height);
+            nvdec_takes(&context)
+        };
+        assert_eq!(takes(AV_PIX_FMT_YUV420P, 1920, 1088), Ok(()));
+        assert_eq!(takes(AV_PIX_FMT_YUVJ420P, 642, 362), Ok(()));
+        for (width, height) in [(641, 361), (641, 360), (640, 361)] {
+            assert!(takes(AV_PIX_FMT_YUV420P, width, height).unwrap_err().contains("odd size"), "{width}x{height}");
+        }
+        for format in [AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV444P] {
+            assert!(takes(format, 1920, 1088).unwrap_err().contains("pictures are not decoded here"), "{format:?}");
+        }
     }
 
     #[test]

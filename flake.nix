@@ -16,7 +16,7 @@
     # native/media-engine/vendor/str0m submodule (flakes don't carry git submodules,
     # as above). Bump the rev whenever the submodule moves.
     str0m = {
-      url = "github:Phloxin/str0m/44a6720e8d25b6374af08222e3bba2fcb4e210a8";
+      url = "github:Phloxin/str0m/20c7af5ed7fb53d682cd81698e11668528e956c2";
       flake = false;
     };
 
@@ -132,6 +132,7 @@
               ffmpeg # libavcodec for native/media-engine's `decode` feature
               ffmpeg.dev
               libva # native/media-engine's `decode` asks the VA driver which codecs it decodes
+              libglvnd # libEGL, linked by native/media-engine's `capture` (the DMA-BUF modifiers the GPU takes)
               fontconfig # GPUI 0.3 Linux text & font discovery
               freetype # GPUI 0.3 Linux glyph rasterization
               libxkbcommon # GPUI 0.3 Wayland keyboard handling

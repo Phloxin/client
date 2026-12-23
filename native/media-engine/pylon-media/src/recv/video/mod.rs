@@ -37,6 +37,7 @@ use serde::Serialize;
 use super::{Command, DecryptDrops, SinkId, keys::Keys};
 use crate::wait::Wake;
 use buffer::{Next, PacketBuffer, VideoPacket, repair_wait};
+use depacketize::LONGEST_FRAME;
 
 /// The pictures a video sink's channel holds before the next is dropped: the consumer (the
 /// decoder) takes one at a time, so a few cover its jitter, and a decoder further behind than
@@ -46,6 +47,18 @@ pub const VIDEO_FRAME_QUEUE: usize = 4;
 /// The fewest milliseconds between two key frame requests of one sink, as the protocol promises
 /// the node.
 pub(crate) const KEY_FRAME_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The longest wait before a key frame is asked for again while nothing brings it: each wait is twice
+/// the one before, from `KEY_FRAME_INTERVAL` up to this. Also how long a sink nothing at all has come
+/// for waits before its first request: its path may still be connecting, and the node asks the sender
+/// for a key frame itself when it starts a consumer.
+const KEY_FRAME_LONGEST_WAIT: Duration = Duration::from_secs(1);
+
+/// How often a worker whose sender's frames do not open looks whether a key of the sender was set.
+const KEY_LOOK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The most layer frames of one picture: a VP9 payload descriptor names eight spatial layers.
+const MOST_LAYERS: usize = 8;
 
 /// A sink's dropped frames are logged at most this often, with the counts so far.
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -169,7 +182,8 @@ pub struct ReceivedFrame {
     /// The sender's capture instant, from the sink's sender report in force when the picture was
     /// assembled; `None` before the first report.
     pub capture_time: Option<SystemTime>,
-    /// The first packet's arrival, and the last's (the picture complete).
+    /// The first packet's arrival, and that of the last to come (the picture complete), which is a
+    /// repaired one's when a packet inside the picture was lost.
     pub arrival: Instant,
     pub complete: Instant,
     /// The opened layer frames in `data`, lowest spatial layer first (one entry without
@@ -212,6 +226,9 @@ pub(crate) struct VideoCounters {
     /// The round trip to the node the session's thread last learned for the sink, in
     /// microseconds; 0 while unknown.
     pub rtt_micros: AtomicU64,
+    /// The worker's loop passes, for the tests that count its wake-ups.
+    #[cfg(test)]
+    pub passes: AtomicU64,
 }
 
 impl VideoCounters {
@@ -307,8 +324,9 @@ struct Picture {
     data: Vec<u8>,
     /// A layer frame of it did not open: it is dropped whole.
     dropped: bool,
-    /// One did not open for another reason than a replay: the stream is failing.
-    failing: bool,
+    /// One did not open for another reason than a replay: the stream is failing. How often a key of
+    /// its sender had been set by then.
+    failing: Option<u64>,
 }
 
 struct Worker {
@@ -329,11 +347,17 @@ struct Worker {
     /// Nothing but a key picture is handed out: from the start, and after a picture dropped or
     /// given up.
     need_key: bool,
-    /// Frames of the sink stopped opening: the first picture that opens again asks for a key
-    /// frame.
-    failing: bool,
+    /// Frames of the sink stopped opening, when a key of its sender had been set this often: another
+    /// key picture would not open either, so none is asked for until a key is set or a picture opens
+    /// again.
+    failing: Option<u64>,
     /// When this worker last asked for a key frame.
     asked: Option<Instant>,
+    /// When it asks again if the need for one lasts, and how long it waited or waits for that.
+    ask_at: Instant,
+    ask_wait: Duration,
+    /// When the last packet given to the depacketizer came.
+    last_packet: Option<Instant>,
     dropped_logged: Option<Instant>,
     backlog: Backlog,
 }
@@ -397,8 +421,11 @@ impl Worker {
             finished: Vec::new(),
             picture: None,
             need_key: true,
-            failing: false,
+            failing: None,
             asked: None,
+            ask_at: Instant::now() + KEY_FRAME_LONGEST_WAIT,
+            ask_wait: KEY_FRAME_INTERVAL,
+            last_packet: None,
             dropped_logged: None,
             backlog: Backlog::default(),
         }
@@ -406,8 +433,11 @@ impl Worker {
 
     fn run(mut self, packets: Receiver<VideoPacket>) {
         loop {
+            #[cfg(test)]
+            VideoCounters::add(&self.counters.passes, 1);
             let feed = (!self.backlog.pictures.is_empty()).then(|| Instant::now() + BACKLOG_FEED_INTERVAL);
-            let received = match self.buffer.deadline().into_iter().chain(feed).min() {
+            let look = self.failing.map(|_| Instant::now() + KEY_LOOK_INTERVAL);
+            let received = match self.buffer.deadline().into_iter().chain(feed).chain(look).chain(self.ask_again_at()).min() {
                 Some(deadline) => packets.recv_timeout(deadline.saturating_duration_since(Instant::now())),
                 None => packets.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -426,12 +456,14 @@ impl Worker {
             self.buffer.set_wait(repair_wait(self.counters.rtt()));
             // What waited goes before anything newer.
             self.feed();
-            if let Err(why) = self.drain(Instant::now()) {
+            let now = Instant::now();
+            if let Err(why) = self.drain(now) {
                 tracing::warn!(sink = self.sink.0, codec = self.codec.name(), %why, "video sink cannot go on");
                 *self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
                 self.session.send(Command::VideoFailed(self.sink, VideoSinkFailure::Stream, why.to_string()));
                 return;
             }
+            self.ask_again(now);
         }
     }
 
@@ -475,11 +507,14 @@ impl Worker {
                     }
                     VideoCounters::add(&self.counters.packets_lost, lost);
                     self.depacketizer.gap();
-                    self.given_up("a gap not repaired in time");
+                    self.given_up("a gap not repaired in time", now);
                 }
                 Next::Packet(packet) => {
                     if let Some(tap) = &mut self.tap {
                         tap.send(tapped(self.sink, TapStage::Ordered, &packet));
+                    }
+                    if !packet.payload.is_empty() {
+                        self.last_packet = self.last_packet.max(Some(packet.arrival));
                     }
                     let rtp = RtpIn { seq: packet.seq, rtp_time: packet.rtp_time, marker: packet.marker, payload: &packet.payload, arrival: packet.arrival };
                     let mut finished = std::mem::take(&mut self.finished);
@@ -487,12 +522,12 @@ impl Worker {
                     // Frames it finished come before the packet: an error is about the packet's
                     // own frame, which is newer.
                     for frame in finished.drain(..) {
-                        self.layer_frame(frame);
+                        self.layer_frame(frame, now);
                     }
                     self.finished = finished;
                     match result {
                         Ok(()) => {}
-                        Err(DepacketizeError::Malformed(why)) => self.given_up(why),
+                        Err(DepacketizeError::Malformed(why)) => self.given_up(why, now),
                         Err(DepacketizeError::NotReceived(why)) => return Err(why),
                     }
                 }
@@ -501,21 +536,25 @@ impl Worker {
         Ok(())
     }
 
-    /// A frame was given up before it was finished: the picture under way goes with it, and
-    /// nothing but a key picture follows, asked for now.
-    fn given_up(&mut self, why: &'static str) {
+    /// A frame was given up before it was finished: the picture under way goes with it.
+    fn given_up(&mut self, why: &'static str, now: Instant) {
         self.picture = None;
+        self.picture_lost(why, now);
+    }
+
+    /// A picture is lost: nothing but a key picture follows, asked for now.
+    fn picture_lost(&mut self, why: &'static str, now: Instant) {
         VideoCounters::add(&self.counters.frames_dropped_incomplete, 1);
         self.need_key = true;
         self.log_dropped(why);
-        self.ask_key_frame(true);
+        self.ask_key_frame(true, now);
     }
 
     /// Opens one layer frame and adds it to its picture.
-    fn layer_frame(&mut self, frame: LayerFrame) {
+    fn layer_frame(&mut self, frame: LayerFrame, now: Instant) {
         // A layer frame of a later picture: the one under way ends with the layers that came.
         if self.picture.as_ref().is_some_and(|picture| picture.rtp_time != frame.rtp_time) {
-            self.finish_picture();
+            self.finish_picture(now);
         }
         let picture = self.picture.get_or_insert_with(|| Picture {
             rtp_time: frame.rtp_time,
@@ -525,14 +564,24 @@ impl Worker {
             layers: Vec::new(),
             data: Vec::new(),
             dropped: false,
-            failing: false,
+            failing: None,
         });
         picture.last_arrival = picture.last_arrival.max(frame.last_arrival);
+        // Read before the frame is opened: a key set right after it failed counts as set since.
+        let keys_set = self.opener.as_ref().map_or(0, |opener| opener.keys.times_set(opener.sender));
         let opened = match &self.opener {
             None => Ok(frame.data),
             Some(opener) => opener.keys.decrypt(opener.sender, self.codec.e2ee(), &opener.source, &frame.data),
         };
         match opened {
+            Ok(data) if !picture.dropped && (picture.layers.len() == MOST_LAYERS || picture.data.len() + data.len() > LONGEST_FRAME) => {
+                // A picture whose end never comes must not grow without end. What more of it comes is
+                // dropped with it.
+                picture.dropped = true;
+                picture.layers = Vec::new();
+                picture.data = Vec::new();
+                self.picture_lost("a picture of more layers or more bytes than any", now);
+            }
             Ok(data) if !picture.dropped => {
                 let start = picture.data.len();
                 picture.data.extend_from_slice(&data);
@@ -542,9 +591,10 @@ impl Worker {
             Err(error) => {
                 self.counters.decrypt_drops.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).count(error);
                 picture.dropped = true;
-                picture.failing |= error != FrameError::Replay;
+                if error != FrameError::Replay {
+                    picture.failing.get_or_insert(keys_set);
+                }
                 let drops = self.counters.decrypt_drops();
-                let now = Instant::now();
                 if self.dropped_logged.is_none_or(|at| now.saturating_duration_since(at) >= DROP_LOG_INTERVAL) {
                     self.dropped_logged = Some(now);
                     let sender = self.opener.as_ref().map(|o| o.sender);
@@ -553,23 +603,26 @@ impl Worker {
             }
         }
         if frame.end_of_picture {
-            self.finish_picture();
+            self.finish_picture(now);
         }
     }
 
     /// The picture under way is complete: handed out when it may be.
-    fn finish_picture(&mut self) {
+    fn finish_picture(&mut self, now: Instant) {
         let Some(picture) = self.picture.take() else {
             return;
         };
         if picture.dropped {
-            self.failing |= picture.failing;
-            self.need_key = true;
+            self.failing = picture.failing.or(self.failing);
+            if !std::mem::replace(&mut self.need_key, true) {
+                self.ask_wait = KEY_FRAME_INTERVAL;
+                self.ask_at = now + self.ask_wait;
+            }
             return;
         }
-        if std::mem::take(&mut self.failing) && !picture.key {
+        if self.failing.take().is_some() && !picture.key {
             // Frames open again (a key that came late, say), but what came before is gone.
-            self.ask_key_frame(true);
+            self.ask_key_frame(true, now);
         }
         if picture.key {
             VideoCounters::add(&self.counters.key_frames, 1);
@@ -577,7 +630,7 @@ impl Worker {
         }
         if self.need_key {
             VideoCounters::add(&self.counters.frames_dropped_incomplete, 1);
-            self.ask_key_frame(false);
+            self.ask_key_frame(false, now);
             return;
         }
         let frame = ReceivedFrame {
@@ -591,13 +644,13 @@ impl Worker {
             layers: picture.layers,
             data: picture.data,
         };
-        self.hand_out(frame);
+        self.hand_out(frame, now);
     }
 
     /// Hands a picture to the consumer, or to the backlog behind the pictures waiting there. Only
     /// when the backlog is full is a picture dropped as behind, and a key frame asked for; a key
     /// picture then takes the backlog's place, since nothing before it is needed any more.
-    fn hand_out(&mut self, frame: ReceivedFrame) {
+    fn hand_out(&mut self, frame: ReceivedFrame, now: Instant) {
         let open = self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !*open {
             self.backlog.clear();
@@ -632,20 +685,75 @@ impl Worker {
         VideoCounters::add(&self.counters.frames_dropped_behind, 1);
         self.need_key = true;
         self.log_dropped("the consumer is behind");
-        self.ask_key_frame(true);
+        self.ask_key_frame(true, now);
     }
 
     /// Asks the sender for a key frame through the session, which keeps to one request every
     /// `KEY_FRAME_INTERVAL` and merges the rest. `now_or_never`: asked because something was just
     /// lost; otherwise asked again while waiting for one, at the session's pace at most, in case
     /// the request or its answer was lost too.
-    fn ask_key_frame(&mut self, now_or_never: bool) {
-        let now = Instant::now();
-        if !now_or_never && self.asked.is_some_and(|at| now.saturating_duration_since(at) < KEY_FRAME_INTERVAL) {
+    fn ask_key_frame(&mut self, now_or_never: bool, now: Instant) {
+        if now_or_never {
+            self.ask_wait = KEY_FRAME_INTERVAL;
+        } else if self.asked.is_some_and(|at| now.saturating_duration_since(at) < KEY_FRAME_INTERVAL) {
             return;
         }
         self.asked = Some(now);
+        self.ask_at = now + self.ask_wait;
         self.session.send(Command::KeyFrame(self.sink));
+    }
+
+    /// A frame or a picture has begun whose end did not come, and nothing says yet that it will not.
+    fn unfinished(&self) -> bool {
+        self.depacketizer.unfinished() || self.picture.is_some()
+    }
+
+    /// Whether a key frame was asked for since the last packet came.
+    fn asked_since_the_last_packet(&self) -> bool {
+        self.asked.is_some_and(|asked| self.last_packet.is_none_or(|came| asked >= came))
+    }
+
+    /// When a key frame is asked for with no packet coming to say so; `None` while nothing is needed,
+    /// so that the worker then sleeps until the next packet. A sender whose screen is still sends
+    /// nothing, so a lost end of a picture, a lost request and a lost answer show only by the time
+    /// that passes.
+    fn ask_again_at(&self) -> Option<Instant> {
+        // Frames that do not open wait for a key. A gap under way is repaired or given up first, and
+        // giving it up asks.
+        if self.failing.is_some() || self.buffer.holds_behind_a_gap() {
+            return None;
+        }
+        if self.unfinished() {
+            // While its packets still come it is not late, a key picture asked for before least of
+            // all. Past the wait for a missing one its end is lost: a late resend may still finish
+            // it, so it is kept, and a key frame asked for.
+            if !self.asked_since_the_last_packet() {
+                return self.last_packet.map(|came| came + self.buffer.single_wait());
+            }
+            return Some(self.ask_at);
+        }
+        self.need_key.then_some(self.ask_at)
+    }
+
+    /// Asks for a key frame when one is needed at `now` and no packet brought the asking about.
+    fn ask_again(&mut self, now: Instant) {
+        if let (Some(set), Some(opener)) = (self.failing, &self.opener) {
+            if opener.keys.times_set(opener.sender) != set {
+                // What came before the key is gone, and a still sender sends nothing more by itself.
+                self.failing = None;
+                self.ask_key_frame(true, now);
+            }
+            return;
+        }
+        if self.ask_again_at().is_none_or(|at| now < at) {
+            return;
+        }
+        if self.unfinished() && !self.asked_since_the_last_packet() {
+            self.ask_key_frame(true, now);
+        } else {
+            self.ask_wait = (self.ask_wait * 2).min(KEY_FRAME_LONGEST_WAIT);
+            self.ask_key_frame(false, now);
+        }
     }
 
     fn log_dropped(&mut self, why: &'static str) {

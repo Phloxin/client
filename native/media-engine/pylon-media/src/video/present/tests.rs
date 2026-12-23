@@ -133,6 +133,14 @@ impl SimAudio {
         });
     }
 
+    /// The stream left the mixer and came back: its place there is new, so a hold asked for before
+    /// is not its own, and its delay starts at its floor.
+    fn restart(&mut self) {
+        self.hold_ms = 0.0;
+        self.current_delay_ms = self.natural_delay_ms;
+        self.last_played = None;
+    }
+
     /// The exact local monotonic time (ms from `epoch`) when capture instant `capture_ms` (sender
     /// ms from `capture_origin`) is ACTUALLY heard at the speaker (Opus's 6.5 ms decode delay and
     /// output lead included).
@@ -227,85 +235,129 @@ struct SimFrame {
     height: u32,
 }
 
-/// Drives `Core<u64>` on a simulated clock in 1 ms ticks (plus exact arrival/deadline events),
-/// returning every `(frame_id, capture_ms, presented_local_ms)` handed out.
+impl SimFrame {
+    fn meta(&self, epoch: Instant) -> FrameMeta {
+        FrameMeta {
+            key: self.key,
+            rtp_time: self.rtp_time,
+            capture_time: self.capture_time,
+            arrival: at_ms(epoch, self.arrival_ms),
+            decoded: at_ms(epoch, self.decoded_ms),
+            decode_time: at_ms(epoch, self.decode_ms) - epoch,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+/// The instant `ms` after `epoch`, in whole microseconds, as the core counts time.
+fn at_ms(epoch: Instant, ms: f64) -> Instant {
+    epoch + Duration::from_micros((ms.max(0.0) * 1000.0).round() as u64)
+}
+
+fn ms_from(epoch: Instant, at: Instant) -> f64 {
+    at.saturating_duration_since(epoch).as_micros() as f64 / 1000.0
+}
+
+/// Runs `Core` as the presenter's thread does, on a simulated clock that starts where `clocks` is:
+/// it moves only to the next picture that comes (`arrivals`, each at its `decoded`, or with the one
+/// before it when that came later), to the next deadline the core names, or to the next of the
+/// `scripted_ms`, and ends at `until_ms`. The core is polled when a picture came and at its own
+/// deadlines, never otherwise, so a wake-up it does not ask for does not happen.
+///
+/// `on_stop` runs at every one of these moments before the core acts: it plays the test's events at
+/// their scripted moments and looks at what the moments before left behind. `on_handout` takes every
+/// picture handed out, with the clocks as they are then.
+fn run_core<P>(
+    core: &mut Core<P>,
+    clocks: &mut SimClocks,
+    arrivals: impl IntoIterator<Item = (SinkId, FrameMeta, P)>,
+    scripted_ms: &[f64],
+    until_ms: f64,
+    mut on_stop: impl FnMut(f64, &mut Core<P>, &mut SimClocks),
+    mut on_handout: impl FnMut(Handout<P>, &SimClocks),
+) {
+    let epoch = clocks.epoch;
+    let until = at_ms(epoch, until_ms);
+    let mut arrivals = arrivals.into_iter().peekable();
+    let mut scripted: Vec<Instant> = scripted_ms.iter().map(|ms| at_ms(epoch, *ms)).chain([until]).collect();
+    scripted.sort();
+    let mut scripted = scripted.into_iter().peekable();
+    let mut out: Vec<Handout<P>> = Vec::new();
+    let mut now = at_ms(epoch, clocks.now_ms);
+    loop {
+        let next = [arrivals.peek().map(|(_, meta, _)| meta.decoded), core.next_deadline(), scripted.peek().copied()];
+        let Some(next) = next.into_iter().flatten().min().map(|next| next.max(now)).filter(|next| *next <= until) else {
+            return;
+        };
+        now = next;
+        let now_ms = ms_from(epoch, now);
+        clocks.advance(now_ms);
+        while scripted.next_if(|at| *at <= now).is_some() {}
+        on_stop(now_ms, core, clocks);
+        let mut came = false;
+        while let Some((sink, meta, payload)) = arrivals.next_if(|(_, meta, _)| meta.decoded <= now) {
+            core.push(sink, meta, payload, clocks, now, &mut out);
+            came = true;
+        }
+        if came || core.next_deadline().is_some_and(|due| due <= now) {
+            core.poll(clocks, now, &mut out);
+            let due = core.next_deadline();
+            assert!(due.is_none_or(|due| due > now), "at {now_ms} ms, just polled, the core names that moment or an earlier one again: its thread would spin");
+        }
+        for handout in out.drain(..) {
+            on_handout(handout, clocks);
+        }
+    }
+}
+
+/// `run_core` for one sink's `frames`: every `(frame_id, capture_ms, presented_local_ms)` handed out.
 fn drive(
     core: &mut Core<u64>,
     clocks: &mut SimClocks,
     sink: SinkId,
     frames: &[SimFrame],
     until_ms: f64,
-    mut on_tick: impl FnMut(f64, &mut Core<u64>, &mut SimClocks),
+    scripted_ms: &[f64],
+    on_stop: impl FnMut(f64, &mut Core<u64>, &mut SimClocks),
 ) -> Vec<(u64, f64, f64)> {
     let epoch = clocks.epoch;
+    let captured: HashMap<u64, f64> = frames.iter().map(|f| (f.id, f.capture_ms)).collect();
     let mut presented = Vec::new();
-    let mut out: Vec<Handout<u64>> = Vec::new();
-    let mut next_frame = 0usize;
-    let mut cap_by_id = HashMap::new();
-    for f in frames {
-        cap_by_id.insert(f.id, f.capture_ms);
-    }
-
-    let total_steps = until_ms.ceil() as u64;
-    for step in 0..=total_steps {
-        let now_ms = step as f64;
-        let now = epoch + Duration::from_millis(step);
-        clocks.advance(now_ms);
-        on_tick(now_ms, core, clocks);
-
-        let mut pushed_at = None;
-        while next_frame < frames.len() && frames[next_frame].decoded_ms <= now_ms {
-            let f = &frames[next_frame];
-            let meta = FrameMeta {
-                key: f.key,
-                rtp_time: f.rtp_time,
-                capture_time: f.capture_time,
-                arrival: epoch + Duration::from_micros((f.arrival_ms.max(0.0) * 1000.0).round() as u64),
-                decoded: epoch + Duration::from_micros((f.decoded_ms.max(0.0) * 1000.0).round() as u64),
-                decode_time: Duration::from_micros((f.decode_ms.max(0.0) * 1000.0).round() as u64),
-                width: f.width,
-                height: f.height,
-            };
-            let push_at = epoch + Duration::from_micros((f.decoded_ms.max(0.0) * 1000.0).round() as u64);
-            core.push(sink, meta, f.id, clocks, push_at, &mut out);
-            pushed_at = Some(push_at);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                presented.push((h.payload, cap_by_id[&h.payload], p_ms));
-            }
-            next_frame += 1;
-        }
-        if let Some(at) = pushed_at {
-            let at_ms = at.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-            clocks.advance(at_ms);
-            core.poll(clocks, at, &mut out);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                presented.push((h.payload, cap_by_id[&h.payload], p_ms));
-            }
-        }
-
-        // Process any exact presentation deadline that fell within `(now_ms - 1, now_ms]`.
-        while let Some(due) = core.next_deadline() {
-            if due > now {
-                break;
-            }
-            let due_ms = due.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-            clocks.advance(due_ms);
-            core.poll(clocks, due, &mut out);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                presented.push((h.payload, cap_by_id[&h.payload], p_ms));
-            }
-        }
-        clocks.advance(now_ms);
-        core.poll(clocks, now, &mut out);
-        for h in out.drain(..) {
-            let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-            presented.push((h.payload, cap_by_id[&h.payload], p_ms));
-        }
-    }
+    let arrivals = frames.iter().map(|f| (sink, f.meta(epoch), f.id));
+    run_core(core, clocks, arrivals, scripted_ms, until_ms, on_stop, |handout, _| {
+        presented.push((handout.payload, captured[&handout.payload], ms_from(epoch, handout.presentation)));
+    });
     presented
+}
+
+/// `run_core` for one sink's `frames`: when each was handed out, in ms, and how much later than the
+/// sound `audio` is heard for its capture instant, as the sound's delay is at that moment.
+#[allow(clippy::too_many_arguments)]
+fn drive_against_sound(
+    core: &mut Core<u64>,
+    clocks: &mut SimClocks,
+    sink: SinkId,
+    audio: SinkId,
+    frames: &[SimFrame],
+    until_ms: f64,
+    scripted_ms: &[f64],
+    on_stop: impl FnMut(f64, &mut Core<u64>, &mut SimClocks),
+) -> Vec<(f64, f64)> {
+    let epoch = clocks.epoch;
+    let captured: HashMap<u64, f64> = frames.iter().map(|f| (f.id, f.capture_ms)).collect();
+    let mut offsets = Vec::new();
+    let arrivals = frames.iter().map(|f| (sink, f.meta(epoch), f.id));
+    run_core(core, clocks, arrivals, scripted_ms, until_ms, on_stop, |handout, clocks| {
+        let at = ms_from(epoch, handout.presentation);
+        offsets.push((at, at - clocks.audio[&audio].heard_local_ms(captured[&handout.payload])));
+    });
+    offsets
+}
+
+/// The moments from `from_ms` to `to_ms`, `step_ms` apart, both ends included.
+fn every(step_ms: f64, from_ms: f64, to_ms: f64) -> Vec<f64> {
+    (0..).map(|n| from_ms + step_ms * f64::from(n)).take_while(|at| *at <= to_ms).collect()
 }
 
 struct FrameSpec {
@@ -367,7 +419,7 @@ fn steady_stream_on_own_timing_presents_every_picture_evenly_with_zero_drops() {
     core.add_sink(sink, Follow::Own, epoch);
 
     let frames = make_frames(FrameSpec { rtp_origin: 50_000, ..steady_spec(300, 60.0, 0.0, 3.0, origin) }, |_| 0.0);
-    let presented = drive(&mut core, &mut clocks, sink, &frames, 5_200.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, sink, &frames, 5_200.0, &[], |_, _, _| {});
     let stats = core.stats(epoch + Duration::from_millis(5_200));
 
     assert_eq!(presented.len(), 300);
@@ -394,7 +446,7 @@ fn jittery_stream_on_own_timing_sizes_its_buffer_to_absorb_network_jitter() {
 
     let mut rng = Rng(0x5eed_cafe_1234_5678);
     let frames = make_frames(FrameSpec { rtp_origin: 10_000, ..steady_spec(600, 60.0, 0.0, 3.0, origin) }, |_| rng.unit() * 30.0);
-    let presented = drive(&mut core, &mut clocks, sink, &frames, 10_500.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, sink, &frames, 10_500.0, &[], |_, _, _| {});
     let stats = core.stats(epoch + Duration::from_millis(10_500));
 
     // After the first second of warmup, jitter buffer absorbs the 30 ms uniform jitter.
@@ -422,7 +474,7 @@ fn late_burst_after_repair_drops_superseded_pictures_and_recovers_cleanly() {
         f.arrival_ms = burst_arrival;
         f.decoded_ms = burst_arrival + 2.0 + k as f64 * 0.2;
     }
-    let presented = drive(&mut core, &mut clocks, sink, &frames, 3_300.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, sink, &frames, 3_300.0, &[], |_, _, _| {});
     let stats = core.stats(epoch + Duration::from_millis(3_300));
 
     // Superseded pictures in the late burst were dropped; pictures after the burst run smoothly.
@@ -463,7 +515,7 @@ fn paused_sink_shows_key_picture_after_gap_at_once() {
     }
     frames.extend(resumed);
 
-    let presented = drive(&mut core, &mut clocks, sink, &frames, 4_200.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, sink, &frames, 4_200.0, &[], |_, _, _| {});
     let key_frame = presented.iter().find(|(id, _, _)| *id == 60).expect("key frame presented");
     let wait_after_decode = key_frame.2 - frames[60].decoded_ms;
     assert!(wait_after_decode < 1.0, "key picture after gap waited {wait_after_decode:.2} ms");
@@ -484,7 +536,7 @@ fn share_locks_from_the_first_picture_when_sound_is_later_than_video() {
 
     // Video: 20 ms network + 4 ms decode = 24 ms total (57.5 ms earlier than sound).
     let frames = make_frames(steady_spec(300, 60.0, 200.0, 4.0, origin), |_| 0.0);
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 5_500.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 5_500.0, &[], |_, _, _| {});
     let stats = core.stats(epoch + Duration::from_millis(5_500));
 
     assert_eq!(presented.len(), 300);
@@ -515,53 +567,15 @@ fn share_holds_sound_to_a_slower_picture_and_locks_within_30_ms_within_two_secon
     // against audio's 81.5 ms -> audio needs ~98.5 ms delay, +58.5 ms hold above 40 ms).
     // Even heavier: decode = 140 ms (total 160 ms -> audio needs ~118.5 ms, +78.5 ms hold).
     let frames = make_frames(steady_spec(600, 60.0, 200.0, 140.0, origin), |_| 0.0);
-    let mut heard_at_presentation: Vec<(f64, f64)> = Vec::new();
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 10_500.0, |_, _, _| {});
-
-    // Re-run with per-frame actual audio delay capture so we measure sync at the exact moment each
-    // picture was presented (while audio was stretching and at rest).
-    let mut clocks2 = SimClocks::new(epoch);
-    clocks2.add_audio(SimAudio::stream_audio(audio_sink, origin));
-    let mut core2 = Core::new(epoch, MAX_QUEUED);
-    core2.add_sink(video_sink, Follow::Sound { audio: audio_sink }, epoch);
-    let mut out: Vec<Handout<u64>> = Vec::new();
-    let mut next_frame = 0usize;
     let first_video_ms = frames[0].decoded_ms;
-    for step in 0..=10_500u64 {
-        let now_ms = step as f64;
-        let now = epoch + Duration::from_millis(step);
-        clocks2.advance(now_ms);
-        while next_frame < frames.len() && frames[next_frame].decoded_ms <= now_ms {
-            let f = &frames[next_frame];
-            let meta = FrameMeta {
-                key: f.key,
-                rtp_time: f.rtp_time,
-                capture_time: f.capture_time,
-                arrival: epoch + Duration::from_micros((f.arrival_ms * 1000.0).round() as u64),
-                decoded: epoch + Duration::from_micros((f.decoded_ms * 1000.0).round() as u64),
-                decode_time: Duration::from_micros((f.decode_ms * 1000.0).round() as u64),
-                width: f.width,
-                height: f.height,
-            };
-            core2.push(video_sink, meta, f.id, &mut clocks2, meta.decoded, &mut out);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                let cap_ms = frames[h.payload as usize].capture_ms;
-                let offset = p_ms - clocks2.audio[&audio_sink].heard_local_ms(cap_ms);
-                heard_at_presentation.push((p_ms - first_video_ms, offset));
-            }
-            next_frame += 1;
-        }
-        core2.poll(&mut clocks2, now, &mut out);
-        for h in out.drain(..) {
-            let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-            let cap_ms = frames[h.payload as usize].capture_ms;
-            let offset = p_ms - clocks2.audio[&audio_sink].heard_local_ms(cap_ms);
-            heard_at_presentation.push((p_ms - first_video_ms, offset));
-        }
-    }
+    // Each picture's offset from the sound at the very moment it was handed out, while the sound was
+    // stretching and at rest.
+    let heard_at_presentation: Vec<(f64, f64)> =
+        drive_against_sound(&mut core, &mut clocks, video_sink, audio_sink, &frames, 10_500.0, &[], |_, _, _| {})
+            .into_iter()
+            .map(|(at, offset)| (at - first_video_ms, offset))
+            .collect();
 
-    assert_eq!(presented.len(), 600);
     assert_eq!(heard_at_presentation.len(), 600);
     // Find when sync permanently enters ±30 ms after the first picture.
     let settle_ms = heard_at_presentation
@@ -599,7 +613,7 @@ fn share_locks_whether_sound_or_picture_arrives_first_and_rewrites_lost_holds() 
 
     // Video slower than audio (130 ms decode) so it needs a hold once audio starts.
     let frames = make_frames(steady_spec(420, 60.0, 0.0, 130.0, origin), |_| 0.0);
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 7_500.0, |now_ms, _, clocks| {
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 7_500.0, &[1_500.0], |now_ms, _, clocks| {
         if now_ms >= 1_500.0 {
             let a = clocks.audio.get_mut(&audio_sink).unwrap();
             if !a.started {
@@ -628,7 +642,7 @@ fn share_locks_whether_sound_or_picture_arrives_first_and_rewrites_lost_holds() 
     core.add_sink(video_sink, Follow::Sound { audio: audio_sink }, epoch);
 
     let frames = make_frames(steady_spec(240, 60.0, 1_500.0, 130.0, origin), |_| 0.0);
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 6_000.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 6_000.0, &[], |_, _, _| {});
     assert_eq!(presented.len(), 240);
     let audio = &clocks.audio[&audio_sink];
     let rest_sound_first: Vec<f64> = presented
@@ -662,8 +676,8 @@ fn frozen_share_keeps_its_audio_hold_and_resumes_in_sync() {
     frames.extend(after);
 
     let mut hold_during_freeze = Vec::new();
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 9_600.0, |now_ms, _, clocks| {
-        if (3_000.0..=7_000.0).contains(&now_ms) && (now_ms as u64).is_multiple_of(500) {
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 9_600.0, &every(500.0, 3_000.0, 7_000.0), |now_ms, _, clocks| {
+        if (3_000.0..=7_000.0).contains(&now_ms) && now_ms % 500.0 == 0.0 {
             hold_during_freeze.push(clocks.audio[&audio_sink].hold_ms);
         }
     });
@@ -682,6 +696,39 @@ fn frozen_share_keeps_its_audio_hold_and_resumes_in_sync() {
 }
 
 #[test]
+fn the_sound_of_a_frozen_share_that_starts_again_is_held_again_within_100_ms_though_no_picture_comes() {
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let audio_sink = SinkId(45);
+    let video_sink = SinkId(46);
+
+    let mut clocks = SimClocks::new(epoch);
+    clocks.add_audio(SimAudio::stream_audio(audio_sink, origin));
+    let mut core = Core::new(epoch, MAX_QUEUED);
+    core.add_sink(video_sink, Follow::Sound { audio: audio_sink }, epoch);
+
+    // 2 s of motion that needs its sound held, then a still screen: no picture comes any more, and
+    // nothing but the presenter's own wake-ups can hold the sound again once it started again.
+    let frames = make_frames(steady_spec(120, 60.0, 200.0, 130.0, origin), |_| 0.0);
+    let mut hold_before = 0.0;
+    let mut holds_after = Vec::new();
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 7_000.0, &[4_000.0, 4_101.0], |now_ms, _, clocks| {
+        let audio = clocks.audio.get_mut(&audio_sink).unwrap();
+        if now_ms == 4_000.0 {
+            hold_before = audio.hold_ms;
+            audio.restart();
+        }
+        if now_ms >= 4_101.0 {
+            holds_after.push(audio.hold_ms);
+        }
+    });
+
+    assert_eq!(presented.len(), 120);
+    assert!(hold_before >= 95.0, "the sound was held {hold_before} ms before it started again");
+    assert!(holds_after.iter().all(|hold| *hold == hold_before), "held {hold_before} ms before, {holds_after:?} from 101 ms after");
+}
+
+#[test]
 fn removing_sound_from_a_share_releases_its_hold_and_continues_on_own_timing() {
     let epoch = Instant::now();
     let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -696,8 +743,8 @@ fn removing_sound_from_a_share_releases_its_hold_and_continues_on_own_timing() {
     let frames = make_frames(steady_spec(300, 60.0, 200.0, 130.0, origin), |_| 0.0);
     let mut hold_before = 0.0;
     let mut hold_after = -1.0;
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 5_500.0, |now_ms, core, clocks| {
-        if (now_ms - 2_500.0).abs() < 0.1 {
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 5_500.0, &[2_500.0], |now_ms, core, clocks| {
+        if now_ms == 2_500.0 {
             hold_before = clocks.audio[&audio_sink].hold_ms;
             core.set_follow(video_sink, Follow::Own, clocks);
             hold_after = clocks.audio[&audio_sink].hold_ms;
@@ -726,16 +773,16 @@ fn stale_played_time_from_stopped_output_is_treated_as_playing_nothing() {
     // Video faster than audio, so video waits ~57.5 ms for sound while output runs.
     let frames = make_frames(steady_spec(240, 60.0, 200.0, 4.0, origin), |_| 0.0);
     let mut stats_after_stop = None;
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 4_500.0, |now_ms, core, clocks| {
-        if (now_ms - 1_500.0).abs() < 0.1 {
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 4_500.0, &[1_500.0, 2_000.0, 4_000.0], |now_ms, core, clocks| {
+        if now_ms == 1_500.0 {
             // Stop output: `PlayedClocks` keeps its last value frozen.
             clocks.audio.get_mut(&audio_sink).unwrap().stopped = true;
         }
-        if (now_ms - 2_000.0).abs() < 0.1 {
+        if now_ms == 2_000.0 {
             // Reset stats window well after the 200 ms staleness cutoff.
             let _ = core.stats(epoch + Duration::from_millis(2_000));
         }
-        if (now_ms - 4_000.0).abs() < 0.1 {
+        if now_ms == 4_000.0 {
             stats_after_stop = Some(core.stats(epoch + Duration::from_millis(4_000)));
         }
     });
@@ -770,7 +817,7 @@ fn webcam_follows_voice_without_ever_holding_voice_and_keeps_delay_in_silence() 
 
         // Voice heard at 20 + 50 + 15 + 6.5 = 91.5 ms; webcam ready at 20 + 10 = 30 ms.
         let frames = make_frames(steady_spec(240, 30.0, 200.0, 10.0, origin), |_| 0.0);
-        let presented = drive(&mut core, &mut clocks, cam_early, &frames, 8_500.0, |now_ms, _, clocks| {
+        let presented = drive(&mut core, &mut clocks, cam_early, &frames, 8_500.0, &[3_000.0, 5_500.0], |now_ms, _, clocks| {
             // Voice silent from 3 s to 5.5 s (DTX).
             clocks.audio.get_mut(&mic_sink).unwrap().silent = (3_000.0..5_500.0).contains(&now_ms);
         });
@@ -801,7 +848,7 @@ fn webcam_follows_voice_without_ever_holding_voice_and_keeps_delay_in_silence() 
         // Webcam ready at 20 + 52 = 72 ms -> estimated screen time 105 ms (38.5 ms behind voice,
         // well within the 60 ms bar).
         let frames = make_frames(steady_spec(150, 30.0, 200.0, 52.0, origin), |_| 0.0);
-        let presented = drive(&mut core, &mut clocks, cam_late, &frames, 5_500.0, |_, _, _| {});
+        let presented = drive(&mut core, &mut clocks, cam_late, &frames, 5_500.0, &[], |_, _, _| {});
 
         let allowance_ms = DISPLAY_ALLOWANCE.as_secs_f64() * 1000.0;
         let mic = &clocks.audio[&mic_sink];
@@ -839,7 +886,7 @@ fn sender_clock_300_ppm_fast_or_slow_drifts_neither_own_timing_nor_share_sync() 
 
         // 30 seconds at 60 fps = 1800 frames (9 ms cumulative clock divergence over 30 s).
         let frames = make_frames(FrameSpec { clock_scale: scale, ..steady_spec(1800, 60.0, 200.0, 120.0, origin) }, |_| 0.0);
-        let presented = drive(&mut core, &mut clocks, video_sink, &frames, 30_600.0, |_, _, _| {});
+        let presented = drive(&mut core, &mut clocks, video_sink, &frames, 30_600.0, &[], |_, _, _| {});
         let stats = core.stats(epoch + Duration::from_millis(30_600));
 
         assert_eq!(presented.len(), 1800, "scale={scale}");
@@ -859,7 +906,7 @@ fn sender_clock_300_ppm_fast_or_slow_drifts_neither_own_timing_nor_share_sync() 
         let mut own_clocks = SimClocks::new(epoch);
         let mut own_core = Core::new(epoch, MAX_QUEUED);
         own_core.add_sink(own_sink, Follow::Own, epoch);
-        let own_presented = drive(&mut own_core, &mut own_clocks, own_sink, &frames, 30_600.0, |_, _, _| {});
+        let own_presented = drive(&mut own_core, &mut own_clocks, own_sink, &frames, 30_600.0, &[], |_, _, _| {});
         let own_stats = own_core.stats(epoch + Duration::from_millis(30_600));
         assert_eq!(own_presented.len(), 1800, "own scale={scale}");
         assert_eq!(own_stats[0].frames_dropped_late, 0, "own scale={scale}");
@@ -894,7 +941,7 @@ fn jumped_sender_reports_do_not_throw_delay_or_hold_far() {
 
     let mut max_hold_seen = 0.0_f64;
     let mut min_hold_after_settle = f64::MAX;
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 8_500.0, |now_ms, _, clocks| {
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 8_500.0, &[3_000.0, 4_500.0], |now_ms, _, clocks| {
         let a = clocks.audio.get_mut(&audio_sink).unwrap();
         if now_ms >= 4_500.0 {
             a.sr_jump_ms = -5_000.0;
@@ -937,7 +984,7 @@ fn two_clock_sender_with_absurd_initial_report_skew_does_not_throw_hold_or_freez
     core.add_sink(video_sink, Follow::Sound { audio: audio_sink }, epoch);
 
     let frames = make_frames(steady_spec(180, 60.0, 200.0, 5.0, origin), |_| 0.0);
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 3_500.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 3_500.0, &[], |_, _, _| {});
 
     assert_eq!(presented.len(), 180);
     assert_eq!(clocks.audio[&audio_sink].hold_ms, 0.0, "absurd skew must not set a 1 s hold");
@@ -958,7 +1005,7 @@ fn jittery_share_stays_within_30_ms_of_sound_at_rest() {
     // 60 fps share with 20 ms uniform jitter and 100 ms decode latency.
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let frames = make_frames(steady_spec(480, 60.0, 200.0, 100.0, origin), |_| rng.unit() * 20.0);
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 8_600.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 8_600.0, &[], |_, _, _| {});
 
     let audio = &clocks.audio[&audio_sink];
     let rest: Vec<f64> = presented
@@ -995,7 +1042,7 @@ fn rtp_wrap_around_on_both_90_khz_video_and_48_khz_audio_preserves_sync() {
     // Confirm both wrapped across u32::MAX.
     assert!(frames.first().unwrap().rtp_time > frames.last().unwrap().rtp_time);
 
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 5_500.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 5_500.0, &[], |_, _, _| {});
     let stats = core.stats(epoch + Duration::from_millis(5_500));
 
     assert_eq!(presented.len(), 300);
@@ -1026,7 +1073,7 @@ fn share_on_slow_output_hands_out_every_picture_within_30_ms_of_sound_without_dr
     core.add_sink(video_sink, Follow::Sound { audio: audio_sink }, epoch);
 
     let frames = make_frames(steady_spec(180, 60.0, 200.0, 4.0, origin), |_| 0.0);
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 3_800.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 3_800.0, &[], |_, _, _| {});
     let stats = core.stats(epoch + Duration::from_millis(3_800));
 
     assert_eq!(presented.len(), 180);
@@ -1071,7 +1118,7 @@ fn delay_longer_than_present_surfaces_at_60_fps_shows_every_picture_evenly() {
     core.add_sink(video_sink, Follow::Sound { audio: audio_sink }, epoch);
 
     let frames = make_frames(steady_spec(180, 60.0, 200.0, 4.0, origin), |_| 0.0);
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 4_200.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 4_200.0, &[], |_, _, _| {});
     let stats = core.stats(epoch + Duration::from_millis(4_200));
 
     assert_eq!(presented.len(), 180);
@@ -1520,52 +1567,7 @@ fn wrong_first_report_recovers_once_consistent_good_reports_follow() {
         }
     }
 
-    let mut trace = Vec::new();
-    let mut out = Vec::new();
-    let mut next_frame = 0usize;
-    for step in 0..=19_500u64 {
-        let now_ms = step as f64;
-        let now = epoch + Duration::from_millis(step);
-        clocks.advance(now_ms);
-        let mut pushed_at = None;
-        while next_frame < frames.len() && frames[next_frame].decoded_ms <= now_ms {
-            let f = &frames[next_frame];
-            let meta = FrameMeta {
-                key: f.key,
-                rtp_time: f.rtp_time,
-                capture_time: f.capture_time,
-                arrival: epoch + Duration::from_micros((f.arrival_ms * 1000.0).round() as u64),
-                decoded: epoch + Duration::from_micros((f.decoded_ms * 1000.0).round() as u64),
-                decode_time: Duration::from_micros((f.decode_ms * 1000.0).round() as u64),
-                width: f.width,
-                height: f.height,
-            };
-            core.push(video_sink, meta, f.id, &mut clocks, meta.decoded, &mut out);
-            pushed_at = Some(meta.decoded);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                let cap_ms = frames[h.payload as usize].capture_ms;
-                trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-            }
-            next_frame += 1;
-        }
-        if let Some(at) = pushed_at {
-            clocks.advance(at.saturating_duration_since(epoch).as_secs_f64() * 1000.0);
-            core.poll(&mut clocks, at, &mut out);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                let cap_ms = frames[h.payload as usize].capture_ms;
-                trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-            }
-        }
-        clocks.advance(now_ms);
-        core.poll(&mut clocks, now, &mut out);
-        for h in out.drain(..) {
-            let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-            let cap_ms = frames[h.payload as usize].capture_ms;
-            trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-        }
-    }
+    let trace = drive_against_sound(&mut core, &mut clocks, video_sink, audio_sink, &frames, 19_500.0, &[], |_, _, _| {});
 
     let recovered_at = trace
         .iter()
@@ -1599,72 +1601,28 @@ fn clock_step_on_both_streams_seven_and_a_half_seconds_apart_keeps_hold_and_sync
         }
     }
 
-    let mut trace = Vec::new();
     let mut hold_range = (f64::MAX, 0.0_f64);
-    let mut stats_offsets: Vec<(u64, Option<f64>)> = Vec::new();
-    let mut out = Vec::new();
-    let mut next_frame = 0usize;
-    for step in 0..=16_500u64 {
-        let now_ms = step as f64;
-        let now = epoch + Duration::from_millis(step);
-        if now_ms >= 10_500.0 {
+    let mut stats_offsets: Vec<(f64, Option<f64>)> = Vec::new();
+    let mut scripted = every(1_000.0, 2_000.0, 16_000.0);
+    scripted.push(10_500.0);
+    let trace = drive_against_sound(&mut core, &mut clocks, video_sink, audio_sink, &frames, 16_500.0, &scripted, |now_ms, core, clocks| {
+        if now_ms == 10_500.0 {
             clocks.audio.get_mut(&audio_sink).unwrap().sr_jump_ms = 700.0;
-        }
-        clocks.advance(now_ms);
-        let mut pushed_at = None;
-        while next_frame < frames.len() && frames[next_frame].decoded_ms <= now_ms {
-            let f = &frames[next_frame];
-            let meta = FrameMeta {
-                key: f.key,
-                rtp_time: f.rtp_time,
-                capture_time: f.capture_time,
-                arrival: epoch + Duration::from_micros((f.arrival_ms * 1000.0).round() as u64),
-                decoded: epoch + Duration::from_micros((f.decoded_ms * 1000.0).round() as u64),
-                decode_time: Duration::from_micros((f.decode_ms * 1000.0).round() as u64),
-                width: f.width,
-                height: f.height,
-            };
-            core.push(video_sink, meta, f.id, &mut clocks, meta.decoded, &mut out);
-            pushed_at = Some(meta.decoded);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                let cap_ms = frames[h.payload as usize].capture_ms;
-                trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-            }
-            next_frame += 1;
-        }
-        if let Some(at) = pushed_at {
-            clocks.advance(at.saturating_duration_since(epoch).as_secs_f64() * 1000.0);
-            core.poll(&mut clocks, at, &mut out);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                let cap_ms = frames[h.payload as usize].capture_ms;
-                trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-            }
-        }
-        clocks.advance(now_ms);
-        core.poll(&mut clocks, now, &mut out);
-        for h in out.drain(..) {
-            let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-            let cap_ms = frames[h.payload as usize].capture_ms;
-            trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
         }
         if now_ms >= 2_000.0 {
             let h = clocks.audio[&audio_sink].hold_ms;
-            hold_range.0 = hold_range.0.min(h);
-            hold_range.1 = hold_range.1.max(h);
-            if step % 1_000 == 0 {
-                let st = core.stats(now);
-                stats_offsets.push((step, st[0].sync_offset_ms));
+            hold_range = (hold_range.0.min(h), hold_range.1.max(h));
+            if now_ms % 1_000.0 == 0.0 {
+                stats_offsets.push((now_ms, core.stats(at_ms(epoch, now_ms))[0].sync_offset_ms));
             }
         }
-    }
+    });
 
     // After the pair adopted +700 ms, a subsequent normal update (+700 ms still on both) must
     // keep sync within bar all the way through t = 13.5 s, AND verify stats sync_offset_ms never
     // leaves the bar during 2 s..13.5 s.
     let stats_at_end = core.stats(epoch + Duration::from_millis(16_500));
-    stats_offsets.push((16_500, stats_at_end[0].sync_offset_ms));
+    stats_offsets.push((16_500.0, stats_at_end[0].sync_offset_ms));
     let max_abs = trace.iter().filter(|(t, _)| *t >= 2_000.0).map(|(_, off)| off.abs()).fold(0.0_f64, f64::max);
     eprintln!(
         "pair_step_700ms_7_5s: max_abs={max_abs:.2} ms, hold_range=({:.1}, {:.1}) ms, stats_offset={:?}",
@@ -1679,42 +1637,15 @@ fn clock_step_on_both_streams_seven_and_a_half_seconds_apart_keeps_hold_and_sync
     }
     // Direct check at t = 17 s: step video by -50 ms (to +650 ms, which is within 100 ms of +700 ms
     // only if +700 ms was adopted, whereas it would still be +650 ms away from the old 0 ms anchor).
-    let at_17 = epoch + Duration::from_millis(17_000);
-    clocks.advance(17_000.0);
-    let mut out2 = Vec::new();
-    let mut f_check = make_frames(steady_spec(1, 60.0, 16_860.0, 120.0, origin), |_| 0.0).pop().unwrap();
-    f_check.capture_time = Some(shift_ms(origin, f_check.capture_ms + 650.0));
-    core.push(
-        video_sink,
-        FrameMeta {
-            key: false,
-            rtp_time: f_check.rtp_time,
-            capture_time: f_check.capture_time,
-            arrival: at_17 - Duration::from_millis(120),
-            decoded: at_17,
-            decode_time: Duration::from_millis(120),
-            width: 1920,
-            height: 1080,
-        },
-        9999,
-        &mut clocks,
-        at_17,
-        &mut out2,
-    );
-    let mut poll_at = at_17;
-    for _ in 0..32 {
-        let Some(due) = core.next_deadline() else { break };
-        poll_at = due.max(at_17);
-        clocks.advance(poll_at.saturating_duration_since(epoch).as_secs_f64() * 1000.0);
-        core.poll(&mut clocks, poll_at, &mut out2);
-        if !out2.is_empty() {
-            break;
-        }
-    }
+    let mut probe = make_frames(steady_spec(1, 60.0, 16_860.0, 120.0, origin), |_| 0.0);
+    probe[0].key = false;
+    probe[0].capture_time = Some(shift_ms(origin, probe[0].capture_ms + 650.0));
+    let handed_out = drive(&mut core, &mut clocks, video_sink, &probe, 17_300.0, &[], |_, _, _| {});
+    assert_eq!(handed_out.len(), 1, "the probe picture was handed out");
     // If +700 ms was adopted on both sides, a video capture_time of +650 ms (relative to +700 ms
     // audio) is -50 ms behind audio -> `sync_offset_ms` reflects ~+50 ms (video later than audio),
     // not 0 ms (which would happen if both sides were still stuck on the old 0 ms anchor).
-    let st_after = core.stats(poll_at);
+    let st_after = core.stats(at_ms(epoch, 17_300.0));
     let off = st_after[0].sync_offset_ms.expect("sync_offset_ms");
     eprintln!("pair_step_adoption_check: offset after -50 ms probe = {off:.2} ms");
     assert!(
@@ -1748,12 +1679,12 @@ fn persistent_report_step_on_one_side_alone_is_adopted_after_waiting_for_the_oth
     let mut hold_at_10s = 0.0;
     let mut hold_at_16s = 0.0;
     let mut adopted_hold_at_ms = None;
-    let _ = drive(&mut core, &mut clocks, video_sink, &frames, 18_200.0, |now_ms, _, clocks| {
+    let _ = drive(&mut core, &mut clocks, video_sink, &frames, 18_200.0, &[10_000.0, 16_000.0], |now_ms, _, clocks| {
         let h = clocks.audio[&audio_sink].hold_ms;
-        if (now_ms - 10_000.0).abs() < 0.1 {
+        if now_ms == 10_000.0 {
             hold_at_10s = h;
         }
-        if (now_ms - 16_000.0).abs() < 0.1 {
+        if now_ms == 16_000.0 {
             hold_at_16s = h;
         }
         if now_ms >= 2_500.0 && adopted_hold_at_ms.is_none() && h >= 260.0 {
@@ -1784,76 +1715,23 @@ fn bad_mapping_lasting_seven_and_a_half_seconds_throws_neither_hold_nor_pictures
     // sender report shifts audio capture time by +500 ms; then the next real sender report arrives
     // and the mapping returns to normal.
     let frames = make_frames(steady_spec(960, 60.0, 200.0, 120.0, origin), |_| 0.0);
-    let bad_report_times_ms = [3_000u64, 4_250, 5_500, 6_750, 8_000, 9_250, 10_500];
-    let good_report_times_ms = [0u64, 1_250, 2_500, 10_550, 11_800, 13_050, 14_300, 15_550];
+    let bad_report_times_ms = [3_000.0, 4_250.0, 5_500.0, 6_750.0, 8_000.0, 9_250.0, 10_500.0];
+    let good_report_times_ms = [0.0, 1_250.0, 2_500.0, 10_550.0, 11_800.0, 13_050.0, 14_300.0, 15_550.0];
 
-    let mut trace = Vec::new();
     let mut hold_range = (f64::MAX, 0.0_f64);
-    let mut out = Vec::new();
-    let mut next_frame = 0usize;
-    for step in 0..=16_200u64 {
-        let now_ms = step as f64;
-        let now = epoch + Duration::from_millis(step);
-        if bad_report_times_ms.contains(&step) {
-            let sr = {
-                let a = clocks.audio.get_mut(&audio_sink).unwrap();
-                a.sr_jump_ms = 500.0;
-                a.report(epoch, now_ms)
-            };
+    let report_times_ms = [&bad_report_times_ms[..], &good_report_times_ms[..]].concat();
+    let trace = drive_against_sound(&mut core, &mut clocks, video_sink, audio_sink, &frames, 16_200.0, &report_times_ms, |now_ms, _, clocks| {
+        if report_times_ms.contains(&now_ms) {
+            let a = clocks.audio.get_mut(&audio_sink).unwrap();
+            a.sr_jump_ms = if bad_report_times_ms.contains(&now_ms) { 500.0 } else { 0.0 };
+            let sr = a.report(epoch, now_ms);
             clocks.extra_reports.insert(audio_sink, sr);
-        } else if good_report_times_ms.contains(&step) {
-            let sr = {
-                let a = clocks.audio.get_mut(&audio_sink).unwrap();
-                a.sr_jump_ms = 0.0;
-                a.report(epoch, now_ms)
-            };
-            clocks.extra_reports.insert(audio_sink, sr);
-        }
-        clocks.advance(now_ms);
-        let mut pushed_at = None;
-        while next_frame < frames.len() && frames[next_frame].decoded_ms <= now_ms {
-            let f = &frames[next_frame];
-            let meta = FrameMeta {
-                key: f.key,
-                rtp_time: f.rtp_time,
-                capture_time: f.capture_time,
-                arrival: epoch + Duration::from_micros((f.arrival_ms * 1000.0).round() as u64),
-                decoded: epoch + Duration::from_micros((f.decoded_ms * 1000.0).round() as u64),
-                decode_time: Duration::from_micros((f.decode_ms * 1000.0).round() as u64),
-                width: f.width,
-                height: f.height,
-            };
-            core.push(video_sink, meta, f.id, &mut clocks, meta.decoded, &mut out);
-            pushed_at = Some(meta.decoded);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                let cap_ms = frames[h.payload as usize].capture_ms;
-                trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-            }
-            next_frame += 1;
-        }
-        if let Some(at) = pushed_at {
-            clocks.advance(at.saturating_duration_since(epoch).as_secs_f64() * 1000.0);
-            core.poll(&mut clocks, at, &mut out);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                let cap_ms = frames[h.payload as usize].capture_ms;
-                trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-            }
-        }
-        clocks.advance(now_ms);
-        core.poll(&mut clocks, now, &mut out);
-        for h in out.drain(..) {
-            let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-            let cap_ms = frames[h.payload as usize].capture_ms;
-            trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
         }
         if now_ms >= 2_000.0 {
             let h = clocks.audio[&audio_sink].hold_ms;
-            hold_range.0 = hold_range.0.min(h);
-            hold_range.1 = hold_range.1.max(h);
+            hold_range = (hold_range.0.min(h), hold_range.1.max(h));
         }
-    }
+    });
 
     let max_abs = trace.iter().filter(|(t, _)| *t >= 2_000.0).map(|(_, off)| off.abs()).fold(0.0_f64, f64::max);
     let st = core.stats(epoch + Duration::from_millis(16_200));
@@ -1904,55 +1782,11 @@ fn initial_arrival_mapping_offset_recovers_after_first_sender_report() {
             }
         }
 
-        let mut trace = Vec::new();
-        let mut out = Vec::new();
-        let mut next_frame = 0usize;
-        for step in 0..=8_500u64 {
-            let now_ms = step as f64;
-            let now = epoch + Duration::from_millis(step);
-            if audio_off && step == 3_000 {
+        let trace = drive_against_sound(&mut core, &mut clocks, video_sink, audio_sink, &frames, 8_500.0, &[3_000.0], |now_ms, _, clocks| {
+            if audio_off && now_ms == 3_000.0 {
                 clocks.audio.get_mut(&audio_sink).unwrap().sr_jump_ms = 0.0;
             }
-            clocks.advance(now_ms);
-            let mut pushed_at = None;
-            while next_frame < frames.len() && frames[next_frame].decoded_ms <= now_ms {
-                let f = &frames[next_frame];
-                let meta = FrameMeta {
-                    key: f.key,
-                    rtp_time: f.rtp_time,
-                    capture_time: f.capture_time,
-                    arrival: epoch + Duration::from_micros((f.arrival_ms * 1000.0).round() as u64),
-                    decoded: epoch + Duration::from_micros((f.decoded_ms * 1000.0).round() as u64),
-                    decode_time: Duration::from_micros((f.decode_ms * 1000.0).round() as u64),
-                    width: f.width,
-                    height: f.height,
-                };
-                core.push(video_sink, meta, f.id, &mut clocks, meta.decoded, &mut out);
-                pushed_at = Some(meta.decoded);
-                for h in out.drain(..) {
-                    let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                    let cap_ms = frames[h.payload as usize].capture_ms;
-                    trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-                }
-                next_frame += 1;
-            }
-            if let Some(at) = pushed_at {
-                clocks.advance(at.saturating_duration_since(epoch).as_secs_f64() * 1000.0);
-                core.poll(&mut clocks, at, &mut out);
-                for h in out.drain(..) {
-                    let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                    let cap_ms = frames[h.payload as usize].capture_ms;
-                    trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-                }
-            }
-            clocks.advance(now_ms);
-            core.poll(&mut clocks, now, &mut out);
-            for h in out.drain(..) {
-                let p_ms = h.presentation.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-                let cap_ms = frames[h.payload as usize].capture_ms;
-                trace.push((p_ms, p_ms - clocks.audio[&audio_sink].heard_local_ms(cap_ms)));
-            }
-        }
+        });
 
         let max_abs_all = trace.iter().map(|(_, off)| off.abs()).fold(0.0_f64, f64::max);
         let max_abs_post_step = trace
@@ -1992,7 +1826,7 @@ fn sync_offset_samples_stay_bounded_when_stats_is_never_called() {
     core.add_sink(video_sink, Follow::Sound { audio: audio_sink }, epoch);
 
     let frames = make_frames(steady_spec(2_000, 60.0, 200.0, 4.0, origin), |_| 0.0);
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 34_000.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, 34_000.0, &[], |_, _, _| {});
     assert_eq!(presented.len(), 2_000);
 
     let stored = core.sync_offset_sample_count(video_sink);
@@ -2024,7 +1858,7 @@ fn webcam_with_jitter_is_smoothed_while_talking_within_sixty_ms_of_voice() {
         // 15 s at 30 fps = 450 frames: talking [0..5 s), silent [5..10 s), talking [10..15 s).
         let mut rng = Rng(0x243f_6a88_85a3_08d3);
         let frames = make_frames(steady_spec(450, 30.0, 200.0, decode_ms, origin), |_| rng.unit() * 20.0);
-        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 15_500.0, |now_ms, _, clocks| {
+        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 15_500.0, &[5_000.0, 10_000.0], |now_ms, _, clocks| {
             clocks.audio.get_mut(&mic_sink).unwrap().silent = (5_000.0..10_000.0).contains(&now_ms);
         });
 
@@ -2119,7 +1953,7 @@ fn webcam_silence_and_talk_transitions_stay_smooth_without_drops_or_delay_growth
         // 1.5 s warmup talking, then 10 cycles of (1.5 s silent + 1.5 s talking) = 31.5 s (945 frames).
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let frames = make_frames(steady_spec(945, 30.0, 200.0, decode_ms, origin), |_| rng.unit() * 20.0);
-        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 32_500.0, |now_ms, _, clocks| {
+        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 32_500.0, &every(1_500.0, 1_500.0, 31_500.0), |now_ms, _, clocks| {
             let silent = if now_ms < 1_500.0 {
                 false
             } else {
@@ -2194,7 +2028,7 @@ fn webcam_with_heavy_jitter_caps_smoothing_at_sixty_ms_behind_voice() {
         }
     }
 
-    let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 13_000.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 13_000.0, &[], |_, _, _| {});
     let mic = &clocks.audio[&mic_sink];
     assert_eq!(mic.hold_calls, 0, "voice must never be held");
     assert_eq!(mic.current_delay_ms, 40.0, "voice delay must be unchanged");
@@ -2291,7 +2125,7 @@ fn webcam_handout_leads_voice_by_display_allowance_and_reports_estimated_screen_
             FrameSpec { network_ms: 2.0, ..steady_spec(90, 30.0, 200.0, 2.0, origin) },
             |_| 0.0,
         );
-        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 3_500.0, |_, _, _| {});
+        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 3_500.0, &[], |_, _, _| {});
         let stats = core.stats(epoch + Duration::from_millis(3_500));
 
         let mic = &clocks.audio[&mic_sink];
@@ -2335,7 +2169,7 @@ fn webcam_handout_leads_voice_by_display_allowance_and_reports_estimated_screen_
             FrameSpec { network_ms: 5.0, ..steady_spec(90, 30.0, 200.0, 10.0, origin) },
             |_| 0.0,
         );
-        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 3_500.0, |_, _, _| {});
+        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 3_500.0, &[], |_, _, _| {});
         let stats = core.stats(epoch + Duration::from_millis(3_500));
 
         let mic = &clocks.audio[&mic_sink];
@@ -2367,7 +2201,7 @@ fn webcam_handout_leads_voice_by_display_allowance_and_reports_estimated_screen_
             FrameSpec { network_ms: 10.0, ..steady_spec(90, 30.0, 200.0, 40.0, origin) },
             |_| 0.0,
         );
-        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 3_500.0, |_, _, _| {});
+        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 3_500.0, &[], |_, _, _| {});
         let stats = core.stats(epoch + Duration::from_millis(3_500));
 
         let mic = &clocks.audio[&mic_sink];
@@ -2399,7 +2233,7 @@ fn webcam_handout_leads_voice_by_display_allowance_and_reports_estimated_screen_
         core.add_sink(share_sink, Follow::Sound { audio: audio_sink }, epoch);
 
         let frames = make_frames(steady_spec(90, 60.0, 200.0, 4.0, origin), |_| 0.0);
-        let presented = drive(&mut core, &mut clocks, share_sink, &frames, 2_000.0, |_, _, _| {});
+        let presented = drive(&mut core, &mut clocks, share_sink, &frames, 2_000.0, &[], |_, _, _| {});
         let stats = core.stats(epoch + Duration::from_millis(2_000));
 
         let audio = &clocks.audio[&audio_sink];
@@ -2446,7 +2280,7 @@ fn webcam_smoothing_cap_applies_to_estimated_screen_time_against_voice() {
         }
     }
 
-    let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 13_000.0, |_, _, _| {});
+    let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 13_000.0, &[], |_, _, _| {});
     let mic = &clocks.audio[&mic_sink];
     assert_eq!(mic.hold_calls, 0, "voice must never be held");
     assert_eq!(mic.current_delay_ms, 20.5, "voice delay must be unchanged");
@@ -2535,7 +2369,7 @@ fn sound_hold_smoother_decays_at_its_time_constant_when_frames_arrive_more_than_
     let mut hold_after_frame: Vec<(u64, f64, usize)> = Vec::new();
     let mut next_sample = 0usize;
     let sample_times = [621.0, 1_626.0, 2_631.0, 3_636.0];
-    drive(&mut core, &mut clocks, video_sink, &frames, 7_000.0, |now_ms, _, clocks| {
+    drive(&mut core, &mut clocks, video_sink, &frames, 7_000.0, &sample_times, |now_ms, _, clocks| {
         if next_sample < sample_times.len() && now_ms >= sample_times[next_sample] {
             let audio = &clocks.audio[&audio_sink];
             hold_after_frame.push((next_sample as u64, audio.hold_ms, audio.hold_calls));
@@ -2753,48 +2587,16 @@ fn reading_one_sinks_stats_at_failure_leaves_other_sinks_window_unchanged() {
         core.add_sink(sink_a, Follow::Own, epoch);
         core.add_sink(sink_b, Follow::Sound { audio: audio_sink }, epoch);
 
-        let frames_a = make_frames(steady_spec(6, 30.0, 200.0, 5.0, origin), |_| 0.0);
-        let frames_b = make_frames(steady_spec(6, 30.0, 200.0, 5.0, origin), |_| 0.0);
-        let mut out = Vec::new();
-        let mut next_a = 0usize;
-        let mut next_b = 0usize;
-        for step in 0..=600u64 {
-            let now_ms = step as f64;
-            let now = epoch + Duration::from_millis(step);
-            clocks.advance(now_ms);
-            while next_a < frames_a.len() && frames_a[next_a].decoded_ms <= now_ms {
-                let f = &frames_a[next_a];
-                let meta = FrameMeta {
-                    key: f.key,
-                    rtp_time: f.rtp_time,
-                    capture_time: None,
-                    arrival: epoch + Duration::from_micros((f.arrival_ms * 1000.0).round() as u64),
-                    decoded: epoch + Duration::from_micros((f.decoded_ms * 1000.0).round() as u64),
-                    decode_time: Duration::from_micros((f.decode_ms * 1000.0).round() as u64),
-                    width: 640,
-                    height: 360,
-                };
-                core.push(sink_a, meta, f.id, &mut clocks, meta.decoded, &mut out);
-                next_a += 1;
-            }
-            while next_b < frames_b.len() && frames_b[next_b].decoded_ms <= now_ms {
-                let f = &frames_b[next_b];
-                let meta = FrameMeta {
-                    key: f.key,
-                    rtp_time: f.rtp_time,
-                    capture_time: f.capture_time,
-                    arrival: epoch + Duration::from_micros((f.arrival_ms * 1000.0).round() as u64),
-                    decoded: epoch + Duration::from_micros((f.decoded_ms * 1000.0).round() as u64),
-                    decode_time: Duration::from_micros((f.decode_ms * 1000.0).round() as u64),
-                    width: 1280,
-                    height: 720,
-                };
-                core.push(sink_b, meta, f.id, &mut clocks, meta.decoded, &mut out);
-                next_b += 1;
-            }
-            core.poll(&mut clocks, now, &mut out);
-            out.clear();
-        }
+        // Both sinks' pictures come at the same moments, the first sink's before the second's.
+        let frames = make_frames(steady_spec(6, 30.0, 200.0, 5.0, origin), |_| 0.0);
+        let arrivals = frames.iter().flat_map(|f| {
+            let meta = f.meta(epoch);
+            [
+                (sink_a, FrameMeta { capture_time: None, width: 640, height: 360, ..meta }, f.id),
+                (sink_b, FrameMeta { width: 1280, height: 720, ..meta }, f.id),
+            ]
+        });
+        run_core(&mut core, &mut clocks, arrivals, &[], 600.0, |_, _, _| {}, |_, _| {});
 
         let end = epoch + Duration::from_millis(600);
         let a_at_failure = if read_sink_a {
@@ -3069,16 +2871,17 @@ fn pictures_held_behind_a_repaired_one_are_spaced_by_the_lesser_of_12_ms_and_0_7
         let spacing = (0.7 * interval).min(12.0);
         let count = (3.0 * fps) as usize;
         // Picture `fps` (1 s in) comes 100 ms late; the pictures behind it were held in the packet
-        // buffer and are decoded 2 ms apart (one decoder, serially) once it came.
+        // buffer and are decoded 1.9 ms apart (one decoder, serially) once it came: the last of
+        // them just before the hand-out the spacing leaves it, and no other picture before that.
         let mut frames = make_frames(steady_spec(count, fps, 0.0, 2.0, origin), |_| 0.0);
         let late = fps as usize;
-        repaired_late(&mut frames, late, 100.0, 2.0);
+        repaired_late(&mut frames, late, 100.0, 1.9);
         let burst: Vec<u64> = (late..count).take_while(|i| frames[*i].arrival_ms == frames[late].arrival_ms).map(|i| i as u64).collect();
 
         let mut clocks = SimClocks::new(epoch);
         let mut core = Core::new(epoch, MAX_QUEUED);
         core.add_sink(sink, Follow::Own, epoch);
-        let presented = drive(&mut core, &mut clocks, sink, &frames, 3_300.0, |_, _, _| {});
+        let presented = drive(&mut core, &mut clocks, sink, &frames, 3_300.0, &[], |_, _, _| {});
         let stats = core.stats(epoch + Duration::from_millis(3_300));
 
         let closest = presented.windows(2).map(|w| w[1].2 - w[0].2).fold(f64::MAX, f64::min);
@@ -3160,7 +2963,7 @@ fn after_a_500_ms_blackout_the_catch_up_burst_leaves_the_delay_where_it_was_and_
         let mut jitter_after_1s = 0.0;
         let mut sound_after_1s = 0.0;
         let mut max_hold_after: f64 = 0.0;
-        let presented = drive(&mut core, &mut clocks, video_sink, &frames, 17_500.0, |now_ms, core, clocks| {
+        let presented = drive(&mut core, &mut clocks, video_sink, &frames, 17_500.0, &[start_ms - 100.0, end_ms + 1_000.0], |now_ms, core, clocks| {
             let now = epoch + Duration::from_millis(now_ms as u64);
             if now_ms == start_ms - 100.0 {
                 jitter_before = core.stats(now)[0].jitter_ms;
@@ -3201,7 +3004,7 @@ fn after_a_500_ms_blackout_the_catch_up_burst_leaves_the_delay_where_it_was_and_
         core.add_sink(cam_sink, Follow::Voice { mic: mic_sink }, epoch);
         let mut jitter_before = 0.0;
         let mut jitter_after_1s = 0.0;
-        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 17_500.0, |now_ms, core, _| {
+        let presented = drive(&mut core, &mut clocks, cam_sink, &frames, 17_500.0, &[start_ms - 100.0, end_ms + 1_000.0], |now_ms, core, _| {
             let now = epoch + Duration::from_millis(now_ms as u64);
             if now_ms == start_ms - 100.0 {
                 jitter_before = core.stats(now)[0].jitter_ms;
@@ -3236,7 +3039,7 @@ fn after_a_500_ms_blackout_the_catch_up_burst_leaves_the_delay_where_it_was_and_
         let mut core = Core::new(epoch, MAX_QUEUED);
         core.add_sink(sink, Follow::Own, epoch);
         let mut jitter_after_1s = 0.0;
-        let presented = drive(&mut core, &mut clocks, sink, &frames, 17_500.0, |now_ms, core, _| {
+        let presented = drive(&mut core, &mut clocks, sink, &frames, 17_500.0, &[start_ms - 100.0, end_ms + 1_000.0], |now_ms, core, _| {
             if now_ms == end_ms + 1_000.0 {
                 jitter_after_1s = core.stats(epoch + Duration::from_millis(now_ms as u64))[0].jitter_ms;
             }
@@ -3332,14 +3135,15 @@ fn share_down_a_course(course: &[(f64, Option<f64>)], pictures_stall: bool, from
     clocks.add_audio(SimAudio::stream_audio(audio_sink, origin));
     let mut core = Core::new(epoch, MAX_QUEUED);
     core.add_sink(video_sink, Follow::Sound { audio: audio_sink }, epoch);
-    // The sound's delay at each ms, and how many pictures had been dropped late then.
-    let mut delay_at = Vec::new();
-    let mut dropped_at = Vec::new();
+    // At each moment the simulation stopped at: the sound's delay, and how many pictures had been
+    // dropped late. The sound's delay moves only at the course's own moments unless it is held.
+    let mut seen: Vec<(f64, f64, u64)> = Vec::new();
     let mut largest_hold_ms: f64 = 0.0;
     // Whether a hold from the presenter has the sound above its course: it then moves by the
     // simulated playout's own rule until it is back on the course.
     let mut held = false;
-    let presented = drive(&mut core, &mut clocks, video_sink, &frames, until_ms, |now_ms, core, clocks| {
+    let scripted: Vec<f64> = course.iter().map(|(at, _)| end_ms + at).chain([end_ms + from_ms, end_ms + to_ms]).collect();
+    let presented = drive(&mut core, &mut clocks, video_sink, &frames, until_ms, &scripted, |now_ms, core, clocks| {
         let audio = clocks.audio.get_mut(&audio_sink).unwrap();
         let excess = course_at(course, now_ms - end_ms);
         audio.silent = excess.is_none();
@@ -3356,12 +3160,14 @@ fn share_down_a_course(course: &[(f64, Option<f64>)], pictures_stall: bool, from
         if (from_ms..to_ms).contains(&after) {
             largest_hold_ms = largest_hold_ms.max(audio.hold_ms);
         }
-        delay_at.push(audio.current_delay_ms);
-        dropped_at.push(core.sink_stats(video_sink, epoch + Duration::from_millis(now_ms as u64)).unwrap().frames_dropped_late);
+        let dropped = core.sink_stats(video_sink, at_ms(epoch, now_ms)).unwrap().frames_dropped_late;
+        seen.push((now_ms, audio.current_delay_ms, dropped));
     });
+    // What was seen last at `ms` or before.
+    let seen_at = |ms: f64| seen[seen.partition_point(|(at, _, _)| *at <= ms).max(1) - 1];
     let audio = &clocks.audio[&audio_sink];
     let heard_ms = |capture_ms: f64, at_ms: f64| {
-        let delay = delay_at[(at_ms as usize).min(delay_at.len() - 1)];
+        let (_, delay, _) = seen_at(at_ms);
         capture_ms + OPUS_DECODE_DELAY.as_secs_f64() * 1000.0 + audio.network_ms + delay + audio.output_lead_ms
     };
     let within: Vec<&(u64, f64, f64)> =
@@ -3388,8 +3194,8 @@ fn share_down_a_course(course: &[(f64, Option<f64>)], pictures_stall: bool, from
         .fold(f64::MIN, f64::max);
     let (from, to) = ((end_ms + from_ms) as usize, (end_ms + to_ms) as usize);
     let sound_fastest_percent =
-        (from..to - 1000).map(|i| (delay_at[i] - delay_at[i + 1000]) / 10.0).fold(f64::MIN, f64::max);
-    let dropped_late = dropped_at[to] - dropped_at[from];
+        (from..to - 1000).map(|i| (seen_at(i as f64).1 - seen_at(i as f64 + 1000.0).1) / 10.0).fold(f64::MIN, f64::max);
+    let dropped_late = seen_at(end_ms + to_ms).2 - seen_at(end_ms + from_ms).2;
     WayDown {
         longest_stay_ms,
         dropped_late,
@@ -3412,11 +3218,10 @@ fn a_share_held_to_its_sound_is_never_more_than_30_ms_from_it_from_1_s_after_a_s
     // interval, so the picture then due is superseded and dropped as late; no picture stays on
     // screen while the sound goes on, and the picture never holds the sound up. Read from 1 s after
     // the stall (the sound playing again, 270 ms late) until 1 s after it is back down. While the
-    // sound is 270 ms late a picture is due 328 ms after it is decoded, more than the 18 pictures
-    // (300 ms) a sink keeps waiting: the oldest is handed out about 28 ms early. On the way down a
-    // picture's due is the sound's moment for it when it came, and the sound comes down by as much
-    // again while the queue's 300 ms of pictures wait: pictures are up to 47 ms late, more than the
-    // 30 ms a share keeps at rest. These bounds hold what the presenter does with this descent.
+    // sound is 270 ms late a picture is due 328 ms after it is decoded, within the 24 pictures
+    // (400 ms) a sink keeps waiting. On the way down a waiting picture's due is worked out again as
+    // the sound drains, so that pictures stay within the 30 ms a share keeps at rest. These bounds
+    // hold what the presenter does with this descent.
     let mut wrong = Vec::new();
     for (name, course, back_ms) in [("music", MUSIC_AFTER_A_STALL, 6_300.0), ("notes", NOTES_AFTER_A_STALL, 3_900.0)] {
         for pictures_stall in [false, true] {
@@ -3639,6 +3444,113 @@ fn presenter_catches_output_panic_and_reports_panicked() {
 }
 
 #[test]
+fn a_presenter_that_panicked_holds_no_sound_any_more() {
+    /// Notes the hold on the sound as it is when the first picture comes, then panics.
+    struct PanickingOutput(PlayedClocks, mpsc::Sender<Duration>);
+    impl FrameOutput<DecodedFrame> for PanickingOutput {
+        fn present(&mut self, _frame: PresentedFrame) {
+            let _ = self.1.send(self.0.held(0));
+            panic!("boom from output");
+        }
+        fn sink_removed(&mut self, _sink: SinkId) {}
+    }
+
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let (audio_sink, video_sink) = (SinkId(611), SinkId(612));
+    let clocks = PlayedClocks::new(1);
+    let reports = SenderReports::default();
+    let (held_tx, held) = mpsc::channel();
+    let presenter = Presenter::start(
+        Box::new(PanickingOutput(clocks.clone(), held_tx)),
+        SyncInputs { played: clocks.clone(), reports: reports.clone() },
+        epoch,
+    )
+    .unwrap();
+    let tx = presenter.add_sink(video_sink, Follow::Sound { audio: audio_sink });
+    // The sound of the moment `origin` plays now; the picture was captured 80 ms before it, so the
+    // sound is asked to wait for the pictures, and the picture is due at once.
+    let now = Instant::now();
+    clocks.publish(0, audio_sink.0, Some(Played { rtp_time: 48_000, plays_at: now, delay: Duration::from_millis(40) }));
+    reports.set(audio_sink, SenderReport { rtp_time: 48_000, ntp_time: origin, clock_rate: 48_000, received: now });
+    tx.try_send(empty_picture(video_sink, 1, true, 90_000, Some(origin - Duration::from_millis(80)), now, None)).unwrap();
+
+    let held_before = held.recv_timeout(Duration::from_secs(2)).expect("the picture reached the output");
+    assert!(held_before > Duration::from_millis(40), "the sound was held before the panic: {held_before:?}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !presenter.panicked() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(presenter.panicked());
+    // Whoever learns of the panic finds the sound let go.
+    assert_eq!(clocks.held(0), Duration::ZERO);
+    presenter.stop();
+}
+
+#[test]
+fn a_lasting_rise_of_the_paths_latency_freezes_the_picture_once_and_not_again_when_the_lower_latency_is_forgotten() {
+    // From picture 180 (3 s in) on, every picture takes `rise_ms` longer to come, and so does a
+    // share's sound: one path. The rise itself freezes the picture for its own length. The pictures
+    // from before it leave the 5 s window of the delay's estimate 5 s later, which must change
+    // nothing on screen: the delay learnt meanwhile is the rise, now part of the path.
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let (audio_sink, video_sink) = (SinkId(340), SinkId(341));
+    let interval = 1000.0 / 60.0;
+    let rise_at_ms = 3_023.0;
+    let mut wrong = Vec::new();
+    for with_sound in [false, true] {
+        for rise_ms in [40.0, 100.0, 200.0] {
+            for noise_ms in [0.0, 8.0] {
+                let mut clocks = SimClocks::new(epoch);
+                let mut core = Core::new(epoch, MAX_QUEUED);
+                let follow = if with_sound { Follow::Sound { audio: audio_sink } } else { Follow::Own };
+                clocks.add_audio(SimAudio::stream_audio(audio_sink, origin));
+                core.add_sink(video_sink, follow, epoch);
+                let mut rng = Rng(0x5eed_cafe_1234_5678);
+                let frames = make_frames(steady_spec(900, 60.0, 0.0, 3.0, origin), |i| {
+                    (if i >= 180 { rise_ms } else { 0.0 }) + rng.unit() * noise_ms
+                });
+                let mut largest_hold_ms = 0.0_f64;
+                let presented = drive(&mut core, &mut clocks, video_sink, &frames, 15_500.0, &[rise_at_ms], |now_ms, _, clocks| {
+                    let audio = clocks.audio.get_mut(&audio_sink).unwrap();
+                    if now_ms == rise_at_ms {
+                        audio.network_ms += rise_ms;
+                    }
+                    if now_ms >= rise_at_ms + 1_000.0 {
+                        largest_hold_ms = largest_hold_ms.max(audio.hold_ms);
+                    }
+                });
+                let longest = |from_ms: f64| {
+                    let stays = presented.windows(2).filter(|w| w[0].2 >= from_ms).map(|w| (w[1].2 - w[0].2, w[0].2));
+                    stays.fold((0.0, 0.0), |a: (f64, f64), b| if b.0 > a.0 { b } else { a })
+                };
+                let (stay_ms, stay_at) = longest(rise_at_ms + 1_000.0);
+                // By then every picture in the window came after the rise.
+                let (settled_ms, _) = longest(rise_at_ms + 6_000.0);
+                let dropped = core.sink_stats(video_sink, at_ms(epoch, 15_500.0)).unwrap().frames_dropped_late;
+                let case = format!("{} + {rise_ms} ms, noise {noise_ms} ms", if with_sound { "following its sound" } else { "own timing" });
+                println!("{case}: from 1 s after the rise the longest stay {stay_ms:.1} ms (at {stay_at:.0} ms), from 6 s after {settled_ms:.1} ms; largest hold on the sound {largest_hold_ms:.1} ms; {dropped} dropped late");
+                if stay_ms > 2.0 * interval {
+                    wrong.push(format!("{case}: a picture stayed {stay_ms:.1} ms at {stay_at:.0} ms"));
+                }
+                // Lowered below what the noise calls for, the delay would let pictures come late.
+                if settled_ms > interval + 2.0 {
+                    wrong.push(format!("{case}: a picture stayed {settled_ms:.1} ms once settled"));
+                }
+                if largest_hold_ms > 0.0 {
+                    wrong.push(format!("{case}: the sound was held {largest_hold_ms:.1} ms"));
+                }
+                if dropped > 0 || presented.len() != frames.len() {
+                    wrong.push(format!("{case}: {} of {} handed out, {dropped} dropped late", presented.len(), frames.len()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn jitter_and_repairs_without_a_long_gap_are_answered_as_they_are_today() {
     let epoch = Instant::now();
     let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -3660,7 +3572,7 @@ fn jitter_and_repairs_without_a_long_gap_are_answered_as_they_are_today() {
         core.add_sink(sink, Follow::Own, epoch);
         let mut max_jitter: f64 = 0.0;
         let mut next_s = 1.0;
-        let presented = drive(&mut core, &mut clocks, sink, frames, until, |now_ms, core, _| {
+        let presented = drive(&mut core, &mut clocks, sink, frames, until, &every(1_000.0, 1_000.0, until), |now_ms, core, _| {
             if now_ms >= next_s * 1000.0 {
                 max_jitter = max_jitter.max(core.stats(epoch + Duration::from_millis(now_ms as u64))[0].jitter_ms);
                 next_s += 1.0;
@@ -3716,49 +3628,22 @@ fn the_timing_core_drives_the_counting_output_to_the_presenters_own_counts_and_s
         f.arrival_ms = burst_arrival;
         f.decoded_ms = burst_arrival + 2.0 + k as f64 * 0.2;
     }
-    let at_ms = |ms: f64| epoch + Duration::from_micros((ms.max(0.0) * 1000.0).round() as u64);
     let mut handed_out: Vec<Instant> = Vec::new();
-    let mut out: Vec<Handout<DecodedFrame>> = Vec::new();
-    let mut deliver = |at: Instant, out: &mut Vec<Handout<DecodedFrame>>| {
-        *clock.now.lock().unwrap() = at;
-        for handout in out.drain(..) {
-            handed_out.push(at);
-            PayloadOutput::present(&mut output, handout);
+    let arrivals = frames.iter().enumerate().map(|(n, f)| {
+        let meta = f.meta(epoch);
+        let mut picture = empty_picture(sink, n as u32, f.key, f.rtp_time, f.capture_time, meta.arrival, None);
+        picture.decoded = meta.decoded;
+        picture.decode_time = meta.decode_time;
+        if n >= 120 {
+            picture.visible = Rect { x: 0, y: 0, width: 1280, height: 720 };
         }
-    };
-    let mut next = 0;
-    for step in 0..=3_300u64 {
-        let now = epoch + Duration::from_millis(step);
-        clocks.advance(step as f64);
-        while next < frames.len() && frames[next].decoded_ms <= step as f64 {
-            let f = &frames[next];
-            let mut picture = empty_picture(sink, next as u32, f.key, f.rtp_time, f.capture_time, at_ms(f.arrival_ms), None);
-            picture.decoded = at_ms(f.decoded_ms);
-            picture.decode_time = Duration::from_micros((f.decode_ms * 1000.0).round() as u64);
-            if next >= 120 {
-                picture.visible = Rect { x: 0, y: 0, width: 1280, height: 720 };
-            }
-            let push_at = at_ms(f.decoded_ms);
-            clocks.advance(f.decoded_ms);
-            let meta = picture.meta();
-            core.push(sink, meta, picture, &mut clocks, push_at, &mut out);
-            deliver(push_at, &mut out);
-            core.poll(&mut clocks, push_at, &mut out);
-            deliver(push_at, &mut out);
-            next += 1;
-        }
-        while let Some(due) = core.next_deadline() {
-            if due > now {
-                break;
-            }
-            clocks.advance(due.saturating_duration_since(epoch).as_secs_f64() * 1000.0);
-            core.poll(&mut clocks, due, &mut out);
-            deliver(due, &mut out);
-        }
-        clocks.advance(step as f64);
-        core.poll(&mut clocks, now, &mut out);
-        deliver(now, &mut out);
-    }
+        (sink, picture.meta(), picture)
+    });
+    run_core(&mut core, &mut clocks, arrivals, &[], 3_300.0, |_, _, _| {}, |handout, _| {
+        *clock.now.lock().unwrap() = handout.presentation;
+        handed_out.push(handout.presentation);
+        PayloadOutput::present(&mut output, handout);
+    });
     let stats = core.stats(epoch + Duration::from_millis(3_300));
     let counted = counts.snapshot();
 

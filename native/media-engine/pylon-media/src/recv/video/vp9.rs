@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use super::depacketize::{DepacketizeError, Depacketizer, LayerFrame, RtpIn};
+use super::depacketize::{DepacketizeError, Depacketizer, LONGEST_FRAME, LayerFrame, RtpIn};
 
 /// The payload descriptor's first byte.
 const I: u8 = 0x80;
@@ -23,10 +23,6 @@ const V: u8 = 0x02;
 
 /// The most reference differences a flexible-mode descriptor lists (RFC 9628, section 4.2).
 const MOST_P_DIFFS: usize = 3;
-
-/// A layer frame larger than this is not one: no sender's picture comes near it, and a frame never
-/// ended must not grow without end.
-const LONGEST_FRAME: usize = 16 << 20;
 
 /// What a payload descriptor says, and where the frame's bytes start after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,7 +188,7 @@ impl Depacketizer for Vp9Depacketizer {
         }
         frame.data.extend_from_slice(&packet.payload[descriptor.data_at..]);
         frame.last_seq = packet.seq;
-        frame.last_arrival = packet.arrival;
+        frame.last_arrival = frame.last_arrival.max(packet.arrival);
         if descriptor.end {
             let frame = self.frame.take().expect("a frame being built");
             out.push(LayerFrame {
@@ -219,6 +215,10 @@ impl Depacketizer for Vp9Depacketizer {
     fn gap(&mut self) {
         self.frame = None;
         self.skip = true;
+    }
+
+    fn unfinished(&self) -> bool {
+        self.frame.is_some()
     }
 }
 

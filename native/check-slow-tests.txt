@@ -61,3 +61,99 @@ the_voices_arrival_stamps_keep_their_time_while_20_mbps_of_pictures_come  # 6 s
 # native/media-engine: pylon-media, real time: a gap given up at the 400 ms repair ceiling, its
 # assertion a bound in milliseconds
 a_gap_whose_repair_would_take_longer_than_400_ms_is_given_up_at_400_ms_asks_for_a_key_frame_and_the_key_picture_goes_on  # 0.9 s
+
+# native/voice: pylon-call-core, the session heartbeat counted against the real clock
+the_session_heartbeat_comes_every_second_while_the_login_waits_for_an_answer  # 3.5 s
+the_session_heartbeat_stops_while_the_call_blocks_its_thread_and_after_it_returns  # 3.8 s
+
+# native/voice: pylon-call-core, a join's heartbeats counted while a GPU keeps it waiting, and joins
+# that must end within a second of a leave
+a_gpu_that_answers_after_4_s_stops_no_heartbeat_and_the_join_goes_on_when_it_does  # 4.1 s
+a_leave_during_the_login_ends_the_join_within_a_second  # 0.2 s
+a_leave_during_the_wait_for_the_event_socket_ends_the_join_within_a_second  # 0.2 s
+a_leave_during_the_wait_for_a_ticket_ends_the_join_within_a_second  # 0.1 s
+a_leave_during_the_connect_to_the_node_ends_the_join_within_a_second  # 0.1 s
+
+# native/client: pylon-client-host, deadlines of the layer recovery and the heartbeat file
+# waited out or bounded in real time
+a_close_and_an_open_that_never_end_are_left_behind_and_the_next_attempt_is_made  # 5.3 s
+the_trigger_returns_within_50_ms_and_the_caller_goes_on_while_the_open_takes_1_s  # 1.6 s
+a_stopped_driver_opens_nothing_more  # 0.9 s
+a_change_of_phase_is_in_the_file_well_before_the_next_interval  # 0.1 s
+
+# native/client: pylon-video-layer, whole pictures through the unoptimized scalar conversion as
+# well; every 17th value of U and the small sizes stay in "quick"
+all_16_7_million_yuv_triples_convert_to_the_scalar_bytes_in_every_colour  # 3.8 s
+an_8192_by_4320_picture_equals_the_scalar_bytes  # 2.6 s
+
+# native/media-engine: pylon-media, a still sender's lost packets: the waits before a key frame is
+# asked for again and the quiet after it, in real time, their bounds in milliseconds
+a_picture_whose_last_packet_is_lost_before_the_screen_goes_still_is_asked_for_again_until_a_key_picture_comes  # 6.4 s
+a_request_after_a_given_up_gap_that_nothing_answers_is_made_again_until_a_key_picture_comes  # 6.4 s
+a_key_picture_whose_last_packet_is_lost_is_asked_for_again_until_a_whole_one_comes  # 6.6 s
+a_key_picture_dropped_for_want_of_its_key_is_asked_for_again_once_the_key_is_set  # 8.3 s
+a_sink_that_needs_nothing_does_not_wake_for_2_s  # 2.3 s
+
+# native/client: pylon-client-host, a killed supervisor's worker that must be gone within 5 s, and
+# the end of a layer recovery in milliseconds
+a_worker_whose_supervisor_is_killed_leaves_its_call_and_exits_within_5_s  # 0.1 s
+the_end_of_its_input_alone_tells_a_worker_that_its_supervisor_was_killed  # 0.1 s
+the_end_of_the_process_alone_tells_a_worker_that_its_supervisor_was_killed  # 0.1 s
+a_driver_closed_during_the_wait_before_an_open_is_finished_once_the_old_layer_closed  # 0.1 s
+
+# native/media-engine: pylon-media, decodes stalled for a time between two deadlines, and the lock of
+# the D3D11 context held 150 ms against a wait of 100 ms (Windows)
+a_key_picture_that_hardware_refuses_comes_out_of_a_software_decode_longer_than_a_hardware_decode_may_take  # 0.9 s
+only_a_decode_that_does_not_come_back_from_a_hardware_decoder_marks_the_device_stuck  # 1.2 s
+a_direct_hardware_picture_that_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_no_key_frame_is_asked_for  # Windows only, not timed
+a_copied_hardware_picture_that_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_no_key_frame_is_asked_for  # Windows only, not timed
+a_software_picture_whose_upload_finds_the_context_lock_held_for_150_ms_is_dropped_alone_and_later_uploads_go_on  # Windows only, not timed
+
+# native/media-engine: pylon-media, the screen capture's frames handed on at the share's rate, counted
+# over 400 ms of real time
+newest_wins_and_the_rate_holds  # 0.4 s
+
+# native/media-engine: pylon-media, the engine in a call against a stand-in node on loopback; each
+# hangs on real time (the estimator's own timing, a window in which nothing may be sent, a limit
+# that must run out)
+a_shed_cameras_estimate_grows_to_room_for_the_large_layer_only_once_it_seeks  # 4.0 s
+a_cut_path_carries_the_same_stream_again_after_an_ice_restart_its_counter_going_on  # 1.4 s
+paused_nothing_is_sealed_or_sent_and_it_goes_on_from_a_key_frame  # 1.0 s
+an_ice_restart_the_node_does_not_answer_fails_at_its_limit_and_a_newer_one_supersedes_it  # 0.6 s
+
+# native/media-engine: pylon-media, the CPU colour conversion's vector code against the scalar
+# code over every BGR triple
+all_16_7_million_bgr_triples_convert_to_the_scalar_bytes  # 14.6 s
+
+# native/voice: pylon-voice-cli, the relay example's rate limit measured over real time
+a_narrow_link_passes_its_rate_within_a_tenth_in_order_and_no_more_than_the_queue_late  # 2.9 s
+
+# native/voice: pylon-call-core, a whole share through a real engine to a stand-in for the node;
+# each counts the pictures that arrive within a window of real time
+a_pattern_encoded_on_the_cpu_can_be_watched_through_a_retune_and_a_pause  # 3.2 s
+a_pattern_encoded_on_the_gpu_can_be_watched_through_a_retune_and_a_pause  # 3.2 s
+
+# native/voice: pylon-call-core, a whole camera through a real engine to a stand-in for the node:
+# four windows of 400 ms of real time in which nothing may arrive
+a_drawn_camera_is_sent_in_two_layers_shed_paused_changed_and_stopped_with_nothing_left  # 6.2 s
+
+# native/media-engine: pylon-media (Windows only), a real capture of a window of its own made
+# smaller between two frames; a machine that stalls for a second there fails it
+a_window_made_smaller_is_encoded_at_the_running_size_until_its_own_is_taken_up  # 1.1 s on the laptop
+
+# native/voice: pylon-call-core, a share and a camera wired into the session, with real engines and
+# encoders on the CPU and a stand-in for the node: each takes over 5 s of real time, and the two
+# leaves hold a limit of their own (1.5 s and 3.5 s) that a loaded machine could miss
+the_uplink_is_divided_anew_when_who_sends_or_the_limit_changes_and_by_the_engines_reports  # 7.1 s
+a_confirmed_move_ends_both_whichever_socket_tells_of_it_first  # 6.8 s
+our_own_share_and_camera_are_shown_on_the_hosts_output_and_again_on_the_next  # 5.8 s
+a_leave_at_every_step_of_a_share_ends_within_its_limit_though_the_source_never_ends  # 3.7 s
+a_leave_gives_the_stream_back_before_we_are_out_of_voice_and_closes_everything  # under 2 s
+
+# native/media-engine: pylon-media, a hardware decoder whose free is slow (injected): each measures
+# in real time that a decode's answer does not wait for the free
+a_key_picture_hardware_refuses_comes_out_of_software_at_once_while_the_hardware_decoder_is_still_being_freed  # under 2 s
+the_first_software_picture_after_hardware_gave_way_waits_for_no_free  # under 2 s
+a_stage_is_stopped_without_waiting_for_its_decoders_free  # under 2 s
+a_sink_that_begins_while_another_ones_decoder_is_freed_for_longer_than_a_decode_may_take_decodes_in_hardware  # under 2 s
+a_sink_that_begins_while_a_decoders_free_hangs_decodes_in_software  # under 2 s

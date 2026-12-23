@@ -10,7 +10,9 @@
 //   sink's gain, mute and kind), remove one, set a stream's gain or mute, set the master gain, set
 //   the stream bus's gain;
 // - the monitor: this end's own processed microphone, played as a local stream of the mixer
-//   while the monitor is on (Test Mic), under the output volume and not under deafen.
+//   while the monitor is on (Test Mic), under the output volume and not under deafen;
+// - the cues: short sounds held in memory (`cue`), added after the mixer's output volume and
+//   limiter, so under neither the volume nor deafen, and in the echo canceller's reference.
 //
 // Back through rings of their own come the streams the mixer let go of (removed and faded out, or
 // refused), to be dropped off the audio thread, once a second of audio the statistics of each
@@ -85,6 +87,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{
     chain::{MonitorBlock, monitor_ring},
+    cue::{CueCounts, CueMixer, CueSender, cues},
     reference::ReferenceTap,
 };
 
@@ -248,6 +251,7 @@ pub struct CallbackCounts {
     pub reports_lost: u64,
     /// Pulls in which the monitor was on and had nothing to play.
     pub monitor_underruns: u64,
+    pub cues: CueCounts,
 }
 
 /// What comes back from the callback, through the feeder.
@@ -514,6 +518,9 @@ pub struct AudioSide {
     /// Each stream's played time, and its hold, at its index of `tokens`.
     clocks: PlayedClocks,
     monitor: MonitorPlayer,
+    cues: CueMixer,
+    /// The cues' other end, until it is taken.
+    cue_sender: Option<CueSender>,
     /// Where what the mixer made goes as the echo canceller's reference, if anywhere.
     tap: Option<ReferenceTap>,
 }
@@ -636,6 +643,7 @@ fn playback_with(
     let mut mixer = Mixer::with_capacity(mixer_streams);
     mixer.set_master_gain(master);
     let clocks = PlayedClocks::new(MAX_STREAMS);
+    let (cue_sender, cues) = cues();
     let feeder = Feeder {
         packets,
         commands,
@@ -683,6 +691,8 @@ fn playback_with(
             kinds: [StreamKind::Microphone; MAX_STREAMS],
             clocks,
             monitor: MonitorPlayer::new(),
+            cues,
+            cue_sender: Some(cue_sender),
             tap: None,
         },
     )
@@ -1079,6 +1089,31 @@ impl Feeder {
         sinks.len()
     }
 
+    /// One person's stream-audio gain and mute for us, applied to every live `StreamAudio` sink
+    /// of `sender` (leaving their microphone sinks untouched). Returns how many sinks it reached.
+    pub fn set_stream_audio_sender(
+        &mut self,
+        sender: u64,
+        gain: Option<f32>,
+        muted: Option<bool>,
+    ) -> usize {
+        let sinks: Vec<u64> = self
+            .live
+            .iter()
+            .filter(|(_, state)| state.sender == sender && state.kind == StreamKind::StreamAudio)
+            .map(|(sink, _)| *sink)
+            .collect();
+        for &sink in &sinks {
+            if let Some(gain) = gain {
+                self.set_gain(sink, gain);
+            }
+            if let Some(muted) = muted {
+                self.set_muted(sink, muted);
+            }
+        }
+        sinks.len()
+    }
+
     /// The gain on everything played, the monitor included, 0 to 2, reached over 10 ms.
     pub fn set_master(&mut self, gain: f32) {
         self.follow_output();
@@ -1258,6 +1293,17 @@ impl AudioSide {
     /// callback.
     pub(crate) fn monitor_switch(&self) -> MonitorSwitch {
         self.monitor.switch.clone()
+    }
+
+    /// The end that asks for cues, once. Before this side is moved into the callback.
+    pub(crate) fn take_cue_sender(&mut self) -> Option<CueSender> {
+        self.cue_sender.take()
+    }
+
+    /// Hands back every cue, waiting or playing. Called off the audio thread while no callback
+    /// holds this side.
+    pub(crate) fn drop_cues(&mut self) {
+        self.cues.clear();
     }
 
     /// Drops the packets waiting in the ring, the commands left as they are. Called off the audio
@@ -1489,6 +1535,8 @@ impl AudioSide {
                 clocks.publish(at, *sink, played);
             }
         }
+        // After the output volume, before the reference is taken.
+        self.cues.mix(out, now, &mut self.counts.cues);
         if let Some(tap) = &mut self.tap {
             tap.take(out, play_time);
         }
@@ -1576,6 +1624,7 @@ mod tests {
     use pylon_media::SinkId;
 
     use super::*;
+    use crate::cue::CueClip;
 
     // ─── A counting allocator, for the callback's path ─────────────
 
@@ -3596,5 +3645,365 @@ mod tests {
             "{stream:?}"
         );
         assert!(!side.mixer.contains(3) && side.mixer.on_bus(4) == Some(true));
+    }
+
+    #[test]
+    fn set_stream_audio_sender_updates_only_stream_audio_sinks() {
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        feeder.add_with(1, 77, 1.0, false).unwrap();
+        feeder.add_stream_audio(2, 77, 1.0, false).unwrap();
+        let mut out = [0.0f32; 960];
+        let now = Instant::now();
+        side.pull(&mut out, now + Duration::from_millis(20), now);
+
+        assert_eq!(feeder.set_stream_audio_sender(77, Some(0.5), Some(true)), 1);
+        assert_eq!(feeder.live.get(&1).unwrap().gain, 1.0);
+        assert!(!feeder.live.get(&1).unwrap().muted);
+        assert_eq!(feeder.live.get(&2).unwrap().gain, 0.5);
+        assert!(feeder.live.get(&2).unwrap().muted);
+
+        assert_eq!(feeder.set_sender(77, Some(1.5), Some(true)), 1);
+        assert_eq!(feeder.live.get(&1).unwrap().gain, 1.5);
+        assert!(feeder.live.get(&1).unwrap().muted);
+        assert_eq!(feeder.live.get(&2).unwrap().gain, 0.5);
+        assert!(feeder.live.get(&2).unwrap().muted);
+    }
+
+    // ─── Cues ──────────────────────────────────────────────────────
+
+    /// A clip of `samples` between -0.2 and 0.2, no two neighbours alike, so that a sample lost,
+    /// doubled or moved shows.
+    fn noise(samples: usize, seed: u32) -> CueClip {
+        let mut x = seed;
+        (0..samples)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 8) as f32 / (1 << 24) as f32 * 0.4 - 0.2
+            })
+            .collect()
+    }
+
+    /// Both sides of what `frames` frames play of `clip` at `gain` from its sample `from` on, with
+    /// silence after its end.
+    fn heard(clip: &CueClip, gain: f32, from: usize, frames: usize) -> Vec<f32> {
+        (from..from + frames)
+            .flat_map(|n| [clip.get(n).map_or(0.0, |sample| sample * gain); 2])
+            .collect()
+    }
+
+    /// One pull of `frames` at `at` ms.
+    fn pulled(side: &mut AudioSide, clock: &Clock, at: f64, frames: usize) -> Vec<f32> {
+        let mut out = vec![0f32; 2 * frames];
+        side.pull(&mut out, clock.at(at + 20.0), clock.at(at));
+        out
+    }
+
+    #[test]
+    fn a_cue_plays_its_samples_times_its_gain_from_the_first_frame_of_the_next_pull() {
+        for frames in [256, 480, 1_024] {
+            let (_feeder, mut side) = playing(1.0, HashMap::new());
+            let mut cues = side.take_cue_sender().unwrap();
+            let clock = Clock(Instant::now());
+            assert!(
+                pulled(&mut side, &clock, 0.0, frames)
+                    .iter()
+                    .all(|s| *s == 0.0)
+            );
+            let clip = noise(1_500, 7);
+            assert!(cues.play(clip.clone(), 0.5, clock.at(0.0)));
+            let played: Vec<f32> = (1..=8)
+                .flat_map(|n| pulled(&mut side, &clock, n as f64 * 20.0, frames))
+                .collect();
+            assert_eq!(
+                played,
+                heard(&clip, 0.5, 0, 8 * frames),
+                "{frames} frames a pull"
+            );
+        }
+    }
+
+    #[test]
+    fn deafened_or_with_the_output_volume_at_0_a_cue_plays_as_it_is_and_the_voices_do_not() {
+        for (volume, deafened) in [(1.0, true), (0.0, false), (0.0, true)] {
+            let (mut feeder, mut side) = playing(1.0, HashMap::new());
+            let mut cues = side.take_cue_sender().unwrap();
+            let clock = Clock(Instant::now());
+            let packets = tone_packets(440.0, 0.4, 100, |_| false);
+            let clip = noise(48_000, 11);
+            feeder.add(1, 100).unwrap();
+            let mut played = Vec::new();
+            for pull in 0..200 {
+                let at = pull as f64 * 10.0;
+                if pull % 2 == 0
+                    && let Some(data) = &packets[pull / 2]
+                {
+                    feeder.packet(&received(1, pull / 2, data.clone(), clock.at(at)));
+                }
+                if pull == 60 {
+                    assert!(rms(&played[80 * BLOCK..]) > 0.2, "the voice plays before");
+                    feeder.set_output(volume, deafened);
+                }
+                if pull == 80 {
+                    assert!(cues.play(clip.clone(), 0.8, clock.at(at)));
+                }
+                played.extend(pulled(&mut side, &clock, at, BLOCK));
+            }
+            assert!(side.mixer.contains(1));
+            assert!(
+                played[2 * 70 * BLOCK..2 * 80 * BLOCK]
+                    .iter()
+                    .all(|s| *s == 0.0)
+            );
+            assert_eq!(
+                played[2 * 80 * BLOCK..],
+                heard(&clip, 0.8, 0, 120 * BLOCK),
+                "volume {volume}, deafened {deafened}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cue_in_a_running_call_adds_to_the_mix_and_to_the_echo_cancellers_reference() {
+        let packets = tone_packets(440.0, 0.3, 100, |_| false);
+        let clip = noise(20_000, 3);
+        let clock = Clock(Instant::now());
+        // The same call twice, without the cue and with it.
+        let call = |cue: bool| {
+            let (mut feeder, mut side) = playing(0.7, HashMap::new());
+            let mut cues = side.take_cue_sender().unwrap();
+            let (reference, mut blocks) = crate::reference::reference_ring();
+            side.set_reference_tap(ReferenceTap::new(
+                reference,
+                crate::reference::ReferenceDrops::default(),
+            ));
+            feeder.add(1, 100).unwrap();
+            let (mut played, mut referred) = (Vec::new(), Vec::new());
+            for pull in 0..200 {
+                let at = pull as f64 * 10.0;
+                if pull % 2 == 0
+                    && let Some(data) = &packets[pull / 2]
+                {
+                    feeder.packet(&received(1, pull / 2, data.clone(), clock.at(at)));
+                }
+                if cue && pull == 100 {
+                    assert!(cues.play(clip.clone(), 0.5, clock.at(at)));
+                }
+                played.extend(pulled(&mut side, &clock, at, BLOCK));
+                while let Ok(block) = blocks.pop() {
+                    referred.extend(block.samples);
+                }
+            }
+            (played, referred)
+        };
+        let (played, referred) = call(false);
+        let (played_with, referred_with) = call(true);
+        assert!(rms(&played[2 * 100 * BLOCK..2 * 140 * BLOCK]) > 0.1);
+        assert_eq!(referred.len(), 200 * BLOCK);
+        let expected = heard(&clip, 0.5, 0, 100 * BLOCK);
+        assert_eq!(played[..2 * 100 * BLOCK], played_with[..2 * 100 * BLOCK]);
+        for (n, sample) in expected.iter().enumerate() {
+            let at = 2 * 100 * BLOCK + n;
+            let added = played_with[at] - played[at];
+            assert!(
+                (added - sample).abs() < 1e-6,
+                "sample {n}: {added}, not {sample}"
+            );
+        }
+        for (n, pair) in expected.chunks(2).enumerate() {
+            let at = 100 * BLOCK + n;
+            let added = referred_with[at] - referred[at];
+            assert!(
+                (added - pair[0]).abs() < 1e-6,
+                "frame {n}: {added}, not {}",
+                pair[0]
+            );
+        }
+    }
+
+    #[test]
+    fn four_cues_play_at_once_a_fifth_cuts_the_one_played_longest_and_the_same_one_again_starts_again()
+     {
+        let (_feeder, mut side) = playing(1.0, HashMap::new());
+        let mut cues = side.take_cue_sender().unwrap();
+        let clock = Clock(Instant::now());
+        let clips: Vec<CueClip> = (1..=5).map(|seed| noise(4 * BLOCK, seed)).collect();
+        let sum = |parts: &[(usize, usize)], fading: Option<(usize, usize)>| {
+            let mut sum = vec![0f32; 2 * BLOCK];
+            for (clip, from) in parts {
+                let part = heard(&clips[*clip], 1.0, from * BLOCK, BLOCK);
+                sum.iter_mut().zip(part).for_each(|(sum, s)| *sum += s);
+            }
+            if let Some((clip, from)) = fading {
+                let start = from * BLOCK;
+                let len = crate::cue::CUT_FADE_SAMPLES.min(clips[clip].len() - start);
+                for i in 0..len {
+                    let sample = clips[clip][start + i] * ((len - i) as f32 / len as f32);
+                    sum[2 * i] += sample;
+                    sum[2 * i + 1] += sample;
+                }
+            }
+            sum
+        };
+        // Which clips are asked for before each pull, what plays (each clip with how many pulls of
+        // it went before), and any interrupted clip fading out over `CUT_FADE_SAMPLES`.
+        type Pull<'a> = (&'a [usize], &'a [(usize, usize)], Option<(usize, usize)>);
+        let pulls: [Pull; 6] = [
+            (&[0], &[(0, 0)], None),
+            (&[1, 2, 3], &[(0, 1), (1, 0), (2, 0), (3, 0)], None),
+            // With four playing, one of them can start again and cuts none; its old playback fades.
+            (&[0], &[(0, 0), (1, 1), (2, 1), (3, 1)], Some((0, 2))),
+            // The fifth: the first was started over since, so the second has played longest, asked
+            // for before the two that began in the same pull, and its tail fades out.
+            (&[4], &[(0, 1), (2, 2), (3, 2), (4, 0)], Some((1, 2))),
+            (&[], &[(0, 2), (2, 3), (3, 3), (4, 1)], None),
+            // Those that ended made room: the one that was cut plays again, and cuts none.
+            (&[1], &[(0, 3), (4, 2), (1, 0)], None),
+        ];
+        for (n, (asked, expected, fading)) in pulls.into_iter().enumerate() {
+            let at = n as f64 * 10.0;
+            for clip in asked {
+                assert!(cues.play(clips[*clip].clone(), 1.0, clock.at(at)));
+            }
+            let played = pulled(&mut side, &clock, at, BLOCK);
+            for (n_sample, (played, sum)) in played.iter().zip(sum(expected, fading)).enumerate() {
+                // The clips are summed in another order here.
+                assert!(
+                    (played - sum).abs() < 1e-6,
+                    "pull {n}, sample {n_sample}: {played}, not {sum}"
+                );
+            }
+        }
+        let counted = side.counts.cues;
+        let expected = CueCounts {
+            started: 7,
+            cut: 1,
+            ..CueCounts::default()
+        };
+        assert_eq!(counted, expected);
+        cues.collect();
+        assert_eq!(Arc::strong_count(&clips[2]), 1, "it has ended");
+        assert_eq!(
+            Arc::strong_count(&clips[1]),
+            2,
+            "it plays, and what was cut came back"
+        );
+    }
+
+    #[test]
+    fn cues_starting_playing_ending_cut_and_too_late_never_allocate_or_free_in_the_callback() {
+        let (mut feeder, mut side) = playing(1.0, HashMap::new());
+        let mut cues = side.take_cue_sender().unwrap();
+        let (reference, mut references) = crate::reference::reference_ring();
+        side.set_reference_tap(ReferenceTap::new(
+            reference,
+            crate::reference::ReferenceDrops::default(),
+        ));
+        let clock = Clock(Instant::now());
+        let packets = tone_packets(440.0, 0.3, 300, |_| false);
+        feeder.add(1, 100).unwrap();
+        let mut out = vec![0f32; 2 * 1_024];
+        let mut allocations = 0;
+        // Well past the clock's start, so that a cue can have been asked for long ago.
+        let from = 3_000.0;
+        let mut now = from;
+        let mut sent = 0;
+        let mut total = CueCounts::default();
+        let add = |total: &mut CueCounts, counts: &CueCounts| {
+            total.started += counts.started;
+            total.cut += counts.cut;
+            total.refused += counts.refused;
+            total.late += counts.late;
+        };
+        let kept = noise(3_000, 1);
+        let mut gone = Vec::new();
+        for n in 0..600usize {
+            while sent < packets.len() && from + sent as f64 * 20.0 <= now {
+                if let Some(data) = &packets[sent] {
+                    feeder.packet(&received(1, sent, data.clone(), clock.at(now)));
+                }
+                sent += 1;
+            }
+            if n % 5 == 0 {
+                // One held here too, which starts again while it plays.
+                assert!(cues.play(kept.clone(), 0.3, clock.at(now)));
+            }
+            if n % 20 == 0 {
+                // Six nobody holds once they are handed over: they cut others and each other, and
+                // the last was asked for too long ago.
+                for seed in 0..6 {
+                    let clip = noise(700 + 400 * seed, seed as u32 + 2);
+                    gone.push(Arc::downgrade(&clip));
+                    let asked = if seed == 5 { now - from } else { now };
+                    assert!(cues.play(clip, 0.2, clock.at(asked)));
+                }
+            }
+            let frames = [256, 480, 1_024][n % 3];
+            let block = &mut out[..2 * frames];
+            block.fill(0.0);
+            let ((), counted) = watched(|| side.pull(block, clock.at(now + 20.0), clock.at(now)));
+            allocations += counted;
+            now += frames as f64 / 48.0;
+            for report in feeder.collect() {
+                if let Report::Callback(counts) = report {
+                    add(&mut total, &counts.cues);
+                }
+            }
+            while references.pop().is_ok() {}
+        }
+        add(&mut total, &side.counts.cues);
+        assert_eq!(allocations, 0, "allocated or freed {allocations} times");
+        // 30 rounds of six, one of each too late, and 120 times the one that is held here.
+        assert!(total.cut > 30, "{total:?}");
+        let expected = CueCounts {
+            started: 270,
+            cut: total.cut,
+            refused: 0,
+            late: 30,
+        };
+        assert_eq!(total, expected);
+        // Every clip came back, and was freed as it was collected here.
+        cues.collect();
+        for _ in 0..20 {
+            now += 10.0;
+            pulled(&mut side, &clock, now, BLOCK);
+        }
+        cues.collect();
+        assert_eq!(gone.len(), 180);
+        assert!(gone.iter().all(|clip| clip.strong_count() == 0));
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn a_cue_whose_last_outside_reference_goes_while_it_plays_is_freed_by_who_asked_for_it() {
+        let (_feeder, mut side) = playing(1.0, HashMap::new());
+        let mut cues = side.take_cue_sender().unwrap();
+        let clock = Clock(Instant::now());
+        let clip = noise(2 * BLOCK, 5);
+        let left = Arc::downgrade(&clip);
+        assert!(cues.play(clip.clone(), 1.0, clock.at(0.0)));
+        let mut out = vec![0f32; 2 * BLOCK];
+        let pull = |side: &mut AudioSide, out: &mut [f32], at: f64| {
+            out.fill(0.0);
+            watched(|| side.pull(out, clock.at(at + 20.0), clock.at(at))).1
+        };
+        assert_eq!(pull(&mut side, &mut out, 0.0), 0);
+        let second = heard(&clip, 1.0, BLOCK, BLOCK);
+        drop(clip);
+        // It plays on to its end, and the pull it ends in frees nothing.
+        assert_eq!(pull(&mut side, &mut out, 10.0), 0);
+        assert_eq!(out, second);
+        assert_eq!(left.strong_count(), 1);
+        let ((), freed) = watched(|| cues.collect());
+        assert_eq!(
+            (left.strong_count(), freed),
+            (0, 0),
+            "its memory waits for the weak count"
+        );
+        drop(left);
+        // The same without a weak count: the memory itself goes where it is collected.
+        assert!(cues.play(noise(BLOCK, 6), 1.0, clock.at(20.0)));
+        assert_eq!(pull(&mut side, &mut out, 20.0), 0);
+        let ((), freed) = watched(|| cues.collect());
+        assert_eq!(freed, 1);
     }
 }

@@ -19,18 +19,23 @@ mod engine;
 mod error;
 pub mod h264;
 mod link;
+pub mod memory;
 mod mic;
 mod params;
 mod recv;
 mod restart;
 pub mod priority;
 mod source;
+#[cfg(any(test, feature = "stand-in"))]
+pub mod stand_in;
 mod sync;
 pub mod video;
 mod wait;
 mod wire;
 
-pub use engine::{AudioStats, CloseReason, Engine, Event, IceState, KeyFrameKind, PreviewFrame, PreviewTap, Stats};
+pub use engine::{
+    AudioStats, CallNews, CloseReason, Engine, Event, IceState, KeyFrameKind, LayerCaps, Layers, PreviewFrame, PreviewTap, Stats, open_in_call,
+};
 pub use error::Error;
 pub use mic::{MicEvent, MicOpened, MicOpus, MicParams, MicSession, MicStats};
 pub use params::{AudioParams, Degrade, E2eeParams, KEY_LEN, OpenParams, Opened, SourceBinding, VideoCodec, VideoParams};

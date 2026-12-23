@@ -1,11 +1,10 @@
-// Local synthetic test-source & optional IVF clip feeder for scorecard verification (Ruling 67).
+// Local synthetic test-source for scorecard verification.
 //
 // Stamps true 90 kHz RTP timestamps `(n * 90_000 / fps) as u32`, 32-bit frame-number +
 // bitwise-complement cells (matching Phase 0 / n2 spike verification geometry), and either
 // 8 BT.709 limited-range 75% colour bars or a crisp high-contrast code/text legibility grid.
 
 use std::{
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -218,15 +217,14 @@ fn draw_text_legibility_pattern(
     }
 }
 
-/// Configuration for the local synthetic / clip test source.
+/// Configuration for the local synthetic test source.
 #[derive(Clone, Debug)]
-pub struct TestSourceSpec<'a> {
+pub struct TestSourceSpec {
     pub tiles: usize,
     pub fps: f64,
     pub width: u32,
     pub height: u32,
     pub text_pattern: bool,
-    pub clip: Option<&'a Path>,
 }
 
 /// Active handle for the local test-source pipeline (presenter + producer threads).
@@ -241,7 +239,7 @@ impl TestSourceRun {
         device: GpuDevice,
         output: Box<dyn FrameOutput<DecodedFrame>>,
         on_feedback: impl FnOnce(Arc<dyn PresentationFeedback>),
-        spec: TestSourceSpec<'_>,
+        spec: TestSourceSpec,
     ) -> Result<(Self, Vec<SinkId>), String> {
         let TestSourceSpec {
             tiles,
@@ -249,7 +247,6 @@ impl TestSourceRun {
             width,
             height,
             text_pattern,
-            clip,
         } = spec;
         let epoch = Instant::now();
         let sync = SyncInputs {
@@ -263,13 +260,6 @@ impl TestSourceRun {
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
         let mut sinks = Vec::with_capacity(tiles);
-
-        if let Some(clip_path) = clip {
-            tracing::info!(
-                clip = %clip_path.display(),
-                "test-source clip flag provided; using stamped synthetic generator for deterministic cells"
-            );
-        }
 
         for idx in 0..tiles {
             let sink = SinkId(100 + idx as u64);

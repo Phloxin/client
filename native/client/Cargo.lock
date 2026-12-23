@@ -5066,11 +5066,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pylon-call-api"
+version = "0.1.0"
+dependencies = [
+ "pylon-video-output",
+ "pylon-voice-signal",
+ "serde",
+]
+
+[[package]]
 name = "pylon-call-core"
 version = "0.1.0"
 dependencies = [
  "audio-capture-core",
  "futures-util",
+ "pylon-call-api",
  "pylon-media",
  "pylon-video-count",
  "pylon-video-output",
@@ -5091,6 +5101,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "pylon-client"
+version = "0.1.0"
+
+[[package]]
+name = "pylon-client-host"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "libc",
+ "pylon-call-core",
+ "pylon-video-layer",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "pylon-client-state"
+version = "0.1.0"
+
+[[package]]
 name = "pylon-e2ee"
 version = "0.1.0"
 dependencies = [
@@ -5108,13 +5142,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pylon-global-keys"
+version = "0.1.0"
+
+[[package]]
 name = "pylon-media"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
+ "async-io",
+ "audio-capture-core",
  "ffmpeg-sys-next",
+ "futures-util",
  "getrandom 0.3.4",
  "libc",
  "opusic-sys",
+ "pipewire",
  "pylon-e2ee",
  "pylon-video-output",
  "rtrb",
@@ -5132,8 +5175,8 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
- "libc",
  "pylon-call-core",
+ "pylon-client-host",
  "pylon-media",
  "pylon-video-layer",
  "pylon-video-output",
@@ -5145,6 +5188,10 @@ dependencies = [
  "tracing-subscriber",
  "windows",
 ]
+
+[[package]]
+name = "pylon-ui"
+version = "0.1.0"
 
 [[package]]
 name = "pylon-video-count"

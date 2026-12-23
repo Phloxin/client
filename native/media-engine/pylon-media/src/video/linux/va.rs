@@ -129,20 +129,24 @@ const VA_SURFACE_ATTRIB_SETTABLE: u32 = 2;
 const VA_GENERIC_VALUE_TYPE_POINTER: i32 = 3;
 
 /// A modifier list handed to the driver and the attribute that points at it, in one allocation
-/// so that the pointers into it stay where they are.
+/// so that the pointers into it stay where they are. The attribute comes first: a frames context's
+/// pointer to it is the pointer to the request.
 #[cfg(feature = "decode")]
+#[repr(C)]
 struct ModifierRequest {
-    modifiers: Box<[u64]>,
-    list: VaDrmFormatModifierList,
     attribute: [VaSurfaceAttrib; 1],
+    list: VaDrmFormatModifierList,
+    modifiers: Box<[u64]>,
 }
 
 /// Frees a `ModifierRequest` with the frames context it belongs to.
 #[cfg(feature = "decode")]
 unsafe extern "C" fn free_modifier_request(frames: *mut ff::AVHWFramesContext) {
-    // SAFETY: the context's user_opaque is the request `ask_modifiers` gave it, freed once here.
+    // SAFETY: FFmpeg calls this with the context's VA-API part still there, whose attributes are
+    // the start of the request `ask_modifiers` gave it, freed once here.
     unsafe {
-        let request = std::mem::replace(&mut (*frames).user_opaque, std::ptr::null_mut());
+        let hw = (*frames).hwctx as *mut ff::AVVAAPIFramesContext;
+        let request = std::mem::replace(&mut (*hw).attributes, std::ptr::null_mut());
         if !request.is_null() {
             drop(Box::from_raw(request as *mut ModifierRequest));
         }
@@ -153,20 +157,21 @@ unsafe extern "C" fn free_modifier_request(frames: *mut ff::AVHWFramesContext) {
 /// one of `modifiers` (DRM format modifiers; 0 is LINEAR). FFmpeg copies the attribute but not the
 /// list it points at, and reads it at every surface it makes, as long as anything (a pool, a
 /// decoder) can still make one from the context: so the list is the context's own, freed with its
-/// last reference.
+/// last reference. The context's `user_opaque` is left to the caller, who may number it there.
 ///
 /// # Safety
-/// `frames` is a VA-API frames context, not initialised, whose `user_opaque` and `free` are unset.
+/// `frames` is a VA-API frames context, not initialised, whose attributes and `free` are unset, and
+/// whose attributes nothing sets later.
 #[cfg(feature = "decode")]
 pub(crate) unsafe fn ask_modifiers(frames: *mut ff::AVHWFramesContext, modifiers: &[u64]) {
     let mut request = Box::new(ModifierRequest {
-        modifiers: modifiers.into(),
-        list: VaDrmFormatModifierList { count: modifiers.len() as u32, modifiers: std::ptr::null_mut() },
         attribute: [VaSurfaceAttrib {
             kind: VA_SURFACE_ATTRIB_DRM_FORMAT_MODIFIERS,
             flags: VA_SURFACE_ATTRIB_SETTABLE,
             value: VaGenericValue { kind: VA_GENERIC_VALUE_TYPE_POINTER, value: VaValue { p: std::ptr::null_mut() } },
         }],
+        list: VaDrmFormatModifierList { count: modifiers.len() as u32, modifiers: std::ptr::null_mut() },
+        modifiers: modifiers.into(),
     });
     request.list.modifiers = request.modifiers.as_mut_ptr();
     request.attribute[0].value.value.p = (&mut request.list as *mut VaDrmFormatModifierList).cast();
@@ -174,9 +179,8 @@ pub(crate) unsafe fn ask_modifiers(frames: *mut ff::AVHWFramesContext, modifiers
     // free callback takes it back.
     unsafe {
         let hw = (*frames).hwctx as *mut ff::AVVAAPIFramesContext;
-        (*hw).attributes = request.attribute.as_mut_ptr().cast();
+        (*hw).attributes = Box::into_raw(request).cast();
         (*hw).nb_attributes = 1;
-        (*frames).user_opaque = Box::into_raw(request).cast();
         (*frames).free = Some(free_modifier_request);
     }
 }

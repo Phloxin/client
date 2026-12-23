@@ -1,8 +1,9 @@
 // The video pipeline's Windows half: raw frames as BGRA D3D11 textures on one device, our own
-// D3D11 video processor, libavcodec's Quick Sync or NVENC encoder, the pattern producer's upload,
-// and with the `capture` feature Windows Graphics Capture (`capture/`). With `decode` the decoder's
-// D3D11 device (device.rs) and the shareable textures its pictures are handed out in (textures.rs);
-// a build with `decode` and without `encode` has only those.
+// D3D11 video processor, libavcodec's Quick Sync, NVENC or AMF encoder, the pattern producer's upload,
+// a share's choice between them and the encoder on the CPU, for which pictures are read back
+// (`share.rs`, `readback.rs`), and with the `capture` feature Windows Graphics Capture (`capture/`).
+// With `decode` the decoder's D3D11 device (device.rs) and the shareable textures its pictures are
+// handed out in (textures.rs); a build with `decode` and without `encode` has only those.
 
 #[cfg(feature = "capture")]
 pub mod capture;
@@ -15,6 +16,10 @@ mod encoder;
 mod pattern;
 #[cfg(feature = "encode")]
 mod preview;
+#[cfg(feature = "encode")]
+mod readback;
+#[cfg(feature = "encode")]
+pub mod share;
 #[cfg(feature = "decode")]
 pub(super) mod textures;
 
@@ -70,7 +75,7 @@ impl RawFrame for D3d11Frame {
 }
 
 /// The pattern source of the protocol: a test pattern through the hardware encoder, with the flash
-/// from `flash`'s epoch on when it is given. H264 only: there is no AV1 encoder on Windows.
+/// from `flash`'s epoch on when it is given. H264 only.
 #[cfg(feature = "encode")]
 #[allow(clippy::too_many_arguments)]
 pub fn pattern_source(
@@ -104,7 +109,8 @@ pub fn pattern_source(
     Ok(Box::new(VideoPipeline::new(producer, encoder)))
 }
 
-/// The encoders here are H264's, Constrained Baseline or High.
+/// The encoders here are H264's, Constrained Baseline or High. (AMD's for AV1 is a share's to ask
+/// for.)
 #[cfg(feature = "encode")]
 pub(crate) fn refuse_other_than_h264(codec: crate::VideoCodec) -> Result<(), Error> {
     match codec {

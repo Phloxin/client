@@ -7,8 +7,9 @@ use std::{collections::HashMap, process::ExitCode, time::Duration};
 use audio_capture_core::{DeviceInfo, DeviceList, list_devices, watch_devices};
 use pylon_media::audio::PcmAudioSource;
 use pylon_voice_audio::{
-    AudioConfig, AudioEvent, ChainReport, Device, EchoReference, Feeder, LoopbackNote, MicConfig,
-    PlayoutConfig, ReopenNote, ReopenState, Settings, Speaking, StageState, StageStates,
+    AudioConfig, AudioEvent, ChainReport, Device, DeviceLists, DeviceState,
+    Devices as AudioBackend, EchoReference, Feeder, InputMode, LoopbackNote, MicConfig, MicLevel,
+    PlayoutConfig, Profile, ReopenNote, ReopenState, Settings, Speaking, StageState, StageStates,
     StreamEvent, StreamFigures, VoiceAudio, Way,
 };
 use pylon_voice_capture::db_of_level;
@@ -26,28 +27,47 @@ pub struct MicSetup<'a> {
     pub reference: EchoReference,
 }
 
+/// The captured microphone: the source a microphone session encodes, the chain's speaking state,
+/// and a wake-up on each change of `(sound, talking)`.
+pub type OpenedMic = (PcmAudioSource, Speaking, UnboundedReceiver<(bool, bool)>);
+
 /// The devices of a run, and what the session takes from them.
 pub struct Opened {
     pub audio: VoiceAudio,
     /// The playback's network end, with a speaker.
     pub feeder: Option<Feeder>,
-    /// The device events to print.
+    /// The device events (`DeviceList`, `Device`, `Stream`, `Reopen`, `MicLevel`, `Chain`, etc.).
     pub notes: UnboundedReceiver<AudioEvent>,
-    /// The captured microphone: the source a microphone session encodes, the chain's speaking
-    /// state, and a wake-up on each change of it.
-    pub mic: Option<(PcmAudioSource, Speaking, UnboundedReceiver<bool>)>,
+    /// The captured microphone, if requested.
+    pub mic: Option<OpenedMic>,
 }
 
 /// Opens the output on `speaker` and the microphone on `mic` (device ids, or "default"), either
-/// or both, the microphone with its processing, fed the far end when there is an output. A device
-/// named by id that goes is waited for (no default stands in). An error is a device that cannot
-/// be opened.
+/// or both, in the background with `fallback_to_default: true` so missing or unplugged devices
+/// never block join or terminate a call.
 pub fn open(
     mic: Option<MicSetup>,
     speaker: Option<&str>,
     volume: f32,
     gains: HashMap<u64, f32>,
 ) -> Result<Opened, String> {
+    open_on(AudioBackend::Os, mic, false, speaker, volume, gains)
+}
+
+/// `open` on the devices of `backend`; `muted`, nothing the microphone captures is handed on, from
+/// its first block.
+pub(crate) fn open_on(
+    backend: AudioBackend,
+    mic: Option<MicSetup>,
+    muted: bool,
+    speaker: Option<&str>,
+    volume: f32,
+    gains: HashMap<u64, f32>,
+) -> Result<Opened, String> {
+    let initial_channels = mic.as_ref().map_or(1, |m| match m.settings.profile {
+        Profile::Speech => 1,
+        Profile::HiFi => 2,
+    });
     let input = mic.map(|setup| {
         let mut settings = setup.settings;
         // The canceller's reference: there is none without an output.
@@ -59,50 +79,37 @@ pub fn open(
             device: Device::parse(setup.device),
             settings,
             reference: setup.reference,
-            muted: false,
+            muted,
         }
     });
     let has_mic = input.is_some();
-    let mic_device = input.as_ref().map(|mic| mic.device.to_string());
-    let (audio, feeder, events) = VoiceAudio::open(AudioConfig {
-        input,
-        output: Device::parse(speaker.unwrap_or("default")),
-        open_output: speaker.is_some(),
-        playout: PlayoutConfig::default(),
-        volume,
-        gains,
-        fallback_to_default: false,
-    })?;
-    // A device that did not open at the start ends the run before it joins.
-    if has_mic && audio.input_device().is_none() {
-        return Err(format!(
-            "the microphone {} did not open",
-            mic_device.as_deref().unwrap_or("default")
-        ));
-    }
-    if speaker.is_some() && !audio.output_open() {
-        return Err(format!(
-            "the speaker {} did not open",
-            speaker.unwrap_or("default")
-        ));
-    }
+    let (audio, feeder, events) = VoiceAudio::open_in_background(
+        AudioConfig {
+            input,
+            output: Device::parse(speaker.unwrap_or("default")),
+            open_output: speaker.is_some(),
+            playout: PlayoutConfig::default(),
+            volume,
+            gains,
+            fallback_to_default: true,
+        },
+        backend,
+    )?;
     let (notes_tx, notes) = unbounded_channel();
     let (speaking_tx, speaking) = unbounded_channel();
     std::thread::Builder::new()
         .name("pylon-voice-cli devices".into())
         .spawn(move || {
-            let mut sound = false;
+            let mut last_speaking = (false, false);
             while let Ok(event) = events.recv() {
                 let sent = match event {
-                    // The session reads the state itself; it is woken for a change of it.
-                    AudioEvent::MicSpeaking { sound: now, .. } => {
-                        if now == std::mem::replace(&mut sound, now) {
+                    AudioEvent::MicSpeaking { sound, talking } => {
+                        let now = (sound, talking);
+                        if now == std::mem::replace(&mut last_speaking, now) {
                             continue;
                         }
                         speaking_tx.send(now).is_ok()
                     }
-                    // The session prints nothing for these.
-                    AudioEvent::MicLevel(_) | AudioEvent::Device { .. } => continue,
                     event => notes_tx.send(event).is_ok(),
                 };
                 if !sent {
@@ -112,8 +119,7 @@ pub fn open(
         })
         .map_err(|error| format!("device thread: {error}"))?;
     let mic = if has_mic {
-        // The microphone session here always encodes speech, mono.
-        let source = audio.encoder_source(1)?;
+        let source = audio.encoder_source(initial_channels)?;
         let state = audio.speaking().ok_or("no microphone chain")?;
         Some((source, state, speaking))
     } else {
@@ -125,6 +131,148 @@ pub fn open(
         notes,
         mic,
     })
+}
+
+/// Human-readable device lifecycle notice forwarded to UI hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceNotice {
+    DeviceState {
+        way: Way,
+        state: DeviceState,
+        id: Option<String>,
+        name: Option<String>,
+    },
+    Reopen(ReopenNote),
+    Stream {
+        way: Way,
+        event: StreamEvent,
+        name: Option<String>,
+    },
+    EchoReference(LoopbackNote),
+}
+
+/// Standalone "Test Mic" handle usable outside of any voice call.
+///
+/// Opens the microphone and output in the background with `fallback_to_default: true`, routes
+/// processed audio to the output when `set_monitor(true)` is enabled, and streams live `MicLevel`
+/// and `DeviceLists` updates. Dropping it stops the devices cleanly.
+pub struct MicTestHandle {
+    audio: VoiceAudio,
+    _feeder: Feeder,
+    levels: UnboundedReceiver<MicLevel>,
+    devices: UnboundedReceiver<DeviceLists>,
+}
+
+impl MicTestHandle {
+    pub fn start(
+        input_device: Device,
+        output_device: Device,
+        settings: Settings,
+        reference: EchoReference,
+        volume: f32,
+    ) -> Result<Self, String> {
+        Self::start_with_backend(
+            input_device,
+            output_device,
+            settings,
+            reference,
+            volume,
+            AudioBackend::Os,
+        )
+    }
+
+    pub fn start_with_backend(
+        input_device: Device,
+        output_device: Device,
+        settings: Settings,
+        reference: EchoReference,
+        volume: f32,
+        backend: AudioBackend,
+    ) -> Result<Self, String> {
+        let (audio, feeder, events) = VoiceAudio::open_in_background(
+            AudioConfig {
+                input: Some(MicConfig {
+                    device: input_device,
+                    settings,
+                    reference,
+                    muted: false,
+                }),
+                output: output_device,
+                open_output: false,
+                playout: PlayoutConfig::default(),
+                volume,
+                gains: HashMap::new(),
+                fallback_to_default: true,
+            },
+            backend,
+        )?;
+        let (levels_tx, levels) = unbounded_channel();
+        let (devices_tx, devices) = unbounded_channel();
+        std::thread::Builder::new()
+            .name("pylon-mic-test events".into())
+            .spawn(move || {
+                while let Ok(ev) = events.recv() {
+                    match ev {
+                        AudioEvent::MicLevel(level) => {
+                            if levels_tx.send(level).is_err() {
+                                break;
+                            }
+                        }
+                        AudioEvent::DeviceList(list) => {
+                            let _ = devices_tx.send(DeviceLists::from(&list));
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .map_err(|err| format!("mic test thread: {err}"))?;
+        Ok(Self {
+            audio,
+            _feeder: feeder,
+            levels,
+            devices,
+        })
+    }
+
+    pub fn set_monitor(&self, on: bool) {
+        self.audio.set_monitor(on);
+    }
+
+    pub fn set_input_device(&self, device: Device) {
+        self.audio.set_input_device(device);
+    }
+
+    pub fn set_output_device(&self, device: Device) {
+        self.audio.set_output_device(device);
+    }
+
+    pub fn set_settings(&self, settings: Settings) {
+        self.audio.set_settings(settings);
+    }
+
+    pub fn set_echo_reference(&self, reference: EchoReference) {
+        self.audio.set_echo_reference(reference);
+    }
+
+    pub fn set_input_mode(&self, mode: InputMode) {
+        self.audio.set_input_mode(mode);
+    }
+
+    pub fn set_ptt_active(&self, active: bool) {
+        self.audio.set_ptt_active(active);
+    }
+
+    pub fn levels_rx(&mut self) -> &mut UnboundedReceiver<MicLevel> {
+        &mut self.levels
+    }
+
+    pub fn devices_rx(&mut self) -> &mut UnboundedReceiver<DeviceLists> {
+        &mut self.devices
+    }
+
+    pub fn stop(mut self) {
+        self.audio.stop();
+    }
 }
 
 // ─── Lines ───────────────────────────────────────────────────────
@@ -689,5 +837,33 @@ mod tests {
         assert_eq!(line["gate_threshold_level"], 15.0);
         assert_eq!(line["gate_threshold_app_figure"], -35.0);
         assert_eq!(line["gate_threshold_dbfs"], -51.75);
+    }
+
+    #[tokio::test]
+    async fn mic_test_handle_streams_levels_and_toggles_monitor_and_ptt_outside_a_call() {
+        let mut handle = MicTestHandle::start_with_backend(
+            Device::Id(pylon_voice_audio::TEST_TONE.into()),
+            Device::Id(pylon_voice_audio::TEST_OUTPUT.into()),
+            Settings::default(),
+            EchoReference::Own,
+            1.0,
+            AudioBackend::Test,
+        )
+        .unwrap();
+        handle.set_monitor(true);
+        handle.set_input_mode(InputMode::PushToTalk);
+        handle.set_ptt_active(false);
+        // Meter keeps delivering MicLevel even when PTT is released and monitor is active.
+        let level = tokio::time::timeout(Duration::from_secs(3), handle.levels_rx().recv())
+            .await
+            .expect("MicLevel must arrive within 3 s")
+            .expect("level channel open");
+        assert!(
+            level.input_level > 0.0,
+            "test tone should register on meter"
+        );
+        handle.set_ptt_active(true);
+        handle.set_monitor(false);
+        handle.stop();
     }
 }

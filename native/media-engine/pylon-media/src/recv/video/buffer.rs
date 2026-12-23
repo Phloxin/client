@@ -153,19 +153,38 @@ impl PacketBuffer {
         if first == next {
             self.next = Some(next + 1);
             let packet = self.held.pop_first().map(|(_, packet)| Next::Packet(packet));
-            // The outage is over once nothing after it is missing.
-            if self.held.first_key_value().is_none_or(|(&first, _)| first == next + 1) {
-                self.outage_from = None;
-            }
+            self.end_outage_if_whole();
             return packet;
         }
         self.outage_from.get_or_insert(next);
         if self.held.len() > MAX_HELD || self.deadline().is_some_and(|deadline| now >= deadline) {
             self.next = Some(first);
-            self.outage_from = None;
+            self.end_outage_if_whole();
             return Some(Next::Gap { lost: first - next, next: first });
         }
         None
+    }
+
+    /// The outage is over once nothing is missing any more among what is held. Until then the node may
+    /// still be resending it at its pace, whatever of it came meanwhile.
+    fn end_outage_if_whole(&mut self) {
+        let whole = match (self.next, self.held.last_key_value()) {
+            (Some(next), Some((&last, _))) => last - next + 1 == self.held.len() as u64,
+            _ => true,
+        };
+        if whole {
+            self.outage_from = None;
+        }
+    }
+
+    /// How long a single missing packet is waited for.
+    pub fn single_wait(&self) -> Duration {
+        self.wait.of(0)
+    }
+
+    /// Whether packets are held behind a missing one, once `pop` has nothing more to hand on.
+    pub fn holds_behind_a_gap(&self) -> bool {
+        !self.held.is_empty()
     }
 
     /// When the missing packet at the head is given up; `None` when nothing is missing.
@@ -278,10 +297,11 @@ mod tests {
             buffer.push(packet(seq, at(500.0 + (seq - 52) as f64)));
         }
         let mut last = 0.0;
-        for k in 0..50u64 {
-            last = 521.0 + 5.0 * (k / 2 * 2) as f64;
-            out.extend(drain(&mut buffer, at(last)));
-            buffer.push(packet(2 + k, at(last)));
+        for pair in 0..25u64 {
+            last = 521.0 + 10.0 * pair as f64;
+            // Both of a pair are in the worker's queue when it wakes: it takes the two, then looks.
+            buffer.push(packet(2 + 2 * pair, at(last)));
+            buffer.push(packet(3 + 2 * pair, at(last)));
             out.extend(drain(&mut buffer, at(last)));
         }
         let gaps: Vec<i64> = out.iter().copied().filter(|n| *n < 0).collect();
@@ -301,13 +321,17 @@ mod tests {
         let mut out = drain(&mut buffer, at(0.0));
         buffer.push(packet(122, at(500.0)));
         let mut deadline_before_the_gap = None;
-        for k in 0..120u64 {
-            let resent = 521.0 + 10.0 * (k / 2) as f64;
+        for pair in 0..60u64 {
+            let resent = 521.0 + 10.0 * pair as f64;
             if !out.iter().any(|n| *n < 0) {
                 deadline_before_the_gap = buffer.deadline();
             }
-            out.extend(drain(&mut buffer, at(resent)));
-            buffer.push(packet(2 + k, at(resent)));
+            // The worker's own timer, when it ends before the pair comes.
+            if let Some(deadline) = buffer.deadline().filter(|deadline| *deadline <= at(resent)) {
+                out.extend(drain(&mut buffer, deadline));
+            }
+            buffer.push(packet(2 + 2 * pair, at(resent)));
+            buffer.push(packet(3 + 2 * pair, at(resent)));
             out.extend(drain(&mut buffer, at(resent)));
         }
         let taken = out.iter().filter(|n| **n > 1 && **n < 122).count();
@@ -319,6 +343,93 @@ mod tests {
         assert_eq!(deadline_before_the_gap, Some(at(900.0)));
         let gap_at = out.iter().position(|n| *n < 0).unwrap();
         assert_eq!(out[gap_at - 1], 77);
+    }
+
+    /// `missing` packets lost in one blackout at round trip `rtt` (ms), nine after them, and the
+    /// node's resends two every 10 ms from the reorder hold and a round trip after the first of the
+    /// nine. The pairs `together` names are both in the queue when the worker looks; it looks between
+    /// the packets of the others. With `twice` each resent packet comes a second time at once. The
+    /// missing packets handed on, and the gaps given up.
+    fn blackout(rtt: u64, missing: u64, together: impl Fn(u64) -> bool, twice: bool) -> (usize, Vec<i64>) {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let mut buffer = PacketBuffer::with_wait(repair_wait(Some(Duration::from_millis(rtt))));
+        buffer.push(packet(1, at(0)));
+        let mut out = drain(&mut buffer, at(0));
+        let after = 2 + missing;
+        for n in 0..9 {
+            buffer.push(packet(after + n, at(500 + n)));
+            out.extend(drain(&mut buffer, at(500 + n)));
+        }
+        for pair in 0..missing.div_ceil(2) {
+            let now = at(520 + rtt + 10 * pair);
+            if let Some(deadline) = buffer.deadline().filter(|deadline| *deadline <= now) {
+                out.extend(drain(&mut buffer, deadline));
+            }
+            for seq in (2 + 2 * pair..4 + 2 * pair).filter(|seq| *seq < after) {
+                buffer.push(packet(seq, now));
+                if twice {
+                    assert!(!buffer.push(packet(seq, now)), "{seq} taken twice");
+                }
+                if !together(pair) {
+                    out.extend(drain(&mut buffer, now));
+                }
+            }
+            out.extend(drain(&mut buffer, now));
+        }
+        let repaired = out.iter().filter(|n| (2..after as i64).contains(*n)).count();
+        (repaired, out.into_iter().filter(|n| *n < 0).collect())
+    }
+
+    #[test]
+    fn every_packet_of_a_blackout_is_repaired_whichever_resent_pairs_are_taken_from_the_queue_together() {
+        type Together = fn(u64) -> bool;
+        let cases: [(&str, u64, u64, Together); 7] = [
+            ("none together", 1, 50, |_| false),
+            ("every pair together", 1, 50, |_| true),
+            ("only the 9th pair together", 1, 50, |pair| pair == 8),
+            ("every 4th pair together", 1, 50, |pair| pair % 4 == 3),
+            ("every pair together, a 30 ms round trip", 30, 50, |_| true),
+            ("every pair together, 20 missing", 1, 20, |_| true),
+            ("every pair together, 10 missing", 1, 10, |_| true),
+        ];
+        let mut wrong = Vec::new();
+        for (what, rtt, missing, together) in cases {
+            for twice in [false, true] {
+                let got = blackout(rtt, missing, together, twice);
+                println!("{what}, each resent {}: repaired {} of {missing}, given up {:?}", if twice { "twice" } else { "once" }, got.0, got.1);
+                if got != (missing as usize, vec![]) {
+                    wrong.push((what, twice, got));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn the_wait_of_an_outage_goes_on_past_a_packet_of_it_that_came_and_ends_with_its_last_hole() {
+        // 2 to 19 and 21 to 51 missing, 20 between them not. The first hole repaired a pair at a time,
+        // the second still has its place in the same outage: its last packet is waited for 91 + 49 * 5 ms.
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let mut buffer = PacketBuffer::with_wait(repair_wait(Some(Duration::from_millis(1))));
+        for seq in [1, 20, 52] {
+            buffer.push(packet(seq, ms(0)));
+        }
+        let mut out = drain(&mut buffer, ms(0));
+        for first in (2..52u64).step_by(2) {
+            let now = ms(21 + 5 * (first - 2));
+            for seq in [first, first + 1] {
+                buffer.push(packet(seq, now));
+            }
+            out.extend(drain(&mut buffer, now));
+        }
+        assert_eq!(out, (1..=52).collect::<Vec<i64>>());
+        assert_eq!(buffer.deadline(), None);
+        // All of it came: the next missing packet is the first of its own outage.
+        buffer.push(packet(54, ms(400)));
+        assert_eq!(drain(&mut buffer, ms(400)), Vec::<i64>::new());
+        assert_eq!(buffer.deadline(), Some(ms(491)));
     }
 
     #[test]

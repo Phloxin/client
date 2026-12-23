@@ -6,15 +6,24 @@ They were built without --enable-gpl and without --enable-nonfree. pylon-media-h
 dynamically and loads them from this folder (its run path is $ORIGIN); they may be replaced by a
 compatible build.
 
-The build carries one patch, ffmpeg-vaapi-rate-change.patch (a changed bit rate, rate control
-buffer or frame rate reaches an open VA-API encoder, and a `filler` option). The source is the
+The build carries two patches: ffmpeg-vaapi-rate-change.patch (a changed bit rate, rate control
+buffer or frame rate reaches an open VA-API encoder, and a `filler` option) and
+ffmpeg-openh264-reconfig.patch (a changed bit rate or frame rate reaches an open libopenh264
+encoder, and its usage_type and scene_change_detect options). The source is the
 release tarball https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
-(SHA-256 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e) with that patch
-applied. The patch, and the recipe that configures and builds it (linux/ffmpeg-build.sh), are in
+(SHA-256 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e) with those patches
+applied. The patches, and the recipe that configures and builds it (linux/ffmpeg-build.sh), are in
 the Pylon client's repository under native/media-engine/: https://github.com/Phloxin/client
 
-Linked statically into libavcodec: the dav1d AV1 decoder 1.5.3 (BSD 2-clause, dav1d-COPYING in
-licenses/), built from https://downloads.videolan.org/pub/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz
-(SHA-256 732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011) by the same recipe.
-Nothing else is linked into the libraries. libva, libdrm and the C library they use are the
-system's own.
+Linked statically into libavcodec, with their licence texts in licenses/:
+- the dav1d AV1 decoder 1.5.3 (BSD 2-clause, dav1d-COPYING), built from
+  https://downloads.videolan.org/pub/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz
+  (SHA-256 732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011) by the same recipe;
+- the H264 encoder OpenH264 2.7.0 (BSD 2-clause, openh264-LICENSE), built from
+  https://github.com/cisco/openh264/archive/refs/tags/v2.7.0.tar.gz
+  (SHA-256 5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d) by the same recipe,
+  with the parts of GCC's C++ runtime it uses (libstdc++ and libgcc, GPL with the GCC Runtime
+  Library Exception).
+Nothing else is linked into the libraries. The NVENC and NVDEC interface headers of
+nv-codec-headers 12.1.14.0 (MIT, nv-codec-headers-LICENSE) are compiled in. libva, libdrm, the C
+library and NVIDIA's driver are the system's own.

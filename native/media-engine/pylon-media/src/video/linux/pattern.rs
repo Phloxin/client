@@ -8,7 +8,7 @@ use ffmpeg_sys_next as ff;
 use super::{DmaBufFrame, va};
 use crate::{
     Error,
-    source::{SourceControl, frame_time, wait_until},
+    source::{SourceControl, wait_until},
     video::{
         FrameProducer, Produced,
         ffi::{self, Buffer, Frame, check},
@@ -120,8 +120,10 @@ impl FrameProducer for PatternProducer {
     type Frame = DmaBufFrame;
     // On its own clock: it waits for its next frame whatever `until` says.
     fn next_frame(&mut self, control: &SourceControl, _until: Instant) -> Result<Produced<DmaBufFrame>, Error> {
-        let (start, first) = *self.start.get_or_insert_with(|| self.drawing.frame_clock(Instant::now()));
-        let at = frame_time(start, first + self.frame, self.fps);
+        let now = Instant::now();
+        let (start, first) = *self.start.get_or_insert_with(|| self.drawing.frame_clock(now));
+        let (frame, at) = self.drawing.advance_slot(start, first, self.frame, now);
+        self.frame = frame;
         if !wait_until(at, control) {
             return Ok(Produced::End);
         }

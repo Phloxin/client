@@ -8,6 +8,10 @@
 //   Tier 2: BGRA composition swap chain + ID3D11VideoProcessorBlt;
 //   Tier 3: BGRA composition swap chain + build-time precompiled HLSL NV12->BGRA pixel shader.
 //
+// A tile that is not visible is neither rendered nor presented: its sink's newest picture is kept
+// and shown as soon as the tile is seen again. A picture shown is let go at once: every tier copies
+// it into a back buffer of its own.
+//
 // Resize commit synchronization (Ruling 84): grow commits immediately during `place()`; shrink
 // defers `dcomp.Commit()` until `commit_deferred()` runs right after GPUI's `window.present()`.
 
@@ -26,11 +30,11 @@ use std::{
 use pylon_media::{
     SinkId,
     video::{
-        decode::{D3d11DeviceAccess, DecodeAdapter, GpuDevice, SurfaceLayout},
+        decode::{D3d11DeviceAccess, DecodeAdapter, GpuDevice, Nv12PlanesRef, SurfaceLayout},
         present::{DisplaySample, PresentationFeedback, PresentationFlags, PresentedFrame},
     },
 };
-use pylon_video_output::Rect;
+use pylon_video_output::{BufferKey, Rect};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use windows::{
     Win32::{
@@ -41,14 +45,15 @@ use windows::{
                 D3D11_SRV_DIMENSION_TEXTURE2D, D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
             },
             Direct3D11::{
-                D3D11_BIND_CONSTANT_BUFFER, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
-                D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+                D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 D3D11_MAP_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
                 D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
                 D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV,
                 D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE_ADDRESS_CLAMP,
-                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
                 D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
                 D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
@@ -58,7 +63,8 @@ use windows::{
                 ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView,
                 ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
                 ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-                ID3D11VideoProcessorEnumerator,
+                ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+                ID3D11VideoProcessorOutputView,
             },
             DirectComposition::{
                 DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCompositionCreateDevice,
@@ -72,9 +78,9 @@ use windows::{
                     DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
                     DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_RATIONAL,
-                    DXGI_SAMPLE_DESC,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
+                    DXGI_FORMAT_R8G8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
                 },
                 CreateDXGIFactory1, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
                 DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_FRAME_STATISTICS,
@@ -93,8 +99,9 @@ use windows::{
 use windows_numerics::Matrix3x2;
 
 use crate::{
-    FaultInjection, PlatformLayer, PresentTier, TileId, TilePlacement, VideoLayerConfig,
-    VideoLayerError, VideoLayerStats,
+    Due, FaultInjection, NewestPictures, PerTile, PlatformLayer, PresentTier, TileId,
+    TilePlacement, TileView, Unshown, VideoLayerConfig, VideoLayerError, VideoLayerStats,
+    ViewCache,
     color::{ColorMatrix, ColorRange, ResolvedColor, resolve_color, yuv_to_rgb_rows},
     layout::{PhysicalRect, clamp_source_crop, fit_picture, is_shrink, snap_physical},
     stats::AtomicStats,
@@ -103,6 +110,9 @@ use crate::{
 const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 0x0003;
 const CONTEXT_LOCK_TIMEOUT: Duration = Duration::from_millis(15);
 const CONTEXT_STUCK_THRESHOLD: Duration = Duration::from_millis(500);
+/// When a kept picture that found the swap chain or the context busy is tried again. Nothing else
+/// may ever come for its tile, so it is not dropped as one in a stream is.
+const KEPT_PICTURE_RETRY: Duration = Duration::from_millis(5);
 
 const VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12_vs.dxbc"));
 const PS_2D_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12_ps_2d.dxbc"));
@@ -115,7 +125,43 @@ enum Msg {
     },
     SinkRemoved(SinkId),
     InjectFault(FaultInjection),
+    /// A tile came, went or became visible: there may be a picture to show or a chain to drop.
+    TilesChanged,
     Shutdown,
+}
+
+/// A composition surface handle, closed when it is dropped.
+struct SurfaceHandle {
+    handle: HANDLE,
+    stats: Arc<AtomicStats>,
+}
+
+// SAFETY: a kernel handle may be used and closed on any thread.
+unsafe impl Send for SurfaceHandle {}
+
+impl SurfaceHandle {
+    fn create(stats: &Arc<AtomicStats>) -> windows::core::Result<SurfaceHandle> {
+        // SAFETY: plain call; the handle is owned from here on.
+        let handle =
+            unsafe { DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, None)? };
+        stats.surface_handles_open.fetch_add(1, Ordering::Relaxed);
+        Ok(SurfaceHandle {
+            handle,
+            stats: stats.clone(),
+        })
+    }
+}
+
+impl Drop for SurfaceHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and closed once.
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+        self.stats
+            .surface_handles_open
+            .fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[repr(C)]
@@ -129,6 +175,8 @@ struct HlslParams {
 }
 
 struct TileVisual {
+    /// Never the same for two tiles of the layer, those of one id included.
+    instance: u64,
     visual: IDCompositionVisual,
     clip: IDCompositionRectangleClip,
     placement: Option<TilePlacement>,
@@ -136,6 +184,14 @@ struct TileVisual {
     content_size: Option<(u32, u32)>,
     last_visible: Option<Rect>,
     has_content: bool,
+}
+
+impl TileVisual {
+    /// Whether the interface shows the tile.
+    fn seen(&self) -> bool {
+        self.placement
+            .is_some_and(|p| p.visible && p.rect.width > 0.0 && p.rect.height > 0.0)
+    }
 }
 
 struct Shared {
@@ -146,7 +202,10 @@ struct Shared {
     sink_to_tile: HashMap<SinkId, TileId>,
     tile_to_sink: HashMap<TileId, SinkId>,
     pending_shrink_commit: bool,
-    handles_to_close: Vec<HANDLE>,
+    /// Tiles made so far.
+    instances: u64,
+    /// Of the chains there were at the end, for after the composition is gone.
+    handles_to_close: Vec<SurfaceHandle>,
 }
 
 // SAFETY: DirectComposition COM interfaces are serialized by `Mutex<Shared>`.
@@ -172,7 +231,7 @@ impl Shared {
     /// Explicit Phase 0 verified teardown order: detach visuals, detach root from target,
     /// drop root and target, commit and release `IDCompositionDevice` (freeing the HWND's
     /// lower-slot target so recovery `CreateTargetForHwnd(hwnd, false)` succeeds), then
-    /// `CloseHandle` all composition surface handles.
+    /// close the composition surface handles the presentation thread left at its end.
     fn release_composition(&mut self) {
         for (_, tv) in std::mem::take(&mut self.tiles) {
             // SAFETY: detach content and visual before releasing root/target.
@@ -199,14 +258,20 @@ impl Shared {
             }
             drop(dcomp);
         }
-        for handle in self.handles_to_close.drain(..) {
-            if !handle.is_invalid() {
-                // SAFETY: owned surface handles from DCompositionCreateSurfaceHandle.
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-            }
+        self.handles_to_close.clear();
+    }
+
+    fn view(&self, sink: SinkId) -> TileView {
+        let tile = self.sink_to_tile.get(&sink);
+        match tile.and_then(|tile| self.tiles.get(tile)) {
+            // Its swap chain keeps the picture shown last, hidden or not.
+            Some(t) if t.seen() => TileView::Seen { empty: false },
+            _ => TileView::Unseen,
         }
+    }
+
+    fn instance(&self, tile: TileId) -> Option<u64> {
+        self.tiles.get(&tile).map(|t| t.instance)
     }
 
     fn ensure_tile(&mut self, tile: TileId) -> windows::core::Result<&mut TileVisual> {
@@ -226,6 +291,7 @@ impl Shared {
                     root.AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
                 }
                 TileVisual {
+                    instance: self.instances,
                     visual,
                     clip,
                     placement: None,
@@ -235,6 +301,7 @@ impl Shared {
                     has_content: false,
                 }
             };
+            self.instances += 1;
             self.tiles.insert(tile, tv);
         }
         Ok(self.tiles.get_mut(&tile).expect("tile just inserted"))
@@ -247,7 +314,7 @@ impl Shared {
         let Some(p) = t.placement else {
             return Ok(false);
         };
-        if !p.visible || p.rect.width <= 0.0 || p.rect.height <= 0.0 {
+        if !t.seen() {
             let zero_clip = t.last_phys.is_some();
             // SAFETY: collapse clip to empty rectangle so hidden tile shows nothing.
             unsafe {
@@ -500,6 +567,7 @@ impl WindowsVideoLayer {
                 sink_to_tile: HashMap::new(),
                 tile_to_sink: HashMap::new(),
                 pending_shrink_commit: false,
+                instances: 0,
                 handles_to_close: Vec::new(),
             }))
         };
@@ -561,11 +629,17 @@ impl PlatformLayer for WindowsVideoLayer {
             s.sink_to_tile.remove(&old_sink);
         }
         s.sink_to_tile.insert(sink, tile);
+        drop(s);
+        // Its newest picture may have come before its tile.
+        let _ = self.tx.send(Msg::TilesChanged);
     }
 
     fn unbind_tile(&self, tile: TileId) {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         s.remove_tile(tile);
+        drop(s);
+        // Its swap chain goes with it.
+        let _ = self.tx.send(Msg::TilesChanged);
     }
 
     fn place(&self, tile: TileId, placement: TilePlacement) {
@@ -576,7 +650,9 @@ impl PlatformLayer for WindowsVideoLayer {
         if tv.placement == Some(placement) {
             return;
         }
+        let was_seen = tv.seen();
         tv.placement = Some(placement);
+        let unhidden = tv.seen() && !was_seen;
         match s.apply_tile_visual(tile) {
             Ok(true) => {
                 // Shrinking: defer dcomp.Commit() until after GPUI's window.present() (Ruling 84).
@@ -591,6 +667,10 @@ impl PlatformLayer for WindowsVideoLayer {
                 self.stats
                     .set_last_error(format!("tile visual update failed: {err}"));
             }
+        }
+        drop(s);
+        if unhidden {
+            let _ = self.tx.send(Msg::TilesChanged);
         }
     }
 
@@ -768,27 +848,94 @@ impl HlslResources {
 enum ChainBackend {
     Tier1Nv12 {
         dcomp_surface: IUnknown,
-        surface_handle: HANDLE,
+        // After the surface made from it.
+        surface_handle: SurfaceHandle,
         color: ResolvedColor,
     },
     Tier2BgraVp {
         enumerator: ID3D11VideoProcessorEnumerator,
         processor: ID3D11VideoProcessor,
         color: ResolvedColor,
+        inputs: ViewCache<ID3D11VideoProcessorInputView>,
+        /// Of the back buffer, which is one texture for the swap chain's life.
+        output: Option<ID3D11VideoProcessorOutputView>,
     },
-    Tier3BgraHlsl,
+    Tier3BgraHlsl {
+        inputs: ViewCache<Nv12Views>,
+        output: Option<ID3D11RenderTargetView>,
+    },
 }
 
+/// What the HLSL tier samples a picture's texture through.
+struct Nv12Views {
+    y: ID3D11ShaderResourceView,
+    uv: ID3D11ShaderResourceView,
+    is_array: bool,
+}
+
+/// The textures a tile's pictures in memory go through to the GPU, one after the other.
+struct UploadTextures {
+    size: (u32, u32),
+    staging: ID3D11Texture2D,
+    texture: ID3D11Texture2D,
+}
+
+/// In place of a decoder's texture, the chain's own `UploadTextures`: no pool has generation 0.
+const UPLOADED: BufferKey = BufferKey {
+    pool_generation: 0,
+    surface_id: 0,
+    coded_width: 0,
+    coded_height: 0,
+};
+
 struct TileChain {
+    // Before the backend, whose surface handle it presents to.
     swap: IDXGISwapChain1,
     size: (u32, u32),
     tier: PresentTier,
     backend: ChainBackend,
-    held: Option<PresentedFrame>,
-    staging_nv12: Option<(u32, u32, ID3D11Texture2D)>,
+    upload: Option<UploadTextures>,
     last_stat_present_count: u32,
     last_stat_refresh_count: u32,
     last_stat_sync_qpc: i64,
+}
+
+impl TileChain {
+    fn new(
+        swap: IDXGISwapChain1,
+        size: (u32, u32),
+        tier: PresentTier,
+        backend: ChainBackend,
+    ) -> Self {
+        Self {
+            swap,
+            size,
+            tier,
+            backend,
+            upload: None,
+            last_stat_present_count: 0,
+            last_stat_refresh_count: 0,
+            last_stat_sync_qpc: 0,
+        }
+    }
+
+    /// Whether it can show pictures of `size` in `color`.
+    fn fits(&self, size: (u32, u32), color: ResolvedColor) -> bool {
+        self.size == size
+            && match &self.backend {
+                ChainBackend::Tier1Nv12 { color: own, .. }
+                | ChainBackend::Tier2BgraVp { color: own, .. } => *own == color,
+                ChainBackend::Tier3BgraHlsl { .. } => true,
+            }
+    }
+
+    /// Lets go of everything but the surface handle, which the caller closes later.
+    fn into_handle(self) -> Option<SurfaceHandle> {
+        match self.backend {
+            ChainBackend::Tier1Nv12 { surface_handle, .. } => Some(surface_handle),
+            _ => None,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -816,25 +963,27 @@ fn run_dcomp_loop(
     let mut fail_next_device = false;
     let mut lock_busy_since: Option<Instant> = None;
 
-    let mut chains: HashMap<TileId, TileChain> = HashMap::new();
-    let mut pending: BTreeMap<SinkId, (PresentedFrame, Instant)> = BTreeMap::new();
+    let mut chains: PerTile<TileChain> = PerTile::new();
+    let mut pictures: NewestPictures<PresentedFrame> = NewestPictures::new();
+    let next_due = |pictures: &mut NewestPictures<PresentedFrame>| -> Option<Due> {
+        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let due = pictures.due(Instant::now(), |sink| s.view(sink));
+        due.first().copied()
+    };
+    let mut retry_soon = false;
 
     loop {
-        if pending.is_empty() {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Msg::Frame { frame, handout }) => {
-                    let frame = *frame;
-                    pending.insert(frame.picture.sink, (frame, handout));
-                }
-                Ok(Msg::SinkRemoved(sink)) => {
-                    handle_sink_removed(sink, &shared, &mut chains);
-                    continue;
-                }
-                Ok(Msg::InjectFault(fault)) => {
-                    apply_fault(fault, &mut fail_next_device, &mut forced_tier);
-                    continue;
-                }
-                Ok(Msg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let mut first = None;
+        if next_due(&mut pictures).is_none() {
+            let wait = if retry_soon {
+                KEPT_PICTURE_RETRY
+            } else {
+                Duration::from_millis(50)
+            };
+            match rx.recv_timeout(wait) {
+                Ok(msg) => first = Some(msg),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if retry_soon => retry_soon = false,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // Probe the shared D3D11 context lock while tiles are active so an M20
                     // lock hold triggers recovery after 500 ms even when the hung decoder
@@ -871,22 +1020,27 @@ fn run_dcomp_loop(
         }
 
         let mut shutdown = false;
-        for msg in rx.try_iter() {
+        for msg in first.into_iter().chain(rx.try_iter()) {
             match msg {
                 Msg::Frame { frame, handout } => {
-                    let frame = *frame;
-                    if let Some(_old) = pending.insert(frame.picture.sink, (frame, handout)) {
-                        stats
-                            .frames_dropped_superseded
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
+                    let sink = frame.picture.sink;
+                    let dropped = match pictures.arrived(sink, *frame, handout) {
+                        Some(Unshown::Superseded) => &stats.frames_dropped_superseded,
+                        Some(Unshown::Unseen) => &stats.frames_dropped_unplaced,
+                        None => continue,
+                    };
+                    dropped.fetch_add(1, Ordering::Relaxed);
                 }
                 Msg::SinkRemoved(sink) => {
-                    pending.remove(&sink);
+                    pictures.remove_sink(sink);
                     handle_sink_removed(sink, &shared, &mut chains);
                 }
                 Msg::InjectFault(fault) => {
                     apply_fault(fault, &mut fail_next_device, &mut forced_tier);
+                }
+                Msg::TilesChanged => {
+                    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    chains.drop_gone(|tile| s.instance(tile));
                 }
                 Msg::Shutdown => {
                     shutdown = true;
@@ -897,6 +1051,14 @@ fn run_dcomp_loop(
         if shutdown {
             break;
         }
+        if dev.is_unusable() {
+            set_recovery(&recovery_reason, &stats, "D3D11 device lost or stuck");
+            break;
+        }
+        let Some(Due { sink, handout }) = next_due(&mut pictures) else {
+            continue;
+        };
+        let kept = handout.is_none();
 
         if fail_next_device {
             set_recovery(
@@ -906,23 +1068,13 @@ fn run_dcomp_loop(
             );
             break;
         }
-        if dev.is_unusable() {
-            set_recovery(&recovery_reason, &stats, "D3D11 device lost or stuck");
-            break;
-        }
-
-        let Some((sink, (frame, handout))) = pending.pop_first() else {
-            continue;
-        };
-
-        let tile_id = {
+        let tile = {
             let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            s.sink_to_tile.get(&sink).copied()
+            let tile = s.sink_to_tile.get(&sink).copied();
+            tile.and_then(|tile| Some((tile, s.instance(tile)?)))
         };
-        let Some(tile_id) = tile_id else {
-            stats
-                .frames_dropped_unplaced
-                .fetch_add(1, Ordering::Relaxed);
+        // Gone since it was looked at: the picture is kept for the next one.
+        let (Some((tile_id, instance)), Some(frame)) = (tile, pictures.picture(sink)) else {
             continue;
         };
 
@@ -934,6 +1086,7 @@ fn run_dcomp_loop(
             stats
                 .frames_dropped_stale_device
                 .fetch_add(1, Ordering::Relaxed);
+            pictures.finish(sink);
             continue;
         }
 
@@ -941,73 +1094,93 @@ fn run_dcomp_loop(
         let vis = frame.picture.visible;
         if coded_w == 0 || coded_h == 0 || vis.width == 0 || vis.height == 0 {
             stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+            pictures.finish(sink);
             continue;
         }
         let out_size = ((coded_w + 1) & !1, (coded_h + 1) & !1);
         let color = resolve_color(frame.picture.color, coded_h);
 
-        let want_recreate = chains.get(&tile_id).is_none_or(|c| {
-            c.size != out_size
-                || forced_tier.is_some_and(|ft| ft != c.tier)
-                || matches!(&c.backend, ChainBackend::Tier1Nv12 { color: cc, .. } if *cc != color)
-                || matches!(&c.backend, ChainBackend::Tier2BgraVp { color: cc, .. } if *cc != color)
-        });
-
-        // If size/tier/color changed, create the new swap chain, render the FIRST frame into it,
-        // and swap visual content atomically before dropping the old chain (zero black flash).
-        if want_recreate {
-            let Some(dcomp) = ({
-                let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                s.dcomp.clone()
-            }) else {
-                break;
-            };
-            let new_chain = create_tile_chain(
-                dev.device(),
-                &dcomp,
-                &factory2,
-                factory_media.as_ref(),
-                video_dev.as_ref(),
-                hlsl.as_ref(),
-                out_size,
-                color,
-                forced_tier,
-                &mut tier1_disabled,
-                &mut tier2_disabled,
-            );
-            let mut new_chain = match new_chain {
-                Ok(c) => c,
-                Err(err) => {
-                    stats.frames_failed.fetch_add(1, Ordering::Relaxed);
-                    stats.set_last_error(format!("create swap chain: {err}"));
-                    if dev.is_unusable() {
-                        set_recovery(
-                            &recovery_reason,
-                            &stats,
-                            "D3D11 device lost during swap-chain creation",
-                        );
-                        break;
+        // If size, tier or colour changed, a new swap chain is made, the picture rendered into it,
+        // and the visual's content swapped before the old chain is dropped (zero black flash).
+        let current = chains
+            .get_mut(tile_id, instance)
+            .filter(|c| c.fits(out_size, color) && forced_tier.is_none_or(|ft| ft == c.tier));
+        let mut new_chain = None;
+        let chain = match current {
+            Some(chain) => chain,
+            None => {
+                let Some(dcomp) = ({
+                    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    s.dcomp.clone()
+                }) else {
+                    break;
+                };
+                let made = create_tile_chain(
+                    dev.device(),
+                    &dcomp,
+                    &factory2,
+                    factory_media.as_ref(),
+                    video_dev.as_ref(),
+                    hlsl.as_ref(),
+                    out_size,
+                    color,
+                    forced_tier,
+                    &mut tier1_disabled,
+                    &mut tier2_disabled,
+                    &stats,
+                );
+                match made {
+                    Ok(made) => new_chain.insert(made),
+                    Err(err) => {
+                        stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+                        stats.set_last_error(format!("create swap chain: {err}"));
+                        if dev.is_unusable() {
+                            set_recovery(
+                                &recovery_reason,
+                                &stats,
+                                "D3D11 device lost during swap-chain creation",
+                            );
+                            break;
+                        }
+                        pictures.finish(sink);
+                        continue;
                     }
+                }
+            }
+        };
+
+        let outcome = render_and_present(
+            &dev,
+            chain,
+            frame,
+            video_dev.as_ref(),
+            hlsl.as_ref(),
+            color,
+            &mut lock_busy_since,
+            &stats,
+            &mut tier2_disabled,
+        );
+        if matches!(outcome, PresentOutcome::Presented) {
+            stats.set_tier(chain.tier);
+            stats.count_shown(kept);
+            // A kept picture's time to its display is mostly the time its tile was hidden.
+            if let Some(handout) = handout {
+                report_dxgi_feedback(chain, hwnd, sink, frame.frame, handout, qpc_freq, &feedback);
+            }
+        }
+        match outcome {
+            PresentOutcome::Presented => {
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if s.instance(tile_id) != Some(instance) {
+                    // The tile went meanwhile: the picture is kept for the sink's next one.
                     continue;
                 }
-            };
-
-            let render_res = render_and_present(
-                &dev,
-                &mut new_chain,
-                &frame,
-                video_dev.as_ref(),
-                hlsl.as_ref(),
-                color,
-                &mut lock_busy_since,
-                &stats,
-                &mut tier2_disabled,
-            );
-            match render_res {
-                PresentOutcome::Presented => {
-                    // Atomically bind new chain/surface to visual and commit.
-                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Ok(tv) = s.ensure_tile(tile_id) {
+                // Let go at once: the copy into the back buffer comes before anything the decoder
+                // does to the surface afterwards, on the one immediate context both use.
+                pictures.finish(sink);
+                if let Some(new_chain) = new_chain {
+                    // Atomically bind the new chain/surface to the visual and commit.
+                    if let Some(tv) = s.tiles.get_mut(&tile_id) {
                         // SAFETY: COM calls on our visual and swap chain / dcomp surface.
                         let set_res = unsafe {
                             match &new_chain.backend {
@@ -1025,106 +1198,24 @@ fn run_dcomp_loop(
                             s.commit();
                         }
                     }
-                    if let Some(old_chain) = chains.insert(tile_id, new_chain) {
-                        retire_chain(old_chain, &mut s);
-                    }
+                    let old = chains.insert(tile_id, instance, new_chain);
                     drop(s);
-
-                    if let Some(chain) = chains.get_mut(&tile_id) {
-                        stats.set_tier(chain.tier);
-                        stats.frames_presented.fetch_add(1, Ordering::Relaxed);
-                        report_dxgi_feedback(
-                            chain,
-                            hwnd,
-                            sink,
-                            frame.frame,
-                            handout,
-                            qpc_freq,
-                            &feedback,
-                        );
-                        chain.held = Some(frame);
-                    }
-                }
-                PresentOutcome::Busy => {
-                    stats.frames_dropped_busy.fetch_add(1, Ordering::Relaxed);
-                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    retire_chain(new_chain, &mut s);
-                }
-                PresentOutcome::LockTimeout { stuck } => {
-                    stats
-                        .frames_dropped_lock_busy
-                        .fetch_add(1, Ordering::Relaxed);
-                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    retire_chain(new_chain, &mut s);
-                    if stuck {
-                        dev.mark_stuck();
-                        set_recovery(
-                            &recovery_reason,
-                            &stats,
-                            "D3D11 context lock busy >= 500 ms",
-                        );
-                        break;
-                    }
-                }
-                PresentOutcome::DeviceLost(msg) => {
-                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    retire_chain(new_chain, &mut s);
-                    set_recovery(&recovery_reason, &stats, msg);
-                    break;
-                }
-                PresentOutcome::RetryNextTier => {
-                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    retire_chain(new_chain, &mut s);
-                    pending.insert(sink, (frame, handout));
-                }
-                PresentOutcome::Failed(msg) => {
-                    stats.frames_failed.fetch_add(1, Ordering::Relaxed);
-                    stats.set_last_error(msg);
-                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    retire_chain(new_chain, &mut s);
-                }
-            }
-            continue;
-        }
-
-        let Some(chain) = chains.get_mut(&tile_id) else {
-            continue;
-        };
-        match render_and_present(
-            &dev,
-            chain,
-            &frame,
-            video_dev.as_ref(),
-            hlsl.as_ref(),
-            color,
-            &mut lock_busy_since,
-            &stats,
-            &mut tier2_disabled,
-        ) {
-            PresentOutcome::Presented => {
+                    drop(old);
+                } else if let Some(tv) = s.tiles.get_mut(&tile_id)
+                    && tv.last_visible != Some(vis)
                 {
-                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(tv) = s.tiles.get_mut(&tile_id)
-                        && tv.last_visible != Some(vis)
-                    {
-                        tv.last_visible = Some(vis);
-                        let _ = s.apply_tile_visual(tile_id);
-                        s.commit();
-                    }
+                    tv.last_visible = Some(vis);
+                    let _ = s.apply_tile_visual(tile_id);
+                    s.commit();
                 }
-                stats.set_tier(chain.tier);
-                stats.frames_presented.fetch_add(1, Ordering::Relaxed);
-                report_dxgi_feedback(chain, hwnd, sink, frame.frame, handout, qpc_freq, &feedback);
-                chain.held = Some(frame);
             }
-            PresentOutcome::Busy => {
-                stats.frames_dropped_busy.fetch_add(1, Ordering::Relaxed);
-            }
-            PresentOutcome::LockTimeout { stuck } => {
-                stats
-                    .frames_dropped_lock_busy
-                    .fetch_add(1, Ordering::Relaxed);
-                if stuck {
+            PresentOutcome::Busy | PresentOutcome::LockTimeout { .. } => {
+                let dropped = match outcome {
+                    PresentOutcome::Busy => &stats.frames_dropped_busy,
+                    _ => &stats.frames_dropped_lock_busy,
+                };
+                if matches!(outcome, PresentOutcome::LockTimeout { stuck: true }) {
+                    dropped.fetch_add(1, Ordering::Relaxed);
                     dev.mark_stuck();
                     set_recovery(
                         &recovery_reason,
@@ -1133,26 +1224,33 @@ fn run_dcomp_loop(
                     );
                     break;
                 }
+                if kept {
+                    pictures.postpone(sink, Some(Instant::now() + KEPT_PICTURE_RETRY));
+                    retry_soon = true;
+                } else {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    pictures.finish(sink);
+                }
             }
             PresentOutcome::DeviceLost(msg) => {
                 set_recovery(&recovery_reason, &stats, msg);
                 break;
             }
+            // The picture stays due, for a chain of the next tier.
             PresentOutcome::RetryNextTier => {
-                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(old) = chains.remove(&tile_id) {
-                    retire_chain(old, &mut s);
+                if new_chain.is_none() {
+                    drop(chains.remove(tile_id));
                 }
-                pending.insert(sink, (frame, handout));
             }
             PresentOutcome::Failed(msg) => {
                 stats.frames_failed.fetch_add(1, Ordering::Relaxed);
                 stats.set_last_error(msg);
+                pictures.finish(sink);
             }
         }
     }
 
-    // Teardown: detach all tile content and hand handles to Shared so Shared::drop closes them
+    // Teardown: detach all tile content and hand the handles to Shared, which closes them
     // strictly after dcomp.Commit() and dcomp release.
     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
     for tv in s.tiles.values_mut() {
@@ -1162,28 +1260,14 @@ fn run_dcomp_loop(
         }
         tv.has_content = false;
     }
-    for (_, chain) in chains.drain() {
-        retire_chain(chain, &mut s);
-    }
+    let handles: Vec<SurfaceHandle> = chains.drain().filter_map(TileChain::into_handle).collect();
+    s.handles_to_close.extend(handles);
     s.commit();
+    drop(s);
+    tracing::info!(stats = ?stats.snapshot(), "the video layer's thread ends");
 }
 
-fn retire_chain(chain: TileChain, shared: &mut Shared) {
-    let handle = match chain.backend {
-        ChainBackend::Tier1Nv12 { surface_handle, .. } => Some(surface_handle),
-        _ => None,
-    };
-    drop(chain);
-    if let Some(h) = handle {
-        shared.handles_to_close.push(h);
-    }
-}
-
-fn handle_sink_removed(
-    sink: SinkId,
-    shared: &Arc<Mutex<Shared>>,
-    chains: &mut HashMap<TileId, TileChain>,
-) {
+fn handle_sink_removed(sink: SinkId, shared: &Arc<Mutex<Shared>>, chains: &mut PerTile<TileChain>) {
     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&tile_id) = s.sink_to_tile.get(&sink) {
         if let Some(tv) = s.tiles.get_mut(&tile_id) {
@@ -1194,10 +1278,9 @@ fn handle_sink_removed(
             tv.has_content = false;
             tv.content_size = None;
         }
-        if let Some(old) = chains.remove(&tile_id) {
-            retire_chain(old, &mut s);
-        }
         s.commit();
+        // Not before the visual has let go of its content.
+        drop(chains.remove(tile_id));
     }
 }
 
@@ -1235,6 +1318,7 @@ fn create_tile_chain(
     forced_tier: Option<PresentTier>,
     tier1_disabled: &mut bool,
     tier2_disabled: &mut bool,
+    stats: &Arc<AtomicStats>,
 ) -> Result<TileChain, String> {
     let try_tier1 = match forced_tier {
         Some(PresentTier::WindowsTier1Nv12) => true,
@@ -1242,7 +1326,7 @@ fn create_tile_chain(
         None => !*tier1_disabled,
     };
     if try_tier1 && let Some(fm) = factory_media {
-        match create_tier1_chain(device, dcomp, fm, size, color) {
+        match create_tier1_chain(device, dcomp, fm, size, color, stats) {
             Ok(chain) => return Ok(chain),
             Err(err) => {
                 tracing::warn!(%err, "Tier 1 NV12 composition surface unavailable; falling back to Tier 2");
@@ -1278,6 +1362,7 @@ fn create_tier1_chain(
     factory_media: &IDXGIFactoryMedia,
     size: (u32, u32),
     color: ResolvedColor,
+    stats: &Arc<AtomicStats>,
 ) -> Result<TileChain, String> {
     // Exact Phase 0 empirically verified creation combination (Ruling 87).
     let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -1296,55 +1381,37 @@ fn create_tier1_chain(
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
         Flags: DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO.0 as u32,
     };
-    // SAFETY: COM calls on owned device/factory/dcomp; handle closed on any failure path.
-    unsafe {
-        let handle = DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, None)
-            .map_err(|e| format!("DCompositionCreateSurfaceHandle: {e}"))?;
-        let swap = match factory_media.CreateSwapChainForCompositionSurfaceHandle(
-            device,
-            Some(handle),
-            &desc,
-            None,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = CloseHandle(handle);
-                return Err(format!("CreateSwapChainForCompositionSurfaceHandle: {e}"));
-            }
-        };
-        let dcomp_surface = match dcomp.CreateSurfaceFromHandle(handle) {
-            Ok(s) => s,
-            Err(e) => {
-                drop(swap);
-                let _ = CloseHandle(handle);
-                return Err(format!("CreateSurfaceFromHandle: {e}"));
-            }
-        };
-        let cs_res = swap
-            .cast::<IDXGISwapChain3>()
-            .and_then(|s3| s3.SetColorSpace1(dxgi_ycbcr_color_space(color)));
-        if let Err(e) = cs_res {
-            drop(dcomp_surface);
-            drop(swap);
-            let _ = CloseHandle(handle);
-            return Err(format!("SetColorSpace1(NV12): {e}"));
-        }
-        Ok(TileChain {
-            swap,
-            size,
-            tier: PresentTier::WindowsTier1Nv12,
-            backend: ChainBackend::Tier1Nv12 {
-                dcomp_surface,
-                surface_handle: handle,
-                color,
-            },
-            held: None,
-            staging_nv12: None,
-            last_stat_present_count: 0,
-            last_stat_refresh_count: 0,
-            last_stat_sync_qpc: 0,
-        })
-    }
+    let surface_handle = SurfaceHandle::create(stats)
+        .map_err(|e| format!("DCompositionCreateSurfaceHandle: {e}"))?;
+    // SAFETY: COM calls on owned device/factory/dcomp and a living handle.
+    let (swap, dcomp_surface) = unsafe {
+        let swap = factory_media
+            .CreateSwapChainForCompositionSurfaceHandle(
+                device,
+                Some(surface_handle.handle),
+                &desc,
+                None,
+            )
+            .map_err(|e| format!("CreateSwapChainForCompositionSurfaceHandle: {e}"))?;
+        let dcomp_surface = dcomp
+            .CreateSurfaceFromHandle(surface_handle.handle)
+            .map_err(|e| format!("CreateSurfaceFromHandle: {e}"))?;
+        swap.cast::<IDXGISwapChain3>()
+            .and_then(|s3| s3.SetColorSpace1(dxgi_ycbcr_color_space(color)))
+            .map_err(|e| format!("SetColorSpace1(NV12): {e}"))?;
+        (swap, dcomp_surface)
+    };
+    let backend = ChainBackend::Tier1Nv12 {
+        dcomp_surface,
+        surface_handle,
+        color,
+    };
+    Ok(TileChain::new(
+        swap,
+        size,
+        PresentTier::WindowsTier1Nv12,
+        backend,
+    ))
 }
 
 fn create_tier2_chain(
@@ -1380,21 +1447,19 @@ fn create_tier2_chain(
         let processor = video_dev
             .CreateVideoProcessor(&enumerator, 0)
             .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
-        Ok(TileChain {
+        let backend = ChainBackend::Tier2BgraVp {
+            enumerator,
+            processor,
+            color,
+            inputs: ViewCache::new(),
+            output: None,
+        };
+        Ok(TileChain::new(
             swap,
             size,
-            tier: PresentTier::WindowsTier2BgraVp,
-            backend: ChainBackend::Tier2BgraVp {
-                enumerator,
-                processor,
-                color,
-            },
-            held: None,
-            staging_nv12: None,
-            last_stat_present_count: 0,
-            last_stat_refresh_count: 0,
-            last_stat_sync_qpc: 0,
-        })
+            PresentTier::WindowsTier2BgraVp,
+            backend,
+        ))
     }
 }
 
@@ -1407,17 +1472,16 @@ fn create_tier3_chain(
     // SAFETY: COM call on owned objects.
     let swap = unsafe { factory2.CreateSwapChainForComposition(device, &desc, None) }
         .map_err(|e| format!("CreateSwapChainForComposition(HLSL): {e}"))?;
-    Ok(TileChain {
+    let backend = ChainBackend::Tier3BgraHlsl {
+        inputs: ViewCache::new(),
+        output: None,
+    };
+    Ok(TileChain::new(
         swap,
         size,
-        tier: PresentTier::WindowsTier3BgraHlsl,
-        backend: ChainBackend::Tier3BgraHlsl,
-        held: None,
-        staging_nv12: None,
-        last_stat_present_count: 0,
-        last_stat_refresh_count: 0,
-        last_stat_sync_qpc: 0,
-    })
+        PresentTier::WindowsTier3BgraHlsl,
+        backend,
+    ))
 }
 
 fn bgra_swap_desc(size: (u32, u32)) -> DXGI_SWAP_CHAIN_DESC1 {
@@ -1457,7 +1521,7 @@ fn render_and_present(
     hlsl: Option<&HlslResources>,
     color: ResolvedColor,
     lock_busy_since: &mut Option<Instant>,
-    _stats: &AtomicStats,
+    stats: &AtomicStats,
     tier2_disabled: &mut bool,
 ) -> PresentOutcome {
     let picture = &frame.picture;
@@ -1468,26 +1532,27 @@ fn render_and_present(
     let locked = dev.try_with_context(CONTEXT_LOCK_TIMEOUT, |ctx| -> Result<(), String> {
         // SAFETY: COM calls executed under the timed immediate-context lock.
         unsafe {
-            let back: ID3D11Texture2D = chain
-                .swap
-                .GetBuffer(0)
-                .map_err(|e| format!("GetBuffer: {e}"))?;
+            let back_buffer = || -> Result<ID3D11Texture2D, String> {
+                let back = chain.swap.GetBuffer(0);
+                back.map_err(|e| format!("GetBuffer: {e}"))
+            };
 
-            // Prepare source (texture, slice) — either direct same-device D3D11 surface or CPU
-            // upload into a reusable NV12 texture for degraded software mode.
-            let owned_upload: Option<ID3D11Texture2D>;
-            let (src_tex, src_slice) = if let Some((tex, slice, _)) = d3d_src {
-                (tex, slice)
+            // The source: the decoder's surface on this device, or the chain's own texture that a
+            // picture in memory (degraded software mode) is uploaded into.
+            let (src_tex, src_slice, src_key) = if let Some((tex, slice, _)) = d3d_src {
+                (tex, slice, picture.surface.buffer_key())
             } else if let Some(planes) = cpu_src {
-                let uploaded = upload_cpu_nv12(dev.device(), ctx, chain, coded_w, coded_h, planes)?;
-                owned_upload = Some(uploaded);
-                (owned_upload.as_ref().unwrap(), 0)
+                let size = (coded_w, coded_h);
+                let tex =
+                    upload_cpu_nv12(dev.device(), ctx, &mut chain.upload, size, planes, stats)?;
+                (tex, 0, UPLOADED)
             } else {
                 return Err("frame has neither D3D11 texture nor CPU planes".into());
             };
 
-            match &chain.backend {
+            match &mut chain.backend {
                 ChainBackend::Tier1Nv12 { .. } => {
+                    let back = back_buffer()?;
                     let src_box = D3D11_BOX {
                         left: 0,
                         top: 0,
@@ -1512,7 +1577,10 @@ fn render_and_present(
                     enumerator,
                     processor,
                     color,
+                    inputs,
+                    output,
                 } => {
+                    let (enumerator, processor) = (&*enumerator, &*processor);
                     let vdev = video_dev.ok_or_else(|| "missing ID3D11VideoDevice".to_string())?;
                     let vctx: ID3D11VideoContext1 = ctx
                         .cast()
@@ -1540,62 +1608,44 @@ fn render_and_present(
                     };
                     vctx.VideoProcessorSetStreamSourceRect(processor, 0, true, Some(&src_rect));
 
-                    let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                        FourCC: 0,
-                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                            Texture2D: D3D11_TEX2D_VPIV {
-                                MipSlice: 0,
-                                ArraySlice: src_slice,
-                            },
-                        },
+                    let in_view = inputs
+                        .of_picture(src_key, || {
+                            stats.views_created.fetch_add(1, Ordering::Relaxed);
+                            vp_input_view(vdev, enumerator, src_tex, src_slice)
+                        })
+                        .map_err(|e| format!("VPIV_FALLBACK:{e}"))?
+                        .clone();
+                    let out_view = match output {
+                        Some(view) => &*view,
+                        None => {
+                            stats.views_created.fetch_add(1, Ordering::Relaxed);
+                            &*output.insert(vp_output_view(vdev, enumerator, &back_buffer()?)?)
+                        }
                     };
-                    let mut in_view = None;
-                    vdev.CreateVideoProcessorInputView(
-                        src_tex,
-                        enumerator,
-                        &in_desc,
-                        Some(&mut in_view),
-                    )
-                    .map_err(|e| format!("VPIV_FALLBACK:{e}"))?;
-
-                    let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                            Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                        },
-                    };
-                    let mut out_view = None;
-                    vdev.CreateVideoProcessorOutputView(
-                        &back,
-                        enumerator,
-                        &out_desc,
-                        Some(&mut out_view),
-                    )
-                    .map_err(|e| format!("VPOV: {e}"))?;
-                    let out_view = out_view.unwrap();
 
                     let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                         Enable: BOOL::from(true),
-                        pInputSurface: std::mem::ManuallyDrop::new(in_view),
+                        pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
                         ..Default::default()
                     }];
-                    let blt = vctx.VideoProcessorBlt(processor, &out_view, 0, &streams);
+                    let blt = vctx.VideoProcessorBlt(processor, out_view, 0, &streams);
                     std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
                     blt.map_err(|e| format!("VideoProcessorBlt: {e}"))
                 }
-                ChainBackend::Tier3BgraHlsl => {
+                ChainBackend::Tier3BgraHlsl { inputs, output } => {
                     let hlsl = hlsl.ok_or_else(|| "missing HLSL resources".to_string())?;
-                    draw_hlsl_nv12(
-                        dev.device(),
-                        ctx,
-                        hlsl,
-                        src_tex,
-                        src_slice,
-                        &back,
-                        chain.size,
-                        color,
-                    )
+                    let views = inputs.of_picture(src_key, || {
+                        stats.views_created.fetch_add(1, Ordering::Relaxed);
+                        nv12_views(dev.device(), src_tex)
+                    })?;
+                    let target = match output {
+                        Some(view) => &*view,
+                        None => {
+                            stats.views_created.fetch_add(1, Ordering::Relaxed);
+                            &*output.insert(render_target_view(dev.device(), &back_buffer()?)?)
+                        }
+                    };
+                    draw_hlsl_nv12(ctx, hlsl, views, src_slice, target, chain.size, color)
                 }
             }
         }
@@ -1637,63 +1687,17 @@ fn render_and_present(
     PresentOutcome::Presented
 }
 
-unsafe fn upload_cpu_nv12(
+/// An NV12 texture of `size`.
+fn nv12_texture(
     device: &ID3D11Device,
-    ctx: &ID3D11DeviceContext,
-    chain: &mut TileChain,
-    w: u32,
-    h: u32,
-    planes: pylon_media::video::decode::Nv12PlanesRef<'_>,
-) -> Result<ID3D11Texture2D, String> {
-    let reuse = chain
-        .staging_nv12
-        .as_ref()
-        .is_some_and(|(sw, sh, _)| *sw == w && *sh == h);
-    if !reuse {
-        let st_desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        unsafe { device.CreateTexture2D(&st_desc, None, Some(&mut staging)) }
-            .map_err(|e| format!("staging NV12: {e}"))?;
-        chain.staging_nv12 = Some((w, h, staging.unwrap()));
-    }
-    let staging = &chain.staging_nv12.as_ref().unwrap().2;
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { ctx.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)) }
-        .map_err(|e| format!("Map staging NV12: {e}"))?;
-    let pitch = mapped.RowPitch as usize;
-    let total = pitch * (h as usize + h as usize / 2);
-    // SAFETY: mapped staging buffer is `total` writable bytes.
-    let buf = unsafe { std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), total) };
-    let (dst_y, dst_uv) = buf.split_at_mut(pitch * h as usize);
-    let w_us = w as usize;
-    for row in 0..h as usize {
-        dst_y[row * pitch..row * pitch + w_us]
-            .copy_from_slice(&planes.y[row * planes.y_stride..row * planes.y_stride + w_us]);
-    }
-    for row in 0..(h as usize / 2) {
-        dst_uv[row * pitch..row * pitch + w_us]
-            .copy_from_slice(&planes.uv[row * planes.uv_stride..row * planes.uv_stride + w_us]);
-    }
-    unsafe { ctx.Unmap(staging, 0) };
-
-    // Copy into a DEFAULT texture with SHADER_RESOURCE bind flag so Tier 1/2/3 all accept it.
-    let def_desc = D3D11_TEXTURE2D_DESC {
-        Width: w,
-        Height: h,
+    size: (u32, u32),
+    usage: D3D11_USAGE,
+    bind_flags: u32,
+    cpu_access: u32,
+) -> windows::core::Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.0,
+        Height: size.1,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_NV12,
@@ -1701,101 +1705,184 @@ unsafe fn upload_cpu_nv12(
             Count: 1,
             Quality: 0,
         },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: 0,
+        Usage: usage,
+        BindFlags: bind_flags,
+        CPUAccessFlags: cpu_access,
         MiscFlags: 0,
     };
-    let mut gpu_tex = None;
-    unsafe { device.CreateTexture2D(&def_desc, None, Some(&mut gpu_tex)) }
-        .map_err(|e| format!("upload NV12 tex: {e}"))?;
-    let gpu_tex = gpu_tex.unwrap();
-    unsafe { ctx.CopyResource(&gpu_tex, staging) };
-    Ok(gpu_tex)
+    let mut texture = None;
+    // SAFETY: a texture on our own device; the out pointer is a local.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    texture.ok_or_else(|| windows::core::Error::from(E_FAIL))
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_hlsl_nv12(
+/// Uploads a picture in memory into the chain's texture, over the one before: the copy of that one
+/// into its back buffer comes first on the context.
+fn upload_cpu_nv12<'a>(
     device: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
-    hlsl: &HlslResources,
-    src_tex: &ID3D11Texture2D,
-    src_slice: u32,
+    upload: &'a mut Option<UploadTextures>,
+    size: (u32, u32),
+    planes: Nv12PlanesRef<'_>,
+    stats: &AtomicStats,
+) -> Result<&'a ID3D11Texture2D, String> {
+    // A tile's chain is made for one picture size, so this happens once.
+    if upload.as_ref().is_none_or(|u| u.size != size) {
+        stats.views_created.fetch_add(1, Ordering::Relaxed);
+        let staging = nv12_texture(
+            device,
+            size,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_WRITE.0 as u32,
+        )
+        .map_err(|e| format!("staging NV12: {e}"))?;
+        // Bound as a shader resource so that every tier accepts it.
+        let bind_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        let texture = nv12_texture(device, size, D3D11_USAGE_DEFAULT, bind_flags, 0)
+            .map_err(|e| format!("upload NV12 tex: {e}"))?;
+        *upload = Some(UploadTextures {
+            size,
+            staging,
+            texture,
+        });
+    }
+    let UploadTextures {
+        staging, texture, ..
+    } = upload.as_ref().ok_or("no upload texture")?;
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: our own staging texture, on the context whose lock is held.
+    unsafe { ctx.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)) }
+        .map_err(|e| format!("Map staging NV12: {e}"))?;
+    let pitch = mapped.RowPitch as usize;
+    let total = pitch * (h + h / 2);
+    // SAFETY: mapped staging buffer is `total` writable bytes.
+    let buf = unsafe { std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), total) };
+    let (dst_y, dst_uv) = buf.split_at_mut(pitch * h);
+    for row in 0..h {
+        dst_y[row * pitch..row * pitch + w]
+            .copy_from_slice(&planes.y[row * planes.y_stride..row * planes.y_stride + w]);
+    }
+    for row in 0..h / 2 {
+        dst_uv[row * pitch..row * pitch + w]
+            .copy_from_slice(&planes.uv[row * planes.uv_stride..row * planes.uv_stride + w]);
+    }
+    // SAFETY: as mapped above; both textures are of one size and format.
+    unsafe {
+        ctx.Unmap(staging, 0);
+        ctx.CopyResource(texture, staging);
+    }
+    Ok(texture)
+}
+
+fn vp_input_view(
+    device: &ID3D11VideoDevice,
+    enumerator: &ID3D11VideoProcessorEnumerator,
+    texture: &ID3D11Texture2D,
+    slice: u32,
+) -> windows::core::Result<ID3D11VideoProcessorInputView> {
+    let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        FourCC: 0,
+        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_VPIV {
+                MipSlice: 0,
+                ArraySlice: slice,
+            },
+        },
+    };
+    let mut view = None;
+    // SAFETY: a view of a living texture of the same device.
+    unsafe {
+        device.CreateVideoProcessorInputView(texture, enumerator, &desc, Some(&mut view))?;
+    }
+    view.ok_or_else(|| windows::core::Error::from(E_FAIL))
+}
+
+fn vp_output_view(
+    device: &ID3D11VideoDevice,
+    enumerator: &ID3D11VideoProcessorEnumerator,
     back: &ID3D11Texture2D,
+) -> Result<ID3D11VideoProcessorOutputView, String> {
+    let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+        },
+    };
+    let mut view = None;
+    // SAFETY: a view of our own back buffer.
+    unsafe { device.CreateVideoProcessorOutputView(back, enumerator, &desc, Some(&mut view)) }
+        .map_err(|e| format!("VPOV: {e}"))?;
+    view.ok_or_else(|| "VPOV: none was made".into())
+}
+
+fn render_target_view(
+    device: &ID3D11Device,
+    back: &ID3D11Texture2D,
+) -> Result<ID3D11RenderTargetView, String> {
+    let mut view = None;
+    // SAFETY: a view of our own back buffer.
+    unsafe { device.CreateRenderTargetView(back, None, Some(&mut view)) }
+        .map_err(|e| format!("RTV: {e}"))?;
+    view.ok_or_else(|| "RTV: none was made".into())
+}
+
+/// The two planes of an NV12 texture, of every slice of it when it is an array.
+fn nv12_views(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Nv12Views, String> {
+    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: plain query into a local.
+    unsafe { texture.GetDesc(&mut src_desc) };
+    let is_array = src_desc.ArraySize > 1;
+    let view = |plane: &str, format: DXGI_FORMAT| -> Result<ID3D11ShaderResourceView, String> {
+        let desc = if is_array {
+            D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: src_desc.ArraySize,
+                    },
+                },
+            }
+        } else {
+            D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            }
+        };
+        let mut view = None;
+        // SAFETY: a view of a living texture of the same device.
+        unsafe { device.CreateShaderResourceView(texture, Some(&desc), Some(&mut view)) }
+            .map_err(|e| format!("SRV {plane}: {e}"))?;
+        view.ok_or_else(|| format!("SRV {plane}: none was made"))
+    };
+    Ok(Nv12Views {
+        y: view("Y", DXGI_FORMAT_R8_UNORM)?,
+        uv: view("UV", DXGI_FORMAT_R8G8_UNORM)?,
+        is_array,
+    })
+}
+
+unsafe fn draw_hlsl_nv12(
+    ctx: &ID3D11DeviceContext,
+    hlsl: &HlslResources,
+    views: &Nv12Views,
+    src_slice: u32,
+    target: &ID3D11RenderTargetView,
     out_size: (u32, u32),
     color: ResolvedColor,
 ) -> Result<(), String> {
-    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { src_tex.GetDesc(&mut src_desc) };
-    let is_array = src_desc.ArraySize > 1;
-
-    let (y_desc, uv_desc) = if is_array {
-        (
-            D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8_UNORM,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                        FirstArraySlice: 0,
-                        ArraySize: src_desc.ArraySize,
-                    },
-                },
-            },
-            D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8_UNORM,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                        FirstArraySlice: 0,
-                        ArraySize: src_desc.ArraySize,
-                    },
-                },
-            },
-        )
-    } else {
-        (
-            D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8_UNORM,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                    },
-                },
-            },
-            D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8_UNORM,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                    },
-                },
-            },
-        )
-    };
-
-    let mut srv_y: Option<ID3D11ShaderResourceView> = None;
-    let mut srv_uv: Option<ID3D11ShaderResourceView> = None;
-    let mut rtv: Option<ID3D11RenderTargetView> = None;
-    unsafe {
-        device
-            .CreateShaderResourceView(src_tex, Some(&y_desc), Some(&mut srv_y))
-            .map_err(|e| format!("SRV Y: {e}"))?;
-        device
-            .CreateShaderResourceView(src_tex, Some(&uv_desc), Some(&mut srv_uv))
-            .map_err(|e| format!("SRV UV: {e}"))?;
-        device
-            .CreateRenderTargetView(back, None, Some(&mut rtv))
-            .map_err(|e| format!("RTV: {e}"))?;
-    }
-
     let rows = yuv_to_rgb_rows(color);
     let params = HlslParams {
         uv_rect: [0.0, 0.0, 1.0, 1.0],
@@ -1820,12 +1907,12 @@ unsafe fn draw_hlsl_nv12(
             MaxDepth: 1.0,
         };
         ctx.RSSetViewports(Some(&[vp]));
-        ctx.OMSetRenderTargets(Some(&[rtv.clone()]), None);
+        ctx.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
         ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx.VSSetShader(&hlsl.vs, None);
         ctx.VSSetConstantBuffers(0, Some(&[Some(hlsl.cb.clone())]));
         ctx.PSSetShader(
-            if is_array {
+            if views.is_array {
                 &hlsl.ps_array
             } else {
                 &hlsl.ps_2d
@@ -1834,7 +1921,7 @@ unsafe fn draw_hlsl_nv12(
         );
         ctx.PSSetConstantBuffers(0, Some(&[Some(hlsl.cb.clone())]));
         ctx.PSSetSamplers(0, Some(&[Some(hlsl.sampler.clone())]));
-        ctx.PSSetShaderResources(0, Some(&[srv_y, srv_uv]));
+        ctx.PSSetShaderResources(0, Some(&[Some(views.y.clone()), Some(views.uv.clone())]));
         ctx.Draw(3, 0);
         // Unbind SRVs and RTV so FFmpeg's decoder never sees lingering bindings.
         ctx.PSSetShaderResources(0, Some(&[None, None]));
@@ -2109,6 +2196,11 @@ fn create_standalone_device(adapter: &DecodeAdapter) -> windows::core::Result<Pr
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Graphics::{
+        Direct3D::D3D_DRIVER_TYPE_WARP,
+        Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_MAP_READ},
+    };
+
     use super::*;
 
     #[test]
@@ -2157,5 +2249,100 @@ mod tests {
             PS_ARRAY_DXBC.starts_with(b"DXBC"),
             "PS array bytecode must be valid DXBC"
         );
+    }
+
+    /// A device of Windows' software renderer: no GPU is touched.
+    fn warp_device() -> (ID3D11Device, ID3D11DeviceContext) {
+        let (mut device, mut context) = (None, None);
+        // SAFETY: standard device creation into locals.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .unwrap();
+        (device.unwrap(), context.unwrap())
+    }
+
+    /// The first byte of each row of `texture`'s Y plane.
+    fn first_luma_bytes(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        size: (u32, u32),
+    ) -> Vec<u8> {
+        let read_access = D3D11_CPU_ACCESS_READ.0 as u32;
+        let read = nv12_texture(device, size, D3D11_USAGE_STAGING, 0, read_access).unwrap();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: our own textures, of one size and format.
+        unsafe {
+            ctx.CopyResource(&read, texture);
+            ctx.Map(&read, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            let bytes = mapped.pData.cast::<u8>();
+            let rows = 0..size.1 as usize;
+            let luma = rows
+                .map(|row| *bytes.add(row * mapped.RowPitch as usize))
+                .collect();
+            ctx.Unmap(&read, 0);
+            luma
+        }
+    }
+
+    #[test]
+    fn pictures_in_memory_share_one_texture_and_each_copy_of_it_keeps_its_own_picture() {
+        let (device, ctx) = warp_device();
+        let size = (64u32, 36u32);
+        let stats = AtomicStats::default();
+        let mut upload = None;
+        let mut textures = Vec::new();
+        let mut copies = Vec::new();
+        for value in [10u8, 200, 90] {
+            let plane = vec![value; 64 * 36];
+            let planes = Nv12PlanesRef {
+                y: &plane,
+                y_stride: 64,
+                uv: &plane[..64 * 18],
+                uv_stride: 64,
+            };
+            let texture =
+                upload_cpu_nv12(&device, &ctx, &mut upload, size, planes, &stats).unwrap();
+            // What a present does: a copy, after which the texture is written again.
+            let bind_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            let copy = nv12_texture(&device, size, D3D11_USAGE_DEFAULT, bind_flags, 0).unwrap();
+            // SAFETY: our own textures, of one size and format.
+            unsafe { ctx.CopyResource(&copy, texture) };
+            textures.push(texture.as_raw());
+            copies.push((value, copy));
+        }
+        assert!(textures.iter().all(|t| *t == textures[0]));
+        assert_eq!(stats.views_created.load(Ordering::Relaxed), 1);
+        for (value, copy) in copies {
+            assert_eq!(
+                first_luma_bytes(&device, &ctx, &copy, size),
+                vec![value; 36]
+            );
+        }
+    }
+
+    #[test]
+    fn a_surface_handle_is_counted_open_until_it_is_dropped() {
+        let stats = Arc::new(AtomicStats::default());
+        let open = || stats.surface_handles_open.load(Ordering::Relaxed);
+        let first = SurfaceHandle::create(&stats).unwrap();
+        let second = SurfaceHandle::create(&stats).unwrap();
+        assert_eq!(open(), 2);
+        drop(first);
+        assert_eq!(open(), 1);
+        drop(second);
+        assert_eq!(open(), 0);
     }
 }

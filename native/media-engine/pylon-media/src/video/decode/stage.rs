@@ -10,12 +10,17 @@
 //
 // The policy: hardware first when the policy allows it. A hardware decoder that cannot be opened
 // or whose format setup refuses the stream gives way to software at once, which takes the same key
-// picture. One that fails three pictures in a row, or is told to fail by a test hook, gives way
-// from the next key picture. One that does not return within `HARDWARE_DEADLINE` is left behind
-// with its thread, and a new worker goes on in software from the next key picture, on a device
-// opened afresh: the stuck one may hold the device's lock. In software, three failures in a row
-// end the sink (`Decoder`), and so does a decode that does not return within `SOFTWARE_DEADLINE`
-// (`Internal`).
+// picture with a deadline of its own: the first software picture of a very large share takes
+// longer than a hardware decode may. One that fails three pictures in a row, or is told to fail by
+// a test hook, gives way from the next key picture. One that does not return within
+// `HARDWARE_DEADLINE` is left behind with its thread, and a new worker goes on in software from
+// the next key picture, on a device opened afresh: the stuck one may hold the device's lock. In
+// software, three failures in a row end the sink (`Decoder`), and so does a decode that does not
+// return within `SOFTWARE_DEADLINE` (`Internal`).
+//
+// Freeing an NVDEC decoder can take longer than a decode may, and no other is made meanwhile. So such
+// a decoder is freed on a thread of its own wherever it is let go of, and a sink's first picture
+// waits for a free under way before its deadline begins to run (video/linux/nvdec.rs).
 
 use std::{
     collections::VecDeque,
@@ -34,6 +39,8 @@ use super::{
     decoder::{DecodeError, Engine, Output, picture_info, software_decoder},
     surface::{Leases, Nv12Picture, PlaceError, SINK_SURFACES, UploadPool},
 };
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use super::decoder::frames_generation;
 #[cfg(target_os = "linux")]
 use super::surface::VaSurfaceError;
 use crate::{ReceivedFrame, RecvCodec, SinkId, video::present::PictureSender};
@@ -84,7 +91,8 @@ pub struct DecodeStats {
     pub frames_dropped_decode: u64,
     /// Pictures decoded while every lease of the sink was out.
     pub frames_dropped_no_surface: u64,
-    /// Pictures the presenter's queue had no room for: they would be late.
+    /// Pictures that would be late: decoded, but the presenter's queue had no room for them, or the
+    /// GPU device was too busy with others' work to make their surface ready.
     pub frames_dropped_late: u64,
     /// Decode times since the last call (at most the newest 512), an upload into the surface and
     /// the wait for the GPU to finish it included.
@@ -104,8 +112,13 @@ const FAILURES_IN_A_ROW: u32 = 3;
 const NOTHING_IN_A_ROW: u32 = 30;
 /// A hardware decode that has not come back by then gives way to software.
 const HARDWARE_DEADLINE: Duration = Duration::from_millis(250);
-/// A software decode that has not come back by then ends the sink.
+/// A software decode that has not come back by then ends the sink: from the moment software took the
+/// picture over, when hardware gave way at it.
 const SOFTWARE_DEADLINE: Duration = Duration::from_secs(1);
+/// How long a sink's first picture waits for the free of another sink's decoder, which takes up to
+/// about 300 ms with its device: past it the driver hangs, and the sink begins in software.
+#[cfg(target_os = "linux")]
+const FREE_WAIT: Duration = Duration::from_secs(1);
 /// How often the stage looks whether it is to stop, to fail by a test hook, or to tell its wish
 /// for a key picture again, while no picture comes. A picture is taken the moment it comes.
 const TICK: Duration = Duration::from_millis(100);
@@ -373,6 +386,9 @@ impl Run {
             return None;
         }
         let ReceivedFrame { key, rtp_time, capture_time, arrival, layers, data, .. } = frame;
+        // Held until the picture is decoded: its decoder is made within that.
+        #[cfg(target_os = "linux")]
+        let _opening = self.turn_to_open();
         if self.worker.is_none() {
             let fresh = std::mem::take(&mut self.fresh_device);
             match Worker::start(self.sink, self.codec, self.device.clone(), fresh, self.shared.leases.clone(), self.hardware) {
@@ -387,23 +403,24 @@ impl Run {
         let deadline = if hardware_deadline { HARDWARE_DEADLINE } else { SOFTWARE_DEADLINE };
         let worker = self.worker.as_mut()?;
         let layers = layers.into_iter().map(|layer| layer.range).collect();
-        let reply = match worker.decode(Job { data, layers, key, software_only: !self.hardware }, deadline) {
+        let reply = match worker.decode(Job { data, layers, key, software_only: !self.hardware }, self.worker_hardware, deadline) {
             Ok(reply) => reply,
             Err(lost) => {
                 // The worker is stuck or gone: it is left behind with whatever it holds.
                 self.worker = None;
                 #[cfg(target_os = "windows")]
-                if lost == Lost::Stuck && self.device.same_device_direct() {
+                if marks_the_device_stuck(&lost, self.device.same_device_direct()) {
                     self.device.mark_stuck();
                     return Some(End::Failed(DecodeFailure::Surfaces("the GPU device is stuck".into())));
                 }
-                if lost == Lost::Stuck && hardware_deadline {
+                if lost == (Lost::Stuck { in_hardware: true }) && hardware_deadline {
+                    self.shared.tally().dropped_decode += 1;
                     self.fresh_device = true;
                     self.give_up_hardware(format!("a hardware decode did not return within {} ms", HARDWARE_DEADLINE.as_millis()));
                     return None;
                 }
                 return Some(End::Failed(DecodeFailure::Internal(match lost {
-                    Lost::Stuck => format!("a decode did not return within {} s", SOFTWARE_DEADLINE.as_secs()),
+                    Lost::Stuck { .. } => format!("a decode did not return within {} s", SOFTWARE_DEADLINE.as_secs()),
                     Lost::Ended => "the decoder thread ended".into(),
                 })));
             }
@@ -453,6 +470,17 @@ impl Run {
                 tally.dropped_no_surface += 1;
                 None
             }
+            #[cfg(any(target_os = "windows", test))]
+            Done::StillBusy(why) => {
+                // The decoder has the picture, so the ones after it decode on from it: this one alone
+                // is not shown, and no key picture is needed.
+                tracing::debug!(sink = self.sink.0, why, "a decoded picture is dropped: its surface was not ready in time");
+                self.went_through(None);
+                let mut tally = self.shared.tally();
+                tally.decoded += 1;
+                tally.dropped_late += 1;
+                None
+            }
             Done::Nothing if key => {
                 self.shared.tally().dropped_decode += 1;
                 self.failed("a key picture gave no picture".into())
@@ -478,6 +506,27 @@ impl Run {
             }
             Done::Failed(failure) => Some(End::Failed(failure)),
         }
+    }
+
+    /// The sink's turn to make its hardware decoder, which is made with its first picture; none once
+    /// that came out, or in software. Where a free goes on for longer than `FREE_WAIT`, the sink
+    /// begins in software.
+    #[cfg(target_os = "linux")]
+    fn turn_to_open(&mut self) -> Option<crate::video::linux::nvdec::Opening> {
+        let made = self.shared.tally().decoder.as_ref().is_some_and(|decoder| decoder.hardware);
+        if !self.hardware || made {
+            return None;
+        }
+        let began = Instant::now();
+        let opening = self.device.opening(FREE_WAIT);
+        let waited_ms = began.elapsed().as_secs_f64() * 1000.0;
+        if opening.is_none() {
+            tracing::warn!(sink = self.sink.0, waited_ms, "a decoder is still being freed: this one is made in software");
+            self.hardware = false;
+        } else if waited_ms >= 1.0 {
+            tracing::debug!(sink = self.sink.0, waited_ms, "waited for the free of another decoder");
+        }
+        opening
     }
 
     /// A picture fed failed: after three in a row hardware gives way and software ends the sink;
@@ -520,6 +569,14 @@ struct Job {
     software_only: bool,
 }
 
+/// What the worker tells the stage while it has a picture.
+enum Said {
+    /// Software decodes from here: no hardware decoder is in use any more.
+    InSoftware,
+    /// It is done with the picture.
+    Reply(Box<Reply>),
+}
+
 /// What the worker made of a picture, and with what.
 struct Reply {
     done: Done,
@@ -535,6 +592,9 @@ enum Done {
     NoSurface { opened: Option<DecoderInfo> },
     /// The decoder gave no picture for it.
     Nothing,
+    /// Decoded, but the device was busy with others' work for longer than a picture waits for it.
+    #[cfg(any(target_os = "windows", test))]
+    StillBusy(String),
     /// Hardware handed over on a non-key picture: wait for a key picture without charging software
     /// a failure.
     NeedKey,
@@ -558,17 +618,37 @@ struct Picture {
 /// How a worker was lost.
 #[derive(Debug, PartialEq, Eq)]
 enum Lost {
-    /// A decode did not come back by its deadline.
-    Stuck,
+    /// A decode did not come back by its deadline, in a hardware decoder or in software.
+    Stuck { in_hardware: bool },
     /// Its thread ended.
     Ended,
+}
+
+/// Whether a worker lost so leaves the GPU device stuck, on a device the video layer draws with too:
+/// a hardware decode that does not come back may hold the device's lock for good. A software decode
+/// holds nothing of the device, however slow it is.
+#[cfg(any(target_os = "windows", test))]
+fn marks_the_device_stuck(lost: &Lost, same_device_direct: bool) -> bool {
+    same_device_direct && *lost == Lost::Stuck { in_hardware: true }
+}
+
+/// What a decoded hardware picture is that could not be fenced on the device: with the context's lock
+/// never had (`had_the_lock`), others were busy with the device for as long as a picture waits, and
+/// nothing is wrong with the picture or the device. `removed`: why the device is gone, if it is.
+#[cfg(any(target_os = "windows", test))]
+fn not_fenced(had_the_lock: bool, removed: Option<String>, why: String) -> Done {
+    match removed {
+        Some(gone) => Done::Failed(DecodeFailure::Surfaces(gone)),
+        None if had_the_lock => Done::PictureFailed(why),
+        None => Done::StillBusy(why),
+    }
 }
 
 /// The worker thread, as the stage sees it.
 struct Worker {
     sink: SinkId,
     jobs: Sender<Job>,
-    done: Receiver<Reply>,
+    said: Receiver<Said>,
     /// `None` once given up on.
     thread: Option<JoinHandle<()>>,
 }
@@ -576,8 +656,9 @@ struct Worker {
 impl Worker {
     fn start(sink: SinkId, codec: RecvCodec, device: GpuDevice, fresh: bool, leases: Leases, hardware: bool) -> Result<Worker, DecodeFailure> {
         let (jobs, job_rx) = mpsc::channel::<Job>();
-        let (done_tx, done) = mpsc::channel();
+        let (said_tx, said) = mpsc::channel();
         let mut decoding = Decoding {
+            said: said_tx.clone(),
             codec,
             device,
             fresh,
@@ -592,8 +673,6 @@ impl Worker {
             gave_way: None,
             pool: None,
             nv12: None,
-            direct_pool_ptr: 0,
-            direct_pool_gen: 0,
         };
         let thread = std::thread::Builder::new()
             .name(format!("pylon-media decoder {}", sink.0))
@@ -602,52 +681,63 @@ impl Worker {
                     let reply = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoding.decode(job))) {
                         Ok(reply) => reply,
                         Err(_) => {
-                            let _ = done_tx.send(Reply {
+                            let _ = said_tx.send(Said::Reply(Box::new(Reply {
                                 done: Done::Failed(DecodeFailure::Internal("decoder thread panicked".into())),
                                 hardware: false,
                                 gave_way: None,
-                            });
+                            })));
                             return;
                         }
                     };
-                    if done_tx.send(reply).is_err() {
+                    if said_tx.send(Said::Reply(Box::new(reply))).is_err() {
                         return;
                     }
                 }
             })
             .map_err(|e| DecodeFailure::Internal(format!("decoder thread: {e}")))?;
-        Ok(Worker { sink, jobs, done, thread: Some(thread) })
+        Ok(Worker { sink, jobs, said, thread: Some(thread) })
     }
 
-    /// Decodes one picture, waiting for it at most `deadline`.
-    fn decode(&mut self, job: Job, deadline: Duration) -> Result<Reply, Lost> {
+    /// Decodes one picture, waiting for it at most `deadline`; `in_hardware`: its decoder is a
+    /// hardware one, or may become one. When hardware gives way to software meanwhile, software has
+    /// `SOFTWARE_DEADLINE` from then on.
+    fn decode(&mut self, job: Job, mut in_hardware: bool, mut deadline: Duration) -> Result<Reply, Lost> {
         if self.jobs.send(job).is_err() {
             return Err(Lost::Ended);
         }
-        match self.done.recv_timeout(deadline) {
-            Ok(reply) => Ok(reply),
-            Err(RecvTimeoutError::Timeout) => {
-                tracing::error!(sink = self.sink.0, ?deadline, "a decode did not return in time: its thread is left behind");
-                self.thread = None;
-                Err(Lost::Stuck)
+        let mut until = Instant::now() + deadline;
+        loop {
+            match self.said.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Said::Reply(reply)) => return Ok(*reply),
+                Ok(Said::InSoftware) => {
+                    if std::mem::take(&mut in_hardware) {
+                        deadline = SOFTWARE_DEADLINE;
+                        until = Instant::now() + deadline;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    tracing::error!(sink = self.sink.0, ?deadline, in_hardware, "a decode did not return in time: its thread is left behind");
+                    self.thread = None;
+                    return Err(Lost::Stuck { in_hardware });
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(Lost::Ended),
             }
-            Err(RecvTimeoutError::Disconnected) => Err(Lost::Ended),
         }
     }
 
     /// Ends the worker: its thread ends after the decode it is in, if any, and is joined if it
     /// ends within `WORKER_WAIT`.
     fn finish(self) {
-        let Worker { sink, jobs, done, thread } = self;
+        let Worker { sink, jobs, said, thread } = self;
         drop(jobs);
         let Some(thread) = thread else {
             return;
         };
-        // The worker's thread drops its end of `done` when it ends: what is still in it is
+        // The worker's thread drops its end of `said` when it ends: what is still in it is
         // drained, then the disconnection says it has ended.
         let until = Instant::now() + WORKER_WAIT;
         loop {
-            match done.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            match said.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(_) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     let _ = thread.join();
@@ -662,6 +752,11 @@ impl Worker {
     }
 }
 
+/// A hardware picture that is of no frames context a decoder here made: the video layer would take
+/// its surface for another one's.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const NO_GENERATION: &str = "the picture's frames context has no generation";
+
 /// Maximum direct slices leased simultaneously from FFmpeg's D3D11VA decode texture array per
 /// sink (matches `D3D11_SPARE_SURFACES = 4 + 4` in `decoder.rs`, Ruling 87).
 #[cfg(target_os = "windows")]
@@ -669,6 +764,8 @@ const DIRECT_SLICE_LEASES: usize = 4;
 
 /// The worker thread's own: the device, the decoder, and the pool and picture of the size in force.
 struct Decoding {
+    /// Where it tells that software decodes from here on.
+    said: Sender<Said>,
     codec: RecvCodec,
     device: GpuDevice,
     /// The device is to be opened afresh before anything is made on it.
@@ -688,22 +785,9 @@ struct Decoding {
     pool: Option<UploadPool>,
     /// The NV12 picture a decoded one is converted into before its upload, of the pool's size.
     nv12: Option<Nv12Picture>,
-    /// Tracks the current FFmpeg frames context / D3D11 texture array pointer so direct surfaces
-    /// get a fresh `pool_generation` whenever FFmpeg reallocates it.
-    direct_pool_ptr: usize,
-    direct_pool_gen: u64,
 }
 
 impl Decoding {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    fn direct_pool_gen(pool_ptr: &mut usize, pool_gen: &mut u64, ptr: usize) -> u64 {
-        if *pool_gen == 0 || *pool_ptr != ptr {
-            *pool_ptr = ptr;
-            *pool_gen = super::surface::next_pool_generation();
-        }
-        *pool_gen
-    }
-
     fn decode(&mut self, job: Job) -> Reply {
         let done = self.decode_job(&job);
         let hardware = self.engine.as_ref().is_some_and(Engine::is_hardware);
@@ -717,6 +801,7 @@ impl Decoding {
         if let Some(why) = why {
             self.gave_way = Some(why);
         }
+        let _ = self.said.send(Said::InSoftware);
         let engine = Engine::software(self.codec).map_err(DecodeFailure::Decoder)?;
         self.untold = Some(engine.info());
         self.engine = Some(engine);
@@ -725,8 +810,6 @@ impl Decoding {
 
     fn decode_job(&mut self, job: &Job) -> Done {
         let began = Instant::now();
-        #[cfg(test)]
-        super::decoder::test_stall(&self.device);
         if std::mem::take(&mut self.fresh) {
             match self.device.reopen() {
                 Ok(device) => self.device = device,
@@ -795,6 +878,9 @@ impl Decoding {
             };
             decoded = engine.decode(packets());
         }
+        // In the decoder that took the picture, not in one that refused it.
+        #[cfg(test)]
+        super::decoder::test_stall(&self.device);
         // When the decoder returned: on the GPU the picture may still be decoding.
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let out_of_decoder = Instant::now();
@@ -819,11 +905,13 @@ impl Decoding {
             gone().unwrap_or_else(|| if in_hardware { Done::PictureFailed(why) } else { Done::Failed(DecodeFailure::Surfaces(why)) })
         };
         // A picture put into a surface: an importer that kept the surface's keyed mutex fails this
-        // picture alone, in hardware as in software, and so does an upload texture the GPU still
-        // used past the bound of the tries to map it.
+        // picture alone, in hardware as in software. An upload texture the GPU still used past the
+        // bound of the tries to map it costs the picture alone too, and says nothing against it.
         let place_failed = |e: PlaceError| match e {
             #[cfg(target_os = "windows")]
-            PlaceError::KeyHeld(why) | PlaceError::StillBusy(why) => gone().unwrap_or(Done::PictureFailed(why)),
+            PlaceError::KeyHeld(why) => gone().unwrap_or(Done::PictureFailed(why)),
+            #[cfg(target_os = "windows")]
+            PlaceError::StillBusy(why) => gone().unwrap_or(Done::StillBusy(why)),
             PlaceError::Surfaces(e) => surface_failed(e.to_string()),
         };
         match output {
@@ -869,6 +957,13 @@ impl Decoding {
                     Ok(None) => return Done::NoSurface { opened: self.untold.take() },
                     Err(e) => return place_failed(e),
                 };
+                // A fake hardware picture that refers to a frames context is told apart by it, as a
+                // hardware picture is.
+                #[cfg(test)]
+                let surface = match frames_generation(frame) {
+                    Some(generation) => surface.of_generation(generation),
+                    None => surface,
+                };
                 let decoded = Instant::now();
                 Done::Picture(Picture {
                     surface,
@@ -886,6 +981,9 @@ impl Decoding {
                 };
                 let info = picture_info(frame);
                 let visible = super::decoder::visible_part(frame);
+                let Some(generation) = frames_generation(frame) else {
+                    return surface_failed(NO_GENERATION.into());
+                };
                 // The lease holds a reference of its own to the decoder's frame.
                 let leased = match crate::video::ffi::Frame::alloc() {
                     Ok(leased) => leased,
@@ -897,9 +995,7 @@ impl Decoding {
                 }
                 // The export in `from_va` waits for the decode to finish on the GPU: `decoded` is
                 // when the surface is ready to be shown.
-                let frames_ptr = frame.hw_frames_ctx as usize;
-                let pool_gen = Self::direct_pool_gen(&mut self.direct_pool_ptr, &mut self.direct_pool_gen, frames_ptr);
-                let surface = match Surface::from_va(leased, pool_gen, counted, self.device.layout()) {
+                let surface = match Surface::from_va(leased, generation, counted, self.device.layout()) {
                     Ok(surface) => surface,
                     Err(VaSurfaceError::WrongLayout(why)) => return self.wrong_hardware_layout(job, began, why),
                     Err(VaSurfaceError::Export(e)) => return surface_failed(format!("the picture's surface: {e}")),
@@ -908,6 +1004,41 @@ impl Decoding {
                 tracing::trace!(
                     decoder_ms = (out_of_decoder - began).as_secs_f64() * 1000.0,
                     gpu_wait_ms = (decoded - out_of_decoder).as_secs_f64() * 1000.0,
+                    surface = surface.id(),
+                    "hardware picture"
+                );
+                Done::Picture(Picture { surface, visible, color: info.color, decoded, decode_time: decoded - began, opened: self.untold.take() })
+            }
+            #[cfg(target_os = "linux")]
+            Output::Nvdec(frame) => {
+                if self.leases.held() >= self.leases.limit() {
+                    return Done::NoSurface { opened: self.untold.take() };
+                }
+                let info = picture_info(frame);
+                let visible = super::decoder::visible_part(frame);
+                let size = surface_size(frame.width as u32, frame.height as u32);
+                if self.pool.as_ref().is_none_or(|pool| pool.dimensions() != size) {
+                    self.pool = None;
+                    self.nv12 = None;
+                    match UploadPool::sharing(&self.device, size.0, size.1, self.leases.clone()) {
+                        Ok(pool) => self.pool = Some(pool),
+                        Err(e) => return Done::Failed(DecodeFailure::Surfaces(e.to_string())),
+                    }
+                }
+                let Some(pool) = &self.pool else {
+                    return Done::Failed(DecodeFailure::Internal("no pool".into()));
+                };
+                // The copy waits for the decode to finish on the GPU: `decoded` is when the picture
+                // is in memory, ready to be shown.
+                let surface = match pool.copy_out(frame) {
+                    Ok(Some(surface)) => surface,
+                    Ok(None) => return Done::NoSurface { opened: self.untold.take() },
+                    Err(e) => return place_failed(e),
+                };
+                let decoded = Instant::now();
+                tracing::trace!(
+                    decoder_ms = (out_of_decoder - began).as_secs_f64() * 1000.0,
+                    copy_ms = (decoded - out_of_decoder).as_secs_f64() * 1000.0,
                     surface = surface.id(),
                     "hardware picture"
                 );
@@ -930,11 +1061,21 @@ impl Decoding {
                     let Some(counted) = self.leases.take() else {
                         return Done::NoSurface { opened: self.untold.take() };
                     };
+                    let Some(generation) = frames_generation(frame) else {
+                        return surface_failed(NO_GENERATION.into());
+                    };
+                    #[cfg(test)]
+                    hold_the_context_lock_as_told(d3d11);
+                    // Run only under the context's lock: whether it was had.
+                    let mut had_the_lock = false;
                     let fenced = d3d11
-                        .submit_timeout(Duration::from_millis(100), |_| Ok::<(), crate::Error>(()))
+                        .submit_timeout(Duration::from_millis(100), |_| {
+                            had_the_lock = true;
+                            Ok::<(), crate::Error>(())
+                        })
                         .and_then(|val| d3d11.wait(val, &mut self.slice_event.borrow_mut()));
                     if let Err(e) = fenced {
-                        return place_failed(PlaceError::Surfaces(e));
+                        return not_fenced(had_the_lock, device.removed(), e.to_string());
                     }
                     let leased = match crate::video::ffi::Frame::alloc() {
                         Ok(leased) => leased,
@@ -944,11 +1085,9 @@ impl Decoding {
                     if let Err(e) = crate::video::ffi::check(unsafe { ffmpeg_sys_next::av_frame_ref(leased.0, frame) }, "lease direct D3D11 slice") {
                         return Done::Failed(DecodeFailure::Surfaces(e.to_string()));
                     }
-                    let array_ptr = frame.data[0] as usize;
                     let device_id = d3d11.device_id;
                     let size = surface_size(frame.width as u32, frame.height as u32);
-                    let pool_gen = Self::direct_pool_gen(&mut self.direct_pool_ptr, &mut self.direct_pool_gen, array_ptr);
-                    let surface = match Surface::from_d3d11_slice(leased, slice_counted, counted, device_id, pool_gen, size.0, size.1) {
+                    let surface = match Surface::from_d3d11_slice(leased, slice_counted, counted, device_id, generation, size.0, size.1) {
                         Ok(surface) => surface,
                         Err(e) => return surface_failed(e.to_string()),
                     };
@@ -995,9 +1134,147 @@ impl Decoding {
     }
 }
 
+/// How long the next direct hardware picture finds the device's context lock held by another thread,
+/// in ms: as the video layer holds it while it draws.
+#[cfg(all(test, target_os = "windows"))]
+pub(super) static HOLD_THE_CONTEXT_LOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Has another thread take the context lock for `HOLD_THE_CONTEXT_LOCK_MS`, once; returns once it is
+/// taken.
+#[cfg(all(test, target_os = "windows"))]
+fn hold_the_context_lock_as_told(device: &Arc<crate::video::windows::device::DefaultDevice>) {
+    let ms = HOLD_THE_CONTEXT_LOCK_MS.swap(0, Ordering::AcqRel);
+    if ms == 0 {
+        return;
+    }
+    let device = device.clone();
+    let (taken_tx, taken) = mpsc::channel();
+    std::thread::spawn(move || {
+        device.try_with_context(Duration::from_secs(2), |_| {
+            let _ = taken_tx.send(());
+            std::thread::sleep(Duration::from_millis(ms));
+        })
+    });
+    taken.recv().expect("the context lock was taken");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        LayerSpan,
+        video::decode::{
+            SurfaceLayout,
+            decoder::TestHardware,
+            tests::{clip, ivf_frames},
+        },
+    };
+
+    const SINK: SinkId = SinkId(9);
+
+    /// A worker on a device in memory with a fake hardware decoder told by `test`.
+    fn worker(test: &Arc<TestHardware>, hardware: bool) -> Worker {
+        let device = GpuDevice::memory_with_hardware(SurfaceLayout::Linear, test.clone());
+        Worker::start(SINK, RecvCodec::Vp9, device, false, Leases::new(SINK_SURFACES), hardware).unwrap()
+    }
+
+    fn key_picture() -> Job {
+        let data = ivf_frames(&clip("vp9-profile0-320x180.ivf")).1.swap_remove(0);
+        Job { layers: std::iter::once(0..data.len()).collect(), data, key: true, software_only: false }
+    }
+
+    #[test]
+    fn only_a_decode_that_does_not_come_back_from_a_hardware_decoder_marks_the_device_stuck() {
+        let marked = |hardware: bool, refuse_stream: bool, stall_ms: u64, deadline: Duration| {
+            let test = Arc::new(TestHardware::default());
+            test.refuse_stream.store(refuse_stream, Ordering::Release);
+            test.stall_ms.store(stall_ms, Ordering::Release);
+            let lost = worker(&test, hardware).decode(key_picture(), hardware, deadline).err().expect("the decode takes longer than its deadline");
+            assert!(!marks_the_device_stuck(&lost, false), "{lost:?} on a device the video layer does not draw with");
+            marks_the_device_stuck(&lost, true)
+        };
+        let short = Duration::from_millis(100);
+        assert!(marked(true, false, 1500, short), "a hardware decode");
+        assert!(!marked(false, false, 1500, short), "a software decode");
+        // Past the software deadline, which begins when software takes the picture over.
+        assert!(!marked(true, true, 1500, short), "a software decode of a picture hardware refused");
+        assert!(!marks_the_device_stuck(&Lost::Ended, true));
+    }
+
+    #[test]
+    fn a_picture_not_fenced_because_others_kept_the_device_busy_is_no_failed_picture_and_only_a_device_that_is_gone_fails() {
+        let not_fenced = |had_the_lock, removed: Option<&str>| super::not_fenced(had_the_lock, removed.map(String::from), "why".into());
+        assert!(matches!(not_fenced(false, None), Done::StillBusy(why) if why == "why"));
+        assert!(matches!(not_fenced(true, None), Done::PictureFailed(why) if why == "why"));
+        for had_the_lock in [false, true] {
+            assert!(matches!(not_fenced(had_the_lock, Some("removed")), Done::Failed(DecodeFailure::Surfaces(why)) if why == "removed"));
+        }
+    }
+
+    #[test]
+    fn a_picture_whose_surface_was_still_busy_is_dropped_alone_and_no_key_picture_is_asked_for() {
+        // The worker's part played by hand: the second picture's surface is still busy.
+        let (jobs, job_rx) = mpsc::channel::<Job>();
+        let (said_tx, said) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (n, _) in job_rx.iter().enumerate() {
+                let now = Instant::now();
+                let done = if n == 1 {
+                    Done::StillBusy("the lock was busy".into())
+                } else {
+                    Done::Picture(Picture {
+                        surface: Surface::empty(n as u32, 320, 180, None),
+                        visible: Rect { x: 0, y: 0, width: 320, height: 180 },
+                        color: ColorDescription { primaries: 1, transfer: 1, matrix: 1, full_range: false },
+                        decoded: now,
+                        decode_time: Duration::ZERO,
+                        opened: None,
+                    })
+                };
+                let _ = said_tx.send(Said::Reply(Box::new(Reply { done, hardware: true, gave_way: None })));
+            }
+        });
+        let (_frames, frames) = mpsc::channel();
+        let (pictures, handed_on) = PictureSender::detached(4);
+        let (notices, told) = mpsc::channel();
+        let (ended, _) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            fail_hardware: AtomicBool::new(false),
+            fail_sink: AtomicBool::new(false),
+            tally: Mutex::default(),
+            leases: Leases::new(SINK_SURFACES),
+        });
+        let mut run = Run {
+            sink: SINK,
+            codec: RecvCodec::Vp9,
+            device: GpuDevice::memory(SurfaceLayout::Linear),
+            frames,
+            pictures,
+            notices,
+            shared: shared.clone(),
+            worker: Some(Worker { sink: SINK, jobs, said, thread: None }),
+            hardware: true,
+            worker_hardware: true,
+            fresh_device: false,
+            waiting_key: true,
+            wished: None,
+            failures: 0,
+            nothing: 0,
+            _ended: ended,
+        };
+        for n in 0..4u32 {
+            let now = Instant::now();
+            let layers = vec![LayerSpan { spatial: 0, range: 0..1 }];
+            let frame = ReceivedFrame { sink: SINK, codec: RecvCodec::Vp9, key: n == 0, rtp_time: n, capture_time: None, arrival: now, complete: now, layers, data: vec![0] };
+            assert!(run.take(frame).is_none(), "picture {n} ended the sink");
+        }
+        assert_eq!(handed_on.try_iter().map(|picture| picture.rtp_time).collect::<Vec<_>>(), vec![0, 2, 3]);
+        let told: Vec<DecodeNotice> = told.try_iter().collect();
+        assert!(told.is_empty(), "{told:?}");
+        let tally = shared.tally();
+        assert_eq!((tally.decoded, tally.dropped_late, tally.dropped_decode, run.failures), (4, 1, 0, 0));
+    }
 
     #[test]
     fn the_decode_times_kept_for_the_next_stats_are_the_newest_few_hundred() {

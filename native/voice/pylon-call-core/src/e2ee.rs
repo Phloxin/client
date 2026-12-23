@@ -37,12 +37,13 @@ pub enum Effect {
     /// Whether this client's media may flow: false from joining a channel until the Execute
     /// that brings it in, as the Electron client's worker holds it.
     MediaReady(bool),
+    /// Frames are now sealed under a new key: video encoders should emit a keyframe immediately.
+    SendKeyFrames,
     /// Encryption for the call is given up, so the call has to end.
     Fatal(Fatal),
 }
 
-/// The member's outputs as effects on this client. Keyframe requests concern video, which it
-/// neither sends nor receives.
+/// The member's outputs as effects on this client.
 pub fn route(outputs: Vec<Output>) -> Vec<Effect> {
     let mut effects = Vec::new();
     for output in outputs {
@@ -63,7 +64,10 @@ pub fn route(outputs: Vec<Output>) -> Vec<Effect> {
                 }
                 effects.push(Effect::SendingKey(key));
             }
-            Output::SendKeyFrames => {}
+            Output::SendKeyFrames => {
+                debug!("encryption key rotated: requesting video keyframes");
+                effects.push(Effect::SendKeyFrames);
+            }
             Output::MediaReady(ready) => {
                 debug!(ready, "media ready");
                 effects.push(Effect::MediaReady(ready));
@@ -121,10 +125,18 @@ impl Call {
                 }
                 Effect::SendingKey(key) => self.sending = key.clone(),
                 Effect::MediaReady(ready) => self.media_ready = *ready,
-                Effect::Send(_) | Effect::Fatal(_) => {}
+                Effect::Send(_) | Effect::SendKeyFrames | Effect::Fatal(_) => {}
             }
         }
         effects
+    }
+
+    pub fn media_ready(&self) -> bool {
+        self.media_ready
+    }
+
+    pub fn status(&self) -> Status {
+        self.member.status()
     }
 
     /// Every receive key in force, for a receiving session that opens after they were handed out.
@@ -298,6 +310,7 @@ mod tests {
             vec![
                 Effect::Send(GroupRequest::Ready { epoch: 4 }),
                 Effect::Key(KeyChange::Set(key(7, 4))),
+                Effect::SendKeyFrames,
                 Effect::MediaReady(true),
                 Effect::Key(KeyChange::Remove {
                     sender: 7,
@@ -321,7 +334,11 @@ mod tests {
                 Output::SendKeyFrames,
                 Output::SendingKey(None)
             ]),
-            vec![Effect::SendingKey(Some(sending)), Effect::SendingKey(None)]
+            vec![
+                Effect::SendingKey(Some(sending)),
+                Effect::SendKeyFrames,
+                Effect::SendingKey(None)
+            ]
         );
     }
 

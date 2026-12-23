@@ -4,10 +4,15 @@
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
+use pylon_call_api::{
+    Optimize, PreferredCodec, ShareOptions, ShareRequest, ShareSound, ShareTarget, VideoSettings,
+};
 use pylon_voice_capture::{Profile, Settings};
 
 use pylon_voice_audio::EchoReference;
 use pylon_voice_signal::{SinkLayers, SourceType};
+
+use crate::CallCommand;
 
 pub const USAGE: &str = "\
 usage: pylon-voice-cli join --user <name> --channel <id or name> [--host <host:port>] [--for <seconds>]
@@ -17,6 +22,11 @@ usage: pylon-voice-cli join --user <name> --channel <id or name> [--host <host:p
                            [--echo-cancellation on|off] [--noise-suppression on|off]
                            [--gain-control on|off] [--gate on|off] [--gate-threshold <level 0..100>]
                            [--mic-gain <dB>] [--profile speech|hifi] [--echo-reference own|loopback]
+                           [--share <target>] [--share-fps <n>] [--share-height <lines>]
+                           [--share-optimize motion|detail] [--share-codec auto|h264|av1]
+                           [--share-sound <sound>] [--share-max-kbps <n>] [--software-encode]
+                           [--camera [<camera>]] [--camera-device <camera>]
+                           [--control] [--at <seconds>:<word>]...
        pylon-voice-cli devices [--watch] [--for <seconds>]
 
   join         log in, join the voice channel and its call's encryption, receive the others'
@@ -57,6 +67,23 @@ usage: pylon-voice-cli join --user <name> --channel <id or name> [--host <host:p
   --echo-reference      the canceller's reference: own, what this program plays, taken after its
                         mixer; or loopback, everything the --speaker device plays, other programs
                         included (own)
+
+  What is sent beside the microphone, from when the call can take it:
+  --share           desktop (the desktop's own dialog asks), source:<id> (Windows: a screen or a
+                    window by its id), or pattern:<width>x<height>@<fps>[:stress], a test pattern
+  --share-fps, --share-height, --share-optimize, --share-codec
+                    how it is encoded (60, 1080, motion, auto)
+  --share-sound     off, system, others (the system's without this program), app:<pid>, or tone, the
+                    test pattern's own (off)
+  --share-max-kbps  the most the share may send (10000)
+  --software-encode shares are encoded on the CPU
+  --camera          send a camera: an id, default, or synthetic, a drawn one (default)
+  --camera-device   the camera a later start-camera opens
+  --control         take these words from stdin, one a line; --at says one at that many seconds
+                    after the join: start-share [<target>], stop-share, pause-share on|off,
+                    retune [fps=<n>] [height=<n>] [optimize=..] [codec=..] [sound=..],
+                    max-kbps <n>, software-encode on|off, start-camera [<camera>], stop-camera,
+                    pause-camera on|off, mute on|off, switch-channel <id or name>, leave
 
   devices      print the input and output devices as JSON lines; with --watch also every change
                until Ctrl-C or --for
@@ -120,6 +147,193 @@ pub struct Join {
     pub media_via: Option<SocketAddr>,
     /// Diagnostic: other members' video sources received, and what is done with them.
     pub watch: WatchVideo,
+    /// What the headless program sends beside the microphone, and how it is told more.
+    pub sends: Sends,
+}
+
+/// The share and the camera of the headless program. Every part of it is what a command of the
+/// call says, and `words` changes it while the call runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sends {
+    /// What `start-share` shares.
+    pub request: ShareRequest,
+    /// Whether that starts with the call.
+    pub share: bool,
+    /// Whether the camera of `video` does.
+    pub camera: bool,
+    pub video: VideoSettings,
+    /// Words to say, each this long after the join.
+    pub at: Vec<(Duration, String)>,
+    /// Whether words are taken from stdin.
+    pub control: bool,
+    /// Whether test patterns and the drawn camera are taken. No flag: the program that is for
+    /// tests says so.
+    pub test_sources: bool,
+}
+
+impl Default for Sends {
+    fn default() -> Self {
+        Self {
+            request: ShareRequest {
+                target: ShareTarget::AskTheDesktop,
+                options: ShareOptions {
+                    fps: 60,
+                    height: 1080,
+                    optimize: Optimize::Motion,
+                    codec: PreferredCodec::Automatic,
+                    sound: ShareSound::Off,
+                },
+            },
+            share: false,
+            camera: false,
+            video: VideoSettings::default(),
+            at: Vec::new(),
+            control: false,
+            test_sources: false,
+        }
+    }
+}
+
+impl Sends {
+    /// What the call is told at its start.
+    pub fn first(&self) -> Vec<CallCommand> {
+        let mut commands = Vec::new();
+        if self.video != VideoSettings::default() {
+            commands.push(CallCommand::SetVideo(self.video.clone()));
+        }
+        if self.share {
+            commands.push(CallCommand::StartShare(self.request.clone()));
+        }
+        if self.camera {
+            commands.push(CallCommand::StartCamera);
+        }
+        commands
+    }
+
+    /// One of the words of `--control` and `--at`: what the call is told for it.
+    pub fn words(&mut self, line: &str) -> Result<Vec<CallCommand>, String> {
+        let line = line.trim();
+        let (word, rest) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(word, rest)| (word, rest.trim()));
+        let given = || match rest {
+            "" => Err(format!("{word} needs a value")),
+            rest => Ok(rest),
+        };
+        let set_video = |sends: &Self| CallCommand::SetVideo(sends.video.clone());
+        Ok(match word {
+            "start-share" => {
+                if !rest.is_empty() {
+                    self.request.target = share_target(rest)?;
+                }
+                vec![CallCommand::StartShare(self.request.clone())]
+            }
+            "stop-share" => vec![CallCommand::StopShare],
+            "pause-share" => vec![CallCommand::PauseShare(on_off(given()?, word)?)],
+            "retune" => {
+                let mut options = self.request.options.clone();
+                for change in given()?.split_whitespace() {
+                    let (key, value) = change
+                        .split_once('=')
+                        .ok_or_else(|| format!("retune takes <key>=<value>, got {change:?}"))?;
+                    share_option(&mut options, key, value)?;
+                }
+                self.request.options = options.clone();
+                vec![CallCommand::RetuneShare(options)]
+            }
+            "max-kbps" => {
+                self.video.share_max_bitrate_kbps = count(given()?, word)?;
+                vec![set_video(self)]
+            }
+            "software-encode" => {
+                self.video.software_only = on_off(given()?, word)?;
+                vec![set_video(self)]
+            }
+            "start-camera" => {
+                let mut commands = Vec::new();
+                if !rest.is_empty() {
+                    self.video.camera_device = camera_device(rest);
+                    commands.push(set_video(self));
+                }
+                commands.push(CallCommand::StartCamera);
+                commands
+            }
+            "stop-camera" => vec![CallCommand::StopCamera],
+            "pause-camera" => vec![CallCommand::PauseCamera(on_off(given()?, word)?)],
+            "mute" => vec![CallCommand::SetMuted(on_off(given()?, word)?)],
+            "switch-channel" => vec![CallCommand::SwitchChannelNamed(given()?.to_owned())],
+            "leave" => vec![CallCommand::Leave],
+            other => return Err(format!("unknown word {other:?}")),
+        })
+    }
+}
+
+/// `desktop`, `source:<id>` or `pattern:..`. What a pattern or an id means is the share's to say.
+fn share_target(text: &str) -> Result<ShareTarget, String> {
+    if text == "desktop" {
+        return Ok(ShareTarget::AskTheDesktop);
+    }
+    if text.starts_with("pattern:") {
+        return Ok(ShareTarget::Source(format!("test:{text}")));
+    }
+    text.strip_prefix("source:")
+        .filter(|id| !id.is_empty())
+        .map(|id| ShareTarget::Source(id.to_owned()))
+        .ok_or_else(|| {
+            format!("a share is of desktop, source:<id> or pattern:<w>x<h>@<fps>, got {text:?}")
+        })
+}
+
+/// One of the share's options, by the name its flag has after `--share-`.
+fn share_option(options: &mut ShareOptions, key: &str, value: &str) -> Result<(), String> {
+    match key {
+        "fps" => options.fps = count(value, key)?,
+        "height" => options.height = count(value, key)?,
+        "optimize" => {
+            options.optimize = match value {
+                "motion" => Optimize::Motion,
+                "detail" => Optimize::Detail,
+                other => return Err(format!("optimize is motion or detail, got {other:?}")),
+            }
+        }
+        "codec" => {
+            options.codec = match value {
+                "auto" => PreferredCodec::Automatic,
+                "h264" => PreferredCodec::H264,
+                "av1" => PreferredCodec::Av1,
+                other => return Err(format!("codec is auto, h264 or av1, got {other:?}")),
+            }
+        }
+        "sound" => {
+            options.sound = match (value, value.strip_prefix("app:")) {
+                ("off", _) => ShareSound::Off,
+                // A test pattern has one sound of its own, whichever is asked for.
+                ("system" | "tone", _) => ShareSound::System,
+                ("others", _) => ShareSound::SystemWithoutPylon,
+                (_, Some(app)) if !app.is_empty() => ShareSound::Apps(vec![app.to_owned()]),
+                (other, _) => {
+                    return Err(format!(
+                        "sound is off, tone, system, others or app:<pid>, got {other:?}"
+                    ));
+                }
+            }
+        }
+        other => return Err(format!("a share has no option {other:?}")),
+    }
+    Ok(())
+}
+
+/// The setting for a camera named on the command line.
+fn camera_device(text: &str) -> Option<String> {
+    (text != DEFAULT_DEVICE).then(|| text.to_owned())
+}
+
+/// A whole number over 0.
+fn count(text: &str, flag: &str) -> Result<u32, String> {
+    text.parse()
+        .ok()
+        .filter(|number| *number > 0)
+        .ok_or_else(|| format!("{flag} takes a whole number over 0, got {text:?}"))
 }
 
 /// Received video (`--watch`, `--decode-adapter`) and its diagnostics (`--capture-video`,
@@ -277,6 +491,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let mut voice_via = None;
     let mut media_via = None;
     let mut watch = WatchVideo::default();
+    let mut sends = Sends::default();
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -368,6 +583,32 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                     }
                 });
             }
+            "--share" => {
+                sends.request.target = share_target(&value()?)?;
+                sends.share = true;
+            }
+            "--share-max-kbps" => sends.video.share_max_bitrate_kbps = count(&value()?, &flag)?,
+            "--share-fps" | "--share-height" | "--share-optimize" | "--share-codec"
+            | "--share-sound" => {
+                let key = &flag["--share-".len()..];
+                share_option(&mut sends.request.options, key, &value()?)?;
+            }
+            "--software-encode" => sends.video.software_only = true,
+            "--camera" => {
+                sends.video.camera_device = camera_device(&device_value(&mut args));
+                sends.camera = true;
+            }
+            "--camera-device" => sends.video.camera_device = camera_device(&value()?),
+            "--control" => sends.control = true,
+            "--at" => {
+                let text = value()?;
+                let (after, line) = text
+                    .split_once(':')
+                    .ok_or_else(|| format!("--at takes <seconds>:<word>, got {text:?}"))?;
+                // Read against a copy: it is said later, and what is wrong with it is said now.
+                sends.clone().words(line)?;
+                sends.at.push((seconds(after, "--at")?, line.to_owned()));
+            }
             // Left out of the usage: a test hook, not for everyday use.
             "--voice-via" => voice_via = Some(value()?),
             "--media-via" => {
@@ -452,6 +693,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         voice_via,
         media_via,
         watch,
+        sends,
     }))
 }
 
@@ -503,6 +745,7 @@ mod tests {
                 voice_via: None,
                 media_via: None,
                 watch: WatchVideo::default(),
+                sends: Sends::default(),
             }))
         );
         assert!(matches!(
@@ -769,6 +1012,147 @@ mod tests {
         assert!(join("join --user u --channel c --speaker --gain 7").is_err());
         assert!(join("join --user u --channel c --speaker --gain bob=1").is_err());
         assert!(join("join --user u --channel c --speaker --volume -1").is_err());
+    }
+
+    fn sends(text: &str) -> Result<Sends, String> {
+        join(&format!("join --user u --channel c {text}")).map(|join| join.sends)
+    }
+
+    #[test]
+    fn nothing_is_sent_beside_the_microphone_unless_it_is_asked_for() {
+        let nothing = sends("").unwrap();
+        assert_eq!(nothing, Sends::default());
+        assert!(nothing.first().is_empty());
+        assert!(!nothing.test_sources);
+    }
+
+    #[test]
+    fn a_share_and_a_camera_are_started_with_the_settings_told_first() {
+        let told = sends(
+            "--share pattern:1920x1080@60 --share-sound tone --share-fps 30 --share-height 720 \
+             --share-optimize detail --share-codec av1 --share-max-kbps 4000 --software-encode \
+             --camera synthetic",
+        )
+        .unwrap()
+        .first();
+        let [
+            CallCommand::SetVideo(video),
+            CallCommand::StartShare(request),
+            CallCommand::StartCamera,
+        ] = &told[..]
+        else {
+            panic!("{told:?}");
+        };
+        assert_eq!(
+            (video.share_max_bitrate_kbps, video.software_only),
+            (4000, true)
+        );
+        assert_eq!(video.camera_device.as_deref(), Some("synthetic"));
+        assert_eq!(
+            *request,
+            ShareRequest {
+                target: ShareTarget::Source("test:pattern:1920x1080@60".into()),
+                options: ShareOptions {
+                    fps: 30,
+                    height: 720,
+                    optimize: Optimize::Detail,
+                    codec: PreferredCodec::Av1,
+                    sound: ShareSound::System,
+                },
+            }
+        );
+        let target = |text: &str| sends(&format!("--share {text}")).unwrap().request.target;
+        assert_eq!(target("desktop"), ShareTarget::AskTheDesktop);
+        assert_eq!(
+            target("source:screen:10,20"),
+            ShareTarget::Source("screen:10,20".into())
+        );
+        // The default camera is no setting; a flag after `--camera` is no camera.
+        let plain = sends("--camera --control").unwrap();
+        assert!(plain.camera && plain.control);
+        assert_eq!(plain.video.camera_device, None);
+        for wrong in [
+            "--share",
+            "--share window",
+            "--share source:",
+            "--share-fps 0",
+            "--share-optimize speed",
+            "--share-codec vp9",
+            "--share-sound app:",
+            "--share-max-kbps lots",
+            "--at 5",
+            "--at soon:leave",
+            "--at 5:dance",
+        ] {
+            assert!(sends(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn words_become_commands_and_what_they_change_holds_for_the_next_start() {
+        let mut sends = sends("--share pattern:1920x1080@60 --share-sound tone").unwrap();
+        let mut say = |line: &str| {
+            let told = sends.words(line)?;
+            Ok::<_, String>(
+                told.iter()
+                    .map(|told| format!("{told:?}"))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (line, command) in [
+            ("pause-share on", "PauseShare(true)"),
+            ("pause-share off", "PauseShare(false)"),
+            ("stop-share", "StopShare"),
+            ("stop-camera", "StopCamera"),
+            (" start-camera ", "StartCamera"),
+            ("pause-camera on", "PauseCamera(true)"),
+            ("mute on", "SetMuted(true)"),
+            (
+                "switch-channel harness b2",
+                "SwitchChannelNamed(\"harness b2\")",
+            ),
+            ("leave", "Leave"),
+        ] {
+            assert_eq!(say(line), Ok(vec![command.to_owned()]), "{line}");
+        }
+        let one = |told: Result<Vec<String>, String>| told.unwrap().remove(0);
+        let software = one(say("software-encode on"));
+        assert!(software.contains("software_only: true"), "{software}");
+        let limited = one(say("max-kbps 2500"));
+        assert!(
+            limited.contains("share_max_bitrate_kbps: 2500")
+                && limited.contains("software_only: true"),
+            "{limited}"
+        );
+        let retuned = one(say("retune height=1440 fps=30 optimize=detail"));
+        assert!(
+            retuned.starts_with("RetuneShare(")
+                && retuned.contains("fps: 30, height: 1440, optimize: Detail")
+                && retuned.contains("sound: System"),
+            "{retuned}"
+        );
+        // A change that does not read changes nothing.
+        assert!(say("retune fps=15 height=tall").is_err());
+        let started = one(say("start-share"));
+        assert!(
+            started.contains("test:pattern:1920x1080@60") && started.contains("fps: 30"),
+            "{started}"
+        );
+        let other = one(say("start-share desktop"));
+        assert!(other.contains("AskTheDesktop"), "{other}");
+        let camera = say("start-camera synthetic").unwrap();
+        assert!(camera[0].contains("camera_device: Some(\"synthetic\")"));
+        assert_eq!(camera[1..], ["StartCamera"]);
+        for wrong in [
+            "",
+            "dance",
+            "pause-share",
+            "pause-share maybe",
+            "retune",
+            "switch-channel",
+        ] {
+            assert!(say(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

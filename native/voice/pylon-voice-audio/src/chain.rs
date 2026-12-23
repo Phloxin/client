@@ -28,7 +28,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{Receiver, Sender, TryRecvError},
     },
     thread::{JoinHandle, Thread},
@@ -36,7 +36,9 @@ use std::{
 };
 
 use pylon_media::audio::PcmProducer;
-use pylon_voice_capture::{BLOCK, ChainCounts, MicChain, ReferenceCounts, Settings, StageStates};
+use pylon_voice_capture::{
+    BLOCK, ChainCounts, InputMode, MicChain, PttGate, ReferenceCounts, Settings, StageStates,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{
@@ -309,7 +311,30 @@ pub(crate) enum ChainCommand {
 pub(crate) struct MicSwitches {
     pub muted: AtomicBool,
     pub monitor: AtomicBool,
+    /// `0` = `InputMode::VoiceActivity`, `1` = `InputMode::PushToTalk`.
+    pub ptt_mode: AtomicU8,
+    pub ptt_active: AtomicBool,
     pub stop: AtomicBool,
+}
+
+impl MicSwitches {
+    pub fn input_mode(&self) -> InputMode {
+        if self.ptt_mode.load(Ordering::Acquire) == 1 {
+            InputMode::PushToTalk
+        } else {
+            InputMode::VoiceActivity
+        }
+    }
+
+    pub fn set_input_mode(&self, mode: InputMode) {
+        self.ptt_mode.store(
+            match mode {
+                InputMode::VoiceActivity => 0,
+                InputMode::PushToTalk => 1,
+            },
+            Ordering::Release,
+        );
+    }
 }
 
 /// The chain and what feeds it: the two references' rings (what this end plays, and the
@@ -408,6 +433,7 @@ pub(crate) struct ChainWorker {
     encoder: Option<Box<dyn BlockSink>>,
     /// Blocks were not handed to the encoder since the last one that was.
     held_since_sent: bool,
+    ptt: PttGate,
     monitor: Option<Producer<MonitorBlock>>,
     events: Sender<AudioEvent>,
     speaking: Speaking,
@@ -482,14 +508,15 @@ pub(crate) struct ChainSetup {
 }
 
 impl ChainWorker {
-    /// The worker, the capture's end of its ring and where its commands go, without a thread:
-    /// `spawn` runs it on one, the tests step it by hand.
-    pub fn new(setup: ChainSetup) -> (ChainWorker, Producer<RawBlock>, Sender<ChainCommand>) {
-        let (raw_tx, raw_rx) = RingBuffer::new(RAW_SLOTS);
-        let (commands_tx, commands) = std::sync::mpsc::channel();
-        let switches = Arc::new(MicSwitches::default());
-        switches.muted.store(setup.muted, Ordering::Release);
-        let worker = ChainWorker {
+    fn new_parts(
+        setup: ChainSetup,
+        raw: Consumer<RawBlock>,
+        commands: Receiver<ChainCommand>,
+        switches: Arc<MicSwitches>,
+        speaking: Speaking,
+        raw_counts: RawQueueCounts,
+    ) -> Box<ChainWorker> {
+        Box::new(ChainWorker {
             processor: ChainProcessor::new(
                 MicChain::new(setup.settings),
                 setup.own_reference,
@@ -497,17 +524,18 @@ impl ChainWorker {
                 setup.reference,
                 setup.changes,
             ),
-            raw: raw_rx,
+            raw,
             commands,
             switches,
             encoder: None,
             held_since_sent: false,
+            ptt: PttGate::new(),
             monitor: setup.monitor,
             events: setup.events,
-            speaking: Speaking::default(),
+            speaking,
             told: (false, false),
             reference_drops: setup.reference_drops,
-            raw_counts: RawQueueCounts::default(),
+            raw_counts,
             tick_blocks: 0,
             tick_input_power: 0.0,
             tick_output_power: 0.0,
@@ -517,24 +545,59 @@ impl ChainWorker {
             vad_sum: 0.0,
             vad_blocks: 0,
             process_ns: 0,
-        };
-        (worker, raw_tx, commands_tx)
+        })
+    }
+
+    /// The worker, the capture's end of its ring and where its commands go, without a thread:
+    /// `spawn` runs it on one, the tests step it by hand.
+    #[cfg(test)]
+    pub fn new(setup: ChainSetup) -> (ChainWorker, Producer<RawBlock>, Sender<ChainCommand>) {
+        let (raw_tx, raw_rx) = RingBuffer::new(RAW_SLOTS);
+        let (commands_tx, commands) = std::sync::mpsc::channel();
+        let switches = Arc::new(MicSwitches::default());
+        switches.muted.store(setup.muted, Ordering::Release);
+        let worker = ChainWorker::new_parts(
+            setup,
+            raw_rx,
+            commands,
+            switches,
+            Speaking::default(),
+            RawQueueCounts::default(),
+        );
+        (*worker, raw_tx, commands_tx)
     }
 
     /// Starts the chain on a thread of its own: its handle and the capture's end of its ring.
+    /// The microphone chain itself is constructed inside the spawned thread so callers on small
+    /// stacks (such as Windows' 1 MB main thread) only move the setup handles.
     pub fn spawn(setup: ChainSetup) -> Result<(ChainHandle, RawProducer), String> {
-        let (worker, raw, commands) = ChainWorker::new(setup);
-        let switches = worker.switches.clone();
-        let speaking = worker.speaking.clone();
-        let raw_counts = worker.raw_counts.clone();
+        let (raw_tx, raw_rx) = RingBuffer::new(RAW_SLOTS);
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let switches = Arc::new(MicSwitches::default());
+        switches.muted.store(setup.muted, Ordering::Release);
+        let speaking = Speaking::default();
+        let raw_counts = RawQueueCounts::default();
+        let worker_switches = switches.clone();
+        let worker_speaking = speaking.clone();
+        let worker_raw_counts = raw_counts.clone();
         let thread = std::thread::Builder::new()
             .name("pylon-voice-audio chain".into())
-            .spawn(move || worker.run())
+            .spawn(move || {
+                let mut worker = ChainWorker::new_parts(
+                    setup,
+                    raw_rx,
+                    commands_rx,
+                    worker_switches,
+                    worker_speaking,
+                    worker_raw_counts,
+                );
+                worker.run();
+            })
             .map_err(|error| format!("no thread for the microphone chain: {error}"))?;
-        let producer = RawProducer::new(raw, thread.thread().clone(), raw_counts.clone());
+        let producer = RawProducer::new(raw_tx, thread.thread().clone(), raw_counts.clone());
         Ok((
             ChainHandle {
-                commands,
+                commands: commands_tx,
                 switches,
                 speaking,
                 raw_counts,
@@ -544,7 +607,7 @@ impl ChainWorker {
         ))
     }
 
-    fn run(mut self) {
+    fn run(&mut self) {
         let _priority = pylon_media::priority::media_thread();
         while !self.switches.stop.load(Ordering::Acquire) {
             if !self.step() {
@@ -609,12 +672,23 @@ impl ChainWorker {
         let facts = self
             .processor
             .run(&mut raw.samples, channels, raw.capture_time);
-        let samples = &raw.samples[..BLOCK * usize::from(channels)];
+        let samples = &mut raw.samples[..BLOCK * usize::from(channels)];
 
         let muted = self.switches.muted.load(Ordering::Acquire);
         let monitored = self.switches.monitor.load(Ordering::Acquire);
+        let input_mode = self.switches.input_mode();
+        let ptt_active = self.switches.ptt_active.load(Ordering::Acquire);
+        if monitored && let Some(monitor) = &mut self.monitor {
+            let mut block = MonitorBlock {
+                samples: [0.0; MAX_SAMPLES],
+            };
+            convert(samples, channels, 2, &mut block.samples);
+            // A full ring: the speaker is not pulling, and nothing waits for it.
+            let _ = monitor.push(block);
+        }
+        let ptt_open = self.ptt.process(samples, channels, input_mode, ptt_active);
         match &mut self.encoder {
-            Some(encoder) if !muted && !monitored => {
+            Some(encoder) if !muted && !monitored && ptt_open => {
                 let discontinuity = raw.discontinuity || std::mem::take(&mut self.held_since_sent);
                 encoder.push(samples, channels, raw.capture_time, discontinuity);
                 self.report.blocks_sent += 1;
@@ -624,16 +698,8 @@ impl ChainWorker {
                 self.report.blocks_held += 1;
             }
         }
-        if monitored && let Some(monitor) = &mut self.monitor {
-            let mut block = MonitorBlock {
-                samples: [0.0; MAX_SAMPLES],
-            };
-            convert(samples, channels, 2, &mut block.samples);
-            // A full ring: the speaker is not pulling, and nothing waits for it.
-            let _ = monitor.push(block);
-        }
 
-        self.tell_speaking(facts.sound, facts.talking);
+        self.tell_speaking(facts.sound && ptt_open, facts.talking);
 
         // The levels on the chain's own tick, so the readings and the gate's decision are of the
         // same block as the powers, which are over the blocks since the tick before.
@@ -1460,5 +1526,47 @@ mod tests {
         let sent = rig.sent.take();
         assert_eq!(sent.len(), 20);
         assert!(sent[0].discontinuity, "the blocks dropped are a gap");
+    }
+
+    #[test]
+    fn spawning_a_chain_keeps_chain_construction_off_the_callers_stack() {
+        let setup_size = std::mem::size_of::<ChainSetup>();
+        let worker_size = std::mem::size_of::<ChainWorker>();
+        eprintln!(
+            "size_of::<ChainSetup>() = {setup_size}, size_of::<ChainWorker>() = {worker_size}"
+        );
+        assert!(
+            setup_size <= 512,
+            "ChainSetup should only carry lightweight setup handles: got {setup_size} bytes"
+        );
+        assert!(
+            worker_size <= 4_096,
+            "ChainWorker should keep processing state heap-allocated: got {worker_size} bytes"
+        );
+        let handle = std::thread::Builder::new()
+            .name("small-stack-caller".into())
+            .stack_size(256 << 10)
+            .spawn(|| {
+                let (events_tx, _events) = std::sync::mpsc::channel();
+                let (_own, own_out) = reference_ring();
+                let (_loopback, loopback_out) = reference_ring();
+                let (mut chain, _raw) = ChainWorker::spawn(ChainSetup {
+                    settings: Settings::default(),
+                    own_reference: Some(own_out),
+                    loopback_reference: Some(loopback_out),
+                    reference: EchoReference::Own,
+                    reference_drops: ReferenceDrops::default(),
+                    changes: DeviceChanges::default(),
+                    monitor: None,
+                    muted: false,
+                    events: events_tx,
+                })
+                .expect("spawn chain from a 256 KB stack");
+                chain.stop();
+            })
+            .expect("spawn small-stack caller");
+        handle
+            .join()
+            .expect("caller completed without stack overflow");
     }
 }

@@ -37,6 +37,9 @@ rustPlatform.buildRustPackage {
   # repository's layout from its root
   src = lib.fileset.toSource {
     root = ../.;
+    # Every crate of the workspace and every path dependency: cargo cannot load the workspace
+    # without them. The library's examples are listed because its manifest names them; test
+    # data is not, as no test is built here.
     fileset = lib.fileset.unions [
       ../native/audio-capture-core/Cargo.toml
       ../native/audio-capture-core/src
@@ -45,9 +48,12 @@ rustPlatform.buildRustPackage {
       ../native/media-engine/pylon-media/Cargo.toml
       ../native/media-engine/pylon-media/src
       ../native/media-engine/pylon-media/examples
-      ../native/media-engine/pylon-media/testdata
       ../native/media-engine/pylon-media-host/Cargo.toml
       ../native/media-engine/pylon-media-host/src
+      ../native/media-engine/pylon-video-output/Cargo.toml
+      ../native/media-engine/pylon-video-output/src
+      ../native/media-engine/pylon-video-count/Cargo.toml
+      ../native/media-engine/pylon-video-count/src
       ../native/voice/pylon-voice-audio/Cargo.toml
       ../native/voice/pylon-voice-audio/src
       ../native/voice/pylon-voice-capture/Cargo.toml
@@ -102,7 +108,8 @@ rustPlatform.buildRustPackage {
   # linked in statically: their licence texts go with the sidecar, from the crates they were built
   # from. Sonora's six crates carry one identical text; the top-level crate's is shipped.
   # dav1d is linked into libavcodec: its text is the COPYING of its source, the file the staged
-  # builds take from the release they build. No build without them.
+  # builds take from the release they build. OpenH264 is linked into libavcodec too: its text is
+  # the one our FFmpeg installs from the source it built. No build without them.
   postInstall = ''
     install_licence() { # <name shipped> <glob of the file in the vendored crates>
       local found=( $2 )
@@ -116,6 +123,14 @@ rustPlatform.buildRustPackage {
     install_licence sonora-LICENSE "$cargoDeps/sonora-[0-9]*/LICENSE"
     install_licence nnnoiseless-COPYING "$cargoDeps/nnnoiseless-[0-9]*/COPYING"
     install_licence dav1d-COPYING "${dav1d.src}/COPYING"
+    install_licence openh264-LICENSE "${ffmpeg.out}/share/licenses/openh264-LICENSE"
+  '';
+
+  # The sidecar loads libEGL when a capture starts and does not depend on it, so the fix-up, which
+  # drops from the run path every folder of a library the program does not depend on, would leave
+  # it unfindable: every capture would then go through memory, with only a line in the log.
+  postFixup = ''
+    patchelf --add-rpath ${lib.getLib libglvnd}/lib $out/bin/pylon-media-host
   '';
 
   passthru = { inherit ffmpeg; };

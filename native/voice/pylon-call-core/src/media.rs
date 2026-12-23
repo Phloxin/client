@@ -14,19 +14,23 @@
 // (`take_watch_requests`) and hands back here (`watch_granted`, `watch_refused`).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread::JoinHandle,
     time::Instant,
 };
 
 use pylon_media::{
-    AudioSinkParams, ICE_RESTART_LIMIT, PlayedClocks, RecvEvent, RecvParams, RecvSession, SinkE2ee,
-    SinkId, SourceBinding, VideoSinkParams,
+    AudioSinkParams, ICE_RESTART_LIMIT, PlayedClocks, RecvEvent, RecvParams, RecvSession,
+    SenderReports, SinkE2ee, SinkId, SourceBinding, VideoSinkParams,
     video::{
-        decode::{DecodeAdapter, DecodeProbe},
+        decode::{DecodeAdapter, DecodeProbe, GpuDevice, probe_software},
         watch::{AudioKind, AudioView, VideoEvent, VideoKind, WatchNotice, WatchedSink},
     },
 };
@@ -36,24 +40,45 @@ use pylon_voice_signal::{
     StreamKey, Ticket,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{
+    UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
+};
 use tracing::{debug, info, warn};
 
 use pylon_voice_audio::Feeder;
 
 use crate::{
-    CallEvent, CallEventSink, VideoOutputBuilder,
+    CallEvent, CallEventSink, VideoDevice, VideoOutputBuilder,
     args::WatchVideo,
     capture, dial,
     e2ee::KeyChange,
     emit,
     path::{Change, Death, Flow, PathLoss, PathWatch, restart_settled},
+    preview::is_preview,
     report::{Reporter, SinkInfo},
     sinks::{Landed, Retry, Sinks, Step},
+    transports::{TransportBudget, TransportSlot},
+    view_roles::{
+        LayerCapabilities, ViewRole, apply_sink_config, sink_config_changes,
+        sink_config_for_view_role, sink_layer_capabilities,
+    },
     watch::Watching,
 };
 
 pub(crate) type SharedVideoOutputBuilder = Arc<Mutex<VideoOutputBuilder>>;
+
+/// The id the next receiving session's first sink gets. A host tells sinks apart by id alone, so
+/// one session's numbering goes on where the session before it stopped.
+static NEXT_SINK: AtomicU64 = AtomicU64::new(1);
+
+/// `sink` is taken: no later session gives its id again.
+fn sink_taken(sink: SinkId) {
+    debug_assert!(!is_preview(sink), "{sink:?} is of the previews' range");
+    NEXT_SINK.fetch_max(sink.0 + 1, Ordering::Relaxed);
+}
+
+/// The next video output's number. One is never taken for another, whatever session it was of.
+static NEXT_OUTPUT: AtomicU64 = AtomicU64::new(1);
 
 /// The microphone's binding in the frame AAD (lib/e2ee/index.js, `SOURCE_TAG`).
 const MICROPHONE_TAG: u8 = 1;
@@ -62,12 +87,21 @@ const MICROPHONE_TAG: u8 = 1;
 /// `SOURCE_TAG`).
 const STREAM_AUDIO_TAG: u8 = 4;
 
-/// What the receiving session's side tells the session's loop: the receiving session's events, and
-/// what the decoders of the watched video tell.
+/// What the receiving session's side tells the session's loop: the receiving session's events,
+/// what the decoders of the watched video tell, and remote talking updates from playback.
 #[derive(Debug)]
 pub enum MediaInput {
     Received(RecvEvent),
     Video(WatchNotice),
+    Talking { sender: u64, talking: bool },
+}
+
+/// What the decoder of one of our own previews tells: its pictures come from our own engine, not
+/// from a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewNews {
+    KeyFrameWanted(SinkId),
+    Failed(SinkId),
 }
 
 /// What the sinks ask of the backend on the event socket.
@@ -118,6 +152,9 @@ pub struct Media {
     /// The receiving session's events and the decoders' notices, until the session's loop takes
     /// them.
     events: Option<UnboundedReceiver<MediaInput>>,
+    /// Where they go in, for the notices of decoders started later. It does not hold the channel
+    /// open: that ends with the receiving session.
+    inputs: Option<WeakUnboundedSender<MediaInput>>,
     dump: Option<PathBuf>,
     /// Who each sink receives, for its lines.
     infos: HashMap<SinkId, SinkInfo>,
@@ -129,15 +166,35 @@ pub struct Media {
     media_via: Option<SocketAddr>,
     /// Diagnostic: other members' video received (`--watch`).
     watch: WatchVideo,
+    /// What the host shows received video from, when it said so.
+    device: Option<VideoDevice>,
     /// The watched video sinks.
     videos: HashMap<SinkId, Watched>,
+    /// Those the host was told of (`CallEvent::VideoSinkAdded`) and not yet told gone.
+    announced: BTreeSet<SinkId>,
+    /// What the playback plays, which pictures are held to.
+    played: PlayedClocks,
     /// What this machine decodes (the decode probe's answer), when watching; none when the probe
     /// did not answer, and then nothing is decoded.
     decodes: Option<DecodeProbe>,
     /// The watched video decoded and counted, once the receiving session is open.
     watching: Option<Watching>,
+    /// The number of the last video output there was.
+    output: u64,
     /// ConfigureSink requests of `--layers-at` under way, by ticket: (sink, layers).
     layer_requests: HashMap<Ticket, (SinkId, SinkLayers)>,
+    /// ConfigureSink requests driven by view-role or `media_ready` changes, by ticket.
+    role_requests: HashMap<Ticket, SinkId>,
+    /// Whether E2EE media is ready (video sinks remain paused until `true`).
+    media_ready: bool,
+    /// Per-sink view roles assigned by the host (`Focused` / `Grid` / `Thumbnail` / `Hidden`).
+    view_roles: HashMap<SinkId, ViewRole>,
+    /// Whether the host explicitly manages view roles; when `false` (CLI `--watch`), video sinks
+    /// default to `ViewRole::Focused` once `media_ready` is true.
+    view_roles_explicit: bool,
+    /// Video sink nodes that need a `RequestKeyFrame`: they recovered from E2EE decrypt drops, or
+    /// their decoder is a new one.
+    recovery_key_frames: Vec<LocalId>,
     /// Threads of the captures and of the pictures' drains, joined at close so every file is
     /// whole.
     threads: Vec<JoinHandle<()>>,
@@ -151,14 +208,30 @@ pub struct Media {
     member_names: HashMap<Snowflake, String>,
     /// Current deafened state (re-applied when a new session opens `Reporter`).
     deafened: bool,
+    /// Current master output volume (0..=2).
+    master_volume: f32,
+    /// Per-peer `(gain, muted)` overrides applied to live and future microphone sinks.
+    peer_overrides: HashMap<u64, (f32, bool)>,
+    /// Per-sender `(gain, muted)` overrides applied to live and future `StreamAudio` sinks.
+    stream_overrides: HashMap<u64, (f32, bool)>,
     /// Ensures `CallEvent::VideoRecoveryNeeded` is emitted once per unusable device.
     recovery_reported: bool,
+    /// Where a test puts each video sink's pictures, in place of those the network brings.
+    #[cfg(test)]
+    feeds: Option<tests::Feeds>,
 }
 
-/// A watched video sink: its node, and the timed requests still to make.
+/// A watched video sink: its node and the consumer the node made there, timed requests, layer
+/// capabilities, active config, and decrypt recovery tracking.
 struct Watched {
     node: LocalId,
+    rtp_parameters: Value,
     actions: Vec<(Instant, Action)>,
+    caps: LayerCapabilities,
+    current_config: SinkConfig,
+    last_decrypt_drops: u64,
+    last_frames_received: u64,
+    needs_decrypt_recovery_kf: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -242,23 +315,38 @@ impl Media {
             router_capabilities: None,
             early_keys: Vec::new(),
             events: None,
+            inputs: None,
             dump,
             infos: HashMap::new(),
             path: PathWatch::default(),
             feeder,
             media_via: None,
             watch: WatchVideo::default(),
+            device: None,
             videos: HashMap::new(),
+            announced: BTreeSet::new(),
+            played: PlayedClocks::new(0),
             decodes: None,
             watching: None,
+            output: 0,
             layer_requests: HashMap::new(),
+            role_requests: HashMap::new(),
+            media_ready: false,
+            view_roles: HashMap::new(),
+            view_roles_explicit: false,
+            recovery_key_frames: Vec::new(),
             threads: Vec::new(),
             watch_requests: Vec::new(),
             video_output: None,
             ui_events: None,
             member_names: HashMap::new(),
             deafened: false,
+            master_volume: 1.0,
+            peer_overrides: HashMap::new(),
+            stream_overrides: HashMap::new(),
             recovery_reported: false,
+            #[cfg(test)]
+            feeds: None,
         }
     }
 
@@ -283,9 +371,61 @@ impl Media {
         }
     }
 
+    pub fn with_audio_overrides(
+        mut self,
+        master_volume: f32,
+        peer_overrides: HashMap<u64, (f32, bool)>,
+        stream_overrides: HashMap<u64, (f32, bool)>,
+    ) -> Self {
+        self.master_volume = master_volume;
+        self.peer_overrides = peer_overrides;
+        self.stream_overrides = stream_overrides;
+        self
+    }
+
+    pub fn set_master_volume(&mut self, volume: f32) {
+        self.master_volume = volume;
+        if let Some(reporter) = &self.reporter {
+            reporter.set_master_volume(volume);
+        }
+    }
+
+    pub fn set_peer_audio(&mut self, sender: u64, gain: f32, muted: bool) {
+        self.peer_overrides.insert(sender, (gain, muted));
+        if let Some(reporter) = &self.reporter {
+            reporter.set_peer_audio(sender, gain, muted);
+        }
+    }
+
+    pub fn set_stream_audio(&mut self, sender: u64, gain: f32, muted: bool) {
+        self.stream_overrides.insert(sender, (gain, muted));
+        if let Some(reporter) = &self.reporter {
+            reporter.set_stream_audio(sender, gain, muted);
+        }
+    }
+
+    pub fn set_stream_bus(&mut self, gain: f32, ramp: std::time::Duration) {
+        if let Some(reporter) = &self.reporter {
+            reporter.set_stream_bus(gain, ramp);
+        }
+    }
+
     fn emit_ui(&self, event: CallEvent) {
         if let Some(sink) = &self.ui_events {
             sink(event);
+        }
+    }
+
+    /// Tells the host that video sink `sink` is gone, if it knows of it.
+    fn say_gone(&mut self, sink: SinkId) {
+        if self.announced.remove(&sink) {
+            self.emit_ui(CallEvent::VideoSinkRemoved(sink));
+        }
+    }
+
+    fn say_all_gone(&mut self) {
+        for sink in std::mem::take(&mut self.announced) {
+            self.emit_ui(CallEvent::VideoSinkRemoved(sink));
         }
     }
 
@@ -297,9 +437,142 @@ impl Media {
 
     /// Diagnostic: other members' video sources of `watch.kinds` are received too.
     pub fn with_watch(mut self, watch: WatchVideo) -> Self {
-        self.sinks = Sinks::watching(watch.kinds.clone());
+        let streams = self.sinks.watched_streams();
+        self.sinks = Sinks::watching(watch.kinds.clone()).with_watched_streams(streams);
         self.watch = watch;
         self
+    }
+
+    /// What the host shows received video from.
+    pub fn with_device(mut self, device: Option<VideoDevice>) -> Self {
+        self.device = device;
+        self
+    }
+
+    /// Restores explicit stream watch intent, view roles, and E2EE `media_ready` state across a
+    /// session rebuild.
+    pub fn with_watch_state(
+        mut self,
+        watched_streams: BTreeSet<StreamKey>,
+        media_ready: bool,
+        view_roles: HashMap<SinkId, ViewRole>,
+        view_roles_explicit: bool,
+    ) -> Self {
+        self.sinks = self.sinks.with_watched_streams(watched_streams);
+        self.media_ready = media_ready;
+        self.view_roles = view_roles;
+        self.view_roles_explicit = view_roles_explicit;
+        self
+    }
+
+    /// Current explicit stream watch intent (preserved across reconnects and codec swaps).
+    pub fn watched_streams(&self) -> BTreeSet<StreamKey> {
+        self.sinks.watched_streams()
+    }
+
+    /// Explicitly starts watching a remote screen share by stream key (`op 9`).
+    pub fn watch_stream(&mut self, key: StreamKey, matcher: &mut RequestMatcher) {
+        let steps = self.sinks.watch_stream(key, &self.me);
+        self.take(steps, matcher);
+    }
+
+    /// Stops explicitly watching a remote screen share (`op 10` and closes its sinks).
+    pub fn stop_watching_stream(&mut self, key: &StreamKey, matcher: &mut RequestMatcher) {
+        let steps = self.sinks.stop_watching_stream(key);
+        self.take(steps, matcher);
+    }
+
+    /// Updates E2EE `media_ready` gating and applies view-role `ConfigureSink` updates to all
+    /// active video sinks.
+    pub fn set_media_ready(&mut self, ready: bool, matcher: &mut RequestMatcher) {
+        if self.media_ready == ready {
+            return;
+        }
+        self.media_ready = ready;
+        self.apply_all_view_roles(matcher);
+    }
+
+    /// Assigns per-sink view roles (`Focused` / `Grid` / `Thumbnail` / `Hidden`) and sends minimal
+    /// `ConfigureSink` updates to the SFU.
+    pub fn set_view_roles(
+        &mut self,
+        roles: HashMap<SinkId, ViewRole>,
+        matcher: &mut RequestMatcher,
+    ) {
+        self.view_roles = roles;
+        self.view_roles_explicit = true;
+        self.apply_all_view_roles(matcher);
+    }
+
+    fn desired_view_role(&self, sink: SinkId) -> ViewRole {
+        if !self.media_ready {
+            return ViewRole::Hidden;
+        }
+        if !self.view_roles_explicit {
+            return ViewRole::Focused;
+        }
+        self.view_roles
+            .get(&sink)
+            .copied()
+            .unwrap_or(ViewRole::Hidden)
+    }
+
+    fn apply_all_view_roles(&mut self, matcher: &mut RequestMatcher) {
+        let sinks: Vec<SinkId> = self.videos.keys().copied().collect();
+        for sink in sinks {
+            self.apply_view_role(sink, matcher);
+        }
+    }
+
+    fn apply_view_role(&mut self, sink: SinkId, matcher: &mut RequestMatcher) {
+        let role = self.desired_view_role(sink);
+        let Some(watched) = self.videos.get_mut(&sink) else {
+            return;
+        };
+        let desired = sink_config_for_view_role(role, watched.caps);
+        let Some(changes) = sink_config_changes(&watched.current_config, &desired) else {
+            return;
+        };
+        let node = watched.node;
+        match matcher.request_synced(Request::ConfigureSink {
+            node,
+            config: changes,
+        }) {
+            Ok(ticket) => {
+                apply_sink_config(&mut watched.current_config, &changes);
+                self.role_requests.insert(ticket, sink);
+            }
+            Err(error) => {
+                debug!(%node, "ConfigureSink for view role not sent: {error}");
+            }
+        }
+    }
+
+    /// Sends queued `RequestKeyFrame` notifications for video sinks that recovered from E2EE
+    /// decrypt drops or got a new decoder.
+    pub fn flush_recovery_key_frames(&mut self, matcher: &mut RequestMatcher) {
+        for node in self.recovery_key_frames.drain(..) {
+            if let Err(error) = matcher.notify(Request::RequestKeyFrame { node }) {
+                debug!(%node, "RequestKeyFrame not sent: {error}");
+            }
+        }
+    }
+
+    /// Immediately drops all old channel tiles, sinks, and pending watches on a channel switch
+    /// while keeping the receive transport open for the new channel.
+    pub fn on_channel_switch(&mut self, matcher: &mut RequestMatcher) {
+        self.role_requests.clear();
+        self.layer_requests.clear();
+        self.recovery_key_frames.clear();
+        self.watch_requests.clear();
+        let steps = self.sinks.clear_channel();
+        self.take(steps, matcher);
+    }
+
+    /// Every video sink's pictures come from `feeds`, when a test has them.
+    #[cfg(test)]
+    pub fn feed_from(&mut self, feeds: Option<tests::Feeds>) {
+        self.feeds = feeds;
     }
 
     /// The watched video sinks are decoded as `decodes` (the decode probe's answer) says.
@@ -312,8 +585,12 @@ impl Media {
         self.router_capabilities = Some(capabilities);
     }
 
-    /// Asks for the receive transport.
-    pub fn start(&mut self, matcher: &mut RequestMatcher) -> Result<(), String> {
+    /// Asks for the receive transport, respecting the 4-transport ceiling.
+    pub fn start(
+        &mut self,
+        matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
+    ) -> Result<(), String> {
         if self.transport != Transport::None {
             return Ok(());
         }
@@ -322,6 +599,9 @@ impl Media {
                 direction: Direction::Receive,
             })
             .map_err(|error| format!("CreateTransport: {error}"))?;
+        budget
+            .begin_create(TransportSlot::Receive, ticket)
+            .map_err(|error| error.to_string())?;
         self.transport = Transport::Creating(ticket);
         Ok(())
     }
@@ -337,6 +617,7 @@ impl Media {
         &mut self,
         settled: &Settled,
         matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
         names: &HashMap<Snowflake, String>,
     ) -> Result<bool, String> {
         let ticket = settled.ticket;
@@ -348,6 +629,15 @@ impl Media {
                 "temporal": layers.temporal,
                 "outcome": format!("{:?}", settled.outcome),
             }));
+            return Ok(true);
+        }
+        if let Some(sink) = self.role_requests.remove(&ticket) {
+            if !matches!(settled.outcome, Outcome::Done) {
+                warn!(sink = sink.0, outcome = ?settled.outcome, "view-role ConfigureSink failed");
+                if let Some(watched) = self.videos.get_mut(&sink) {
+                    watched.current_config = SinkConfig::default();
+                }
+            }
             return Ok(true);
         }
         if self.path.is_restart(ticket) {
@@ -362,7 +652,10 @@ impl Media {
         }
         match self.transport {
             Transport::Creating(t) if t == ticket => {
-                self.transport_made(&settled.outcome, matcher)?;
+                if let Err(err) = self.transport_made(&settled.outcome, matcher, budget) {
+                    budget.create_failed(TransportSlot::Receive);
+                    return Err(err);
+                }
                 return Ok(true);
             }
             Transport::Connecting { id, ticket: t } if t == ticket => {
@@ -495,6 +788,7 @@ impl Media {
         &mut self,
         outcome: &Outcome,
         matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
     ) -> Result<(), String> {
         let Outcome::Answered(ServerMessage::Transport {
             transport,
@@ -503,34 +797,52 @@ impl Media {
         else {
             return Err(format!("CreateTransport failed: {outcome:?}"));
         };
+        budget.mark_created(TransportSlot::Receive, *transport);
         let router_rtp_capabilities = self
             .router_capabilities
             .clone()
             .ok_or("no RoutingParams before the receive transport")?;
-        let (mut session, opened, events, packets) = RecvSession::open(RecvParams {
+        let params = RecvParams {
             router_rtp_capabilities,
             transport: dial::media_via(parameters, self.media_via),
             e2ee: true,
-            // Voices are played; pictures are received only to be watched for diagnostics.
-            video: !self.watch.kinds.is_empty(),
-        })
-        .map_err(|error| format!("the receiving session did not open: {error}"))?;
+            // Receive video whenever auto-watch kinds, explicit streams, or decoders are enabled.
+            video: !self.watch.kinds.is_empty()
+                || !self.sinks.watched_streams().is_empty()
+                || self.decodes.is_some(),
+        };
+        let (mut session, opened, events, packets) =
+            RecvSession::open_numbered(params, NEXT_SINK.load(Ordering::Relaxed))
+                .map_err(|error| format!("the receiving session did not open: {error}"))?;
         for change in std::mem::take(&mut self.early_keys) {
             apply_key(&mut session, change);
         }
         // Pictures are held to the sounds the playback plays: without `--speaker` none plays, and
         // each picture keeps its own timing.
-        let played = self
+        self.played = self
             .feeder
             .as_ref()
             .map_or_else(|| PlayedClocks::new(0), Feeder::played_clocks);
-        let notices = self.start_watching(&session, played);
-        let reporter = Reporter::start(packets, self.dump.clone(), self.feeder.take())?;
+        // Without an output the call goes on: what is watched is received, not decoded.
+        let notices = self
+            .start_watching(session.sender_reports())
+            .unwrap_or_default();
+        let mut reporter = Reporter::start(
+            packets,
+            self.dump.clone(),
+            self.feeder.take(),
+            self.peer_overrides.clone(),
+            self.stream_overrides.clone(),
+        )?;
+        reporter.set_master_volume(self.master_volume);
         if self.deafened {
             reporter.set_deafened(true);
         }
+        let talking = reporter.take_talking();
         self.reporter = Some(reporter);
-        self.events = Some(forward_media(events, notices)?);
+        let (inputs, events) = forward_media(events, notices, talking)?;
+        self.inputs = Some(inputs);
+        self.events = Some(events);
         self.session = Some(session);
         info!(transport = %transport, "receiving session open; connecting the transport");
         emit(json!({ "event": "transport", "transport": transport, "direction": "Receive" }));
@@ -550,55 +862,74 @@ impl Media {
         Ok(())
     }
 
-    /// With `--watch` and something decoded here: the presenter on a counting output, its pictures
-    /// held to `played` by `session`'s sender reports. The decoders' notices, to forward.
+    /// With `--watch` and something decoded here: the presenter on the host's output, or on a
+    /// counting one, its pictures held to what is played by the senders' `reports`. The decoders'
+    /// notices, to forward; `Err`, said on stdout, when there is no output or no presenter.
     fn start_watching(
         &mut self,
-        session: &RecvSession,
-        played: PlayedClocks,
-    ) -> Option<mpsc::Receiver<WatchNotice>> {
+        reports: SenderReports,
+    ) -> Result<Option<mpsc::Receiver<WatchNotice>>, String> {
         if self.watch.kinds.is_empty() {
-            return None;
+            return Ok(None);
         }
         let Some(decodes) = self.decodes.clone() else {
             warn!("the decode probe did not answer: watched video is received, not decoded");
-            return None;
+            return Ok(None);
         };
-        let adapter = decode_adapter(&self.watch);
+        let played = self.played.clone();
+        let adapter = decode_adapter(&self.watch, self.device.as_ref());
         let started = match &self.video_output {
             Some(builder) => {
                 let custom = builder.lock().unwrap_or_else(|e| e.into_inner())(&decodes, &adapter);
-                custom.and_then(|custom| {
+                custom.and_then(|mut custom| {
+                    if self.device == Some(VideoDevice::SoftwareOnly) {
+                        // Without one of the output's, the first sink would open a GPU.
+                        custom.device.get_or_insert_with(GpuDevice::software_only);
+                    }
+                    // The probe asked the machine's GPU. An output without one takes what is
+                    // decoded in software.
+                    let without_gpu = custom.device.as_ref().is_some_and(GpuDevice::is_cpu_only);
+                    let decodes = if without_gpu {
+                        probe_software()
+                    } else {
+                        decodes
+                    };
                     Watching::start_custom(
                         decodes,
                         adapter,
                         played,
-                        session.sender_reports(),
+                        reports,
                         crate::epoch(),
                         custom,
                     )
                 })
             }
-            None => Watching::start(
-                decodes,
-                adapter,
-                played,
-                session.sender_reports(),
-                crate::epoch(),
-            ),
+            None => Watching::start(decodes, adapter, played, reports, crate::epoch()),
         };
         match started {
             Ok((watching, notices)) => {
                 self.watching = Some(watching);
+                self.output = NEXT_OUTPUT.fetch_add(1, Ordering::Relaxed);
                 self.recovery_reported = false;
-                Some(notices)
+                Ok(Some(notices))
             }
             Err(error) => {
                 warn!("watched video is received, not decoded: {error}");
                 emit(json!({ "event": "video_not_decoded", "error": error }));
-                None
+                Err(error)
             }
         }
+    }
+
+    /// The number of the video output there is: another one after each `RestartVideo` and in each
+    /// receiving session.
+    pub fn output(&self) -> Option<u64> {
+        self.watching.as_ref().map(|_| self.output)
+    }
+
+    /// The video output, for our own previews.
+    pub fn watching(&mut self) -> Option<&mut Watching> {
+        self.watching.as_mut()
     }
 
     /// What each watched sink follows, after an audio sink came or went.
@@ -653,7 +984,10 @@ impl Media {
             }),
         };
         let sink = match added {
-            Ok(sink) => sink,
+            Ok(sink) => {
+                sink_taken(sink);
+                sink
+            }
             Err(error) => {
                 warn!(%source, %node, "the sink cannot be received: {error}");
                 if let Some((_, steps)) = self.sinks.failed(create) {
@@ -690,22 +1024,29 @@ impl Media {
         }));
         self.infos.insert(sink, info);
         self.refollow();
-        let resume = matcher.request_synced(Request::ConfigureSink {
-            node,
-            config: SinkConfig {
-                paused: Some(false),
-                ..SinkConfig::default()
-            },
-        });
-        match resume {
-            Ok(ticket) => self.sinks.resuming(source, node, sink, ticket),
-            Err(error) => {
-                warn!(%node, "ConfigureSink not sent: {error}");
-                self.sinks.resuming(source.clone(), node, sink, create);
-                if let Some((_, steps)) = self.sinks.failed(create) {
-                    self.take(steps, matcher);
+        if self.videos.contains_key(&sink) {
+            // Video sinks stay paused on the SFU until `e2ee.media_ready` is true and the sink's
+            // view role is visible (`Focused` / `Grid` / `Thumbnail`).
+            self.sinks.added_paused(source, node, sink);
+            self.apply_view_role(sink, matcher);
+        } else {
+            let resume = matcher.request_synced(Request::ConfigureSink {
+                node,
+                config: SinkConfig {
+                    paused: Some(false),
+                    ..SinkConfig::default()
+                },
+            });
+            match resume {
+                Ok(ticket) => self.sinks.resuming(source, node, sink, ticket),
+                Err(error) => {
+                    warn!(%node, "ConfigureSink not sent: {error}");
+                    self.sinks.resuming(source.clone(), node, sink, create);
+                    if let Some((_, steps)) = self.sinks.failed(create) {
+                        self.take(steps, matcher);
+                    }
+                    self.retry(&source, "ConfigureSink", &error.to_string(), true);
                 }
-                self.retry(&source, "ConfigureSink", &error.to_string(), true);
             }
         }
     }
@@ -741,6 +1082,10 @@ impl Media {
             None => (session.add_video_sink(params), None),
         };
         let added = added.map_err(|error| error.to_string())?;
+        // Even when it is refused below: its id was given.
+        sink_taken(added.id);
+        #[cfg(test)]
+        let added = tests::fed(added, self.feeds.as_ref());
         let header = capture::Header::of(added.codec.name(), rtp_parameters);
         let mut path = None;
         if let (Some(dir), Some(copies)) = (&self.watch.capture, copies) {
@@ -789,6 +1134,7 @@ impl Media {
                                 .get(&source.owner)
                                 .cloned()
                                 .unwrap_or_else(|| sender.to_string());
+                            self.announced.insert(added.id);
                             self.emit_ui(CallEvent::VideoSinkAdded {
                                 sink: added.id,
                                 client: sender,
@@ -838,7 +1184,26 @@ impl Media {
             )
             .collect();
         actions.sort_by_key(|(at, _)| *at);
-        self.videos.insert(added.id, Watched { node, actions });
+        let caps = sink_layer_capabilities(rtp_parameters);
+        self.videos.insert(
+            added.id,
+            Watched {
+                node,
+                rtp_parameters: rtp_parameters.clone(),
+                actions,
+                caps,
+                // SFU creates every sink paused; view-role logic unpauses when `media_ready` and
+                // visible.
+                current_config: SinkConfig {
+                    paused: Some(true),
+                    priority: None,
+                    layers: None,
+                },
+                last_decrypt_drops: 0,
+                last_frames_received: 0,
+                needs_decrypt_recovery_kf: false,
+            },
+        );
         emit(json!({
             "event": "video_sink",
             "sink": added.id,
@@ -854,6 +1219,122 @@ impl Media {
             "capture": path,
         }));
         Ok(added.id)
+    }
+
+    /// Received video goes to a new output: all that was made on the old one and its device goes,
+    /// the host's builder is asked for an output again, and every video sink, one that failed too,
+    /// is made again on it. The node keeps its sinks and is only asked for their key frames; a
+    /// source left without a sink gets one. Without a new output video is received and not
+    /// decoded, which the host is told once, until the next restart.
+    ///
+    /// Nothing is made anew of the old sinks' ids: what an old decoder still has to tell, or a
+    /// report on its way, names a sink nobody has.
+    ///
+    /// Between receiving sessions there is nothing to do: the next one asks for its output itself.
+    pub fn restart_video(&mut self, matcher: &mut RequestMatcher) {
+        let Some(reports) = self.session.as_ref().map(RecvSession::sender_reports) else {
+            return;
+        };
+        if let Some(watching) = self.watching.take() {
+            let session = self.session.as_ref();
+            watching.finish(|sink| session.and_then(|session| session.video_sink_stats(sink)));
+        }
+        self.say_all_gone();
+        // All of them go before the first is made again: the sounds pictures follow are what
+        // `infos` holds beside `videos`, so one left there would pass for a microphone.
+        let mut before: Vec<(SinkId, Watched)> = self.videos.drain().collect();
+        before.sort_by_key(|(sink, _)| *sink);
+        let mut again = Vec::new();
+        for (sink, watched) in before {
+            // One that failed has left the receiving session already.
+            if let Some(session) = &mut self.session
+                && let Err(error) = session.remove_sink(sink)
+            {
+                debug!(sink = sink.0, "remove_sink: {error}");
+            }
+            if let Some(info) = self.infos.remove(&sink) {
+                again.push((watched, info));
+            }
+        }
+        let started = self.start_watching(reports).and_then(|notices| {
+            match (notices, self.inputs.as_ref()) {
+                (Some(notices), Some(inputs)) => {
+                    let inputs = inputs.upgrade().ok_or("the receiving session has ended")?;
+                    pipe(notices, inputs, MediaInput::Video)
+                }
+                _ => Ok(()),
+            }
+        });
+        if let Err(error) = started {
+            self.watching = None;
+            self.recovery_reported = true;
+            self.emit_ui(CallEvent::VideoRecoveryNeeded(error));
+        }
+        info!(
+            sinks = again.len(),
+            on = self.watching.is_some(),
+            "received video restarted"
+        );
+        if self.watching.is_some() {
+            self.sinks.forgive_video();
+        }
+        for (watched, info) in again {
+            self.make_again(watched, info, matcher);
+        }
+        if self.watching.is_some() {
+            let steps = self.sinks.ensure();
+            self.take(steps, matcher);
+        }
+    }
+
+    /// Receives `before`, a video sink taken out of the receiving session, under a new id. What
+    /// was known of it by its old id is known by the new one.
+    fn make_again(&mut self, before: Watched, mut info: SinkInfo, matcher: &mut RequestMatcher) {
+        let node = before.node;
+        let added = self
+            .sinks
+            .source(&info.source)
+            .cloned()
+            .ok_or_else(|| "its source is gone".to_string())
+            .and_then(|source| {
+                let sender = info.sender.as_u64().ok_or("its owner is no client id")?;
+                self.add_video(sender, &source, node, &before.rtp_parameters)
+            });
+        let sink = match added {
+            Ok(sink) => sink,
+            Err(error) => {
+                warn!(source = %info.source, %node, "the sink cannot be received again: {error}");
+                // It is out of the receiving session: only the node still has it.
+                let _ = self.sinks.closed(&[node]);
+                self.take(vec![Step::Close(node)], matcher);
+                self.retry(&info.source, "add_video_sink", &error, true);
+                return;
+            }
+        };
+        let old = std::mem::replace(&mut info.sink, sink);
+        self.sinks.renumbered(&info.source, sink);
+        self.infos.insert(sink, info);
+        if let Some(watched) = self.videos.get_mut(&sink) {
+            watched.actions = before.actions;
+            watched.current_config = before.current_config;
+        }
+        if let Some(role) = self.view_roles.remove(&old) {
+            self.view_roles.insert(sink, role);
+        }
+        let asked = self.role_requests.values_mut();
+        for of in asked.chain(self.layer_requests.values_mut().map(|(of, _)| of)) {
+            if *of == old {
+                *of = sink;
+            }
+        }
+        self.apply_view_role(sink, matcher);
+        if self.watching.as_ref().is_some_and(|w| w.has(sink)) {
+            // Asked both ways: a still share sends no packet that would show an RTCP request lost.
+            self.recovery_key_frames.push(node);
+            if let Some(session) = &self.session {
+                let _ = session.request_key_frame(sink);
+            }
+        }
     }
 
     /// When the next timed request of a watched video sink is due.
@@ -937,7 +1418,7 @@ impl Media {
                     self.watch_requests.push(WatchRequest::StopWatching(key));
                 }
                 Step::Remove(sink) => {
-                    self.videos.remove(&sink);
+                    let was_watched = self.videos.remove(&sink).is_some();
                     if let Some(watching) = &mut self.watching
                         && watching.has(sink)
                     {
@@ -948,8 +1429,8 @@ impl Media {
                             .as_ref()
                             .and_then(|session| session.video_sink_stats(sink));
                         watching.remove(sink, received.as_ref());
-                        self.emit_ui(CallEvent::VideoSinkRemoved(sink));
                     }
+                    self.say_gone(sink);
                     if let Some(session) = &mut self.session
                         && let Err(error) = session.remove_sink(sink)
                     {
@@ -960,6 +1441,9 @@ impl Media {
                     }
                     let info = self.infos.remove(&sink);
                     self.refollow();
+                    if was_watched {
+                        pylon_media::memory::reclaim_unused_heap();
+                    }
                     emit(json!({
                         "event": "sink_removed",
                         "sink": sink,
@@ -986,6 +1470,11 @@ impl Media {
             let steps = self.sinks.remove(&source.node);
             self.take(steps, matcher);
         }
+    }
+
+    pub fn source_replaced(&mut self, old: &NodeId, new: &Source, matcher: &mut RequestMatcher) {
+        let steps = self.sinks.replace(old, new, &self.me);
+        self.take(steps, matcher);
     }
 
     pub fn members_left(&mut self, clients: &[Snowflake], matcher: &mut RequestMatcher) {
@@ -1029,6 +1518,25 @@ impl Media {
         let now = Instant::now();
         let change = match event {
             RecvEvent::Stats(stats) => {
+                for v in &stats.video_sinks {
+                    if let Some(watched) = self.videos.get_mut(&v.sink) {
+                        let drops = v.decrypt_drops.total();
+                        if drops > watched.last_decrypt_drops {
+                            watched.needs_decrypt_recovery_kf = true;
+                        }
+                        if watched.needs_decrypt_recovery_kf
+                            && v.frames_received > watched.last_frames_received
+                        {
+                            watched.needs_decrypt_recovery_kf = false;
+                            self.recovery_key_frames.push(watched.node);
+                            if let Some(session) = &self.session {
+                                let _ = session.request_key_frame(v.sink);
+                            }
+                        }
+                        watched.last_decrypt_drops = drops;
+                        watched.last_frames_received = v.frames_received;
+                    }
+                }
                 if !stats.video_sinks.is_empty() {
                     // Each sink's last sender report: the sender's clock against its timestamps.
                     let reports = self.session.as_ref().map(RecvSession::sender_reports);
@@ -1062,7 +1570,6 @@ impl Media {
                 if !rows.is_empty() {
                     self.emit_ui(CallEvent::VideoStats(rows));
                 }
-                self.emit_ui(CallEvent::SessionHeartbeat);
                 if let Some(reason) = unusable
                     && !self.recovery_reported
                 {
@@ -1151,12 +1658,10 @@ impl Media {
     }
 
     /// What a watched sink's decoder told: a decoder opened (said), a key frame wished for (asked
-    /// of the sender), a sink that cannot go on (said, and taken down: the call goes on).
-    pub fn video_notice(&mut self, notice: WatchNotice) {
-        let Some(watching) = &mut self.watching else {
-            return;
-        };
-        match watching.notice(notice) {
+    /// of the sender), a sink that cannot go on (said, and taken down: the call goes on). What is to
+    /// be done for one of our own previews is handed back: nothing of it is received.
+    pub fn video_notice(&mut self, notice: WatchNotice) -> Option<PreviewNews> {
+        match self.watching.as_mut()?.notice(notice) {
             None => {}
             Some(VideoEvent::Opened {
                 sink,
@@ -1169,6 +1674,9 @@ impl Media {
                 "decoder": decoder.name,
                 "hardware": decoder.hardware,
             })),
+            Some(VideoEvent::KeyFrameWanted(sink)) if is_preview(sink) => {
+                return Some(PreviewNews::KeyFrameWanted(sink));
+            }
             Some(VideoEvent::KeyFrameWanted(sink)) => {
                 if let Some(session) = &self.session
                     && let Err(error) = session.request_key_frame(sink)
@@ -1187,9 +1695,13 @@ impl Media {
                     "reason": reason,
                     "message": message,
                 }));
+                if is_preview(sink) {
+                    return Some(PreviewNews::Failed(sink));
+                }
                 self.take_down_video(sink);
             }
         }
+        None
     }
 
     /// A watched sink whose decoding failed leaves the receiving session and makes no more timed
@@ -1204,7 +1716,8 @@ impl Media {
         {
             debug!(sink = sink.0, "remove_sink: {error}");
         }
-        self.emit_ui(CallEvent::VideoSinkRemoved(sink));
+        self.say_gone(sink);
+        pylon_media::memory::reclaim_unused_heap();
     }
 
     /// When the transport's path is next taken for lost if nothing changes.
@@ -1236,7 +1749,11 @@ impl Media {
 
     /// Closes every sink and the transport on the node. Returns the CloseTransport's ticket, to
     /// wait for.
-    pub fn shutdown(&mut self, matcher: &mut RequestMatcher) -> Option<Ticket> {
+    pub fn shutdown(
+        &mut self,
+        matcher: &mut RequestMatcher,
+        budget: &mut TransportBudget,
+    ) -> Option<Ticket> {
         info!(
             sinks = self.sinks.receiving(),
             "closing the sinks and the receive transport"
@@ -1246,10 +1763,12 @@ impl Media {
         self.take(steps, matcher);
         let transport = self.transport.id()?;
         self.transport = Transport::Closing;
-        matcher
+        let ticket = matcher
             .request(Request::CloseTransport { transport })
             .inspect_err(|error| debug!("CloseTransport not sent: {error}"))
-            .ok()
+            .ok();
+        budget.begin_close(TransportSlot::Receive, ticket);
+        ticket
     }
 
     /// Stops the receiving session and waits for its threads. Its packets are counted and dumped
@@ -1263,6 +1782,7 @@ impl Media {
             let session = self.session.as_ref();
             watching.finish(|sink| session.and_then(|session| session.video_sink_stats(sink)));
         }
+        self.say_all_gone();
         if let Some(mut session) = self.session.take() {
             session.close();
         }
@@ -1274,10 +1794,12 @@ impl Media {
         self.infos.clear();
         self.videos.clear();
         self.layer_requests.clear();
+        self.role_requests.clear();
         // The session's end ended every sink's tap and pictures: their threads finish now.
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+        pylon_media::memory::reclaim_unused_heap();
         feeder
     }
 }
@@ -1327,26 +1849,50 @@ fn video_kind(kind: SourceType) -> VideoKind {
     }
 }
 
-/// The GPU `--decode-adapter` names, else the system's.
-fn decode_adapter(watch: &WatchVideo) -> DecodeAdapter {
-    watch
-        .decode_adapter
-        .clone()
-        .map_or(DecodeAdapter::System, DecodeAdapter::Named)
+/// The GPU the host shows video from, else the one `--decode-adapter` names, else the system's.
+pub(crate) fn decode_adapter(watch: &WatchVideo, device: Option<&VideoDevice>) -> DecodeAdapter {
+    match device {
+        Some(VideoDevice::Adapter(adapter)) => adapter.clone(),
+        Some(VideoDevice::SoftwareOnly) | None => watch
+            .decode_adapter
+            .clone()
+            .map_or(DecodeAdapter::System, DecodeAdapter::Named),
+    }
 }
 
-/// Forwards the receiving session's events and, when watching, the decoders' notices into one
-/// tokio channel, each on a thread that blocks on them. Each thread ends once its sender is gone.
+/// Forwards the receiving session's events, the decoders' notices (when watching), and playback
+/// talking notifications into one tokio channel. Its sender, for what is forwarded later, and its
+/// receiver.
 fn forward_media(
     events: mpsc::Receiver<RecvEvent>,
     notices: Option<mpsc::Receiver<WatchNotice>>,
-) -> Result<UnboundedReceiver<MediaInput>, String> {
+    talking: Option<UnboundedReceiver<(u64, bool)>>,
+) -> Result<
+    (
+        WeakUnboundedSender<MediaInput>,
+        UnboundedReceiver<MediaInput>,
+    ),
+    String,
+> {
     let (to, into) = unbounded_channel();
     pipe(events, to.clone(), MediaInput::Received)?;
     if let Some(notices) = notices {
-        pipe(notices, to, MediaInput::Video)?;
+        pipe(notices, to.clone(), MediaInput::Video)?;
     }
-    Ok(into)
+    if let Some(mut talking) = talking {
+        let to_talk = to.clone();
+        tokio::spawn(async move {
+            while let Some((sender, talking)) = talking.recv().await {
+                if to_talk
+                    .send(MediaInput::Talking { sender, talking })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+    Ok((to.downgrade(), into))
 }
 
 /// Forwards `from` into `to` as `wrap` makes each, on a thread of its own.
@@ -1388,11 +1934,21 @@ pub(crate) fn forward<T: Send + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
-    use pylon_media::video::{present::Follow, watch::follow_of};
+pub(crate) mod tests {
+    use std::{
+        collections::BTreeMap,
+        sync::atomic::{AtomicBool, AtomicUsize},
+        time::Duration,
+    };
+
+    use pylon_media::{
+        LayerSpan, ReceivedFrame, RecvCodec,
+        video::{decode::SurfaceLayout, present::Follow, watch::follow_of},
+    };
     use pylon_voice_e2ee::{KEY_LEN, ReceiveKey};
 
     use super::*;
+    use crate::CustomVideoOutput;
 
     fn set(sender: u64, epoch: u8) -> KeyChange {
         KeyChange::Set(ReceiveKey {
@@ -1432,11 +1988,13 @@ mod tests {
     #[test]
     fn the_receive_transport_is_asked_for_once() {
         let mut matcher = RequestMatcher::default();
+        let mut budget = TransportBudget::new();
         let mut media = Media::new(Snowflake::parse("1").unwrap(), None, None);
-        media.start(&mut matcher).unwrap();
-        media.start(&mut matcher).unwrap();
+        media.start(&mut matcher, &mut budget).unwrap();
+        media.start(&mut matcher, &mut budget).unwrap();
         let sent = matcher.take_outgoing();
         assert_eq!(sent.len(), 1);
+        assert_eq!(budget.active_count(), 1);
         assert!(matches!(
             sent[0],
             Request::CreateTransport {
@@ -1449,8 +2007,9 @@ mod tests {
     #[test]
     fn a_refused_transport_ends_the_session() {
         let mut matcher = RequestMatcher::default();
+        let mut budget = TransportBudget::new();
         let mut media = Media::new(Snowflake::parse("1").unwrap(), None, None);
-        media.start(&mut matcher).unwrap();
+        media.start(&mut matcher, &mut budget).unwrap();
         let Request::CreateTransport { new_transport, .. } = matcher.take_outgoing()[0].clone()
         else {
             unreachable!()
@@ -1462,8 +2021,9 @@ mod tests {
         matcher.handle(&refusal);
         let settled = matcher.take_settled();
         assert_eq!(settled.len(), 1);
-        let ended = media.settled(&settled[0], &mut matcher, &HashMap::new());
+        let ended = media.settled(&settled[0], &mut matcher, &mut budget, &HashMap::new());
         assert!(ended.is_err());
+        assert_eq!(budget.active_count(), 0);
     }
 
     fn info(sink: u64, sender: &str) -> SinkInfo {
@@ -1571,7 +2131,13 @@ mod tests {
             SinkId(2),
             Watched {
                 node: LocalId(2),
+                rtp_parameters: Value::Null,
                 actions: vec![(Instant::now(), Action::KeyFrame)],
+                caps: LayerCapabilities::default(),
+                current_config: SinkConfig::default(),
+                last_decrypt_drops: 0,
+                last_frames_received: 0,
+                needs_decrypt_recovery_kf: false,
             },
         );
         let views = |media: &Media| {
@@ -1599,8 +2165,9 @@ mod tests {
     #[test]
     fn without_a_transport_leaving_has_nothing_to_close() {
         let mut matcher = RequestMatcher::default();
+        let mut budget = TransportBudget::new();
         let mut media = Media::new(Snowflake::parse("1").unwrap(), None, None);
-        assert_eq!(media.shutdown(&mut matcher), None);
+        assert_eq!(media.shutdown(&mut matcher, &mut budget), None);
         assert!(matcher.take_outgoing().is_empty());
         media.close();
     }
@@ -1632,7 +2199,13 @@ mod tests {
             SinkId(2),
             Watched {
                 node: LocalId(2),
+                rtp_parameters: Value::Null,
                 actions: vec![(Instant::now(), Action::KeyFrame)],
+                caps: LayerCapabilities::default(),
+                current_config: SinkConfig::default(),
+                last_decrypt_drops: 0,
+                last_frames_received: 0,
+                needs_decrypt_recovery_kf: false,
             },
         );
         media
@@ -1647,5 +2220,760 @@ mod tests {
             "a failed video sink must drop its timed requests even when decoding is off"
         );
         assert_eq!(media.retry_deadline(), None);
+    }
+
+    #[test]
+    fn video_sinks_stay_paused_until_media_ready_and_follow_view_roles() {
+        let mut matcher = RequestMatcher::default();
+        let mut media = Media::new(Snowflake::parse("1").unwrap(), None, None);
+        media.videos.insert(
+            SinkId(5),
+            Watched {
+                node: LocalId(15),
+                rtp_parameters: Value::Null,
+                actions: Vec::new(),
+                caps: LayerCapabilities {
+                    max_spatial: 2,
+                    max_temporal: 2,
+                },
+                current_config: SinkConfig {
+                    paused: Some(true),
+                    priority: None,
+                    layers: None,
+                },
+                last_decrypt_drops: 0,
+                last_frames_received: 0,
+                needs_decrypt_recovery_kf: false,
+            },
+        );
+
+        // Before media_ready, assigning Focused must keep the sink paused (no ConfigureSink sent).
+        let mut roles = HashMap::new();
+        roles.insert(SinkId(5), ViewRole::Focused);
+        media.set_view_roles(roles, &mut matcher);
+        assert!(matcher.take_outgoing().is_empty());
+
+        // Once media_ready becomes true, ConfigureSink unpauses with Focused priority & max layers.
+        media.set_media_ready(true, &mut matcher);
+        let out = matcher.take_outgoing();
+        assert!(matches!(
+            out.first(),
+            Some(Request::ConfigureSink {
+                node: LocalId(15),
+                config: SinkConfig {
+                    paused: Some(false),
+                    priority: Some(p),
+                    layers: Some(SinkLayers {
+                        spatial: 2,
+                        temporal: Some(2),
+                    }),
+                },
+            }) if p.get() == 2
+        ));
+
+        // Switching to Hidden pauses the sink.
+        let mut hidden = HashMap::new();
+        hidden.insert(SinkId(5), ViewRole::Hidden);
+        media.set_view_roles(hidden, &mut matcher);
+        let out = matcher.take_outgoing();
+        assert!(matches!(
+            out.first(),
+            Some(Request::ConfigureSink {
+                node: LocalId(15),
+                config: SinkConfig {
+                    paused: Some(true),
+                    priority: None,
+                    layers: None,
+                },
+            })
+        ));
+    }
+
+    #[test]
+    fn decrypt_recovery_on_video_sink_requests_key_frame_over_voice_socket() {
+        let mut matcher = RequestMatcher::default();
+        let mut media = Media::new(Snowflake::parse("1").unwrap(), None, None);
+        media.videos.insert(
+            SinkId(7),
+            Watched {
+                node: LocalId(27),
+                rtp_parameters: Value::Null,
+                actions: Vec::new(),
+                caps: LayerCapabilities::default(),
+                current_config: SinkConfig::default(),
+                last_decrypt_drops: 0,
+                last_frames_received: 0,
+                needs_decrypt_recovery_kf: false,
+            },
+        );
+
+        let stats_with_drops = |no_key: u64, frames: u64| {
+            let mut stats = pylon_media::RecvStats::default();
+            stats.video_sinks.push(pylon_media::VideoSinkStats {
+                sink: SinkId(7),
+                codec: pylon_media::RecvCodec::H264,
+                packets: 0,
+                bytes: 0,
+                packets_lost: 0,
+                loss_fraction: None,
+                nacks: 0,
+                plis: 0,
+                key_frames: 0,
+                decrypt_drops: pylon_media::DecryptDrops {
+                    no_key,
+                    ..Default::default()
+                },
+                frames_received: frames,
+                frames_dropped_incomplete: 0,
+                frames_dropped_behind: 0,
+                failed: None,
+            });
+            stats
+        };
+
+        // First stats: decrypt drops without decrypted frames yet -> no RequestKeyFrame yet.
+        media
+            .event(RecvEvent::Stats(stats_with_drops(3, 0)))
+            .unwrap();
+        media.flush_recovery_key_frames(&mut matcher);
+        assert!(matcher.take_outgoing().is_empty());
+
+        // Next stats: frames decrypt again -> emits RequestKeyFrame for node 27.
+        media
+            .event(RecvEvent::Stats(stats_with_drops(3, 2)))
+            .unwrap();
+        media.flush_recovery_key_frames(&mut matcher);
+        assert_eq!(
+            matcher.take_outgoing(),
+            vec![Request::RequestKeyFrame { node: LocalId(27) }]
+        );
+
+        // Steady subsequent frames without new drops do not re-request keyframes.
+        media
+            .event(RecvEvent::Stats(stats_with_drops(3, 10)))
+            .unwrap();
+        media.flush_recovery_key_frames(&mut matcher);
+        assert!(matcher.take_outgoing().is_empty());
+    }
+
+    /// Where the test puts each video sink's pictures.
+    pub(crate) type Feeds = Arc<Mutex<HashMap<SinkId, mpsc::SyncSender<ReceivedFrame>>>>;
+
+    /// `added` with its pictures coming from `feeds`, when a test has them.
+    pub(super) fn fed(
+        added: pylon_media::VideoSinkAdded,
+        feeds: Option<&Feeds>,
+    ) -> pylon_media::VideoSinkAdded {
+        let Some(feeds) = feeds else {
+            return added;
+        };
+        let (feed, frames) = mpsc::sync_channel(64);
+        feeds.lock().unwrap().insert(added.id, feed);
+        pylon_media::VideoSinkAdded { frames, ..added }
+    }
+
+    /// One output the fake builder handed out: what reached it, added up over every reading.
+    pub(crate) struct Output {
+        counts: pylon_video_count::Counts,
+        device: GpuDevice,
+        pictures: BTreeMap<SinkId, u64>,
+    }
+
+    /// The host's end of the video outputs, which outlives every receiving session.
+    #[derive(Clone, Default)]
+    pub(crate) struct Host {
+        outputs: Arc<Mutex<Vec<Output>>>,
+        /// How often the builder was asked for an output.
+        pub asked: Arc<AtomicUsize>,
+        /// The builder has no output to give.
+        refuses: Arc<AtomicBool>,
+        pub said: Arc<Mutex<Vec<CallEvent>>>,
+    }
+
+    impl Host {
+        pub fn builder(&self) -> SharedVideoOutputBuilder {
+            let host = self.clone();
+            Arc::new(Mutex::new(Box::new(move |_: &_, _: &_| {
+                host.asked.fetch_add(1, Ordering::SeqCst);
+                if host.refuses.load(Ordering::SeqCst) {
+                    return Err("no output to give".into());
+                }
+                let (output, counts) = pylon_video_count::CountingOutput::new(crate::epoch());
+                let device = GpuDevice::software_only();
+                host.outputs.lock().unwrap().push(Output {
+                    counts,
+                    device: device.clone(),
+                    pictures: BTreeMap::new(),
+                });
+                Ok(CustomVideoOutput {
+                    output: Box::new(output),
+                    device: Some(device),
+                    layout: SurfaceLayout::Linear,
+                    on_feedback: None,
+                })
+            })))
+        }
+
+        /// The pictures that reached output `n`, counted from 1.
+        pub fn pictures(&self, n: usize) -> u64 {
+            let mut outputs = self.outputs.lock().unwrap();
+            let Some(output) = outputs.get_mut(n - 1) else {
+                return 0;
+            };
+            for counts in output.counts.take() {
+                *output.pictures.entry(counts.sink).or_default() += counts.pictures;
+            }
+            output.pictures.values().sum()
+        }
+
+        /// What the core said of its video since this was last asked: a sink added with its member,
+        /// kind and stream key, a sink removed, or that video needs a recovery.
+        fn said(&self) -> Vec<Said> {
+            let said = std::mem::take(&mut *self.said.lock().unwrap());
+            said.into_iter()
+                .filter_map(|event| match event {
+                    CallEvent::VideoSinkAdded {
+                        sink,
+                        member_name,
+                        kind,
+                        stream_key,
+                        ..
+                    } => Some(Said::Added(sink, member_name, kind, stream_key)),
+                    CallEvent::VideoSinkRemoved(sink) => Some(Said::Removed(sink)),
+                    CallEvent::VideoRecoveryNeeded(reason) => Some(Said::Recovery(reason)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Said {
+        Added(SinkId, String, VideoKind, Option<String>),
+        Removed(SinkId),
+        Recovery(String),
+    }
+
+    /// The sinks among `said` that were added, in order.
+    fn added(said: &[Said]) -> Vec<SinkId> {
+        said.iter()
+            .filter_map(|said| match said {
+                Said::Added(sink, ..) => Some(*sink),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A call's receiving side in the channel: a real receiving session, a node played by
+    /// `answer`, and each video sink's pictures fed by the test in place of the network's.
+    struct Rig {
+        host: Host,
+        media: Media,
+        matcher: RequestMatcher,
+        budget: TransportBudget,
+        inputs: UnboundedReceiver<MediaInput>,
+        feeds: Feeds,
+        /// The SSRC the node gives the next sink.
+        next_ssrc: u32,
+        /// Where a node's silent end is: nothing there answers.
+        node: std::net::UdpSocket,
+    }
+
+    impl Rig {
+        fn new(host: &Host) -> Rig {
+            let me = Snowflake::parse("1").unwrap();
+            let names = [("7", "Ana"), ("8", "Ben")]
+                .map(|(id, name)| (Snowflake::parse(id).unwrap(), name.to_string()))
+                .into();
+            let feeds = Feeds::default();
+            let said = host.said.clone();
+            let mut media = Media::new(me, None, None)
+                .with_watch(WatchVideo {
+                    kinds: vec![SourceType::Webcam, SourceType::Stream],
+                    // Only an output's own device is there: opening another one fails.
+                    decode_adapter: Some("no such adapter".into()),
+                    ..WatchVideo::default()
+                })
+                .with_decoding(Some(pylon_media::video::decode::probe_software()))
+                .with_hooks(
+                    Some(host.builder()),
+                    Some(Arc::new(move |event| said.lock().unwrap().push(event))),
+                    names,
+                    false,
+                );
+            media.feeds = Some(feeds.clone());
+            let router = include_str!("../testdata/router-rtp-capabilities-dev-node.json");
+            media.set_router_capabilities(serde_json::from_str(router).unwrap());
+            let mut matcher = RequestMatcher::default();
+            let mut budget = TransportBudget::new();
+            media.start(&mut matcher, &mut budget).unwrap();
+            let mut rig = Rig {
+                host: host.clone(),
+                media,
+                matcher,
+                budget,
+                inputs: unbounded_channel().1,
+                feeds,
+                next_ssrc: 1000,
+                node: std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            };
+            rig.answer();
+            rig.inputs = rig
+                .media
+                .take_events()
+                .expect("the receiving session opened");
+            rig
+        }
+
+        /// Answers every request as the node would, until none is left. The requests, in order.
+        fn answer(&mut self) -> Vec<Request> {
+            let mut sent = Vec::new();
+            loop {
+                self.media.flush_recovery_key_frames(&mut self.matcher);
+                let out = self.matcher.take_outgoing();
+                if out.is_empty() {
+                    return sent;
+                }
+                for request in &out {
+                    let answer = match request {
+                        Request::CreateTransport { new_transport, .. } => {
+                            Some(ServerMessage::Transport {
+                                transport: *new_transport,
+                                parameters: self.transport(),
+                            })
+                        }
+                        Request::ConnectTransport { transport, .. } => {
+                            Some(ServerMessage::TransportConnected {
+                                transport: *transport,
+                            })
+                        }
+                        Request::CreateSink {
+                            new_node, source, ..
+                        } => Some(ServerMessage::Sink {
+                            node: *new_node,
+                            rtp_parameters: self.consumer(source),
+                        }),
+                        Request::Sync { callback } => Some(ServerMessage::Done {
+                            callback: *callback,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(answer) = answer {
+                        self.matcher.handle(&answer);
+                    }
+                    for settled in self.matcher.take_settled() {
+                        self.media
+                            .settled(
+                                &settled,
+                                &mut self.matcher,
+                                &mut self.budget,
+                                &HashMap::new(),
+                            )
+                            .unwrap();
+                    }
+                }
+                sent.extend(out);
+            }
+        }
+
+        fn transport(&self) -> Value {
+            node_transport(self.node.local_addr().unwrap().port())
+        }
+
+        fn consumer(&mut self, source: &NodeId) -> Value {
+            let ssrc = self.next_ssrc;
+            self.next_ssrc += 2;
+            let sound = self.media.sinks.source(source).unwrap().kind.is_audio();
+            node_consumer(sound, ssrc)
+        }
+
+        /// `sources` come into the channel, and the node makes their sinks.
+        fn join(&mut self, sources: &[Source]) {
+            self.media.sources_added(sources, &mut self.matcher);
+            for request in self.media.take_watch_requests() {
+                if let WatchRequest::Watch(key) = request {
+                    self.media.watch_granted(&key, &mut self.matcher);
+                }
+            }
+            self.answer();
+        }
+
+        /// The receiving session's sink of `source`.
+        fn sink(&self, source: &Source) -> Option<SinkId> {
+            let of = |info: &&SinkInfo| info.source == source.node;
+            self.media.infos.values().find(of).map(|info| info.sink)
+        }
+
+        /// Closes the session. The feeds end first, as the network's pictures end with a sink.
+        fn close(&mut self) {
+            self.feeds.lock().unwrap().clear();
+            self.media.close();
+        }
+
+        fn restart(&mut self) -> Vec<Request> {
+            self.media.restart_video(&mut self.matcher);
+            self.answer()
+        }
+
+        /// Sends the test clip's first `count` pictures to `sink` from its key picture on.
+        fn feed(&self, sink: SinkId, count: usize) {
+            feed(&self.feeds, sink, count);
+        }
+
+        /// Waits until output `n` has more than `before` pictures.
+        fn reached(&self, n: usize, before: u64) -> bool {
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until {
+                if self.host.pictures(n) > before {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+
+        /// Waits until the decoder of `sink` told the session's loop that it opened.
+        fn decoder_heard(&mut self, sink: SinkId) -> bool {
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until {
+                while let Ok(input) = self.inputs.try_recv() {
+                    if let MediaInput::Video(notice) = input {
+                        self.media.video_notice(notice);
+                    }
+                }
+                let watching = self.media.watching.as_mut().expect("watching");
+                let rows = watching.second(&pylon_media::RecvStats::default());
+                if rows
+                    .iter()
+                    .any(|row| row.sink == sink && row.decoder.is_some())
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+    }
+
+    /// A transport as the node makes it, at `port` of this machine.
+    pub(crate) fn node_transport(port: u16) -> Value {
+        json!({
+            "id": "transport",
+            "ice_parameters": { "usernameFragment": "node", "password": "nodenodenodenodenodenode" },
+            "ice_candidates": [{
+                "protocol": "udp", "address": "127.0.0.1", "port": port,
+            }],
+            "dtls_parameters": { "role": "auto", "fingerprints": [{
+                "algorithm": "sha-256", "value": vec!["AB"; 32].join(":"),
+            }] },
+        })
+    }
+
+    /// The consumer the node makes of a source: Opus for a sound, VP9 for a picture.
+    pub(crate) fn node_consumer(sound: bool, ssrc: u32) -> Value {
+        let (codecs, encoding) = if sound {
+            let opus = json!({
+                "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000, "channels": 2,
+                "parameters": {}, "rtcpFeedback": [],
+            });
+            (json!([opus]), json!({ "ssrc": ssrc }))
+        } else {
+            let video = |mime: &str, pt: u8, parameters: Value, feedback: Value| {
+                json!({
+                    "mimeType": mime, "payloadType": pt, "clockRate": 90000,
+                    "parameters": parameters, "rtcpFeedback": feedback,
+                })
+            };
+            let pli = json!([{ "type": "nack", "parameter": "pli" }]);
+            let vp9 = video("video/VP9", 103, json!({ "profile-id": 0 }), pli);
+            let rtx = video("video/rtx", 104, json!({ "apt": 103 }), json!([]));
+            let encoding = json!({ "ssrc": ssrc, "rtx": { "ssrc": ssrc + 1 } });
+            (json!([vp9, rtx]), encoding)
+        };
+        json!({
+            "mid": ssrc.to_string(),
+            "codecs": codecs,
+            "headerExtensions": [{
+                "uri": "urn:ietf:params:rtp-hdrext:sdes:mid", "id": 1, "encrypt": false, "parameters": {},
+            }],
+            "encodings": [encoding],
+            "rtcp": { "cname": "node", "reducedSize": true, "mux": true },
+        })
+    }
+
+    /// Sends the test clip's first `count` pictures to `sink` from its key picture on.
+    pub(crate) fn feed(feeds: &Feeds, sink: SinkId, count: usize) {
+        let feed = feeds.lock().unwrap()[&sink].clone();
+        for (n, data) in clip().into_iter().take(count).enumerate() {
+            let now = Instant::now();
+            let _ = feed.send(ReceivedFrame {
+                sink,
+                codec: RecvCodec::Vp9,
+                key: n == 0,
+                rtp_time: n as u32 * 3000,
+                capture_time: None,
+                arrival: now,
+                complete: now,
+                layers: vec![LayerSpan {
+                    spatial: 0,
+                    range: 0..data.len(),
+                }],
+                data,
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The pictures of the VP9 test clip, whose first is a key picture.
+    fn clip() -> Vec<Vec<u8>> {
+        let file = include_bytes!(
+            "../../../media-engine/pylon-media/testdata/video/vp9-profile0-320x180.ivf"
+        );
+        let mut at = u16::from_le_bytes([file[6], file[7]]) as usize;
+        let mut pictures = Vec::new();
+        while at < file.len() {
+            let size = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+            pictures.push(file[at + 12..at + 12 + size].to_vec());
+            at += 12 + size;
+        }
+        pictures
+    }
+
+    fn channel_source(
+        node: &str,
+        owner: &str,
+        kind: SourceType,
+        stream_key: Option<&str>,
+    ) -> Source {
+        Source {
+            node: serde_json::from_value(json!(node)).unwrap(),
+            owner: Snowflake::parse(owner).unwrap(),
+            ..source_of(kind, stream_key)
+        }
+    }
+
+    /// Ana's microphone and webcam, and Ben's share.
+    fn channel() -> [Source; 3] {
+        [
+            channel_source("a:1", "7", SourceType::Microphone, None),
+            channel_source("a:2", "7", SourceType::Webcam, None),
+            channel_source("b:1", "8", SourceType::Stream, Some("8:3:screen")),
+        ]
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_pictures_reach_the_new_output_and_none_the_old_one() {
+        let host = Host::default();
+        let mut rig = Rig::new(&host);
+        let [mic, cam, share] = channel();
+        rig.join(&[mic.clone(), cam.clone(), share.clone()]);
+        let (old_cam, old_share) = (rig.sink(&cam).unwrap(), rig.sink(&share).unwrap());
+        let ana = |sink| Said::Added(sink, "Ana".into(), VideoKind::Webcam, None);
+        let ben = |sink| {
+            Said::Added(
+                sink,
+                "Ben".into(),
+                VideoKind::Stream,
+                Some("8:3:screen".into()),
+            )
+        };
+        assert_eq!(host.said(), [ana(old_cam), ben(old_share)]);
+        rig.feed(old_cam, 5);
+        assert!(rig.reached(1, 0), "no picture reached the first output");
+
+        let nodes = [&cam, &share]
+            .map(|source| rig.media.infos[&rig.sink(source).unwrap()].node)
+            .map(|node| Request::RequestKeyFrame { node });
+        let sent = rig.restart();
+        let on_the_first = host.pictures(1);
+        let (new_cam, new_share) = (rig.sink(&cam).unwrap(), rig.sink(&share).unwrap());
+        rig.feed(new_cam, 5);
+        rig.feed(new_share, 5);
+        assert!(
+            rig.reached(2, 0),
+            "no picture reached the second output; the first has {} more, and the builder was asked {} time(s)",
+            host.pictures(1) - on_the_first,
+            host.asked.load(Ordering::SeqCst),
+        );
+        assert_eq!(host.pictures(1), on_the_first, "the old output got more");
+        assert_eq!(host.asked.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            host.said(),
+            [
+                Said::Removed(old_cam),
+                Said::Removed(old_share),
+                ana(new_cam),
+                ben(new_share),
+            ]
+        );
+        assert!(new_cam > old_share && new_share > new_cam);
+        assert_eq!(sent, nodes, "a key frame of each sender, and nothing else");
+        // What the new decoders tell reaches the session's loop.
+        assert!(rig.decoder_heard(new_cam));
+        rig.close();
+    }
+
+    #[tokio::test]
+    async fn a_restart_with_nothing_watched_gives_the_next_stream_the_new_output() {
+        let host = Host::default();
+        let mut rig = Rig::new(&host);
+        assert!(rig.restart().is_empty());
+        assert!(host.said().is_empty());
+        let [_, cam, _] = channel();
+        rig.join(std::slice::from_ref(&cam));
+        rig.feed(rig.sink(&cam).unwrap(), 5);
+        assert!(
+            rig.reached(2, 0),
+            "no picture reached the second output; the first has {}",
+            host.pictures(1)
+        );
+        assert_eq!(host.pictures(1), 0);
+        rig.close();
+    }
+
+    #[tokio::test]
+    async fn a_restart_without_an_output_is_said_once_leaves_the_sound_and_the_next_restart_brings_video_back()
+     {
+        let host = Host::default();
+        let mut rig = Rig::new(&host);
+        let [mic, cam, share] = channel();
+        rig.join(&[mic.clone(), cam.clone()]);
+        let (voice, old_cam) = (rig.sink(&mic).unwrap(), rig.sink(&cam).unwrap());
+        host.said();
+
+        host.refuses.store(true, Ordering::SeqCst);
+        let sent = rig.restart();
+        assert_eq!(
+            host.said(),
+            [
+                Said::Removed(old_cam),
+                Said::Recovery("no output to give".into())
+            ]
+        );
+        assert!(
+            sent.is_empty(),
+            "asked of the node without an output: {sent:?}"
+        );
+        // A report of the receiving session and a share that comes meanwhile say nothing more.
+        rig.media
+            .event(RecvEvent::Stats(pylon_media::RecvStats::default()))
+            .unwrap();
+        rig.join(std::slice::from_ref(&share));
+        assert!(host.said().is_empty());
+        // The voice has the sink it had, in the receiving session too, and its counter runs.
+        assert_eq!(rig.sink(&mic), Some(voice));
+        assert_eq!(
+            audio_views(&rig.media.infos, &rig.media.videos)
+                .iter()
+                .map(|view| view.id)
+                .collect::<Vec<_>>(),
+            [voice]
+        );
+        assert!(rig.media.reporter.is_some());
+
+        host.refuses.store(false, Ordering::SeqCst);
+        rig.restart();
+        let (new_cam, new_share) = (rig.sink(&cam).unwrap(), rig.sink(&share).unwrap());
+        assert_eq!(added(&host.said()), [new_cam, new_share]);
+        rig.feed(new_cam, 5);
+        assert!(rig.reached(2, 0), "no picture after the second restart");
+        assert_eq!(rig.sink(&mic), Some(voice));
+        let session = rig.media.session.as_mut().unwrap();
+        assert_eq!(session.remove_sink(voice), Ok(()), "the voice was received");
+        rig.close();
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_says_every_video_sink_gone_and_the_next_sessions_sinks_have_new_ids()
+    {
+        let host = Host::default();
+        let mut rig = Rig::new(&host);
+        let sources = channel();
+        rig.join(&sources);
+        let old: Vec<SinkId> = sources.iter().map(|s| rig.sink(s).unwrap()).collect();
+        host.said();
+        rig.close();
+        assert_eq!(host.said(), [Said::Removed(old[1]), Said::Removed(old[2])]);
+
+        let mut rig = Rig::new(&host);
+        rig.join(&sources);
+        let new: Vec<SinkId> = sources.iter().map(|s| rig.sink(s).unwrap()).collect();
+        assert!(
+            new.iter().all(|sink| !old.contains(sink)),
+            "ids given again: {old:?}, then {new:?}"
+        );
+        assert_eq!(added(&host.said()), new[1..]);
+        rig.close();
+    }
+
+    #[tokio::test]
+    async fn a_restart_makes_a_failed_sink_again_and_one_whose_retries_are_spent() {
+        let host = Host::default();
+        let mut rig = Rig::new(&host);
+        let [_, cam, share] = channel();
+        rig.join(std::slice::from_ref(&cam));
+        let old_cam = rig.sink(&cam).unwrap();
+        // The output's device is lost: the sink there is fails, and the share that comes finds no
+        // device and is given up on.
+        host.outputs.lock().unwrap()[0].device.mark_stuck();
+        rig.media
+            .event(RecvEvent::VideoSinkFailed {
+                sink: old_cam,
+                reason: pylon_media::VideoSinkFailure::Internal,
+                message: "lost".into(),
+            })
+            .unwrap();
+        rig.join(std::slice::from_ref(&share));
+        while let Some(at) = rig.media.retry_deadline() {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            rig.media.retry_due(&mut rig.matcher);
+            rig.answer();
+        }
+        assert_eq!(rig.sink(&share), None);
+        let said = host.said();
+        assert_eq!(said.last(), Some(&Said::Removed(old_cam)), "{said:?}");
+
+        rig.restart();
+        let (new_cam, new_share) = (rig.sink(&cam), rig.sink(&share));
+        assert_eq!(
+            added(&host.said()),
+            [new_cam, new_share]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        );
+        assert!(new_cam > Some(old_cam) && new_share > new_cam);
+        rig.close();
+    }
+
+    #[tokio::test]
+    async fn a_restarted_sink_keeps_its_view_role_and_what_the_node_was_told_of_it() {
+        let host = Host::default();
+        let mut rig = Rig::new(&host);
+        let [_, cam, share] = channel();
+        rig.join(&[cam.clone(), share.clone()]);
+        let roles = [(&cam, ViewRole::Focused), (&share, ViewRole::Hidden)]
+            .map(|(source, role)| (rig.sink(source).unwrap(), role));
+        rig.media.set_media_ready(true, &mut rig.matcher);
+        rig.media.set_view_roles(roles.into(), &mut rig.matcher);
+        rig.answer();
+
+        let sent = rig.restart();
+        assert!(
+            sent.iter()
+                .all(|request| matches!(request, Request::RequestKeyFrame { .. })),
+            "the node is told nothing it knows: {sent:?}"
+        );
+        // The new sinks answer to roles as the old ones did.
+        let new_cam = rig.sink(&cam).unwrap();
+        assert_eq!(rig.media.desired_view_role(new_cam), ViewRole::Focused);
+        let paused = |rig: &Rig, source| {
+            let sink = rig.sink(source).unwrap();
+            rig.media.videos[&sink].current_config.paused
+        };
+        assert_eq!(paused(&rig, &cam), Some(false));
+        assert_eq!(paused(&rig, &share), Some(true));
+        assert_eq!(added(&host.said()).last(), rig.sink(&share).as_ref());
+        rig.close();
     }
 }

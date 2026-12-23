@@ -6,8 +6,11 @@
 //
 // The session's thread opens Opus packets and each video sink's worker opens pictures, all with
 // one decryptor per sender (one replay window across its sinks). Each sender has a lock of its
-// own, held for one decryption and nothing else, so a long picture of one sender never holds up
-// another sender's voice.
+// own, held for one decryption and nothing else, so no worker waits for another sender's picture.
+// The session's thread does wait, with everything it has to do, when a voice packet it opens is of a
+// sender whose picture a worker is opening just then: for that one decryption at most, measured for
+// H264 at 0.16 ms for 100 kB, 1.7 ms for 1.1 MB (a large key picture of a 4K share) and 3.5 ms for
+// 2.2 MB.
 
 use std::{
     collections::HashMap,
@@ -28,6 +31,8 @@ pub(crate) const REPLAY_WINDOW: u32 = 1024;
 struct SenderKeys {
     keys: Vec<(Format, u8, [u8; KEY_LEN])>,
     decryptor: Option<Decryptor>,
+    /// How often a key was set.
+    times_set: u64,
 }
 
 impl SenderKeys {
@@ -71,9 +76,17 @@ impl Keys {
         let mut keys = lock(&slot);
         keys.keys.retain(|(_, e, _)| *e != epoch);
         keys.keys.push((format, epoch, key));
+        keys.times_set += 1;
         if let Some(decryptor) = &mut keys.decryptor {
             decryptor.set_key(format, epoch, &key);
         }
+    }
+
+    /// How often a key of `sender` was set, of any epoch: another number than before says that frames
+    /// that did not open then may open now. It never goes back once a frame of the sender was tried,
+    /// until the sender's last sink closes.
+    pub fn times_set(&self, sender: u64) -> u64 {
+        lock(&self.slot(sender)).times_set
     }
 
     /// Forgets `sender`'s key of `epoch`: its frames of that epoch no longer open.

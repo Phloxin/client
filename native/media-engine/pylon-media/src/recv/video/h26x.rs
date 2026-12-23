@@ -12,7 +12,7 @@
 
 use std::{collections::HashMap, marker::PhantomData};
 
-use super::depacketize::{DepacketizeError, Depacketizer, LayerFrame, RtpIn};
+use super::depacketize::{DepacketizeError, Depacketizer, LONGEST_FRAME, LayerFrame, RtpIn};
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 /// A fragmentation unit's start and end bits, in the byte after the payload header.
@@ -260,6 +260,11 @@ impl Building {
         self.data.extend_from_slice(&START_CODE);
     }
 
+    /// The bytes it takes: its units, and their places, which take more than units of a few bytes.
+    fn held(&self) -> usize {
+        self.data.len() + std::mem::size_of_val(self.units.as_slice())
+    }
+
     /// The unit at `index`, header first.
     fn unit(&self, index: usize) -> &[u8] {
         let start = self.units[index].0 + START_CODE.len();
@@ -467,8 +472,11 @@ impl<S: NalSyntax> Depacketizer for H26xDepacketizer<S> {
         if let Err(why) = Self::add(frame, packet.payload) {
             return self.give_up(packet.rtp_time, why);
         }
+        if frame.held() > LONGEST_FRAME {
+            return self.give_up(packet.rtp_time, "an access unit longer than any picture's");
+        }
         frame.last_seq = packet.seq;
-        frame.last_arrival = packet.arrival;
+        frame.last_arrival = frame.last_arrival.max(packet.arrival);
         if packet.marker {
             let frame = self.frame.take().expect("a frame being built");
             if frame.fragment_open {
@@ -483,6 +491,10 @@ impl<S: NalSyntax> Depacketizer for H26xDepacketizer<S> {
     fn gap(&mut self) {
         self.frame = None;
         self.skip = Skip::UntilStart;
+    }
+
+    fn unfinished(&self) -> bool {
+        self.frame.is_some()
     }
 }
 
@@ -813,5 +825,33 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].data, vec![0, 0, 0, 1, 0x41, 0x80, 7, 0, 0, 0, 1, 0x41, 0x30, 8]);
         assert_eq!((frames[0].first_seq, frames[0].last_seq), (1, 3));
+    }
+
+    #[test]
+    fn an_access_unit_that_never_ends_is_given_up_at_a_length_no_picture_has_and_the_next_is_whole() {
+        // One timestamp and never the marker: a fragmented unit without its end, and unit after unit
+        // of two bytes, whose places take more room than their bytes.
+        let fragments = [vec![0x7c, 0x05 | FU_START, 0x88], vec![0x55; 1100]].concat();
+        let middle = [vec![0x7c, 0x05], vec![0x55; 1100]].concat();
+        let units: Vec<u8> = std::iter::once(0x78).chain([0, 2, 0x41, 0x80].repeat(275)).collect();
+        for (what, first, rest) in [("fragments", &fragments, &middle), ("two-byte units", &units, &units)] {
+            let mut d = h264();
+            let (mut out, mut errors, mut most) = (Vec::new(), Vec::new(), 0);
+            let at = Instant::now();
+            for seq in 0..60_000u64 {
+                let packet = RtpIn { seq, rtp_time: 0, marker: false, payload: if seq == 0 { first } else { rest }, arrival: at };
+                errors.extend(d.push(&packet, &mut out).err());
+                most = most.max(d.frame.as_ref().map_or(0, |frame| frame.data.len() + std::mem::size_of_val(frame.units.as_slice())));
+            }
+            assert!(most <= LONGEST_FRAME, "{what}: {most} bytes held, {errors:?}");
+            // Given up once; the rest of its timestamp is dropped.
+            assert_eq!((out.len(), errors), (0, vec![DepacketizeError::Malformed("an access unit longer than any picture's")]), "{what}");
+            assert!(d.frame.is_none(), "{what}");
+            let next = [sps(0, 8), pps(0, 0), idr(0, 3000)];
+            let packets: Vec<Packet> = packets_of(&[annex_b(&next)], 60_000).into_iter().map(|(seq, _, marker, payload)| (seq, 3000, marker, payload)).collect();
+            let (frames, errors) = run(&mut d, &packets);
+            assert!(errors.is_empty(), "{what}: {errors:?}");
+            assert_eq!(frames.iter().map(|f| (f.rtp_time, f.key, f.data.clone())).collect::<Vec<_>>(), vec![(3000, true, annex_b(&next))], "{what}");
+        }
     }
 }

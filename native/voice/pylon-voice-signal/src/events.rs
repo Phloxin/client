@@ -1,9 +1,9 @@
 // The backend's event socket (/ws), as far as voice needs it: identify, heartbeat, the Ready
 // fields that say who is in voice where, joining and leaving a voice channel (op 5), and the
 // voice ticket (op 7, asked for again with op 14), and watching another member's stream: the watch
-// grant (op 9, answered by op 13) and its giving back (op 10). Server: src/events/socket.rs and
-// src/events/socket/{ops,identify,voice,message}.rs. Starting and ending a stream of our own (ops
-// 8, 11 and 12) is not here.
+// grant (op 9, answered by op 13) and its giving back (op 10), and a stream of our own: its lease
+// (op 8, answered by op 12) and its end (op 11). Server: src/events/socket.rs and
+// src/events/socket/{ops,identify,voice,stream,message}.rs.
 //
 // Every frame is `{ "op": n, "data": ..., "nonce"?: "..." }`. A dispatch (op 3) adds `seq` and
 // `event`. A refused request is op 0, `{ op, code, message }`, echoing the request's nonce.
@@ -48,11 +48,21 @@ pub mod op {
     /// A voice ticket (server to client): after an op 5 that moved us from no channel into one,
     /// or in answer to op 14.
     pub const VOICE_TICKET: u32 = 7;
+    /// CreateStream: asks for the lease to publish a stream of our own in the voice channel we are
+    /// in. Answered by op 12, refused by op 0 (`already_streaming` while another of ours is live;
+    /// one never published is replaced).
+    pub const CREATE_STREAM: u32 = 8;
     /// WatchStream: asks for the grant to receive a stream, by its key. May go as soon as the
     /// stream's source is in the channel. Answered by op 13, refused by op 0.
     pub const WATCH_STREAM: u32 = 9;
     /// StopWatchingStream: gives a stream's grant back. Nothing answers it.
     pub const STOP_WATCHING_STREAM: u32 = 10;
+    /// EndStream: gives our own stream's lease back. Nothing answers it but an op 0:
+    /// `stream_not_found` when the stream is gone already.
+    pub const END_STREAM: u32 = 11;
+    /// StreamCreated (server to client): the lease is ours, with the stream's key. Its first source
+    /// has to be on the node within 30 s.
+    pub const STREAM_CREATED: u32 = 12;
     /// StreamWatching (server to client): the grant is ours, so the node takes sinks on the
     /// stream's sources.
     pub const STREAM_WATCHING: u32 = 13;
@@ -109,9 +119,40 @@ impl EventFrame {
     }
 }
 
+/// Position in the event socket's dispatch stream used to resume after a disconnect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeCursor {
+    pub session_id: Snowflake,
+    pub seq: u64,
+}
+
 /// Op 1. `version` is the client's own label (at most 32 chars), shown to others in presence.
 pub fn identify(token: &str, version: Option<&str>) -> String {
-    json!({ "op": op::IDENTIFY, "data": { "token": token, "version": version } }).to_string()
+    identify_with_resume(token, version, None)
+}
+
+/// Op 1, optionally asking the server to resume `session_id` from `seq`.
+pub fn identify_with_resume(
+    token: &str,
+    version: Option<&str>,
+    resume: Option<(&Snowflake, u64)>,
+) -> String {
+    match resume {
+        Some((session_id, seq)) => json!({
+            "op": op::IDENTIFY,
+            "data": {
+                "token": token,
+                "version": version,
+                "resume": { "session_id": session_id, "seq": seq },
+            },
+        })
+        .to_string(),
+        None => json!({
+            "op": op::IDENTIFY,
+            "data": { "token": token, "version": version },
+        })
+        .to_string(),
+    }
 }
 
 /// Op 2, with the last dispatch seq processed (`None` before the first).
@@ -148,6 +189,23 @@ pub fn watch_stream(key: &StreamKey, nonce: &str) -> String {
 /// Op 10 for the stream `key`, without a nonce, as the Electron client sends it: nothing answers it.
 pub fn stop_watching_stream(key: &StreamKey) -> String {
     json!({ "op": op::STOP_WATCHING_STREAM, "data": { "stream_key": key } }).to_string()
+}
+
+/// Op 8 for a stream in `channel_id`.
+pub fn create_stream(channel_id: &Snowflake, nonce: &str) -> String {
+    json!({ "op": op::CREATE_STREAM, "data": { "channel_id": channel_id }, "nonce": nonce })
+        .to_string()
+}
+
+/// Op 11 for our stream `key`, without a nonce, as the Electron client sends it.
+pub fn end_stream(key: &StreamKey) -> String {
+    json!({ "op": op::END_STREAM, "data": { "stream_key": key } }).to_string()
+}
+
+/// Op 12's data: the stream whose lease is ours.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StreamCreated {
+    pub stream_key: StreamKey,
 }
 
 /// Op 13's data: the stream whose grant is ours.
@@ -210,6 +268,9 @@ pub fn voice_ticket_error(code: &str) -> Option<VoiceTicketError> {
     }
 }
 
+/// Op 0's code for an op 8 while a stream of ours is live.
+pub const ALREADY_STREAMING: &str = "already_streaming";
+
 /// The ops whose refusal can answer a connect waiting on its ticket: op 14, and the join's op 5.
 pub fn is_ticket_request_op(op: Option<u32>) -> bool {
     matches!(op, Some(op::REQUEST_VOICE_TICKET | op::VOICE_STATE_UPDATE))
@@ -248,6 +309,13 @@ pub struct Channel {
     pub channel_type: ChannelType,
 }
 
+impl Channel {
+    /// Whether this channel hosts voice/video calls (`voice` or `dm`).
+    pub fn is_callable(&self) -> bool {
+        matches!(self.channel_type, ChannelType::Voice | ChannelType::Dm)
+    }
+}
+
 /// A client, as far as naming one needs.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Client {
@@ -255,12 +323,67 @@ pub struct Client {
     pub name: String,
 }
 
-/// The Ready dispatch, as far as voice needs it.
+/// A live screen-share stream entry in `Ready.streams`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReadyStream {
+    pub stream_key: StreamKey,
+    pub owner: Snowflake,
+    pub channel_id: Snowflake,
+    #[serde(default)]
+    pub viewers: Vec<Snowflake>,
+}
+
+/// An active DM call ring in `Ready.rings` and `CallRinging`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReadyRing {
+    pub channel_id: Snowflake,
+    pub caller_id: Snowflake,
+    pub deadline: u64,
+}
+
+/// `StreamStarted` dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StreamStarted {
+    pub stream_key: StreamKey,
+    pub owner: Snowflake,
+    pub channel_id: Snowflake,
+}
+
+/// `StreamViewersUpdated` dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StreamViewersUpdated {
+    pub stream_key: StreamKey,
+    pub channel_id: Snowflake,
+    #[serde(default)]
+    pub added: Vec<Snowflake>,
+    #[serde(default)]
+    pub removed: Vec<Snowflake>,
+}
+
+/// `StreamEnded` dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StreamEnded {
+    pub stream_key: StreamKey,
+    pub channel_id: Snowflake,
+}
+
+/// `CallRingEnded` dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CallRingEnded {
+    pub channel_id: Snowflake,
+    pub reason: String,
+}
+
+/// The Ready dispatch, as far as voice and call state need it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Ready {
     pub clients: Vec<Client>,
     pub voice_states: Vec<VoiceState>,
     pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub streams: Vec<ReadyStream>,
+    #[serde(default)]
+    pub rings: Vec<ReadyRing>,
 }
 
 /// The voice channel `wanted` names: its id, or else its name.
@@ -275,6 +398,54 @@ pub fn find_voice_channel<'a>(channels: &'a [Channel], wanted: &str) -> Option<&
         .or_else(|| voice().find(|channel| channel.name == wanted))
 }
 
+/// The callable channel (`voice` or `dm`) `wanted` names: its id, or else its name.
+pub fn find_callable_channel<'a>(channels: &'a [Channel], wanted: &str) -> Option<&'a Channel> {
+    let callable = || channels.iter().filter(|channel| channel.is_callable());
+    callable()
+        .find(|channel| channel.id.as_str() == wanted)
+        .or_else(|| callable().find(|channel| channel.name == wanted))
+}
+
+/// `POST /channels/dm` request body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateDmRequest<'a> {
+    pub recipient_ids: &'a [Snowflake],
+}
+
+/// `POST /channels/{id}/call/ring` request body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RingCallRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_ids: Option<&'a [Snowflake]>,
+}
+
+/// `POST /channels/{id}/call/ring` response body.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RingCallResponse {
+    #[serde(default)]
+    pub rung: Vec<Snowflake>,
+}
+
+/// `PATCH /voice-states/{client_id}` request body.
+///
+/// Outer `None` omits the field (leaves server value unchanged); `channel_id: Some(None)`
+/// serializes `"channel_id": null` to disconnect the target client from voice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct VoiceStatePatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<Option<Snowflake>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_mute: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_deaf: Option<bool>,
+}
+
+impl VoiceStatePatch {
+    pub fn is_empty(&self) -> bool {
+        self.channel_id.is_none() && self.server_mute.is_none() && self.server_deaf.is_none()
+    }
+}
+
 /// The login request body. No `Debug`: it holds the password.
 #[derive(Clone, Serialize)]
 pub struct LoginRequest<'a> {
@@ -283,9 +454,207 @@ pub struct LoginRequest<'a> {
     pub device_name: &'a str,
 }
 
-/// The login answer, as far as the event socket needs it. No `Debug`: it holds the token.
+/// The refresh request body (`POST /auth/refresh`). No `Debug`: it holds the refresh token.
+#[derive(Clone, Serialize)]
+pub struct RefreshRequest<'a> {
+    pub refresh_token: &'a str,
+}
+
+/// The login answer. No `Debug`: it holds access and refresh tokens.
 #[derive(Clone, Deserialize)]
 pub struct Login {
     pub access_token: String,
+    #[serde(default)]
+    pub access_expires_at: Option<u64>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub refresh_expires_at: Option<u64>,
+    #[serde(default)]
+    pub server_time: Option<u64>,
     pub client: Client,
+}
+
+/// The `POST /auth/refresh` answer. No `Debug`: it holds access and refresh tokens.
+#[derive(Clone, Deserialize)]
+pub struct RefreshResponse {
+    pub access_token: String,
+    pub access_expires_at: u64,
+    pub refresh_token: String,
+    pub refresh_expires_at: u64,
+    #[serde(default)]
+    pub server_time: Option<u64>,
+    #[serde(default)]
+    pub client: Option<Client>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identify_with_resume_includes_resume_cursor_only_when_present() {
+        let fresh: Value = serde_json::from_str(&identify("tok-a", Some("pylon/1"))).unwrap();
+        assert_eq!(fresh["op"], op::IDENTIFY);
+        assert_eq!(fresh["data"]["token"], "tok-a");
+        assert_eq!(fresh["data"]["version"], "pylon/1");
+        assert!(fresh["data"].get("resume").is_none());
+
+        let sid = Snowflake::parse("998877").unwrap();
+        let resumed: Value = serde_json::from_str(&identify_with_resume(
+            "tok-b",
+            Some("pylon/1"),
+            Some((&sid, 42)),
+        ))
+        .unwrap();
+        assert_eq!(resumed["op"], op::IDENTIFY);
+        assert_eq!(resumed["data"]["token"], "tok-b");
+        assert_eq!(resumed["data"]["resume"]["session_id"], "998877");
+        assert_eq!(resumed["data"]["resume"]["seq"], 42);
+    }
+
+    #[test]
+    fn a_stream_of_our_own_is_asked_for_with_a_nonce_and_ended_by_its_key() {
+        let channel = Snowflake::parse("383686472366030848").unwrap();
+        let create: Value = serde_json::from_str(&create_stream(&channel, "s-1")).unwrap();
+        assert_eq!(
+            create,
+            json!({ "op": 8, "data": { "channel_id": "383686472366030848" }, "nonce": "s-1" })
+        );
+        let created = EventFrame::parse(
+            r#"{ "op": 12, "data": { "stream_key": "383:200:k" }, "nonce": "s-1" }"#,
+        )
+        .unwrap();
+        assert_eq!(created.op, op::STREAM_CREATED);
+        assert_eq!(created.nonce.as_deref(), Some("s-1"));
+        let lease: StreamCreated = serde_json::from_value(created.data).unwrap();
+        let end: Value = serde_json::from_str(&end_stream(&lease.stream_key)).unwrap();
+        assert_eq!(
+            end,
+            json!({ "op": 11, "data": { "stream_key": "383:200:k" } })
+        );
+    }
+
+    #[test]
+    fn login_and_refresh_parse_full_token_pair_and_minimal_legacy_login() {
+        let minimal: Login = serde_json::from_value(json!({
+            "access_token": "a1",
+            "client": { "id": "10", "name": "alice" }
+        }))
+        .unwrap();
+        assert_eq!(minimal.access_token, "a1");
+        assert_eq!(minimal.refresh_token, None);
+
+        let full: Login = serde_json::from_value(json!({
+            "access_token": "a2",
+            "access_expires_at": 1_700_000_900_000u64,
+            "refresh_token": "r2",
+            "refresh_expires_at": 1_702_592_000_000u64,
+            "server_time": 1_700_000_000_000u64,
+            "client": { "id": "10", "name": "alice" }
+        }))
+        .unwrap();
+        assert_eq!(full.refresh_token.as_deref(), Some("r2"));
+        assert_eq!(full.access_expires_at, Some(1_700_000_900_000));
+        assert_eq!(full.server_time, Some(1_700_000_000_000));
+
+        let refreshed: RefreshResponse = serde_json::from_value(json!({
+            "access_token": "a3",
+            "access_expires_at": 1_700_001_800_000u64,
+            "refresh_token": "r3",
+            "refresh_expires_at": 1_702_592_900_000u64,
+            "server_time": 1_700_000_900_000u64,
+            "client": { "id": "10", "name": "alice" }
+        }))
+        .unwrap();
+        assert_eq!(refreshed.access_token, "a3");
+        assert_eq!(refreshed.refresh_token, "r3");
+        assert_eq!(refreshed.client.as_ref().map(|c| c.id.as_str()), Some("10"));
+    }
+
+    #[test]
+    fn ready_parses_streams_and_rings_with_empty_defaults() {
+        let ready: Ready = serde_json::from_value(json!({
+            "clients": [{ "id": "1", "name": "alice" }],
+            "voice_states": [],
+            "channels": [{ "id": "2", "name": "dm", "type": "dm" }],
+            "streams": [{
+                "stream_key": "s-1",
+                "owner": "1",
+                "channel_id": "2",
+                "viewers": ["3"]
+            }],
+            "rings": [{
+                "channel_id": "2",
+                "caller_id": "1",
+                "deadline": 1_700_000_030_000u64
+            }]
+        }))
+        .unwrap();
+        assert_eq!(ready.streams.len(), 1);
+        assert_eq!(ready.streams[0].stream_key.as_str(), "s-1");
+        assert_eq!(ready.rings.len(), 1);
+        assert_eq!(ready.rings[0].caller_id.as_str(), "1");
+    }
+
+    #[test]
+    fn find_callable_channel_accepts_voice_and_dm_and_skips_threads() {
+        let channels = vec![
+            Channel {
+                id: Snowflake::parse("10").unwrap(),
+                name: "general".into(),
+                channel_type: ChannelType::Thread,
+            },
+            Channel {
+                id: Snowflake::parse("20").unwrap(),
+                name: "Lobby".into(),
+                channel_type: ChannelType::Voice,
+            },
+            Channel {
+                id: Snowflake::parse("30").unwrap(),
+                name: "Alice".into(),
+                channel_type: ChannelType::Dm,
+            },
+        ];
+        assert!(find_callable_channel(&channels, "10").is_none());
+        assert_eq!(
+            find_callable_channel(&channels, "20").map(|c| c.id.as_str()),
+            Some("20")
+        );
+        assert_eq!(
+            find_callable_channel(&channels, "30").map(|c| c.channel_type),
+            Some(ChannelType::Dm)
+        );
+        assert_eq!(
+            find_callable_channel(&channels, "Alice").map(|c| c.id.as_str()),
+            Some("30")
+        );
+    }
+
+    #[test]
+    fn voice_state_patch_distinguishes_omitted_from_explicit_null_channel() {
+        let empty = VoiceStatePatch::default();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+
+        let disconnect = VoiceStatePatch {
+            channel_id: Some(None),
+            server_mute: Some(true),
+            server_deaf: None,
+        };
+        assert!(!disconnect.is_empty());
+        assert_eq!(
+            serde_json::to_value(&disconnect).unwrap(),
+            json!({ "channel_id": null, "server_mute": true })
+        );
+
+        let moved = VoiceStatePatch {
+            channel_id: Some(Some(Snowflake::parse("55").unwrap())),
+            ..VoiceStatePatch::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&moved).unwrap(),
+            json!({ "channel_id": "55" })
+        );
+    }
 }
