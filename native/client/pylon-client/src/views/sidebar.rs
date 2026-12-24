@@ -1,30 +1,48 @@
-// Sidebar view: server header with `⋮` menu, `[ Channels | People ]` tabs, voice channels with
-// collapsible 3-avatar stacks and 10 s errors, member rows with status priority and streaming
-// badges, People tab with search and grouped sections, keyboard navigation, and a draggable
-// 180-550 px sidebar width divider persisted via `SetInterface`.
+// The rail while connected: the server's name with its menu, and the tabs Channels and People.
+//
+// A channel is a chat and a voice channel at once: a click shows its chat, a double click or Enter
+// joins it. Under it stand the people in its voice. In People a click shows somebody's profile, a
+// double click, Enter or the message icon the chat with them, the phone calls them. The rail's
+// inner edge drags its width.
+//
+// After a name come the groups somebody is in (`tags.rs`). With the right to it a person is dragged onto
+// a channel and a channel to another place (`drag.rs`). The people are filtered by their roles and
+// groups, and the banned stand after them (`filter.rs`).
+
+mod drag;
+mod filter;
+pub(crate) mod moving;
+mod tags;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollHandle, Window, canvas, div, prelude::*, px,
+    App, Axis, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle,
+    Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, ScrollHandle, Transformation, Window, canvas, div, img, point, prelude::*, px, radians,
 };
-use pylon_call_api::{ChannelId, ClientId, Presence as ApiPresence};
+use pylon_call_api::{ChannelId, ClientId, Presence as ApiPresence, SidebarSide, VideoSource};
 use pylon_client_state::{
     Action, Changed, ChannelRow, MemberStatusIcon, OpenMenu, PeopleRow, PeopleSection, SidebarTab,
+    TabAction, chat::layout::Content, profile::voice_dot,
 };
 use pylon_ui::{
-    Avatar, AvatarSize, Icon, Presence as UiPresence, icon, theme,
-    widgets::{ContextMenu, MenuAnchor, MenuEntry, PylonTooltipExt, Scrollbar, TextInput},
+    Avatar, AvatarSize, Icon, Presence as UiPresence, emoji_text, icon,
+    motion::{Moves, Pace, SPRING, flip, moves, room, shifted, swung},
+    theme,
+    widgets::{Badge, BadgePlace, ContextMenu, MenuAnchor, PylonTooltipExt, Scrollbar, TextInput},
 };
 
 use crate::app::ClientApp;
-use crate::views::connection::ViewApp;
-use crate::views::member_menu;
+use crate::views::{
+    bookmarks::status_dot, connection::ViewApp, member_menu, menus, parts::even_tabs,
+};
+use drag::{Carried, RailDrag, landing_line};
+use filter::FilterMenu;
+use moving::{Allowed, ListMotion, MAKES_ROOM, PICTURES};
 
 /// Identifies one keyboard-selectable row inside the sidebar list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -41,6 +59,8 @@ enum SidebarItemKey {
         client: Option<ClientId>,
         in_call: bool,
     },
+    /// Somebody who is away and may not come back.
+    Banned(ClientId),
 }
 
 pub struct SidebarView {
@@ -58,6 +78,9 @@ pub struct SidebarView {
     /// `(start_mouse_x, start_sidebar_width, last_emitted_width)` while dragging the divider.
     dragging_divider: Option<(f32, f32, f32)>,
     divider_hovered: bool,
+    motion: ListMotion,
+    drag: RailDrag,
+    filter: FilterMenu,
     #[cfg(test)]
     stream_badge_bounds: Rc<RefCell<HashMap<ClientId, Bounds<Pixels>>>>,
 }
@@ -83,8 +106,19 @@ impl SidebarView {
         let server_menu = cx.new(|cx| {
             ContextMenu::new(cx)
                 .on_action(move |id, _, cx| {
-                    if id == "sign-out" {
-                        app_sign_out.act(Action::RequestSignOut, cx);
+                    app_sign_out.act(Action::CloseMenu, cx);
+                    match id {
+                        "logs" => app_sign_out.act(Action::Tabs(TabAction::OpenTraffic), cx),
+                        "server-summary" | "bans" | "server-settings" => {
+                            let page = match id {
+                                "bans" => Content::Bans,
+                                "server-settings" => Content::ServerSettings,
+                                _ => Content::ServerSummary,
+                            };
+                            app_sign_out.act(Action::Tabs(TabAction::Open(page)), cx);
+                        }
+                        "sign-out" => app_sign_out.act(Action::RequestSignOut, cx),
+                        _ => {}
                     }
                 })
                 .on_dismiss(move |_, cx| {
@@ -94,7 +128,10 @@ impl SidebarView {
 
         app.subscribe(cx, |this, changed, cx| {
             let srv_open = this.is_server_menu_open(cx);
-            if changed.intersects(Changed::SIDEBAR) || srv_open != this.server_menu_open {
+            let filter = Changed::ADMIN | Changed::OVERLAY;
+            if changed.intersects(Changed::SIDEBAR | Changed::TABS | filter)
+                || srv_open != this.server_menu_open
+            {
                 this.server_menu_open = srv_open;
                 cx.notify();
             }
@@ -115,6 +152,9 @@ impl SidebarView {
             row_bounds: Rc::new(RefCell::new(HashMap::new())),
             dragging_divider: None,
             divider_hovered: false,
+            motion: ListMotion::new(),
+            drag: RailDrag::default(),
+            filter: FilterMenu::new(cx),
             #[cfg(test)]
             stream_badge_bounds: Rc::new(RefCell::new(HashMap::new())),
         }
@@ -125,23 +165,42 @@ impl SidebarView {
             .read_model(cx, |m| matches!(m.ui.open_menu, Some(OpenMenu::ServerMenu)))
     }
 
-    fn toggle_server_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the server's menu under its button, or at a point on a right click; closes it when
+    /// it is open.
+    fn toggle_server_menu(
+        &mut self,
+        at: Option<gpui::Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_server_menu_open(cx) {
             self.server_menu
                 .update(cx, |m, cx| m.dismiss(true, window, cx));
             self.app.act(Action::CloseMenu, cx);
         } else {
             self.app.act(Action::OpenMenu(OpenMenu::ServerMenu), cx);
-            let entries = vec![MenuEntry::Item {
-                id: "sign-out".into(),
-                label: "Sign out".into(),
-                icon: Some(Icon::DoorExit),
-                checked: None,
-                danger: true,
-                disabled: false,
-                shortcut: None,
-            }];
-            let anchor = MenuAnchor::Target(self.server_menu_btn_bounds.get());
+            let (known, bans, settings) = self.app.read_model(cx, |m| {
+                (m.knows_rights(), m.can_see_bans(), m.can_manage_server())
+            });
+            let mut entries = vec![menus::item("logs", "Server logs", Icon::Activity)];
+            // Like a channel's details it is there once the server has told who we are on it.
+            if known {
+                let summary = menus::item("server-summary", "Server Summary", Icon::InfoCircle);
+                entries.push(summary);
+            }
+            if bans {
+                entries.push(menus::item("bans", "Bans", Icon::Ban));
+            }
+            if settings {
+                let settings = menus::item("server-settings", "Server Settings", Icon::Settings);
+                entries.push(settings);
+            }
+            let leave = menus::danger("sign-out", "Disconnect", Icon::PlugConnectedX);
+            entries.push(leave);
+            let anchor = at.map_or_else(
+                || MenuAnchor::Target(self.server_menu_btn_bounds.get()),
+                MenuAnchor::Point,
+            );
             let ret_focus = Some(self.list_focus.clone());
             self.server_menu.update(cx, |m, cx| {
                 m.open_at(anchor, None, entries, ret_focus, window, cx);
@@ -154,6 +213,7 @@ impl SidebarView {
         tab: SidebarTab,
         channels: &[ChannelRow],
         people: &[PeopleRow],
+        banned: &[ClientId],
     ) -> Vec<SidebarItemKey> {
         let mut keys = Vec::new();
         match tab {
@@ -180,6 +240,7 @@ impl SidebarView {
                         in_call: p.in_call,
                     });
                 }
+                keys.extend(banned.iter().cloned().map(SidebarItemKey::Banned));
             }
         }
         keys
@@ -187,15 +248,17 @@ impl SidebarView {
 
     fn handle_list_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let (tab, channels, people, link_connected) = self.app.read_model(cx, |m| {
+        let (tab, channels, people, banned, link_connected) = self.app.read_model(cx, |m| {
+            let banned = m.banned_people().into_iter();
             (
                 m.ui.sidebar_tab,
                 m.channel_rows(now),
                 m.people_rows(),
+                banned.map(|ban| ban.client.clone()).collect::<Vec<_>>(),
                 m.is_link_connected(),
             )
         });
-        let items = self.visible_item_keys(tab, &channels, &people);
+        let items = self.visible_item_keys(tab, &channels, &people, &banned);
         if items.is_empty() {
             return;
         }
@@ -249,6 +312,9 @@ impl SidebarView {
                     } => {
                         if stream_watchable {
                             self.app.act(Action::FocusClientStream(client), cx);
+                        } else {
+                            self.app
+                                .act(Action::Tabs(TabAction::OpenProfile(client)), cx);
                         }
                     }
                     SidebarItemKey::Person {
@@ -263,14 +329,15 @@ impl SidebarView {
                         ..
                     } => {
                         if link_connected {
-                            self.app.act(Action::CallUser(cid), cx);
+                            self.app.act(Action::OpenDirect(cid), cx);
                         }
                     }
                     SidebarItemKey::Person {
                         channel: None,
                         client: None,
                         ..
-                    } => {}
+                    }
+                    | SidebarItemKey::Banned(_) => {}
                 }
             }
             "left" if tab == SidebarTab::Channels => {
@@ -292,7 +359,7 @@ impl SidebarView {
                         self.selected_key = Some(SidebarItemKey::Channel(channel));
                         cx.notify();
                     }
-                    SidebarItemKey::Person { .. } => {}
+                    SidebarItemKey::Person { .. } | SidebarItemKey::Banned(_) => {}
                 }
             }
             "right" if tab == SidebarTab::Channels => {
@@ -318,11 +385,14 @@ impl SidebarView {
                     .copied()
                     .map(MenuAnchor::Target);
                 match sel {
+                    SidebarItemKey::Channel(channel) => {
+                        cx.stop_propagation();
+                        if let Some(anchor) = anchor {
+                            menus::open_at(&self.app, OpenMenu::Channel(channel), anchor, cx);
+                        }
+                    }
                     SidebarItemKey::Member {
-                        channel,
-                        client,
-                        is_self: false,
-                        ..
+                        channel, client, ..
                     } => {
                         cx.stop_propagation();
                         if let Some(a) = anchor {
@@ -339,7 +409,8 @@ impl SidebarView {
                     SidebarItemKey::Person {
                         client: Some(client),
                         ..
-                    } => {
+                    }
+                    | SidebarItemKey::Banned(client) => {
                         cx.stop_propagation();
                         if let Some(a) = anchor {
                             member_menu::set_anchor(a, cx);
@@ -371,12 +442,22 @@ impl SidebarView {
     fn render_channels_tab(
         &self,
         channels: Vec<ChannelRow>,
+        // Who in our call has a camera on: theirs is the icon of a camera and not of a screen.
+        cameras: &BTreeSet<ClientId>,
         link_connected: bool,
-        list_focused: bool,
+        // Whether the list has the keyboard, and whether that is what is used.
+        (list_focused, keyboard): (bool, bool),
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let now = cx.background_executor().now();
+        let landing = self.landing(cx);
+        self.drag.forget_places();
+        let groups_shown = self.shown_of_groups(true, cx);
         let mut rows = Vec::with_capacity(channels.len());
         for ch in channels {
+            let mark = self.mark_of(&ch.id, landing.as_ref());
+            let ch_name = ch.name.clone();
             let ch_key = SidebarItemKey::Channel(ch.id.clone());
             let is_selected = self.selected_key.as_ref() == Some(&ch_key);
             let ch_id_join = ch.id.clone();
@@ -385,27 +466,47 @@ impl SidebarView {
             let ch_key_bounds = ch_key.clone();
             let bounds_map = self.row_bounds.clone();
             let app_join = self.app.clone();
+            let app_menu = self.app.clone();
+            let ch_id_menu = ch.id.clone();
             let app_collapse = self.app.clone();
             let has_members = !ch.members.is_empty();
+            let (lit, unread, mentions) = self.app.read_model(cx, |m| {
+                (
+                    m.is_channel_lit(&ch.id),
+                    m.is_unread(&ch.id),
+                    m.mention_count(&ch.id),
+                )
+            });
+            let joined = ch.joined;
 
-            let row_bg = if ch.joined {
+            let row_bg = if mark.lit {
+                gpui::Hsla::from(theme::primary()).opacity(0.22).into()
+            } else if joined {
                 gpui::rgba(0x00000000)
-            } else if is_selected {
+            } else if lit || (is_selected && keyboard) {
                 theme::row_hover()
             } else {
                 gpui::rgba(0x00000000)
             };
+            // The channel we are in has the accent's rail, one whose tab is in front the mention
+            // colour's.
+            let rail = if joined {
+                Some(theme::primary())
+            } else {
+                lit.then(theme::info)
+            };
 
             let collapsed_stack = (ch.collapsed && has_members).then(|| {
-                let extra = ch.members.len().saturating_sub(3);
+                let extra = ch.members.len().saturating_sub(PICTURES);
                 let avatars: Vec<_> = ch
                     .members
                     .iter()
-                    .take(3)
+                    .take(PICTURES)
                     .enumerate()
                     .map(|(ix, member)| {
                         let avatar_img = self.app.avatar_for_client(&member.id, cx);
-                        div()
+                        let (by, opacity) = self.motion.picture(&ch.id, ix, now);
+                        let picture = div()
                             .when(ix > 0, |el| el.ml(px(-6.0)))
                             .rounded_full()
                             .border_1()
@@ -415,8 +516,8 @@ impl SidebarView {
                                     .image(avatar_img)
                                     .size(AvatarSize::Custom(20.0))
                                     .opaque_stack(true),
-                            )
-                            .into_any_element()
+                            );
+                        shifted(picture, point(px(by), px(0.0)), opacity)
                     })
                     .collect();
 
@@ -426,21 +527,40 @@ impl SidebarView {
                     .gap(px(4.0))
                     .child(div().flex().items_center().children(avatars))
                     .when(extra > 0, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(theme::TEXT_XS))
-                                .font_weight(FontWeight::MEDIUM)
-                                .font_features(theme::tabular_nums())
-                                .text_color(theme::text_2())
-                                .child(format!("+{extra}")),
-                        )
+                        let (by, opacity) = self.motion.picture(&ch.id, PICTURES, now);
+                        let others = div()
+                            .text_size(px(theme::TEXT_XS))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_features(theme::tabular_nums())
+                            .text_color(theme::text_2())
+                            .child(format!("+{extra}"));
+                        el.child(shifted(others, point(px(by), px(0.0)), opacity))
                     })
             });
 
+            // One arrow that turns; at rest it is the icon that points there.
+            let turn = swung(
+                ElementId::Name(format!("channel-arrow-{}", ch.id.as_str()).into()),
+                if ch.collapsed { -90.0 } else { 0.0 },
+                Pace::Spring(SPRING),
+                Moves::ChannelList,
+                window,
+                cx,
+            );
+            let arrow = if turn == -90.0 {
+                icon(Icon::ChevronRight, px(14.0), theme::text_3())
+            } else {
+                let turned = Transformation::rotate(radians(turn.to_radians()));
+                icon(Icon::ChevronDown, px(14.0), theme::text_3()).with_transformation(turned)
+            };
+
             let mut group = div()
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(px(1.0))
+                .child(self.drag.place_of(ch.id.clone()))
+                .children(mark.line.map(landing_line))
                 .when(ch.joined, |el| {
                     el.pb(px(4.0))
                         .rounded(px(theme::RADIUS_LG))
@@ -458,27 +578,39 @@ impl SidebarView {
                         .items_center()
                         .justify_between()
                         .gap(px(theme::SPACE_1))
-                        .px(px(theme::CHANNEL_ROW_PAD_X))
-                        .py(px(theme::CHANNEL_ROW_PAD_Y))
+                        // Less the border, which is there for the focus ring.
+                        .px(px(theme::CHANNEL_ROW_PAD_X - 1.0))
+                        .py(px(theme::CHANNEL_ROW_PAD_Y - 1.0))
                         .rounded(px(theme::RADIUS_MD))
                         .bg(row_bg)
                         .border_1()
-                        .border_color(if is_selected && list_focused {
+                        .border_color(if mark.lit {
+                            theme::primary()
+                        } else if is_selected && list_focused && keyboard {
                             theme::focus_ring()
                         } else {
                             gpui::rgba(0x00000000)
                         })
+                        .when(mark.lit, |el| {
+                            el.child(
+                                div()
+                                    .debug_selector(|| "channel-lit".to_string())
+                                    .absolute(),
+                            )
+                        })
                         .hover(|s| {
-                            if ch.joined {
-                                s.bg(gpui::rgba(0x242c3540))
+                            if mark.lit {
+                                s
+                            } else if joined {
+                                s.bg(theme::faded(theme::surface(), 0.25))
                             } else {
                                 s.bg(theme::row_hover())
                             }
                         })
-                        .cursor(if link_connected {
-                            CursorStyle::PointingHand
-                        } else {
-                            CursorStyle::Arrow
+                        .cursor(CursorStyle::PointingHand)
+                        .debug_selector({
+                            let selector = format!("channel-{}", ch.id.as_str());
+                            move || selector
                         })
                         .child(
                             canvas(
@@ -493,7 +625,7 @@ impl SidebarView {
                             .inset_0()
                             .size_full(),
                         )
-                        .when(ch.joined, |el| {
+                        .when_some(rail, |el, color| {
                             el.child(
                                 div()
                                     .absolute()
@@ -502,9 +634,9 @@ impl SidebarView {
                                     .bottom(px(theme::CHANNEL_RAIL_INSET))
                                     .w(px(theme::CHANNEL_RAIL_WIDTH))
                                     .rounded_full()
-                                    .bg(theme::primary())
+                                    .bg(color)
                                     .shadow(vec![gpui::BoxShadow {
-                                        color: gpui::Hsla::from(gpui::rgba(0xf0a63cb3)),
+                                        color: gpui::Hsla::from(color).opacity(0.7),
                                         offset: gpui::point(px(0.0), px(0.0)),
                                         blur_radius: px(8.0),
                                         spread_radius: px(0.0),
@@ -519,34 +651,44 @@ impl SidebarView {
                                 .flex()
                                 .items_center()
                                 .gap(px(theme::SPACE_2))
-                                .pl(px(theme::SPACE_1))
-                                .child(icon(
-                                    Icon::Volume,
-                                    px(16.0),
-                                    if ch.joined {
-                                        theme::primary()
-                                    } else {
-                                        theme::text_3()
-                                    },
-                                ))
+                                .child(
+                                    div()
+                                        .size(px(theme::CHANNEL_ICON_SIZE))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(match self.app.channel_icon(&ch.id, cx) {
+                                            Some(image) => img(image)
+                                                .size(px(theme::CHANNEL_ICON_SIZE))
+                                                .rounded_full()
+                                                .object_fit(gpui::ObjectFit::Cover)
+                                                .into_any_element(),
+                                            None => icon(
+                                                Icon::DiamondsFilled,
+                                                px(theme::CHANNEL_ICON_SIZE * 0.8),
+                                                if joined {
+                                                    theme::primary()
+                                                } else {
+                                                    theme::text_2()
+                                                },
+                                            )
+                                            .into_any_element(),
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .min_w_0()
                                         .flex_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
+                                        .truncate()
                                         .text_size(px(theme::TEXT_MD))
-                                        .font_weight(if ch.joined {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if ch.joined {
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if joined || lit {
                                             theme::text()
                                         } else {
                                             theme::text_2()
                                         })
-                                        .child(ch.name.clone()),
+                                        .child(emoji_text(ch.name.clone())),
                                 ),
                         )
                         .child(
@@ -564,6 +706,28 @@ impl SidebarView {
                                     )
                                 })
                                 .children(collapsed_stack)
+                                .when(mentions > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .debug_selector({
+                                                let selector =
+                                                    format!("channel-mention-{}", ch.id.as_str());
+                                                move || selector
+                                            })
+                                            .child(Badge::mention(mentions, BadgePlace::Sidebar)),
+                                    )
+                                })
+                                .when(unread && mentions == 0, |el| {
+                                    el.child(
+                                        div()
+                                            .debug_selector({
+                                                let selector =
+                                                    format!("channel-unread-{}", ch.id.as_str());
+                                                move || selector
+                                            })
+                                            .child(Badge::dot(BadgePlace::Sidebar)),
+                                    )
+                                })
                                 .when(has_members, |el| {
                                     el.child(
                                         div()
@@ -587,15 +751,7 @@ impl SidebarView {
                                                     cx,
                                                 );
                                             })
-                                            .child(icon(
-                                                if ch.collapsed {
-                                                    Icon::ChevronRight
-                                                } else {
-                                                    Icon::ChevronDown
-                                                },
-                                                px(14.0),
-                                                theme::text_3(),
-                                            )),
+                                            .child(arrow),
                                     )
                                 }),
                         )
@@ -604,15 +760,36 @@ impl SidebarView {
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 this.selected_key = Some(ch_key_click.clone());
                                 window.focus(&this.list_focus, cx);
-                                if ev.click_count >= 2 && link_connected {
-                                    app_join.act(Action::JoinChannel(ch_id_join.clone()), cx);
+                                let chat = Action::Tabs(TabAction::OpenChat(ch_id_join.clone()));
+                                let row = Carried::Channel(ch_id_join.clone());
+                                // The first of two clicks shows the chat already.
+                                match ev.click_count {
+                                    1 if this.takes_up(row, &ch_name, chat, ev, cx) => {}
+                                    1 => app_join.act(
+                                        Action::Tabs(TabAction::OpenChat(ch_id_join.clone())),
+                                        cx,
+                                    ),
+                                    2 if link_connected && !joined => {
+                                        app_join.act(Action::JoinChannel(ch_id_join.clone()), cx);
+                                    }
+                                    _ => {}
                                 }
                                 cx.notify();
                             }),
-                        ),
+                        )
+                        .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            menus::open(
+                                &app_menu,
+                                OpenMenu::Channel(ch_id_menu.clone()),
+                                ev.position,
+                                cx,
+                            );
+                        }),
                 );
 
-            if !ch.collapsed {
+            if let Some(folding) = self.motion.people(&ch.id, now).filter(|_| has_members) {
+                let mut people = div().flex().flex_col().gap(px(1.0));
                 for member in ch.members {
                     let member_key = SidebarItemKey::Member {
                         channel: ch.id.clone(),
@@ -640,8 +817,20 @@ impl SidebarView {
                     let app_menu = self.app.clone();
                     let menu_client = member.id.clone();
                     let menu_channel = ch.id.clone();
+                    let app_open = self.app.clone();
+                    let open_client = member.id.clone();
+                    let member_name = member.name.clone();
                     let is_self = member.is_self;
                     let connecting = member.connecting;
+                    // Everybody listed here is here: only those who are not to be reached get a dot.
+                    let (dot, status_says) = self.app.read_model(cx, |m| {
+                        let info = m.core.directory.clients.get(&member.id);
+                        (
+                            info.and_then(|info| voice_dot(info.presence))
+                                .map(map_presence),
+                            m.status_tooltip(&member.id),
+                        )
+                    });
 
                     let mut row = div()
                         .id(ElementId::Name(
@@ -656,13 +845,18 @@ impl SidebarView {
                         .pr(px(theme::MEMBER_ROW_PAD_X))
                         .py(px(theme::MEMBER_ROW_PAD_Y))
                         .rounded(px(theme::RADIUS_SM))
-                        .bg(if member_selected {
+                        .bg(if member_selected && keyboard {
                             theme::row_hover()
                         } else {
                             gpui::rgba(0x00000000)
                         })
+                        .debug_selector({
+                            let selector = format!("member-{}", member.id.as_str());
+                            move || selector
+                        })
+                        .cursor(CursorStyle::PointingHand)
                         .border_1()
-                        .border_color(if member_selected && list_focused {
+                        .border_color(if member_selected && list_focused && keyboard {
                             theme::focus_ring()
                         } else {
                             gpui::rgba(0x00000000)
@@ -688,7 +882,7 @@ impl SidebarView {
                                 .flex_1()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(theme::SPACE_2))
                                 .child(
                                     div()
                                         .size(px(theme::MEMBER_STATUS_ICON_SIZE))
@@ -699,31 +893,49 @@ impl SidebarView {
                                         .child(icon(status_ic, px(16.0), status_col)),
                                 )
                                 .child(
-                                    Avatar::new(member.name.clone())
-                                        .image(avatar_img)
-                                        .size(AvatarSize::Xs),
-                                )
-                                .child(
                                     div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(px(theme::TEXT_BASE))
-                                        .text_color(if connecting {
-                                            theme::text_3()
-                                        } else {
-                                            theme::text_2()
-                                        })
-                                        .child(member.name.clone()),
-                                ),
+                                        .id(ElementId::Name(
+                                            format!("member-avatar-{}", member.id.as_str()).into(),
+                                        ))
+                                        .flex_none()
+                                        .when_some(
+                                            status_says.filter(|_| dot.is_some()),
+                                            |el, says| el.pylon_tooltip(says),
+                                        )
+                                        .child(
+                                            Avatar::new(member.name.clone())
+                                                .image(avatar_img)
+                                                .size(AvatarSize::Xs)
+                                                .presence(dot),
+                                        ),
+                                )
+                                .child(self.named(
+                                    &member.id,
+                                    member.name.clone(),
+                                    if connecting {
+                                        theme::text_3()
+                                    } else {
+                                        theme::text_2()
+                                    },
+                                    groups_shown,
+                                    window,
+                                    cx,
+                                )),
                         )
                         .when(member.streaming, |el| {
+                            // One mark for both, and with a camera on it is the camera.
+                            let (kind, mark) = if cameras.contains(&member.id) {
+                                ("camera", Icon::Video)
+                            } else {
+                                ("screen", Icon::ScreenShare)
+                            };
+                            let drawn = format!("member-{kind}-{}", member.id.as_str());
                             #[allow(unused_mut)]
                             let mut badge = div()
                                 .id(ElementId::Name(
                                     format!("member-stream-{}", stream_client.as_str()).into(),
                                 ))
+                                .debug_selector(move || drawn)
                                 .relative()
                                 .flex_none()
                                 .p(px(2.0))
@@ -734,11 +946,11 @@ impl SidebarView {
                                     CursorStyle::Arrow
                                 })
                                 .when(watchable, |s| {
-                                    s.hover(|h| h.bg(gpui::rgba(0xf0a63c24)))
+                                    s.hover(|h| h.bg(theme::faded(theme::primary(), 0.14)))
                                         .pylon_tooltip("Watch stream")
                                 })
                                 .child(icon(
-                                    Icon::ScreenShare,
+                                    mark,
                                     px(16.0),
                                     if watchable {
                                         theme::primary()
@@ -772,36 +984,74 @@ impl SidebarView {
                         })
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 this.selected_key = Some(member_key_click.clone());
                                 window.focus(&this.list_focus, cx);
+                                let profile =
+                                    Action::Tabs(TabAction::OpenProfile(open_client.clone()));
+                                let row = Carried::Person(open_client.clone());
+                                match ev.click_count {
+                                    1 if this.takes_up(row, &member_name, profile, ev, cx) => {}
+                                    1 => app_open.act(
+                                        Action::Tabs(TabAction::OpenProfile(open_client.clone())),
+                                        cx,
+                                    ),
+                                    2 if !is_self => {
+                                        app_open.act(Action::OpenDirect(open_client.clone()), cx);
+                                    }
+                                    _ => {}
+                                }
                                 cx.notify();
                             }),
                         )
                         .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            if !is_self {
-                                member_menu::set_anchor(MenuAnchor::Point(ev.position), cx);
-                                app_menu.act(
-                                    Action::OpenMenu(OpenMenu::MemberMenu {
-                                        client: menu_client.clone(),
-                                        channel: Some(menu_channel.clone()),
-                                    }),
-                                    cx,
-                                );
-                            }
+                            member_menu::set_anchor(MenuAnchor::Point(ev.position), cx);
+                            app_menu.act(
+                                Action::OpenMenu(OpenMenu::MemberMenu {
+                                    client: menu_client.clone(),
+                                    channel: Some(menu_channel.clone()),
+                                }),
+                                cx,
+                            );
                         });
 
                     if let Some(tooltip) = member.connecting_tooltip {
                         row = row.pylon_tooltip(tooltip);
                     }
-                    group = group.child(row);
+                    let share = self.motion.person(&ch.id, &member.id, now);
+                    let id = format!("member-room-{}-{}", ch.id.as_str(), member.id.as_str());
+                    let row = room(
+                        div().child(row),
+                        ElementId::Name(id.into()),
+                        share,
+                        share,
+                        window,
+                        cx,
+                    );
+                    // The gap before it comes with it.
+                    people = people.child(row.mt(px(share - 1.0)));
                 }
+                if ch.collapsed {
+                    // Its people are on their way out, and what is under the pointer is not theirs.
+                    let over = div().absolute().inset_0().block_mouse_except_scroll();
+                    people = people.relative().child(over);
+                }
+                let people = room(
+                    people,
+                    ElementId::Name(format!("channel-people-{}", ch.id.as_str()).into()),
+                    folding.share,
+                    folding.opacity,
+                    window,
+                    cx,
+                );
+                group = group.child(people.mt(px(folding.share.min(1.0) - 1.0)));
             }
 
             if let Some(err) = ch.error {
                 group = group.child(
                     div()
+                        .debug_selector(|| "channel-error".to_string())
                         .pl(px(theme::MEMBER_ROW_INDENT))
                         .pr(px(theme::SPACE_2))
                         .py(px(2.0))
@@ -820,86 +1070,70 @@ impl SidebarView {
                 );
             }
 
-            rows.push(group.into_any_element());
+            let (mut opacity, stands) = self.motion.channel(&ch.id, now);
+            if mark.carried {
+                opacity *= 0.4;
+            }
+            rows.push(
+                flip(
+                    shifted(group, gpui::Point::default(), opacity),
+                    ElementId::Name(format!("channel-place-{}", ch.id.as_str()).into()),
+                    self.motion.signal,
+                    MAKES_ROOM,
+                    Axis::Vertical,
+                    Moves::ChannelList,
+                )
+                .stands(stands),
+            );
         }
 
         div()
             .flex()
             .flex_col()
-            .gap(px(theme::SPACE_1))
+            .gap(px(2.0))
             .when(!link_connected, |el| el.opacity(0.55))
             .children(rows)
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_people_tab(
         &self,
         people: Vec<PeopleRow>,
         search_text: String,
         link_connected: bool,
         list_focused: bool,
+        keyboard: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let search_input_clear = self.search_input.clone();
-        let app_clear = self.app.clone();
         let has_query = !search_text.is_empty();
-
-        let search_bar = div().w_full().pb(px(theme::SPACE_2)).child(
-            div()
-                .w_full()
-                .px(px(theme::SPACE_2))
-                .rounded(px(theme::RADIUS_MD))
-                .bg(theme::surface())
-                .border_1()
-                .border_color(theme::hairline())
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(icon(Icon::Search, px(14.0), theme::text_3()))
-                .child(div().flex_1().min_w_0().child(self.search_input.clone()))
-                .when(has_query, |el| {
-                    el.child(
-                        div()
-                            .id("people-search-clear")
-                            .size(px(20.0))
-                            .rounded(px(theme::RADIUS_SM))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(theme::row_hover()))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                cx.stop_propagation();
-                                search_input_clear.update(cx, |inp, cx| inp.set_text("", cx));
-                                app_clear.act(Action::SetPeopleSearch(String::new()), cx);
-                            })
-                            .child(icon(Icon::X, px(12.0), theme::text_3())),
-                    )
-                }),
-        );
-
-        if people.is_empty() {
-            let empty_msg = if has_query {
+        let (banned, filters) = self.app.read_model(cx, |m| {
+            let banned: Vec<_> = m.banned_people().into_iter().cloned().collect();
+            (banned, !m.admin.people_filter.is_empty())
+        });
+        let groups_shown = self.shown_of_groups(false, cx);
+        if people.is_empty() && banned.is_empty() {
+            let empty_msg = if filters {
+                "No matching users"
+            } else if has_query {
                 "No matching people."
             } else {
                 "Nobody else is here."
             };
             return div()
-                .flex()
-                .flex_col()
-                .child(search_bar)
-                .child(
-                    div()
-                        .p(px(theme::SPACE_3))
-                        .text_size(px(theme::TEXT_SM))
-                        .text_color(theme::text_3())
-                        .child(empty_msg),
-                )
+                .debug_selector(|| "people-none".to_string())
+                .p(px(theme::SPACE_3))
+                .text_center()
+                .text_size(px(theme::TEXT_SM))
+                .text_color(theme::text_muted())
+                .child(empty_msg)
                 .into_any_element();
         }
 
         let mut elements = Vec::new();
         let mut last_section: Option<PeopleSection> = None;
+        let nobody_else = people.is_empty();
 
         for (idx, person) in people.into_iter().enumerate() {
             if last_section != Some(person.section) {
@@ -935,7 +1169,14 @@ impl SidebarView {
                 person.client_id.as_ref().map_or("", |c| c.as_str()),
             );
             let is_hovered = self.hovered_person_key.as_deref() == Some(hover_id.as_str());
-            let show_call_btn = (is_hovered || is_selected) && !person.we_are_in_call;
+            let shows_buttons = is_hovered || (is_selected && keyboard);
+            let show_call_btn = shows_buttons && !person.we_are_in_call;
+            let (unread, status_says) = self.app.read_model(cx, |m| {
+                (
+                    person.channel_id.as_ref().is_some_and(|ch| m.is_unread(ch)),
+                    person.client_id.as_ref().and_then(|c| m.status_tooltip(c)),
+                )
+            });
 
             let avatar_img = person
                 .client_id
@@ -945,6 +1186,15 @@ impl SidebarView {
                 .client_id
                 .as_ref()
                 .map(|_| map_presence(person.presence));
+            let grouped = person.client_id.as_ref().filter(|client| {
+                self.app
+                    .read_model(cx, |m| !m.groups_held(client).is_empty())
+            });
+            let grouped = grouped.map(|client| {
+                let name = person.name.clone();
+                let color = theme::text_2();
+                self.named(client, name, color, groups_shown, window, cx)
+            });
 
             let subtitle = if person.calling_you {
                 Some(("Calling you", theme::success()))
@@ -967,6 +1217,9 @@ impl SidebarView {
             let row_key_bounds = row_key.clone();
             let bounds_map = self.row_bounds.clone();
             let hover_id_enter = hover_id.clone();
+            let app_message = self.app.clone();
+            let message_to = (person.channel_id.clone(), person.client_id.clone());
+            let message_tip = format!("Message {}", person.name);
 
             let row = div()
                 .id(("person-row", idx))
@@ -976,15 +1229,20 @@ impl SidebarView {
                 .justify_between()
                 .gap(px(theme::SPACE_1))
                 .px(px(theme::SPACE_2))
-                .py(px(6.0))
+                .py(px(5.0))
                 .rounded(px(theme::RADIUS_MD))
-                .bg(if is_selected {
+                .bg(if is_selected && keyboard {
                     theme::row_hover()
                 } else {
                     gpui::rgba(0x00000000)
                 })
+                .debug_selector({
+                    let subject = person.client_id.as_ref().or(person.channel_id.as_ref());
+                    let selector = format!("person-{}", subject.map_or("", |id| id.as_str()));
+                    move || selector
+                })
                 .border_1()
-                .border_color(if is_selected && list_focused {
+                .border_color(if is_selected && list_focused && keyboard {
                     theme::focus_ring()
                 } else {
                     gpui::rgba(0x00000000)
@@ -1020,10 +1278,16 @@ impl SidebarView {
                         .items_center()
                         .gap(px(theme::SPACE_2))
                         .child(
-                            Avatar::new(person.name.clone())
-                                .image(avatar_img)
-                                .size(AvatarSize::Xs)
-                                .presence(presence),
+                            div()
+                                .id(("person-avatar", idx))
+                                .flex_none()
+                                .when_some(status_says, |el, says| el.pylon_tooltip(says))
+                                .child(
+                                    Avatar::new(person.name.clone())
+                                        .image(avatar_img)
+                                        .size(AvatarSize::Xs)
+                                        .presence(presence),
+                                ),
                         )
                         .child(
                             div()
@@ -1031,19 +1295,15 @@ impl SidebarView {
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .child(
-                                    div()
+                                .child(match grouped {
+                                    Some(named) => div().flex().child(named),
+                                    None => div()
                                         .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(px(theme::TEXT_SM))
-                                        .text_color(if person.section == PeopleSection::Offline {
-                                            theme::text_2()
-                                        } else {
-                                            theme::text()
-                                        })
-                                        .child(person.name.clone()),
-                                )
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_BASE))
+                                        .text_color(theme::text_2())
+                                        .child(emoji_text(person.name.clone())),
+                                })
                                 .when_some(subtitle, |el, (text, color)| {
                                     el.child(
                                         div()
@@ -1061,8 +1321,37 @@ impl SidebarView {
                         .flex()
                         .items_center()
                         .gap(px(4.0))
+                        .when(unread, |el| {
+                            el.child(
+                                div()
+                                    .debug_selector(|| "person-unread".to_string())
+                                    .child(Badge::dot(BadgePlace::Sidebar)),
+                            )
+                        })
                         .when(person.in_call, |el| {
                             el.child(icon(Icon::PhoneFilled, px(14.0), theme::success()))
+                        })
+                        .when(shows_buttons, |el| {
+                            el.child(
+                                div()
+                                    .id(("person-message-btn", idx))
+                                    .debug_selector(|| "person-message".to_string())
+                                    .group("person-message")
+                                    .p(px(2.0))
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .pylon_tooltip(message_tip)
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        open_direct(&app_message, &message_to, link_connected, cx);
+                                    })
+                                    .child(
+                                        Icon::MessageCircleFilled
+                                            .render(px(16.0), theme::text_muted())
+                                            .group_hover("person-message", |s| {
+                                                s.text_color(theme::primary())
+                                            }),
+                                    ),
+                            )
                         })
                         .when(show_call_btn, |el| {
                             el.child(
@@ -1120,15 +1409,18 @@ impl SidebarView {
                 )
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         this.selected_key = Some(row_key_click.clone());
                         window.focus(&this.list_focus, cx);
-                        if let Some(ch) = &dm_channel {
-                            app_sel.act(Action::SelectDm(ch.clone()), cx);
-                        } else if let Some(cid) = &client_id
-                            && link_connected
-                        {
-                            app_sel.act(Action::CallUser(cid.clone()), cx);
+                        match (ev.click_count, &client_id) {
+                            (1, Some(client)) => app_sel
+                                .act(Action::Tabs(TabAction::OpenProfile(client.clone())), cx),
+                            // A group has no profile: its chat comes with the first click.
+                            (1, None) | (2, Some(_)) => {
+                                let to = (dm_channel.clone(), client_id.clone());
+                                open_direct(&app_sel, &to, link_connected, cx);
+                            }
+                            _ => {}
                         }
                         cx.notify();
                     }),
@@ -1149,20 +1441,75 @@ impl SidebarView {
 
             elements.push(row.into_any_element());
         }
+        let banned = self.render_banned(banned, nobody_else, list_focused, keyboard, window, cx);
+        elements.extend(banned);
 
         div()
             .flex()
             .flex_col()
-            .child(search_bar)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .when(!link_connected, |el| el.opacity(0.55))
-                    .children(elements),
-            )
+            .gap(px(2.0))
+            .when(!link_connected, |el| el.opacity(0.55))
+            .children(elements)
             .into_any_element()
+    }
+
+    /// The box that narrows the people, above their list and not scrolled with it.
+    fn render_search(&self, search_text: &str, cx: &App) -> gpui::AnyElement {
+        let search_input_clear = self.search_input.clone();
+        let app_clear = self.app.clone();
+        let has_query = !search_text.is_empty();
+
+        let bar = div()
+            .debug_selector(|| "people-search".to_string())
+            .w_full()
+            .px(px(theme::SPACE_2))
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(icon(Icon::Search, px(15.0), theme::text_3()))
+            .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+            .when(has_query, |el| {
+                el.child(
+                    div()
+                        .id("people-search-clear")
+                        .size(px(20.0))
+                        .rounded(px(theme::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(theme::row_hover()))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            search_input_clear.update(cx, |inp, cx| inp.set_text("", cx));
+                            app_clear.act(Action::SetPeopleSearch(String::new()), cx);
+                        })
+                        .child(icon(Icon::X, px(12.0), theme::text_3())),
+                )
+            });
+        div()
+            .px(px(6.0))
+            .pb(px(theme::SPACE_2))
+            .child(self.with_filter_button(bar.into_any_element(), cx))
+            .into_any_element()
+    }
+}
+
+/// Opens the chat with somebody or with a group: the one there is, or one that is made for it.
+fn open_direct(
+    app: &ViewApp,
+    (channel, client): &(Option<ChannelId>, Option<ClientId>),
+    link_connected: bool,
+    cx: &mut App,
+) {
+    match (channel, client) {
+        (Some(channel), _) => app.act(Action::SelectDm(channel.clone()), cx),
+        (None, Some(client)) if link_connected => app.act(Action::OpenDirect(client.clone()), cx),
+        _ => {}
     }
 }
 
@@ -1188,21 +1535,23 @@ impl Render for SidebarView {
             server_name,
             tab,
             channels,
+            cameras,
             people,
             search_text,
             link_connected,
             sidebar_width,
             srv_open,
+            on_right,
         ) = self.app.read_model(cx, |m| {
-            let name = if !m.core.directory.server_name.is_empty() {
-                m.core.directory.server_name.clone()
-            } else {
-                m.server_host().unwrap_or("Pylon").to_string()
-            };
             (
-                name,
+                m.server_title(),
                 m.ui.sidebar_tab,
                 m.channel_rows(now),
+                m.all_tiles()
+                    .into_iter()
+                    .filter(|tile| tile.source == VideoSource::Camera)
+                    .map(|tile| tile.client)
+                    .collect::<BTreeSet<_>>(),
                 m.people_rows(),
                 m.ui.people_search.clone(),
                 m.is_link_connected(),
@@ -1212,6 +1561,7 @@ impl Render for SidebarView {
                     .sidebar_width
                     .clamp(theme::SIDEBAR_MIN_WIDTH, theme::SIDEBAR_MAX_WIDTH),
                 matches!(m.ui.open_menu, Some(OpenMenu::ServerMenu)),
+                m.core.settings.chat.sidebar_side == SidebarSide::Right,
             )
         });
 
@@ -1222,20 +1572,48 @@ impl Render for SidebarView {
         }
 
         let list_focused = self.list_focus.is_focused(window);
+        // The row chosen with the arrow keys is marked only while the keys are what is used.
+        let keyboard = window.last_input_was_keyboard();
+        let search = (tab == SidebarTab::People).then(|| self.render_search(&search_text, cx));
+        let filter = self.render_filter(window, cx);
+        let add_channel = self.render_add_channel(cx);
+        // In front of other people nothing of the channels moves, and nothing is caught up on later.
+        let shown = tab == SidebarTab::Channels;
+        let allowed = Allowed {
+            channels: shown && moves(Moves::ChannelList, cx),
+            joins: shown && moves(Moves::UserJoin, cx),
+        };
+        let frame = cx.background_executor().now();
+        if self.motion.take(&channels, allowed, frame) {
+            window.request_animation_frame();
+        }
         let list = match tab {
-            SidebarTab::Channels => {
-                self.render_channels_tab(channels, link_connected, list_focused, cx)
-            }
-            SidebarTab::People => {
-                self.render_people_tab(people, search_text, link_connected, list_focused, cx)
-            }
+            SidebarTab::Channels => self.render_channels_tab(
+                channels,
+                &cameras,
+                link_connected,
+                (list_focused, keyboard),
+                window,
+                cx,
+            ),
+            SidebarTab::People => self.render_people_tab(
+                people,
+                search_text,
+                link_connected,
+                list_focused,
+                keyboard,
+                window,
+                cx,
+            ),
         };
 
-        let app_channels_tab = self.app.clone();
-        let app_people_tab = self.app.clone();
+        let app_tab = self.app.clone();
+        let app_traffic = self.app.clone();
         let srv_btn_bounds_write = self.server_menu_btn_bounds.clone();
         let entity = cx.entity();
         let dragging = self.dragging_divider;
+        // Which way the pointer goes to make the rail wider.
+        let outward = if on_right { -1.0 } else { 1.0 };
 
         let divider_drag_capture = canvas(
             |_, _, _| {},
@@ -1244,7 +1622,7 @@ impl Render for SidebarView {
                     let move_entity = entity.clone();
                     window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                         if phase == DispatchPhase::Bubble {
-                            let dx = f32::from(ev.position.x) - start_x;
+                            let dx = (f32::from(ev.position.x) - start_x) * outward;
                             let next = (start_w + dx)
                                 .clamp(theme::SIDEBAR_MIN_WIDTH, theme::SIDEBAR_MAX_WIDTH);
                             move_entity.update(cx, |this, cx| {
@@ -1262,7 +1640,7 @@ impl Render for SidebarView {
                         if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
                             up_entity.update(cx, |this, cx| {
                                 if let Some((sx, sw, _)) = this.dragging_divider.take() {
-                                    let final_w = (sw + (f32::from(ev.position.x) - sx))
+                                    let final_w = (sw + (f32::from(ev.position.x) - sx) * outward)
                                         .clamp(theme::SIDEBAR_MIN_WIDTH, theme::SIDEBAR_MAX_WIDTH);
                                     this.emit_sidebar_width(final_w, cx);
                                     cx.notify();
@@ -1283,52 +1661,51 @@ impl Render for SidebarView {
             .flex()
             .flex_col()
             .child(
-                div().px(px(6.0)).pt(px(2.0)).pb(px(6.0)).child(
+                div().px(px(6.0)).pt(px(2.0)).pb(px(10.0)).child(
                     div()
+                        .id("sidebar-server")
+                        .debug_selector(|| "sidebar-server".to_string())
                         .px(px(12.0))
                         .py(px(10.0))
                         .rounded(px(theme::RADIUS_XL))
-                        .bg(gpui::rgba(0x242c3573))
+                        .bg(theme::ground(theme::Ground::Server))
                         .border_1()
                         .border_color(theme::hairline())
+                        .hover(|s| {
+                            s.bg(theme::ground(theme::Ground::ServerLit))
+                                .border_color(theme::border_light())
+                        })
+                        .cursor(CursorStyle::PointingHand)
+                        .pylon_tooltip(format!("Connected to {server_name}"))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            app_traffic.act(Action::Tabs(TabAction::OpenTraffic), cx);
+                        })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_server_menu(Some(ev.position), window, cx);
+                            }),
+                        )
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(9.0))
-                        .child(
-                            div()
-                                .size(px(8.0))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(if link_connected {
-                                    theme::success()
-                                } else {
-                                    theme::danger()
-                                })
-                                .when(link_connected, |el| {
-                                    el.shadow(vec![gpui::BoxShadow {
-                                        color: gpui::Hsla::from(gpui::rgba(0x5cc172cc)),
-                                        offset: gpui::point(px(0.0), px(0.0)),
-                                        blur_radius: px(6.0),
-                                        spread_radius: px(0.0),
-                                        inset: false,
-                                    }])
-                                }),
-                        )
+                        .child(status_dot(link_connected))
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
+                                .truncate()
                                 .text_size(px(theme::TEXT_MD))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text())
-                                .child(server_name),
+                                .child(emoji_text(server_name)),
                         )
                         .child(
                             div()
                                 .id("sidebar-server-menu-btn")
+                                .debug_selector(|| "sidebar-server-menu".to_string())
                                 .relative()
                                 .size(px(26.0))
                                 .rounded(px(theme::RADIUS_SM))
@@ -1363,7 +1740,7 @@ impl Render for SidebarView {
                                     MouseButton::Left,
                                     cx.listener(|this, _: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
-                                        this.toggle_server_menu(window, cx);
+                                        this.toggle_server_menu(None, window, cx);
                                     }),
                                 ),
                         ),
@@ -1371,101 +1748,22 @@ impl Render for SidebarView {
             )
             .child(
                 div()
-                    .px(px(theme::SPACE_2))
-                    .pt(px(theme::SPACE_2))
-                    .pb(px(theme::SPACE_1))
-                    .child(
-                        div()
-                            .w_full()
-                            .p(px(3.0))
-                            .rounded(px(theme::RADIUS_MD))
-                            .bg(theme::well())
-                            .border_1()
-                            .border_color(theme::border())
-                            .flex()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .id("tab-channels")
-                                    .flex_1()
-                                    .py(px(5.0))
-                                    .rounded(px(theme::RADIUS_SM))
-                                    .bg(if tab == SidebarTab::Channels {
-                                        theme::surface()
-                                    } else {
-                                        gpui::rgba(0x00000000)
-                                    })
-                                    .hover(|s| {
-                                        if tab != SidebarTab::Channels {
-                                            s.bg(theme::row_hover())
-                                        } else {
-                                            s
-                                        }
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(theme::TEXT_SM))
-                                    .font_weight(if tab == SidebarTab::Channels {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if tab == SidebarTab::Channels {
-                                        theme::text()
-                                    } else {
-                                        theme::text_2()
-                                    })
-                                    .cursor(CursorStyle::PointingHand)
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        app_channels_tab.act(
-                                            Action::SelectSidebarTab(SidebarTab::Channels),
-                                            cx,
-                                        );
-                                    })
-                                    .child("Channels"),
-                            )
-                            .child(
-                                div()
-                                    .id("tab-people")
-                                    .flex_1()
-                                    .py(px(5.0))
-                                    .rounded(px(theme::RADIUS_SM))
-                                    .bg(if tab == SidebarTab::People {
-                                        theme::surface()
-                                    } else {
-                                        gpui::rgba(0x00000000)
-                                    })
-                                    .hover(|s| {
-                                        if tab != SidebarTab::People {
-                                            s.bg(theme::row_hover())
-                                        } else {
-                                            s
-                                        }
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(theme::TEXT_SM))
-                                    .font_weight(if tab == SidebarTab::People {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if tab == SidebarTab::People {
-                                        theme::text()
-                                    } else {
-                                        theme::text_2()
-                                    })
-                                    .cursor(CursorStyle::PointingHand)
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        app_people_tab
-                                            .act(Action::SelectSidebarTab(SidebarTab::People), cx);
-                                    })
-                                    .child("People"),
-                            ),
-                    ),
+                    .px(px(6.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_2))
+                    .child(div().flex_1().min_w_0().child(even_tabs(
+                        &[
+                            ("tab-channels", "Channels", SidebarTab::Channels),
+                            ("tab-people", "People", SidebarTab::People),
+                        ],
+                        Some(tab),
+                        move |tab, _, cx| app_tab.act(Action::SelectSidebarTab(tab), cx),
+                    )))
+                    .children(add_channel),
             )
+            .children(search)
             .child(
                 div()
                     .id("sidebar-list-wrap")
@@ -1486,7 +1784,7 @@ impl Render for SidebarView {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
-                            .px(px(theme::SPACE_2))
+                            .px(px(6.0))
                             .py(px(theme::SPACE_1))
                             .child(list),
                     )
@@ -1501,7 +1799,13 @@ impl Render for SidebarView {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .right(px(-4.0))
+                    .map(|el| {
+                        if on_right {
+                            el.left(px(-4.0))
+                        } else {
+                            el.right(px(-4.0))
+                        }
+                    })
                     .w(px(6.0))
                     .cursor(CursorStyle::ResizeLeftRight)
                     .bg(if self.dragging_divider.is_some() {
@@ -1526,6 +1830,8 @@ impl Render for SidebarView {
                     ),
             )
             .child(divider_drag_capture)
+            .child(self.render_drag(cx))
+            .children(filter)
             .child(self.server_menu.clone())
     }
 }
@@ -1675,10 +1981,10 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // Open server menu and activate "Sign out" -> opens confirmation dialog while in a call.
+        // Open server menu and activate "Disconnect" -> opens confirmation dialog while in a call.
         cx.update(|window, cx| {
             let sidebar = harness.read(cx).sidebar.clone();
-            sidebar.update(cx, |s, cx| s.toggle_server_menu(window, cx));
+            sidebar.update(cx, |s, cx| s.toggle_server_menu(None, window, cx));
         });
         cx.run_until_parked();
         assert!(store.read_with(cx, |s, _| matches!(
@@ -1686,7 +1992,7 @@ mod tests {
             Some(OpenMenu::ServerMenu)
         )));
 
-        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes("down enter");
         cx.run_until_parked();
         assert!(store.read_with(cx, |s, _| {
             s.model
@@ -1725,9 +2031,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn channel_double_click_joins_and_member_right_click_opens_menu_except_for_self(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn channel_double_click_joins_and_member_right_click_opens_menu(cx: &mut gpui::TestAppContext) {
         let store = cx.new(|_| TestAppStore::new());
         let general = ChannelId::from(100u64);
         let games = ChannelId::from(101u64);
@@ -1771,10 +2075,13 @@ mod tests {
             (games_b.center(), self_b.center(), mia_b.center())
         });
 
-        // Single click selects Games without joining.
+        // Single click shows the chat of Games without joining.
         cx.simulate_click(games_center, Modifiers::default());
         cx.run_until_parked();
-        assert!(store.read_with(cx, |s, _| s.commands.is_empty()));
+        assert!(store.read_with(cx, |s, _| {
+            s.commands.is_empty()
+                && matches!(s.actions.last(), Some(Action::Tabs(TabAction::OpenChat(ch))) if ch == &games)
+        }));
 
         // Double click joins Games.
         cx.simulate_event(MouseDownEvent {
@@ -1791,10 +2098,13 @@ mod tests {
                 .any(|c| matches!(c, ClientCommand::Join(ch) if ch == &games))
         }));
 
-        // Right-clicking own member row never opens a member menu.
+        // Right-clicking our own row opens our own menu.
         cx.simulate_mouse_down(self_center, MouseButton::Right, Modifiers::default());
         cx.run_until_parked();
-        assert!(store.read_with(cx, |s, _| s.model.ui.open_menu.is_none()));
+        assert!(store.read_with(cx, |s, _| matches!(
+            s.model.ui.open_menu,
+            Some(OpenMenu::MemberMenu { ref client, .. }) if client == &me
+        )));
 
         // Right-clicking another member opens MemberMenu for that member.
         cx.simulate_mouse_down(mia_center, MouseButton::Right, Modifiers::default());
@@ -1920,5 +2230,227 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, ClientCommand::CallUser(id) if id == &ana))
         }));
+    }
+
+    use crate::views::test_window::{
+        ANA, DM_MIA, GAMES, GENERAL, GROUP, ME, MIA, chat, client_of, connected, id_of, join, open,
+        watch,
+    };
+    use pylon_client_state::chat::layout::Content;
+
+    #[gpui::test]
+    fn a_click_on_a_channel_shows_its_chat_and_a_double_click_joins_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut w = open(connected(), cx);
+        w.click(&format!("channel-{GENERAL}"));
+        assert_eq!(w.fronts(), [chat(GENERAL)]);
+        assert!(w.model(|m| m.is_channel_lit(&id_of(GENERAL))));
+        let general = w.tab_of(&chat(GENERAL));
+        // Another channel takes the preview's place.
+        w.click(&format!("channel-{GAMES}"));
+        assert_eq!(w.fronts(), [chat(GAMES)]);
+        assert_eq!(w.tab_of(&chat(GAMES)), general);
+        assert!(w.model(|m| !m.in_call()));
+        // The people under a channel and direct chats are no channels of the list.
+        assert!(!w.shows(&format!("channel-{DM_MIA}")));
+    }
+
+    #[gpui::test]
+    fn enter_joins_the_chosen_channel_and_the_menu_opens_its_files(cx: &mut gpui::TestAppContext) {
+        let mut w = open(connected(), cx);
+        w.right_click(&format!("channel-{GAMES}"));
+        assert_eq!(
+            w.model(|m| m.ui.open_menu.clone()),
+            Some(OpenMenu::Channel(id_of(GAMES)))
+        );
+        w.keys("enter");
+        assert_eq!(w.fronts(), [Content::Files(id_of(GAMES))]);
+        assert_eq!(w.model(|m| m.ui.open_menu.clone()), None);
+    }
+
+    #[gpui::test]
+    fn people_open_as_profiles_by_a_click_and_as_chats_by_a_double_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut w = open(connected(), cx);
+        w.click("tab-people");
+        w.click(&format!("person-{MIA}"));
+        assert_eq!(w.fronts(), [Content::Profile(client_of(MIA))]);
+        w.double_click(&format!("person-{MIA}"));
+        assert_eq!(w.fronts(), [chat(DM_MIA)]);
+        // A group has no profile: one click shows its chat.
+        w.click(&format!("person-{GROUP}"));
+        assert_eq!(w.fronts(), [chat(GROUP)]);
+        // The message icon of the row pointed at.
+        let row = w.at(&format!("person-{MIA}"));
+        w.cx.simulate_mouse_move(row, None, Modifiers::default());
+        w.cx.run_until_parked();
+        w.click("person-message");
+        assert_eq!(w.fronts(), [chat(DM_MIA)]);
+    }
+
+    #[gpui::test]
+    fn a_member_row_opens_profile_chat_and_menu_and_our_own_no_chat(cx: &mut gpui::TestAppContext) {
+        let mut model = connected();
+        join(&mut model, GENERAL);
+        watch(&mut model, &[]);
+        let mut directory = (*model.core.directory).clone();
+        let mut voice = directory.voice[&client_of(ME)].clone();
+        voice.muted = true;
+        directory.voice.insert(client_of(MIA), voice);
+        let _ = model.event(
+            pylon_call_api::ClientEvent::Directory(std::sync::Arc::new(directory)),
+            Instant::now(),
+        );
+        let mut w = open(model, cx);
+        w.click(&format!("member-{MIA}"));
+        assert_eq!(w.fronts(), [Content::Profile(client_of(MIA))]);
+        w.double_click(&format!("member-{MIA}"));
+        assert_eq!(w.fronts(), [chat(DM_MIA)]);
+        w.double_click(&format!("member-{ME}"));
+        assert_eq!(w.fronts(), [Content::Profile(client_of(ME))]);
+        w.right_click(&format!("member-{ME}"));
+        assert!(w.shows("status-dnd"));
+        assert!(!w.shows("member-menu-dm"));
+        let _ = ANA;
+    }
+
+    #[gpui::test]
+    fn the_servers_name_opens_its_traffic_and_its_menu_too(cx: &mut gpui::TestAppContext) {
+        let mut w = open(connected(), cx);
+        w.tab(TabAction::OpenChat(id_of(GENERAL)));
+        let tab = w.tab_of(&chat(GENERAL));
+        w.tab(TabAction::Pin(tab));
+        w.click("sidebar-server");
+        assert_eq!(w.fronts(), [Content::ServerTraffic]);
+        w.click(&format!("channel-{GENERAL}"));
+        w.right_click("sidebar-server");
+        assert_eq!(
+            w.model(|m| m.ui.open_menu.clone()),
+            Some(OpenMenu::ServerMenu)
+        );
+        w.keys("enter");
+        assert_eq!(w.fronts(), [Content::ServerTraffic]);
+    }
+
+    #[gpui::test]
+    fn unread_channels_have_a_dot_and_a_mention_the_red_pill(cx: &mut gpui::TestAppContext) {
+        use pylon_chat_api::{ChatEvent, Message, MessageKind};
+        let message = |id: u64, channel: u64, mentions: Vec<ClientId>| Message {
+            id: id.into(),
+            channel_id: channel.into(),
+            author_id: MIA.into(),
+            kind: MessageKind::Default,
+            content: "hello".into(),
+            timestamp_ms: 1_700_000_000_000,
+            edited_timestamp_ms: None,
+            mentions,
+            mention_everyone: false,
+            attachments: Vec::new(),
+            embeds: Vec::new(),
+            poll: None,
+            other_interactable: false,
+            reactions: Vec::new(),
+            reply: None,
+            call_duration_ms: None,
+            label: None,
+            missed_call: false,
+        };
+        let mut model = connected();
+        let now = Instant::now();
+        for arrives in [
+            message(9001, GENERAL, Vec::new()),
+            message(9002, GAMES, vec![client_of(ME)]),
+            message(9003, DM_MIA, Vec::new()),
+        ] {
+            let _ = model.chat_event(1, ChatEvent::MessageCreated(arrives), now);
+        }
+        let mut w = open(model, cx);
+        assert!(w.shows(&format!("channel-unread-{GENERAL}")));
+        assert!(!w.shows(&format!("channel-mention-{GENERAL}")));
+        assert!(w.shows(&format!("channel-mention-{GAMES}")));
+        assert!(!w.shows(&format!("channel-unread-{GAMES}")));
+        w.click("tab-people");
+        assert!(w.shows("person-unread"));
+    }
+
+    #[gpui::test]
+    fn somebody_with_a_camera_on_has_the_mark_of_a_camera(cx: &mut gpui::TestAppContext) {
+        use pylon_call_api::{ClientEvent, RemoteVideo, TileKey, VideoSource, WatchState};
+
+        let store = cx.new(|_| TestAppStore::new());
+        store.update(cx, |store, cx| store.seed_in_call(cx));
+        let (_, cx) = cx.add_window_view(|_window, cx| {
+            let sidebar = cx.new(|cx| SidebarView::with_view_app(ViewApp::Test(store.clone()), cx));
+            SidebarHarness { sidebar }
+        });
+        let has = |sources: &[VideoSource], cx: &mut gpui::VisualTestContext| {
+            let videos = sources
+                .iter()
+                .map(|&source| RemoteVideo {
+                    tile: TileKey {
+                        client: ClientId::from(2u64),
+                        source,
+                    },
+                    stream: None,
+                    paused: false,
+                    watch: WatchState::No,
+                    sink: None,
+                    codec: None,
+                })
+                .collect();
+            store.update(cx, |store, cx| store.event(ClientEvent::Video(videos), cx));
+            cx.run_until_parked();
+            (
+                cx.debug_bounds("member-camera-2").is_some(),
+                cx.debug_bounds("member-screen-2").is_some(),
+            )
+        };
+        assert_eq!(has(&[VideoSource::Screen], cx), (false, true));
+        assert_eq!(has(&[VideoSource::Camera], cx), (true, false));
+        assert_eq!(
+            has(&[VideoSource::Screen, VideoSource::Camera], cx),
+            (true, false)
+        );
+    }
+
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    // The count is kept only with debug assertions.
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn a_channel_name_with_a_keycap_is_drawn_with_its_emoji_apart(cx: &mut gpui::TestAppContext) {
+        use crate::views::test_window::{GAMES, connected, open};
+        use pylon_call_api::ClientEvent;
+        use pylon_ui::emoji_text::emoji_texts_made;
+
+        for (name, apart) in [("Games 3", false), ("Games 3️⃣", true)] {
+            let mut model = connected();
+            let mut directory = (*model.core.directory).clone();
+            let games = directory.channels.iter_mut().find(|c| c.id == GAMES.into());
+            games.unwrap().name = name.into();
+            let event = ClientEvent::Directory(std::sync::Arc::new(directory));
+            let _ = model.event(event, std::time::Instant::now());
+            let before = emoji_texts_made();
+            let mut w = open(model, cx);
+            assert!(w.shows(&format!("channel-{GAMES}")));
+            assert_eq!(emoji_texts_made() > before, apart, "{name}");
+        }
     }
 }

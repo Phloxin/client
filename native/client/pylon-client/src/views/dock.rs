@@ -5,9 +5,13 @@ use gpui::{
     div, prelude::*, px,
 };
 use pylon_call_api::{ShareState, StoredInputMode};
-use pylon_client_state::{Action, Changed, ConnectionQuality, OpenMenu, Page, SettingsTab};
+use pylon_client_state::{
+    Action, Changed, ConnectionQuality, DebugAction, OpenMenu, Page, SettingsTab,
+};
 use pylon_ui::{
-    Icon, icon, theme,
+    Icon, emoji_text, icon,
+    motion::{Moves, STRIP, appears},
+    theme,
     widgets::{ButtonVariant, IconButton, PylonTooltipExt},
 };
 
@@ -164,6 +168,7 @@ impl Render for DockView {
         let app_settings = self.app.clone();
         let app_leave = self.app.clone();
         let app_popover = self.app.clone();
+        let app_info = self.app.clone();
 
         div()
             .flex_none()
@@ -172,10 +177,10 @@ impl Render for DockView {
             .mb(px(theme::DOCK_MARGIN_BOTTOM))
             .p(px(theme::DOCK_PADDING))
             .rounded(px(theme::DOCK_RADIUS))
-            .bg(theme::gradient_footer())
+            .bg(theme::ground(theme::Ground::Dock))
             .border_1()
             .border_color(theme::hairline())
-            .shadow(theme::shadow_2())
+            .shadow(theme::ground_shadow())
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -198,7 +203,7 @@ impl Render for DockView {
                     bar.channel_name.clone()
                 };
 
-                el.child(
+                el.child(appears(
                     div()
                         .w_full()
                         .pb(px(6.0))
@@ -292,11 +297,13 @@ impl Render for DockView {
                                                         .child(
                                                             div()
                                                                 .min_w_0()
-                                                                .overflow_hidden()
-                                                                .whitespace_nowrap()
+                                                                .truncate()
                                                                 .text_size(px(theme::TEXT_SM))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(status_color)
+                                                                .debug_selector(|| {
+                                                                    "dock-status".to_owned()
+                                                                })
                                                                 .child(bar.label),
                                                         )
                                                         .child(
@@ -311,10 +318,24 @@ impl Render for DockView {
                                                                         r.child(
                                                                             div()
                                                                                 .id("dock-e2ee-warning")
+                                                                                .debug_selector(|| {
+                                                                                    "dock-e2ee-warning".to_owned()
+                                                                                })
                                                                                 .flex()
                                                                                 .items_center()
                                                                                 .justify_center()
-                                                                                .pylon_tooltip(warn)
+                                                                                .pylon_tooltip(format!(
+                                                                                    "{warn} — open Connection Info"
+                                                                                ))
+                                                                                .cursor(CursorStyle::PointingHand)
+                                                                                .on_mouse_down(
+                                                                                    MouseButton::Left,
+                                                                                    move |_, _, cx| {
+                                                                                        // The bar under it opens its popover.
+                                                                                        cx.stop_propagation();
+                                                                                        app_info.act(Action::Debug(DebugAction::OpenConnectionInfo), cx);
+                                                                                    },
+                                                                                )
                                                                                 .child(icon(
                                                                                     Icon::ShieldExclamation,
                                                                                     px(14.0),
@@ -348,11 +369,10 @@ impl Render for DockView {
                                                 .child(
                                                     div()
                                                         .min_w_0()
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
+                                                        .truncate()
                                                         .text_size(px(theme::TEXT_XS))
                                                         .text_color(theme::text_2())
-                                                        .child(subtitle),
+                                                        .child(emoji_text(subtitle)),
                                                 ),
                                         )
                                         .child(
@@ -375,7 +395,10 @@ impl Render for DockView {
                                         ),
                                 ),
                         ),
-                )
+                    "voice-strip-appears",
+                    STRIP,
+                    Moves::Always,
+                ))
             })
             .child(
                 div()
@@ -401,6 +424,9 @@ impl Render for DockView {
                                     .active(mic_active)
                                     .size(px(32.0))
                                     .icon_size(px(theme::DOCK_ICON_SIZE))
+.press_scale(0.92)
+.lifts()
+.icon_pops()
                                     .on_click(move |_, cx| {
                                         app_mute.act(Action::ToggleMute, cx);
                                     }),
@@ -449,6 +475,9 @@ impl Render for DockView {
                                 })
                                 .size(px(32.0))
                                 .icon_size(px(theme::DOCK_ICON_SIZE))
+.press_scale(0.92)
+.lifts()
+.icon_pops()
                                 .on_click(move |_, cx| {
                                     app_deaf.act(Action::ToggleDeafen, cx);
                                 }),
@@ -478,6 +507,9 @@ impl Render for DockView {
                                 .disabled(!in_call || share_starting)
                                 .size(px(32.0))
                                 .icon_size(px(theme::DOCK_ICON_SIZE))
+.press_scale(0.92)
+.lifts()
+.icon_pops()
                                 .on_click(move |_, cx| {
                                     app_share.act(Action::ToggleShare, cx);
                                 }),
@@ -507,6 +539,9 @@ impl Render for DockView {
                                 .disabled(!in_call || camera_starting)
                                 .size(px(32.0))
                                 .icon_size(px(theme::DOCK_ICON_SIZE))
+.press_scale(0.92)
+.lifts()
+.icon_pops()
                                 .on_click(move |_, cx| {
                                     app_cam.act(Action::ToggleCamera, cx);
                                 }),
@@ -528,6 +563,8 @@ impl Render for DockView {
                                     })
                                     .size(px(32.0))
                                     .icon_size(px(theme::DOCK_ICON_SIZE))
+.press_scale(0.92)
+.lifts()
                                     .on_click(move |_, cx| {
                                         if in_settings {
                                             app_settings.act(Action::CloseSettings, cx);
@@ -546,9 +583,10 @@ impl Render for DockView {
 mod tests {
     use gpui::{Bounds, Window, div, point, px, size};
     use pylon_call_api::{
-        CallState, ClientCommand, ClientEvent, NativeSettings, ShareState, StoredInputMode,
+        CallState, ClientCommand, ClientEvent, Encryption, NativeSettings, ShareState,
+        StoredInputMode,
     };
-    use pylon_client_state::{OpenMenu, Page};
+    use pylon_client_state::{OpenMenu, Page, chat::layout::Content};
 
     use super::*;
     use crate::views::connection::test_store::TestAppStore;
@@ -627,6 +665,41 @@ mod tests {
             s.commands.iter().any(|c| matches!(c, ClientCommand::Leave))
                 && s.model.ui.open_menu.is_none()
         }));
+    }
+
+    #[gpui::test]
+    fn the_encryption_warning_opens_the_connection_info_and_no_popover(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| TestAppStore::new());
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.seed_in_call(cx);
+                let failed = Encryption {
+                    failed: true,
+                    ..Encryption::default()
+                };
+                s.event(ClientEvent::Encryption(failed), cx);
+            });
+        });
+        let (_harness, cx) = cx.add_window_view(|_window, cx| {
+            let dock = cx.new(|cx| DockView::with_view_app(ViewApp::Test(store.clone()), cx));
+            DockHarness { dock }
+        });
+        cx.run_until_parked();
+        let info = Content::ConnectionInfo;
+        // A second press leaves the tab as it is.
+        for _ in 0..2 {
+            let badge = cx.debug_bounds("dock-e2ee-warning").expect("the warning");
+            cx.simulate_click(badge.center(), Default::default());
+            cx.run_until_parked();
+            store.read_with(cx, |s, _| {
+                let layout = &s.model.chat.layout;
+                let front = layout.active_pane().and_then(|pane| layout.front_tab(pane));
+                assert_eq!(front.map(|tab| &tab.content), Some(&info));
+                assert!(s.model.ui.open_menu.is_none());
+            });
+        }
     }
 
     #[gpui::test]

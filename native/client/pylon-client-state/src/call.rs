@@ -5,18 +5,52 @@ use pylon_call_api::{
     AccountState, CallPhase, CallQuality, ChannelId, ChannelInfo, ChannelKind, ClientId, Directory,
     EventLink, Presence, TileKey,
 };
+use pylon_chat_api::{AnswerId, FileId, MessageId};
 
-use crate::ClientModel;
+use crate::stream_view::Zoom;
+use crate::{Changed, ClientModel};
 
 /// Pending action guarded by a confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     Join(ChannelId),
     CallUser(ClientId),
+    /// Join a channel to watch this share in it.
+    JoinAndWatch(ChannelId, ClientId),
     SignOut,
+    DeleteMessage {
+        channel: ChannelId,
+        message: MessageId,
+    },
+    DeleteFile {
+        channel: ChannelId,
+        file: FileId,
+    },
+    ClosePoll {
+        channel: ChannelId,
+        message: MessageId,
+    },
+    RemovePollOption {
+        channel: ChannelId,
+        message: MessageId,
+        answer: AnswerId,
+    },
 }
 
-/// Modal confirmation dialog shown before leaving a call or signing out during a call.
+impl ConfirmAction {
+    /// Whether it was asked because of the call we are in, and means nothing once that is another.
+    pub(crate) fn is_of_the_call(&self) -> bool {
+        !matches!(
+            self,
+            Self::DeleteMessage { .. }
+                | Self::DeleteFile { .. }
+                | Self::ClosePoll { .. }
+                | Self::RemovePollOption { .. }
+        )
+    }
+}
+
+/// Modal confirmation dialog: before leaving a call, signing out during one, or deleting something.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmDialog {
     pub title: String,
@@ -68,6 +102,15 @@ impl CallButtonState {
             Self::Leave => true,
         }
     }
+}
+
+/// The call of a direct chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmCall {
+    /// Others are in it.
+    Live,
+    /// We are in it.
+    Joined,
 }
 
 /// Status of an absent participant in a DM call bar.
@@ -552,6 +595,23 @@ pub fn connection_bar_view(model: &ClientModel) -> Option<ConnectionBarView> {
         e2ee,
         tooltip,
     })
+}
+
+/// Whether a direct chat has a call, and whether we are in it.
+pub fn dm_call(m: &ClientModel, channel: &ChannelId) -> Option<DmCall> {
+    if !m.is_dm_channel(channel) {
+        return None;
+    }
+    if m.active_channel() == Some(channel) {
+        return Some(DmCall::Joined);
+    }
+    let live = m
+        .core
+        .directory
+        .voice
+        .values()
+        .any(|voice| &voice.channel == channel);
+    live.then_some(DmCall::Live)
 }
 
 /// Computes the call button state for a DM channel.
@@ -1076,4 +1136,81 @@ pub fn incoming_call_cards(model: &ClientModel, unix_ms: u64) -> Vec<IncomingCal
             }
         })
         .collect()
+}
+
+/// The people in the call, by name, for the list on the stage in theatre mode.
+pub fn people_on_stage(model: &ClientModel) -> Vec<CallBarEntry> {
+    let Some(channel) = model.active_channel() else {
+        return Vec::new();
+    };
+    let mut people = call_bar_entries(model, channel);
+    people.retain(|person| person.in_call);
+    people.sort_by_cached_key(|person| (person.name.to_lowercase(), person.id.clone()));
+    people
+}
+
+impl ClientModel {
+    /// The stage in theatre mode while there is a stream, or back among the panes.
+    pub(crate) fn toggle_theatre(&mut self, changed: &mut Changed) {
+        if self.ui.theatre {
+            self.leave_theatre(changed);
+        } else if !self.all_tiles().is_empty() {
+            self.ui.theatre = true;
+            changed.insert(Changed::STAGE | Changed::TABS);
+        }
+    }
+
+    pub(crate) fn leave_theatre(&mut self, changed: &mut Changed) {
+        if self.ui.theatre {
+            self.ui.theatre = false;
+            changed.insert(Changed::STAGE | Changed::TABS);
+        }
+    }
+
+    /// The focused stream, if there is a picture of it to look at more closely.
+    fn zoomable(&self) -> Option<TileKey> {
+        let focused = self.focus_resolution().focused?;
+        let watched = self.watched_tiles().contains(&focused);
+        (watched && self.host.video.sizes.contains_key(&focused)).then_some(focused)
+    }
+
+    /// How far the focused stream is zoomed in.
+    pub fn stage_zoom(&self) -> Zoom {
+        let Some((tile, zoom)) = &self.ui.zoomed else {
+            return Zoom::NONE;
+        };
+        if self.zoomable().as_ref() == Some(tile) {
+            *zoom
+        } else {
+            Zoom::NONE
+        }
+    }
+
+    /// Whether the focused stream has a picture that can be zoomed.
+    pub fn can_zoom(&self) -> bool {
+        self.zoomable().is_some()
+    }
+
+    pub(crate) fn zoom_stream(&mut self, to: impl FnOnce(Zoom) -> Zoom, changed: &mut Changed) {
+        let Some(tile) = self.zoomable() else {
+            return;
+        };
+        let zoom = self.stage_zoom();
+        let next = to(zoom);
+        if next != zoom {
+            self.ui.zoomed = (!next.is_none()).then_some((tile, next));
+            changed.insert(Changed::STAGE);
+        }
+    }
+
+    /// A stream is seen whole again once another one, or none, is focused.
+    pub(crate) fn follow_focus(&mut self) {
+        let Some((tile, _)) = &self.ui.zoomed else {
+            return;
+        };
+        if self.focus_resolution().focused.as_ref() != Some(tile) {
+            self.ui.zoomed = None;
+            self.chat.mark(Changed::STAGE);
+        }
+    }
 }

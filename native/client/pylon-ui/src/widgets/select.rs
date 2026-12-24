@@ -3,11 +3,13 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Anchor, App, Bounds, Context, CursorStyle, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, Pixels, SharedString, Window, anchored, canvas, deferred, div,
-    point, prelude::*, px,
+    MouseButton, MouseDownEvent, Pixels, Window, anchored, canvas, deferred, div, point,
+    prelude::*, px,
 };
 
+use crate::emoji_text::emoji_text;
 use crate::icons::Icon;
+use crate::motion::{MENU, Moves, appears};
 use crate::theme;
 
 const TYPEAHEAD_RESET: Duration = Duration::from_millis(700);
@@ -349,7 +351,8 @@ impl Render for Select {
             |_, _, _, _| {},
         )
         .absolute()
-        .size_full();
+        // Without a place of its own it begins behind the padding, and at 0 inside of the edge.
+        .inset(px(-1.0));
 
         let border_color = if disabled {
             theme::hairline()
@@ -402,7 +405,7 @@ impl Render for Select {
                                 theme::text()
                             })
                             .whitespace_nowrap()
-                            .child(SharedString::from(label)),
+                            .child(emoji_text(label)),
                     ),
             )
             .child(
@@ -537,7 +540,7 @@ impl Render for Select {
                     } else {
                         CursorStyle::PointingHand
                     })
-                    .child(SharedString::from(opt.label.clone()))
+                    .child(emoji_text(opt.label.clone()))
                     .children(is_selected.then(|| Icon::Check.render(px(14.0), theme::primary())));
 
                 if !opt_disabled {
@@ -566,6 +569,7 @@ impl Render for Select {
 
             let menu_panel = div()
                 .id(("pylon-select-list", cx.entity_id().as_u64()))
+                .debug_selector(|| "pylon-select-list".into())
                 .w(list_width)
                 .max_h(px(260.0))
                 .overflow_y_scroll()
@@ -586,6 +590,7 @@ impl Render for Select {
                 }))
                 .children(rows);
 
+            let menu_panel = appears(menu_panel, "list-appears", MENU, Moves::Overlays);
             deferred(anchor_el.child(menu_panel)).with_priority(20)
         });
 
@@ -705,5 +710,65 @@ mod tests {
             Some("off")
         );
         assert_eq!(picked.borrow().as_slice(), &["off".to_string()]);
+    }
+
+    #[gpui::test]
+    fn the_list_stands_right_under_the_field(cx: &mut gpui::TestAppContext) {
+        let (select, cx) = cx.add_window_view(|_, cx| {
+            let options = vec![SelectOption::new("a", "One"), SelectOption::new("b", "Two")];
+            Select::new(SelectModel::new(options, None), cx)
+        });
+        cx.update(|window, cx| {
+            let focus = select.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        cx.simulate_resize(gpui::size(px(400.0), px(300.0)));
+        cx.simulate_keystrokes("enter");
+        // It is laid out where the field was measured before.
+        select.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let field = select
+            .read_with(cx, |select, _| select.trigger_bounds)
+            .unwrap();
+        let list = cx.debug_bounds("pylon-select-list").unwrap();
+        assert_eq!((field.left(), field.size.width), (px(0.0), px(400.0)));
+        assert_eq!(list.top(), field.bottom() + px(4.0));
+    }
+
+    // The count is kept only with debug assertions.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn a_name_with_a_keycap_is_drawn_with_its_emoji_apart_closed_and_listed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::emoji_text::emoji_texts_made;
+
+        let (select, cx) = cx.add_window_view(|_, cx| {
+            let options = vec![
+                SelectOption::new("plain", "Microphone 3"),
+                SelectOption::new("signs", "Microphone 3️⃣"),
+            ];
+            Select::new(SelectModel::new(options, Some("plain".to_string())), cx)
+        });
+        cx.update(|window, cx| {
+            let handle = select.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        });
+        let before = emoji_texts_made();
+        cx.run_until_parked();
+        assert_eq!(emoji_texts_made(), before);
+
+        // Listed, and not yet chosen.
+        cx.simulate_keystrokes("enter");
+        let listed = emoji_texts_made();
+        assert!(listed > before);
+
+        // Chosen: the closed control shows it.
+        cx.simulate_keystrokes("down enter");
+        assert!(!select.read_with(cx, |select, _| select.model.open));
+        let chosen = emoji_texts_made();
+        select.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(emoji_texts_made() > chosen);
     }
 }

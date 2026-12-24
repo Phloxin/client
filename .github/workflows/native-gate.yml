@@ -1,0 +1,317 @@
+# The native gate (native/check.sh, native/check.ps1) in its quick form on GitHub's runners: format,
+# clippy judged by native/check-known-warnings.txt, the tests of the native workspaces that a change
+# touches, and on Linux the JS tests of the voice protocol.
+#
+# The runners have no GPU, no sound device and no desktop session. What that leaves out:
+#   - the tests of native/check-slow-tests.txt, whose assertions hang on real time (quick skips them);
+#   - the tests that drive a GPU's encoder or the desktop (#[ignore], which the gate never runs);
+#   - the tests that look for a hardware decoder, a VA display, an NVIDIA GPU or a taskbar and say
+#     "skipped: ..." when there is none: the gate counts and prints them;
+#   - on Windows the js step, which check.ps1 does not have.
+name: Native Gate
+
+on:
+  push:
+    # Every branch, no tags.
+    branches: ['**']
+    paths:
+      - 'native/**'
+      # What the native workspaces read outside native/ (native/check-select.sh).
+      - 'pylon-e2ee'
+      - 'src/renderer/src/assets/soundpacks/tts/**'
+      - 'resources/tray/**'
+      # The dev shell the gate runs in on Linux.
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'nix/ffmpeg-pylon.nix'
+      - '.gitmodules'
+      - '.github/workflows/native-gate.yml'
+  pull_request:
+    paths:
+      - 'native/**'
+      # What the native workspaces read outside native/ (native/check-select.sh).
+      - 'pylon-e2ee'
+      - 'src/renderer/src/assets/soundpacks/tts/**'
+      - 'resources/tray/**'
+      # The dev shell the gate runs in on Linux.
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'nix/ffmpeg-pylon.nix'
+      - '.gitmodules'
+      - '.github/workflows/native-gate.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # With debug information most test programs of the clients are over 500 MB each, and all of them
+  # together may not fit on a runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+
+jobs:
+  select:
+    name: What the change touches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      base: ${{ steps.select.outputs.base }}
+      linux: ${{ steps.select.outputs.linux }}
+      windows: ${{ steps.select.outputs.windows }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          # A pull request is checked out as its merge: the first parent is what it is compared with.
+          fetch-depth: 2
+
+      - name: Select the gate's steps
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # An empty base stands for "everything".
+          base=
+          case "$EVENT" in
+            pull_request) base=$(git rev-parse 'HEAD^1') ;;
+            push)
+              # All zeros for a new branch; a commit a forced push left behind may be gone.
+              if [[ ! $BEFORE =~ ^0+$ ]] && git fetch --no-tags --depth=1 origin "$BEFORE"; then
+                base=$BEFORE
+              fi
+              ;;
+          esac
+          # A change of the gate itself or of its shell selects nothing by the gate's own rules.
+          if [ -n "$base" ] && git diff --name-only "$base" -- |
+            grep -E '^(native/check[^/]*|flake\.(nix|lock)|nix/ffmpeg-pylon\.nix|\.gitmodules|\.github/workflows/native-gate\.yml)$'; then
+            base=
+          fi
+
+          # The gate's own rules, as check.sh and check-windows.sh read them. They were written
+          # without errexit and pipefail; with pipefail a match early in a long list counts as none.
+          set +e +o pipefail
+          MODE=quick BASE=$base ROOT=$PWD
+          if [ -z "$base" ]; then MODE=full BASE=HEAD; fi
+          source native/check-select.sh || exit 1
+          tokens=()
+          [ "$SEL_FMT" = 1 ] && tokens+=(fmt:voice)
+          [ "$SEL_FMT_CLIENT" = 1 ] && tokens+=(fmt:client)
+          [ "$SEL_VOICE" = 1 ] && tokens+=(voice)
+          [ "$SEL_ENGINE" = 1 ] && tokens+=(media-engine)
+          [ "$SEL_CORE" = 1 ] && tokens+=(audio-capture-core)
+          [ "$SEL_CLIENT" = 1 ] && tokens+=(client)
+          windows=$(IFS=,; echo "${tokens[*]}")
+          linux=false
+          if [ -n "$windows" ] || [ "$SEL_JS" = 1 ]; then linux=true; fi
+          printf '%s\n' "base=$base" "linux=$linux" "windows=$windows" | tee -a "$GITHUB_OUTPUT"
+
+  linux:
+    name: Gate (Linux)
+    needs: select
+    if: needs.select.outputs.linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+          fetch-depth: 2
+
+      # The tests start a dbus-daemon of their own; the dev shell has none.
+      - name: Install dbus
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      # The gate runs clippy with rustup's stable toolchain; everything else is the dev shell's.
+      - name: Setup Rust (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # The one part of the dev shell that no public Nix cache has and that takes long to build.
+      - name: Restore the dev shell's FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/nix-ffmpeg
+          key: native-gate-nix-ffmpeg-${{ runner.arch }}-${{ hashFiles('flake.lock', 'nix/ffmpeg-pylon.nix', 'native/media-engine/*.patch') }}
+
+      - name: Take the dev shell's FFmpeg from the cache
+        if: steps.ffmpeg-cache.outputs.cache-hit == 'true'
+        # As root, whom the Nix daemon lets add paths without a signature.
+        run: sudo "$(command -v nix)" copy --all --no-check-sigs --from "file://$HOME/nix-ffmpeg"
+
+      - name: Make the dev shell
+        run: nix develop --profile "$RUNNER_TEMP/dev-shell" . -c true
+
+      - name: Export the dev shell's FFmpeg (not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          nix-store --query --requisites "$RUNNER_TEMP/dev-shell" | grep -E -- '-ffmpeg-pylon-' |
+            xargs nix copy --to "file://$HOME/nix-ffmpeg?compression=zstd"
+
+      - name: Save the dev shell's FFmpeg (not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/nix-ffmpeg
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The dev shell's compiler, which this action does not see.
+          key: ${{ hashFiles('flake.lock') }}
+          cache-on-failure: true
+          workspaces: |
+            native/audio-capture-core
+            native/media-engine
+            native/voice
+            native/client
+
+      - name: Run the gate
+        env:
+          BASE: ${{ needs.select.outputs.base }}
+          GIT_AUTHOR_NAME: gate
+          GIT_AUTHOR_EMAIL: gate@localhost
+          GIT_COMMITTER_NAME: gate
+          GIT_COMMITTER_EMAIL: gate@localhost
+        run: |
+          if [ -n "$BASE" ]; then
+            git cat-file -e "$BASE^{commit}" 2> /dev/null || git fetch --no-tags --depth=1 origin "$BASE"
+          else
+            # Everything, still without the slow tests: compared with a commit that has no files.
+            BASE=$(git commit-tree -m 'no files' "$(git hash-object -t tree /dev/null)")
+          fi
+          native/check.sh quick --base "$BASE" --plan
+          native/check.sh quick --base "$BASE"
+
+      # The gate removes its logs when everything passed.
+      - name: Keep the gate's logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-gate-linux-logs
+          # The dev shell has a temporary folder of its own.
+          path: /tmp/nix-shell.*/native-check.*
+          if-no-files-found: ignore
+
+  windows:
+    name: Gate (Windows)
+    needs: select
+    # An empty selection would mean "all" to check.ps1.
+    if: needs.select.outputs.windows != ''
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      # The sources as they are in the repository.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # The same FFmpeg, under the same key, as the other workflows build for Windows.
+      - name: Restore the media engine's FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: native/media-engine/ffmpeg-win
+          key: ffmpeg-win-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/amf-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
+
+      - name: Setup MSYS2 for FFmpeg (not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make diffutils patch tar xz curl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-libvpl
+            mingw-w64-ucrt-x86_64-ffnvcodec-headers
+            mingw-w64-ucrt-x86_64-amf-headers
+
+      - name: Build the media engine's FFmpeg (not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          bash native/media-engine/windows/ffmpeg-build.sh \
+            "$(cygpath -u "$RUNNER_TEMP")/ffbuild" \
+            "$(cygpath -u "$GITHUB_WORKSPACE")/native/media-engine/ffmpeg-win"
+
+      - name: Save the media engine's FFmpeg (not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: native/media-engine/ffmpeg-win
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+
+      # check.ps1 builds the four workspaces into one target folder, and clippy's into another.
+      # rust-cache would clean such a folder once for each workspace, of the others' crates.
+      - name: Restore the Rust build
+        id: rust-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            target-clippy
+          key: native-gate-windows-${{ hashFiles('native/*/Cargo.lock', 'native/*/Cargo.toml', 'native/check.ps1') }}
+          restore-keys: native-gate-windows-
+
+      - name: Run the gate
+        shell: cmd
+        env:
+          SELECT: ${{ needs.select.outputs.windows }}
+        run: >-
+          powershell -NoProfile -ExecutionPolicy Bypass -File native\check.ps1 -Mode quick
+          -Root "%GITHUB_WORKSPACE%"
+          -FfmpegDir "%GITHUB_WORKSPACE%\native\media-engine\ffmpeg-win"
+          -Select "%SELECT%"
+
+      # Also after a failed gate: what was built is good for the next run.
+      - name: Save the Rust build (not cached)
+        if: ${{ !cancelled() && steps.rust-cache.outputs.cache-primary-key && steps.rust-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            target-clippy
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+      - name: Keep the gate's logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-gate-windows-logs
+          path: ~\AppData\Local\Temp\native-check
+          if-no-files-found: ignore

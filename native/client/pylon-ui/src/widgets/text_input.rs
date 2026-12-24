@@ -4,11 +4,13 @@ use std::rc::Rc;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, HighlightStyle, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText,
-    TextLayout, UTF16Selection, UnderlineStyle, Window, actions, canvas, div, fill, point,
-    prelude::*, px, rgba, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, TextLayout,
+    UTF16Selection, UnderlineStyle, Window, actions, canvas, div, fill, point, prelude::*, px,
+    size,
 };
 
+use super::multi_line_input::graphemes;
+use crate::emoji_text::highlighted;
 use crate::theme;
 
 actions!(
@@ -72,7 +74,6 @@ pub fn register_key_bindings(cx: &mut App) {
 
 const MAX_UNDO_HISTORY: usize = 200;
 const MASK_CHAR: char = '•';
-const SELECTION_BG_RGBA: u32 = 0xf0a63c4d;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Snapshot {
@@ -191,44 +192,37 @@ impl TextInputModel {
         self.redo_stack.clear();
     }
 
+    /// The start of the character before `offset`, as a person sees characters: an accent, a flag or
+    /// a joined family is passed in one step.
     pub fn prev_boundary(&self, offset: usize) -> usize {
-        let mut p = offset.min(self.text.len());
-        if p == 0 {
-            return 0;
+        match clamp_to_char_boundary(&self.text, offset) {
+            0 => 0,
+            at => graphemes::previous(&self.text, at),
         }
-        p = prev_char_boundary(&self.text, p);
-        // Step past trailing combining marks / variation selectors so base + marks move together.
-        while p > 0 {
-            let Some(ch) = self.text[p..].chars().next() else {
-                break;
-            };
-            if is_combining_or_modifier(ch) {
-                p = prev_char_boundary(&self.text, p);
-            } else {
-                break;
-            }
-        }
-        p
     }
 
+    /// The end of the character at `offset`, as a person sees characters.
     pub fn next_boundary(&self, offset: usize) -> usize {
-        let len = self.text.len();
-        let mut n = offset.min(len);
-        if n >= len {
-            return len;
+        let at = clamp_to_char_boundary(&self.text, offset);
+        if at == self.text.len() {
+            return at;
         }
-        n = next_char_boundary(&self.text, n);
-        while n < len {
-            let Some(ch) = self.text[n..].chars().next() else {
-                break;
-            };
-            if is_combining_or_modifier(ch) {
-                n = next_char_boundary(&self.text, n);
-            } else {
-                break;
-            }
+        let start = if graphemes::is_stop(&self.text, at) {
+            at
+        } else {
+            graphemes::previous(&self.text, at)
+        };
+        graphemes::next(&self.text, start)
+    }
+
+    /// `offset`, or the end of the character it is inside of.
+    fn boundary_from(&self, offset: usize) -> usize {
+        let at = clamp_to_char_boundary(&self.text, offset);
+        if graphemes::is_stop(&self.text, at) {
+            at
+        } else {
+            self.next_boundary(at)
         }
-        n
     }
 
     pub fn prev_word_boundary(&self, offset: usize) -> usize {
@@ -286,7 +280,7 @@ impl TextInputModel {
         if probe == len {
             probe = self.prev_boundary(probe);
         } else if !self.text.is_char_boundary(probe) {
-            probe = prev_char_boundary(&self.text, probe);
+            probe = clamp_to_char_boundary(&self.text, probe);
         }
         let ch = self.text[probe..].chars().next().unwrap_or(' ');
         let kind = char_class(ch);
@@ -698,43 +692,6 @@ fn clamp_to_char_boundary(s: &str, offset: usize) -> usize {
     p
 }
 
-fn prev_char_boundary(s: &str, offset: usize) -> usize {
-    if offset == 0 {
-        return 0;
-    }
-    let mut p = offset.min(s.len()) - 1;
-    while p > 0 && !s.is_char_boundary(p) {
-        p -= 1;
-    }
-    p
-}
-
-fn next_char_boundary(s: &str, offset: usize) -> usize {
-    let len = s.len();
-    if offset >= len {
-        return len;
-    }
-    let mut n = offset + 1;
-    while n < len && !s.is_char_boundary(n) {
-        n += 1;
-    }
-    n
-}
-
-fn is_combining_or_modifier(ch: char) -> bool {
-    let cp = ch as u32;
-    matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x1F3FB..=0x1F3FF
-    )
-}
-
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
@@ -784,6 +741,8 @@ pub struct TextInput {
     is_selecting: bool,
     embedded: bool,
     trailing_pad: f32,
+    invalid: bool,
+    text_size: Option<f32>,
     on_change: Option<ChangeCallback>,
     on_submit: Option<SubmitCallback>,
 }
@@ -799,6 +758,8 @@ impl TextInput {
             is_selecting: false,
             embedded: false,
             trailing_pad: 10.0,
+            invalid: false,
+            text_size: None,
             on_change: None,
             on_submit: None,
         }
@@ -834,6 +795,18 @@ impl TextInput {
         self
     }
 
+    /// Draws the frame in red: what is in the field cannot be taken. An embedded field has no frame.
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.invalid = invalid;
+        self
+    }
+
+    /// The size of the letters, in pixels. The field grows with it.
+    pub fn text_size(mut self, size: f32) -> Self {
+        self.text_size = Some(size);
+        self
+    }
+
     pub fn on_change(mut self, callback: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
         self.on_change = Some(Rc::new(callback));
         self
@@ -864,6 +837,14 @@ impl TextInput {
         cx.notify();
     }
 
+    /// See [`invalid`](Self::invalid).
+    pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
+        if self.invalid != invalid {
+            self.invalid = invalid;
+            cx.notify();
+        }
+    }
+
     fn emit_change(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_change {
             let cb = cb.clone();
@@ -879,7 +860,9 @@ impl TextInput {
         let display_ix = match layout.index_for_position(pos) {
             Ok(i) | Err(i) => i,
         };
-        self.model.display_to_real_offset(display_ix)
+        // An emoji may be drawn as several signs, as a flag is on Windows.
+        self.model
+            .boundary_from(self.model.display_to_real_offset(display_ix))
     }
 
     fn sync_scroll(&mut self) {
@@ -1096,7 +1079,7 @@ impl TextInput {
                 hl.push((
                     s..e,
                     HighlightStyle {
-                        background_color: Some(rgba(SELECTION_BG_RGBA).into()),
+                        background_color: Some(theme::selection().into()),
                         ..Default::default()
                     },
                 ));
@@ -1248,7 +1231,7 @@ impl Render for TextInput {
             self.build_highlights()
         };
 
-        let styled = StyledText::new(display_str).with_highlights(hl);
+        let styled = highlighted(display_str, hl);
         let text_layout = styled.layout().clone();
         self.layout = Some(text_layout.clone());
 
@@ -1314,32 +1297,47 @@ impl Render for TextInput {
                             .position_for_index(caret_display)
                             .unwrap_or(bounds.origin)
                     };
-                    let caret_x = pos.x.clamp(bounds.left(), bounds.right() - px(2.0));
+                    // Not `clamp`: a field narrower than the caret has its right end left of its
+                    // left one, at which `clamp` panics.
+                    let caret_x = pos.x.min(bounds.right() - px(2.0)).max(bounds.left());
                     window.paint_quad(fill(
-                        Bounds::new(point(caret_x, bounds.origin.y + px(1.0)), size(px(2.0), lh)),
+                        Bounds::new(point(caret_x, bounds.origin.y), size(px(2.0), lh)),
                         theme::primary(),
                     ));
                 }
             },
         )
         .absolute()
+        // Without a place of its own it would lie under the text, where the field cuts it off.
+        .inset_0()
         .size_full();
 
         let border_color = if self.embedded {
             gpui::rgba(0x00000000)
         } else if disabled {
             theme::hairline()
+        } else if self.invalid {
+            theme::danger()
         } else if focused {
             theme::focus_ring()
         } else {
             theme::border()
         };
 
+        let text_size = self.text_size.unwrap_or(if self.embedded {
+            theme::TEXT_SM
+        } else {
+            theme::TEXT_BASE
+        });
+        // What the usual sizes have around them, a larger one keeps.
+        let line_height = (text_size * 1.3).ceil().max(20.0);
+        let around = if self.embedded { 8.0 } else { 14.0 };
         let mut root = div()
             .id(("pylon-text-input", cx.entity_id().as_u64()))
+            .debug_selector(|| "text-input".into())
             .key_context("TextInput")
             .w_full()
-            .h(px(if self.embedded { 28.0 } else { 34.0 }))
+            .h(px(line_height + around))
             .pl(px(if self.embedded { 0.0 } else { 10.0 }))
             .pr(px(if self.embedded {
                 4.0
@@ -1357,12 +1355,8 @@ impl Render for TextInput {
             })
             .flex()
             .items_center()
-            .text_size(px(if self.embedded {
-                theme::TEXT_SM
-            } else {
-                theme::TEXT_BASE
-            }))
-            .line_height(px(20.0))
+            .text_size(px(text_size))
+            .line_height(px(line_height))
             .text_color(if disabled {
                 theme::text_muted()
             } else {
@@ -1429,7 +1423,7 @@ impl Render for TextInput {
             div()
                 .relative()
                 .flex_1()
-                .h(px(20.0))
+                .h(px(line_height))
                 .overflow_hidden()
                 .child(div().whitespace_nowrap().ml(px(-scroll_x)).child(styled))
                 .child(overlay),
@@ -1596,5 +1590,201 @@ mod tests {
             input.read_with(cx, |i, _| i.text().to_string()),
             "topsecret"
         );
+    }
+
+    /// The colours of the frames that are drawn.
+    fn frames(cx: &mut gpui::VisualTestContext) -> Vec<gpui::Hsla> {
+        let quads = cx.update(|window, _| window.painted_quads());
+        let framed = quads.iter().filter(|quad| quad.border_widths.top.0 > 0.0);
+        framed.map(|quad| quad.border_color).collect()
+    }
+
+    #[gpui::test]
+    fn an_invalid_field_has_a_red_frame_until_it_is_valid(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx).invalid(true));
+        cx.run_until_parked();
+        let red: gpui::Hsla = theme::danger().into();
+        assert!(frames(cx).contains(&red));
+        // Also while the keyboard is in it, which draws another frame in a valid one.
+        cx.update(|window, cx| {
+            window.activate_window();
+            let focus = input.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        assert!(frames(cx).contains(&red));
+        input.update(cx, |input, cx| input.set_invalid(false, cx));
+        cx.run_until_parked();
+        assert!(!frames(cx).is_empty() && !frames(cx).contains(&red));
+    }
+
+    #[gpui::test]
+    fn the_caret_is_drawn_whole_and_beside_the_letter_it_is_at(cx: &mut gpui::TestAppContext) {
+        // Letters of 0.6 times their size, after what a field has at its left.
+        for (text, size, embedded, x) in [
+            ("", None, false, 11.0),
+            ("", None, true, 0.0),
+            ("abc", Some(20.0), false, 11.0 + 36.0),
+            ("abc", Some(20.0), true, 36.0),
+        ] {
+            let what = format!("{text:?} {size:?} {embedded}");
+            let model = TextInputModel::new()
+                .with_text(text)
+                .with_placeholder("Search");
+            let (input, cx) = cx.add_window_view(|_, cx| {
+                let input = TextInput::new(cx).with_model(model).embedded(embedded);
+                match size {
+                    Some(size) => input.text_size(size),
+                    None => input,
+                }
+            });
+            let carets = |cx: &mut gpui::VisualTestContext| {
+                cx.run_until_parked();
+                let color: gpui::Hsla = theme::primary().into();
+                let (quads, scale) =
+                    cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+                let carets = quads.into_iter().filter(|quad| {
+                    quad.background == color.into() && quad.bounds.size.width.0 == 2.0 * scale
+                });
+                // What is left of it by whatever cuts it off.
+                carets
+                    .map(|quad| {
+                        let seen = quad.bounds.intersect(&quad.content_mask.bounds);
+                        seen.map(|at| px(at.0 / scale))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(carets(cx).is_empty(), "{what}: the keyboard is not in it");
+            cx.update(|window, cx| {
+                window.activate_window();
+                let focus = input.focus_handle(cx);
+                window.focus(&focus, cx);
+                input.update(cx, |input, _| input.model.move_end(false));
+            });
+            let carets = carets(cx);
+            assert_eq!(carets.len(), 1, "{what}");
+            let (caret, field) = (carets[0], cx.debug_bounds("text-input").unwrap());
+            assert!(caret.size.height >= px(18.0), "{what}: {caret:?}");
+            assert!(
+                caret.top() >= field.top() && caret.bottom() <= field.bottom(),
+                "{what}: {caret:?} in {field:?}"
+            );
+            let off = f32::from(caret.left() - field.left()) - x;
+            assert!(off.abs() < 1.0, "{what}: {caret:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_field_narrower_than_its_caret_is_drawn_with_the_keyboard_in_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for embedded in [false, true] {
+            let model = TextInputModel::new().with_text("abc");
+            let (input, cx) =
+                cx.add_window_view(|_, cx| TextInput::new(cx).with_model(model).embedded(embedded));
+            cx.update(|window, cx| {
+                window.activate_window();
+                let focus = input.focus_handle(cx);
+                window.focus(&focus, cx);
+            });
+            for width in (0..40).rev() {
+                cx.simulate_resize(size(px(width as f32), px(40.0)));
+                cx.run_until_parked();
+                let focus = input.read_with(cx, |input, cx| input.focus_handle(cx));
+                assert!(cx.update(|window, _| focus.is_focused(window)));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_field_grows_with_its_letters_and_is_clicked_where_they_are(cx: &mut gpui::TestAppContext) {
+        let model = TextInputModel::new().with_text("abcdef");
+        for (size, embedded, height) in [
+            (None, false, 34.0),
+            (None, true, 28.0),
+            (Some(28.0), false, 51.0),
+            (Some(28.0), true, 45.0),
+        ] {
+            let (input, cx) = cx.add_window_view(|_, cx| {
+                let input = TextInput::new(cx)
+                    .with_model(model.clone())
+                    .embedded(embedded);
+                match size {
+                    Some(size) => input.text_size(size),
+                    None => input,
+                }
+            });
+            cx.run_until_parked();
+            let field = cx.debug_bounds("text-input").expect("it is drawn");
+            assert_eq!(field.size.height, px(height), "{size:?} {embedded}");
+            if size == Some(28.0) && !embedded {
+                // Letters of 0.6 times their size, after the frame and the room at the left.
+                let third = point(px(11.0 + 3.0 * 16.8 + 1.0), field.center().y);
+                cx.simulate_click(third, Default::default());
+                assert_eq!(input.read_with(cx, |input, _| input.model.cursor()), 3);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn an_emoji_of_several_signs_is_one_step_one_selection_and_one_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(register_key_bindings);
+        for emoji in ["3️⃣", "🇯🇵", "👍🏽", "👨‍👩‍👧‍👦"] {
+            let text = format!("a{emoji}{emoji}b");
+            let stops = [0, 1, 1 + emoji.len(), 1 + 2 * emoji.len(), text.len()];
+            let model = TextInputModel::new().with_text(text.clone());
+            let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx).with_model(model));
+            cx.update(|window, cx| {
+                let focus = input.focus_handle(cx);
+                window.focus(&focus, cx);
+            });
+            cx.run_until_parked();
+            let cursor =
+                |cx: &gpui::VisualTestContext| input.read_with(cx, |input, _| input.model.cursor());
+
+            cx.simulate_keystrokes("home");
+            for stop in &stops[1..] {
+                cx.simulate_keystrokes("right");
+                assert_eq!(cursor(cx), *stop, "{emoji} forward");
+            }
+            for stop in stops[..4].iter().rev() {
+                cx.simulate_keystrokes("left");
+                assert_eq!(cursor(cx), *stop, "{emoji} back");
+            }
+
+            // In the tests' letters each sign of an emoji is drawn by itself, as the two of a flag are
+            // on Windows. Wherever the pointer is, the caret goes beside the emoji, never into it.
+            let field = cx.debug_bounds("text-input").expect("it is drawn");
+            // None is wider than twice its height.
+            let letters = text.chars().count() as f32 * theme::TEXT_BASE * 2.0;
+            let mut before = 0;
+            let mut seen = Vec::new();
+            for step in 0..=(letters / 2.0) as usize {
+                let at = point(
+                    field.left() + px(11.0 + 2.0 * step as f32),
+                    field.center().y,
+                );
+                cx.simulate_click(at, Default::default());
+                let now = cursor(cx);
+                assert!(stops.contains(&now), "{emoji}: {now} at {step}");
+                assert!(now >= before, "{emoji}: from left to right");
+                if seen.last() != Some(&now) {
+                    seen.push(now);
+                }
+                before = now;
+            }
+            assert_eq!(seen, stops, "{emoji}: every place can be clicked");
+
+            cx.simulate_keystrokes("home right shift-right ctrl-c");
+            let copied = cx.read_from_clipboard().and_then(|copied| copied.text());
+            assert_eq!(copied.as_deref(), Some(emoji));
+            cx.simulate_keystrokes("backspace delete");
+            assert_eq!(
+                input.read_with(cx, |input, _| input.text().to_string()),
+                "ab"
+            );
+        }
     }
 }

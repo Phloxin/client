@@ -2,12 +2,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use pylon_call_api::{
-    AudioLevel, AudioSettings, ChannelId, ClientId, Cue, InterfaceSettings, KeyAction, KeyCombo,
-    KeySettings, Secret, ShareOptions, ShareRequest, SoundSettings, TileKey, VideoSettings,
-    VideoSource,
+    AppShortcutSettings, AppearanceSettings, AudioLevel, AudioSettings, ChannelId, ChatSettings,
+    ClientId, Cue, GeneralSettings, InterfaceSettings, KeyAction, KeyCombo, KeySettings,
+    MotionSettings, NotificationSettings, PlayerSettings, Secret, ShareOptions, ShareRequest,
+    SoundSettings, TileKey, VideoSettings, VideoSource, WindowBounds,
 };
+use pylon_chat_api::MessageId;
 
+use crate::admin::AdminAction;
 use crate::call::ConfirmDialog;
+use crate::chat::layout::{AppShortcut, TabId};
+use crate::chat_actions::{ChatAction, DeskAction, TabAction};
+use crate::debug::DebugAction;
+use crate::files::FileAction;
+use crate::polls::PollAction;
+use crate::profile::MeAction;
+use crate::servers::ServerAction;
+use crate::stream_view::Zoom;
 
 /// Source of a key press or release event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,7 +32,6 @@ pub enum KeySource {
 pub enum Page {
     SignIn,
     Stage,
-    CallPage(ChannelId),
     Settings,
 }
 
@@ -40,6 +50,11 @@ pub enum SettingsTab {
     Audio,
     Video,
     Keys,
+    General,
+    /// Offered only while connected.
+    Account,
+    Appearance,
+    Notifications,
 }
 
 /// Active tab of the Windows screen source picker.
@@ -72,9 +87,62 @@ pub enum OpenMenu {
     ViewerList(TileKey),
     StreamSettings,
     Select(String),
+    /// The bell's notices.
+    Bell,
+    /// The unread DMs.
+    Inbox,
+    Tab(TabId),
+    /// A channel's row.
+    Channel(ChannelId),
+    Message {
+        channel: ChannelId,
+        message: MessageId,
+    },
+    /// A file on a message.
+    File {
+        channel: ChannelId,
+        message: MessageId,
+        file: pylon_chat_api::FileId,
+    },
+    /// The composer's "+".
+    Attach(ChannelId),
+    /// The emoji picker of a composer, or for a reaction to a message.
+    Emoji {
+        channel: ChannelId,
+        message: Option<MessageId>,
+    },
+    /// Our own status, on our profile.
+    Status,
+    /// Our own picture, on our profile.
+    Avatar,
+    /// The filter of the people in the sidebar.
+    PeopleFilter,
+    /// The emoji picker of an option of the poll being made.
+    PlusPollEmoji,
 }
 
-/// One transient notice displayed at the bottom right of the stage (5 s lifetime).
+impl OpenMenu {
+    /// Whether it is about something that ends with the chat's session.
+    pub(crate) fn is_of_the_chat(&self) -> bool {
+        matches!(
+            self,
+            Self::Bell
+                | Self::Inbox
+                | Self::Tab(_)
+                | Self::Channel(_)
+                | Self::Message { .. }
+                | Self::File { .. }
+                | Self::Attach(_)
+                | Self::Emoji { .. }
+                | Self::Status
+                | Self::Avatar
+                | Self::PeopleFilter
+                | Self::PlusPollEmoji
+        )
+    }
+}
+
+/// One transient notice displayed at the bottom right of the stage (6 s lifetime).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimedNotice {
     pub id: u64,
@@ -105,11 +173,9 @@ pub struct MissedCall {
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub page: Page,
-    pub return_page: Page,
     pub sidebar_tab: SidebarTab,
     pub settings_tab: SettingsTab,
     pub people_search: String,
-    pub selected_dm: Option<ChannelId>,
     pub selected_tile: Option<TileKey>,
     pub strip_collapsed: bool,
     pub collapsed_channels: BTreeSet<ChannelId>,
@@ -129,6 +195,19 @@ pub struct UiState {
     pub mic_test_active: bool,
     pub ptt_active: bool,
     pub want_fullscreen: bool,
+    /// The stage is alone in the window, by its own fullscreen button.
+    pub stage_only: bool,
+    /// Whether the window was fullscreen before that.
+    pub was_fullscreen: bool,
+    /// The stage fills the window, which stays the size it is, with the people of the call on it.
+    pub theatre: bool,
+    /// The focused stream while it is zoomed in, and how far. What it is for the tile that is
+    /// focused now says `ClientModel::stage_zoom`.
+    pub zoomed: Option<(TileKey, Zoom)>,
+    /// The tab being dragged.
+    pub tab_drag: Option<TabId>,
+    /// The tab shortcut whose new keys are being recorded.
+    pub capturing_shortcut: Option<AppShortcut>,
     pub rejoined_banner_until: Option<Instant>,
     pub call_joined_at: Option<Instant>,
     pub loading_since: BTreeMap<TileKey, Instant>,
@@ -140,11 +219,9 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             page: Page::SignIn,
-            return_page: Page::Stage,
             sidebar_tab: SidebarTab::Channels,
             settings_tab: SettingsTab::Audio,
             people_search: String::new(),
-            selected_dm: None,
             selected_tile: None,
             strip_collapsed: false,
             collapsed_channels: BTreeSet::new(),
@@ -164,6 +241,12 @@ impl Default for UiState {
             mic_test_active: false,
             ptt_active: false,
             want_fullscreen: false,
+            stage_only: false,
+            was_fullscreen: false,
+            theatre: false,
+            zoomed: None,
+            tab_drag: None,
+            capturing_shortcut: None,
             rejoined_banner_until: None,
             call_joined_at: None,
             loading_since: BTreeMap::new(),
@@ -198,6 +281,11 @@ pub enum Action {
     // Call and rings
     JoinChannel(ChannelId),
     CallUser(ClientId),
+    /// Join the channel of a screen share and watch it there.
+    JoinAndWatch {
+        channel: ChannelId,
+        client: ClientId,
+    },
     LeaveCall,
     Ring {
         channel: ChannelId,
@@ -234,7 +322,23 @@ pub enum Action {
     ToggleStripCollapsed,
     StagePointerMoved,
     SetStageControlFocused(bool),
+    /// The stage's own fullscreen: the window fullscreen and the stage alone in it.
     ToggleFullscreen,
+    /// The stage alone in the window without fullscreen, with the people of the call on it.
+    ToggleTheatre,
+    /// One step closer to the focused stream, or back; what is under `at`, 0 to 1 of the tile's width
+    /// and height, stays there.
+    ZoomStream {
+        closer: bool,
+        at: (f32, f32),
+    },
+    /// The zoomed stream with the upper left corner of what is shown there, 0 to 1 of the tile's
+    /// width and height.
+    MoveZoom {
+        to: (f32, f32),
+    },
+    /// F11: the window's fullscreen, with the panes in it.
+    ToggleWindowFullscreen,
 
     // Share and camera
     ToggleShare,
@@ -258,6 +362,15 @@ pub enum Action {
     SetKeys(KeySettings),
     SetSounds(SoundSettings),
     SetInterface(InterfaceSettings),
+    SetChat(ChatSettings),
+    SetMotion(MotionSettings),
+    SetAppearance(AppearanceSettings),
+    SetPlayer(PlayerSettings),
+    SetGeneral(GeneralSettings),
+    SetNotifications(NotificationSettings),
+    SetShortcuts(Box<AppShortcutSettings>),
+    /// Where the window is; `None` forgets it.
+    SetWindowBounds(Option<WindowBounds>),
     SetMicTest(bool),
     ToggleMicTest,
     PreviewCue(Cue),
@@ -277,6 +390,10 @@ pub enum Action {
     KeyCaptured(KeyCombo),
     ClearKey(KeyAction),
     RetryKey(KeyAction),
+    /// Records new keys for a tab shortcut, or stops when it is the one being recorded. The keys
+    /// come with `KeyCaptured`.
+    StartShortcutCapture(AppShortcut),
+    ClearShortcut(AppShortcut),
 
     // Menus, tooltips, dialogs, notices, recovery
     OpenMenu(OpenMenu),
@@ -287,4 +404,19 @@ pub enum Action {
     DismissNotice(u64),
     RetryVideo,
     Escape,
+
+    // Tabs, chats, files, our profile, saved servers, and what is around the window
+    Tabs(TabAction),
+    Chat(ChatAction),
+    /// Open the DM with somebody; it is made when there is none.
+    OpenDirect(ClientId),
+    Files(FileAction),
+    Me(MeAction),
+    Servers(ServerAction),
+    Desk(DeskAction),
+
+    // The server's administration, polls, and the figures of the call
+    Admin(AdminAction),
+    Poll(PollAction),
+    Debug(DebugAction),
 }

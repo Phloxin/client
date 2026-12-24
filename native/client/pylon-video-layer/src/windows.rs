@@ -12,11 +12,16 @@
 // and shown as soon as the tile is seen again. A picture shown is let go at once: every tier copies
 // it into a back buffer of its own.
 //
-// Resize commit synchronization (Ruling 84): grow commits immediately during `place()`; shrink
-// defers `dcomp.Commit()` until `commit_deferred()` runs right after GPUI's `window.present()`.
+// What of the window a tile's change waits for: a tile that goes on covering the place it was in is
+// committed immediately during `place()`; one that uncovers a part of it, is hidden or is taken away
+// waits until `commit_deferred()` runs right after GPUI's `window.present()`. The last picture of a
+// sink that is gone waits that way too. When no frame of the window comes, the layer's own thread
+// does it after a short time. A place that is left then is covered by a copy for a little longer, as
+// the window's frame is on the screen only once the GPU is done with it. The picture that stays is the swap chain's own image: nothing of the
+// decoder's is held for it.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     ffi::c_void,
     sync::{
         Arc, Mutex,
@@ -103,7 +108,7 @@ use crate::{
     TilePlacement, TileView, Unshown, VideoLayerConfig, VideoLayerError, VideoLayerStats,
     ViewCache,
     color::{ColorMatrix, ColorRange, ResolvedColor, resolve_color, yuv_to_rgb_rows},
-    dcomp_placement::{PlaceAction, TileVisualState, VisualUpdate},
+    dcomp_placement::{PlaceAction, Tiles, Visual, VisualUpdate},
     stats::AtomicStats,
 };
 
@@ -113,6 +118,8 @@ const CONTEXT_STUCK_THRESHOLD: Duration = Duration::from_millis(500);
 /// When a kept picture that found the swap chain or the context busy is tried again. Nothing else
 /// may ever come for its tile, so it is not dropped as one in a stream is.
 const KEPT_PICTURE_RETRY: Duration = Duration::from_millis(5);
+/// How long the layer's thread sleeps when nothing happens.
+const MOST_SLEEP: Duration = Duration::from_millis(50);
 
 const VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12_vs.dxbc"));
 const PS_2D_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12_ps_2d.dxbc"));
@@ -175,17 +182,114 @@ struct HlslParams {
 }
 
 struct TileVisual {
-    /// Never the same for two tiles of the layer, those of one id included.
-    instance: u64,
+    tree: VisualTree,
     visual: IDCompositionVisual,
     clip: IDCompositionRectangleClip,
-    state: TileVisualState,
+    /// What the visual was given last, for a copy of it.
+    content: Option<IUnknown>,
+    shown: Option<VisualUpdate>,
+    /// Whether it is in the tree's `left`, not at its root.
+    copy: bool,
+}
+
+/// Where the visuals of a layer are made and put: references, so a clone is the same tree.
+#[derive(Clone)]
+struct VisualTree {
+    dcomp: IDCompositionDevice,
+    root: IDCompositionVisual,
+    /// The first child of the root, so below every tile: the copies that cover what tiles left.
+    left: IDCompositionVisual,
+}
+
+impl VisualTree {
+    fn new(dcomp: &IDCompositionDevice, root: &IDCompositionVisual) -> windows::core::Result<Self> {
+        // SAFETY: COM calls on our own DirectComposition device and root visual.
+        let left = unsafe {
+            let left = dcomp.CreateVisual()?;
+            // Above no sibling, so below them all.
+            root.AddVisual(&left, true, None::<&IDCompositionVisual>)?;
+            left
+        };
+        Ok(Self {
+            dcomp: dcomp.clone(),
+            root: root.clone(),
+            left,
+        })
+    }
+
+    fn visual(&self, copy: bool) -> windows::core::Result<TileVisual> {
+        // SAFETY: COM calls on our own DirectComposition device and visuals.
+        let (visual, clip) = unsafe {
+            let visual = self.dcomp.CreateVisual()?;
+            if let Ok(v2) = visual.cast::<IDCompositionVisual2>() {
+                let _ =
+                    v2.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+            let clip = self.dcomp.CreateRectangleClip()?;
+            if copy {
+                // Below no sibling, so above them all.
+                self.left
+                    .AddVisual(&visual, false, None::<&IDCompositionVisual>)?;
+            } else {
+                self.root.AddVisual(&visual, true, &self.left)?;
+            }
+            (visual, clip)
+        };
+        Ok(TileVisual {
+            tree: self.clone(),
+            visual,
+            clip,
+            content: None,
+            shown: None,
+            copy,
+        })
+    }
 }
 
 impl TileVisual {
-    /// Whether the interface shows the tile.
-    fn seen(&self) -> bool {
-        self.state.seen()
+    fn set_content(&mut self, content: IUnknown) -> windows::core::Result<()> {
+        // SAFETY: COM call on our own visual.
+        unsafe { self.visual.SetContent(&content)? };
+        self.content = Some(content);
+        Ok(())
+    }
+}
+
+impl Visual for TileVisual {
+    fn apply(&mut self, update: VisualUpdate) -> Result<(), String> {
+        self.shown = Some(update);
+        apply_visual_update(&self.visual, &self.clip, update).map_err(|e| e.to_string())
+    }
+
+    fn clear(&mut self) {
+        self.content = None;
+        // SAFETY: COM call on our own visual.
+        unsafe {
+            let _ = self.visual.SetContent(None::<&IUnknown>);
+        }
+    }
+
+    fn remove(&mut self) {
+        self.clear();
+        let parent = if self.copy {
+            &self.tree.left
+        } else {
+            &self.tree.root
+        };
+        // SAFETY: COM call on our own visuals.
+        unsafe {
+            let _ = parent.RemoveVisual(&self.visual);
+        }
+    }
+
+    fn copy_below(&self) -> Option<Self> {
+        let (content, shown) = (self.content.clone()?, self.shown?);
+        let mut copy = self.tree.visual(true).ok()?;
+        if copy.apply(shown).is_ok() && copy.set_content(content).is_ok() {
+            return Some(copy);
+        }
+        copy.remove();
+        None
     }
 }
 
@@ -234,12 +338,11 @@ fn apply_visual_update(
 struct Shared {
     dcomp: Option<IDCompositionDevice>,
     root: Option<IDCompositionVisual>,
+    tree: Option<VisualTree>,
     target: Option<IDCompositionTarget>,
-    tiles: BTreeMap<TileId, TileVisual>,
+    tiles: Tiles<TileVisual>,
     sink_to_tile: HashMap<SinkId, TileId>,
     tile_to_sink: HashMap<TileId, SinkId>,
-    /// Tiles made so far.
-    instances: u64,
     /// Of the chains there were at the end, for after the composition is gone.
     handles_to_close: Vec<SurfaceHandle>,
 }
@@ -269,21 +372,14 @@ impl Shared {
     /// lower-slot target so recovery `CreateTargetForHwnd(hwnd, false)` succeeds), then
     /// close the composition surface handles the presentation thread left at its end.
     fn release_composition(&mut self) {
-        for (_, tv) in std::mem::take(&mut self.tiles) {
-            // SAFETY: detach content and visual before releasing root/target.
-            unsafe {
-                let _ = tv.visual.SetContent(None::<&IUnknown>);
-                if let Some(root) = &self.root {
-                    let _ = root.RemoveVisual(&tv.visual);
-                }
-            }
-        }
+        self.tiles.remove_all();
         if let Some(target) = &self.target {
             // SAFETY: detach root from target before releasing target.
             unsafe {
                 let _ = target.SetRoot(None::<&IDCompositionVisual>);
             }
         }
+        self.tree.take();
         self.root.take();
         self.target.take();
         if let Some(dcomp) = self.dcomp.take() {
@@ -299,44 +395,27 @@ impl Shared {
 
     fn view(&self, sink: SinkId) -> TileView {
         let tile = self.sink_to_tile.get(&sink);
-        match tile.and_then(|tile| self.tiles.get(tile)) {
+        match tile.and_then(|&tile| self.tiles.get(tile)) {
             // Its swap chain keeps the picture shown last, hidden or not.
-            Some(t) if t.seen() => TileView::Seen { empty: false },
+            Some(t) if t.state.seen() => TileView::Seen { empty: false },
             _ => TileView::Unseen,
         }
     }
 
     fn instance(&self, tile: TileId) -> Option<u64> {
-        self.tiles.get(&tile).map(|t| t.instance)
+        self.tiles.get(tile).map(|t| t.instance)
     }
 
-    fn ensure_tile(&mut self, tile: TileId) -> windows::core::Result<&mut TileVisual> {
-        if !self.tiles.contains_key(&tile) {
-            let Some(dcomp) = self.dcomp.as_ref() else {
-                return Err(windows::core::Error::from(E_FAIL));
-            };
-            // SAFETY: COM calls on our own DirectComposition device and root visual.
-            let tv = unsafe {
-                let visual = dcomp.CreateVisual()?;
-                if let Ok(v2) = visual.cast::<IDCompositionVisual2>() {
-                    let _ = v2
-                        .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
-                }
-                let clip = dcomp.CreateRectangleClip()?;
-                if let Some(root) = &self.root {
-                    root.AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
-                }
-                TileVisual {
-                    instance: self.instances,
-                    visual,
-                    clip,
-                    state: TileVisualState::default(),
-                }
-            };
-            self.instances += 1;
-            self.tiles.insert(tile, tv);
+    fn ensure_tile(&mut self, tile: TileId) -> windows::core::Result<()> {
+        if self.tiles.get(tile).is_some() {
+            return Ok(());
         }
-        Ok(self.tiles.get_mut(&tile).expect("tile just inserted"))
+        let Some(tree) = &self.tree else {
+            return Err(windows::core::Error::from(E_FAIL));
+        };
+        let visual = tree.visual(false)?;
+        self.tiles.insert(tile, visual);
+        Ok(())
     }
 
     fn remove_tile(&mut self, tile: TileId) {
@@ -345,14 +424,7 @@ impl Shared {
         {
             self.sink_to_tile.remove(&sink);
         }
-        if let Some(t) = self.tiles.remove(&tile) {
-            // SAFETY: detach visual from root and commit.
-            unsafe {
-                let _ = t.visual.SetContent(None::<&IUnknown>);
-                if let Some(root) = &self.root {
-                    let _ = root.RemoveVisual(&t.visual);
-                }
-            }
+        if self.tiles.remove(tile, Instant::now()) {
             self.commit();
         }
     }
@@ -448,8 +520,6 @@ impl WindowsVideoLayer {
         let hwnd = HWND(w.hwnd.get() as *mut c_void);
 
         let stats = Arc::new(AtomicStats::default());
-        let feedback = Arc::new(Mutex::new(None));
-        let recovery_reason = Arc::new(Mutex::new(None));
 
         // Resolve HMONITOR -> exact DXGI adapter LUID unless overridden.
         let (monitor_adapter, monitor_hmon) = adapter_for_window(hwnd);
@@ -520,24 +590,40 @@ impl WindowsVideoLayer {
             let root = dcomp
                 .CreateVisual()
                 .map_err(|e| VideoLayerError::InitFailed(format!("CreateVisual: {e}")))?;
+            let tree = VisualTree::new(&dcomp, &root)
+                .map_err(|e| VideoLayerError::InitFailed(format!("visual tree: {e}")))?;
             target
                 .SetRoot(&root)
                 .map_err(|e| VideoLayerError::InitFailed(format!("SetRoot: {e}")))?;
             dcomp
                 .Commit()
                 .map_err(|e| VideoLayerError::InitFailed(format!("dcomp Commit: {e}")))?;
-            Arc::new(Mutex::new(Shared {
+            Shared {
                 dcomp: Some(dcomp),
                 root: Some(root),
+                tree: Some(tree),
                 target: Some(target),
-                tiles: BTreeMap::new(),
+                tiles: Tiles::new(),
                 sink_to_tile: HashMap::new(),
                 tile_to_sink: HashMap::new(),
-                instances: 0,
                 handles_to_close: Vec::new(),
-            }))
+            }
         };
+        Self::start(shared, present_dev, gpu_device, adapter, hwnd, stats)
+    }
 
+    /// Has a thread show pictures in the composition `shared` with `present_dev`.
+    fn start(
+        shared: Shared,
+        present_dev: PresentDevice,
+        gpu_device: Option<GpuDevice>,
+        adapter: DecodeAdapter,
+        hwnd: HWND,
+        stats: Arc<AtomicStats>,
+    ) -> Result<Arc<Self>, VideoLayerError> {
+        let shared = Arc::new(Mutex::new(shared));
+        let feedback = Arc::new(Mutex::new(None));
+        let recovery_reason = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel();
         let thread_shared = shared.clone();
         let thread_stats = stats.clone();
@@ -604,26 +690,29 @@ impl PlatformLayer for WindowsVideoLayer {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         s.remove_tile(tile);
         drop(s);
-        // Its swap chain goes with it.
+        // The thread keeps the time for its last picture, and drops its swap chain after that.
         let _ = self.tx.send(Msg::TilesChanged);
     }
 
     fn place(&self, tile: TileId, placement: TilePlacement) {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(tv) = s.ensure_tile(tile) else {
+        if s.ensure_tile(tile).is_err() {
+            return;
+        }
+        let Some(t) = s.tiles.get_mut(tile) else {
             return;
         };
-        let result = tv.state.place(placement);
+        let result = t.state.place(placement, Instant::now());
         match result.action {
             PlaceAction::Unchanged | PlaceAction::Deferred => {
-                // Shrinking or hiding leaves the live visual untouched until `commit_deferred()`
-                // runs after GPUI's `window.present()`, so immediate commits on other tiles cannot
-                // flush this shrink early.
+                // Hiding a tile or uncovering a part of its place leaves the live visual untouched
+                // until `commit_deferred()` runs after GPUI's `window.present()`, so immediate
+                // commits on other tiles cannot flush it early.
             }
             PlaceAction::ApplyAndCommit(update) => {
-                // Growing, appearing, or move-only: update this tile's visual and commit now.
+                // Appearing, or covering all it covered: update this tile's visual and commit now.
                 let applied = match update {
-                    Some(update) => apply_visual_update(&tv.visual, &tv.clip, update),
+                    Some(update) => t.visual.apply(update),
                     None => Ok(()),
                 };
                 match applied {
@@ -636,41 +725,37 @@ impl PlatformLayer for WindowsVideoLayer {
             }
         }
         drop(s);
-        if result.unhidden {
+        if result.unhidden || result.action == PlaceAction::Deferred {
+            // The thread has the picture to show in it, or a time to keep.
             let _ = self.tx.send(Msg::TilesChanged);
         }
     }
 
     fn tile_content_size(&self, tile: TileId) -> Option<(u32, u32)> {
         let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        s.tiles.get(&tile)?.state.tile_content_size()
+        let bound = s.tile_to_sink.get(&tile).copied();
+        s.tiles.get(tile)?.state.tile_content_size(bound)
     }
 
     fn set_client_inset(&self, _x: f32, _y: f32) {}
 
     fn commit_deferred(&self) {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let mut any = false;
-        let mut first_err = None;
-        for tv in s.tiles.values_mut() {
-            if let Some(update) = tv.state.apply_deferred() {
-                if let Err(err) = apply_visual_update(&tv.visual, &tv.clip, update)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-                any = true;
-            }
-        }
-        if let Some(err) = first_err {
+        let changes = s.tiles.commit_deferred(Instant::now());
+        if let Some(err) = changes.error {
             self.stats
                 .set_last_error(format!("deferred tile visual update failed: {err}"));
         }
-        if any {
+        if changes.any {
             s.commit();
             self.stats
                 .deferred_shrink_commits
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        drop(s);
+        if changes.any {
+            // The thread takes off what covers the places left, when that is no longer needed.
+            let _ = self.tx.send(Msg::TilesChanged);
         }
     }
 
@@ -946,13 +1031,17 @@ fn run_dcomp_loop(
     let mut retry_soon = false;
 
     loop {
+        let next_overdue = apply_overdue(&shared, &mut chains, &stats);
+
         let mut first = None;
         if next_due(&mut pictures).is_none() {
             let wait = if retry_soon {
                 KEPT_PICTURE_RETRY
             } else {
-                Duration::from_millis(50)
+                MOST_SLEEP
             };
+            let left = next_overdue.map(|at| at.saturating_duration_since(Instant::now()));
+            let wait = left.unwrap_or(wait).min(wait);
             match rx.recv_timeout(wait) {
                 Ok(msg) => first = Some(msg),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1006,14 +1095,18 @@ fn run_dcomp_loop(
                 }
                 Msg::SinkRemoved(sink) => {
                     pictures.remove_sink(sink);
-                    handle_sink_removed(sink, &shared, &mut chains);
+                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.tiles.sink_gone(sink, Instant::now()) {
+                        s.commit();
+                    }
+                    drop_unseen_chains(&s, &mut chains);
                 }
                 Msg::InjectFault(fault) => {
                     apply_fault(fault, &mut fail_next_device, &mut forced_tier);
                 }
                 Msg::TilesChanged => {
                     let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    chains.drop_gone(|tile| s.instance(tile));
+                    drop_unseen_chains(&s, &mut chains);
                 }
                 Msg::Shutdown => {
                     shutdown = true;
@@ -1044,10 +1137,11 @@ fn run_dcomp_loop(
         let tile = {
             let s = shared.lock().unwrap_or_else(|e| e.into_inner());
             let tile = s.sink_to_tile.get(&sink).copied();
-            tile.and_then(|tile| Some((tile, s.instance(tile)?)))
+            tile.and_then(|tile| s.tiles.get(tile).map(|t| (tile, t.instance, t.content)))
         };
         // Gone since it was looked at: the picture is kept for the next one.
-        let (Some((tile_id, instance)), Some(frame)) = (tile, pictures.picture(sink)) else {
+        let (Some((tile_id, instance, content)), Some(frame)) = (tile, pictures.picture(sink))
+        else {
             continue;
         };
 
@@ -1074,11 +1168,13 @@ fn run_dcomp_loop(
         let color = resolve_color(frame.picture.color, coded_h);
 
         // If size, tier or colour changed, a new swap chain is made, the picture rendered into it,
-        // and the visual's content swapped before the old chain is dropped (zero black flash).
-        let current = chains
-            .get_mut(tile_id, instance)
+        // and the visual's content swapped; the old one stays below it for a while, as the new one
+        // is empty until the GPU is done.
+        let current = content
+            .and_then(|content| chains.get_mut(content))
             .filter(|c| c.fits(out_size, color) && forced_tier.is_none_or(|ft| ft == c.tier));
         let mut new_chain = None;
+        let is_new = current.is_none();
         let chain = match current {
             Some(chain) => chain,
             None => {
@@ -1151,33 +1247,34 @@ fn run_dcomp_loop(
                 // Let go at once: the copy into the back buffer comes before anything the decoder
                 // does to the surface afterwards, on the one immediate context both use.
                 pictures.finish(sink);
-                if let Some(new_chain) = new_chain {
-                    // Atomically bind the new chain/surface to the visual and commit.
-                    if let Some(tv) = s.tiles.get_mut(&tile_id) {
-                        // SAFETY: COM calls on our visual and swap chain / dcomp surface.
-                        let set_res = unsafe {
-                            match &new_chain.backend {
-                                ChainBackend::Tier1Nv12 { dcomp_surface, .. } => {
-                                    tv.visual.SetContent(dcomp_surface)
-                                }
-                                _ => tv.visual.SetContent(&new_chain.swap),
-                            }
-                        };
-                        if set_res.is_ok() {
-                            if let Some(update) = tv.state.on_content_bound(out_size, vis) {
-                                let _ = apply_visual_update(&tv.visual, &tv.clip, update);
-                            }
-                            s.commit();
+                // The content of an old chain may have been taken off while it was rendered to.
+                let bound = content.filter(|_| !is_new);
+                if s.tiles.get(tile_id).and_then(|t| t.content) != bound || is_new {
+                    // Atomically bind the chain/surface to the visual and commit.
+                    let surface = match &chain.backend {
+                        ChainBackend::Tier1Nv12 { dcomp_surface, .. } => dcomp_surface.cast(),
+                        _ => chain.swap.cast::<IUnknown>(),
+                    };
+                    s.tiles.content_changes(tile_id, Instant::now());
+                    let number = bound.unwrap_or_else(|| s.tiles.new_content());
+                    if let Some(t) = s.tiles.get_mut(tile_id)
+                        && surface.and_then(|s| t.visual.set_content(s)).is_ok()
+                    {
+                        t.content = Some(number);
+                        if let Some(update) = t.state.on_content_bound(sink, out_size, vis) {
+                            let _ = t.visual.apply(update);
                         }
                     }
-                    let old = chains.insert(tile_id, instance, new_chain);
-                    drop(s);
-                    drop(old);
-                } else if let Some(tv) = s.tiles.get_mut(&tile_id)
-                    && let Some(maybe_update) = tv.state.on_visible_rect_changed(vis)
+                    s.commit();
+                    if let Some(new_chain) = new_chain {
+                        chains.insert(number, new_chain);
+                    }
+                    drop_unseen_chains(&s, &mut chains);
+                } else if let Some(t) = s.tiles.get_mut(tile_id)
+                    && let Some(maybe_update) = t.state.on_picture(sink, vis)
                 {
                     if let Some(update) = maybe_update {
-                        let _ = apply_visual_update(&tv.visual, &tv.clip, update);
+                        let _ = t.visual.apply(update);
                     }
                     s.commit();
                 }
@@ -1211,8 +1308,8 @@ fn run_dcomp_loop(
             }
             // The picture stays due, for a chain of the next tier.
             PresentOutcome::RetryNextTier => {
-                if new_chain.is_none() {
-                    drop(chains.remove(tile_id));
+                if let Some(content) = content.filter(|_| !is_new) {
+                    drop(chains.remove(content));
                 }
             }
             PresentOutcome::Failed(msg) => {
@@ -1226,13 +1323,7 @@ fn run_dcomp_loop(
     // Teardown: detach all tile content and hand the handles to Shared, which closes them
     // strictly after dcomp.Commit() and dcomp release.
     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-    for tv in s.tiles.values_mut() {
-        // SAFETY: detach content from visual before dropping swap chains.
-        unsafe {
-            let _ = tv.visual.SetContent(None::<&IUnknown>);
-        }
-        tv.state.on_content_detached();
-    }
+    s.tiles.clear_all();
     let handles: Vec<SurfaceHandle> = chains.drain().filter_map(TileChain::into_handle).collect();
     s.handles_to_close.extend(handles);
     s.commit();
@@ -1240,20 +1331,29 @@ fn run_dcomp_loop(
     tracing::info!(stats = ?stats.snapshot(), "the video layer's thread ends");
 }
 
-fn handle_sink_removed(sink: SinkId, shared: &Arc<Mutex<Shared>>, chains: &mut PerTile<TileChain>) {
+/// Does without the window what it has had its time for, and takes off what covered places it has
+/// drawn over since; when there will be something of either next.
+fn apply_overdue(
+    shared: &Mutex<Shared>,
+    chains: &mut PerTile<TileChain>,
+    stats: &AtomicStats,
+) -> Option<Instant> {
     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&tile_id) = s.sink_to_tile.get(&sink) {
-        if let Some(tv) = s.tiles.get_mut(&tile_id) {
-            // SAFETY: detach swap chain so compositor releases tile content.
-            unsafe {
-                let _ = tv.visual.SetContent(None::<&IUnknown>);
-            }
-            tv.state.on_content_detached();
-        }
+    let now = Instant::now();
+    let overdue = s.tiles.apply_overdue(now);
+    if s.tiles.uncover_left(now) || overdue > 0 {
         s.commit();
-        // Not before the visual has let go of its content.
-        drop(chains.remove(tile_id));
+        drop_unseen_chains(&s, chains);
     }
+    stats
+        .placements_overdue
+        .fetch_add(overdue, Ordering::Relaxed);
+    s.tiles.next_due()
+}
+
+/// Drops the swap chains no visual has for its content any more. Not before that is committed.
+fn drop_unseen_chains(shared: &Shared, chains: &mut PerTile<TileChain>) {
+    chains.drop_gone(|content| shared.tiles.uses(content));
 }
 
 fn apply_fault(
@@ -2168,12 +2268,25 @@ fn create_standalone_device(adapter: &DecodeAdapter) -> windows::core::Result<Pr
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Graphics::{
-        Direct3D::D3D_DRIVER_TYPE_WARP,
-        Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_MAP_READ},
+    use pylon_media::video::decode::{ColorDescription, DecodedFrame, Nv12Picture, UploadPool};
+    use pylon_video_output::Rect;
+    use windows::Win32::{
+        Foundation::E_ACCESSDENIED,
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_WARP,
+            Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_MAP_READ},
+        },
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        },
     };
+    use windows::core::w;
 
     use super::*;
+    use crate::{
+        LogicalRect, Part, ScaleFit,
+        dcomp_placement::{FRAME_SHOWN_LIMIT, WINDOW_FRAME_LIMIT},
+    };
 
     #[test]
     fn dxgi_color_space_mapping_covers_bt709_and_bt601_ranges() {
@@ -2316,5 +2429,276 @@ mod tests {
         assert_eq!(open(), 1);
         drop(second);
         assert_eq!(open(), 0);
+    }
+
+    fn until(what: &str, mut happened: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !happened() {
+            assert!(Instant::now() < end, "not within 5 s: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A layer whose composition is in no window, on Windows' software renderer. None where there is
+    /// no desktop to compose, as in a service or over ssh: Windows denies the composition there.
+    fn layer_without_window() -> Option<Arc<WindowsVideoLayer>> {
+        layer_on(HWND::default())
+    }
+
+    /// The same, composed in `window` if it is one.
+    fn layer_on(window: HWND) -> Option<Arc<WindowsVideoLayer>> {
+        let (device, context) = warp_device();
+        let dxgi: IDXGIDevice = device.cast().unwrap();
+        // SAFETY: COM calls on our own device.
+        let shared = unsafe {
+            let dcomp: IDCompositionDevice = match DCompositionCreateDevice(&dxgi) {
+                Err(e) if e.code() == E_ACCESSDENIED => {
+                    eprintln!("not run: there is no desktop session");
+                    return None;
+                }
+                made => made.unwrap(),
+            };
+            let root = dcomp.CreateVisual().unwrap();
+            let tree = VisualTree::new(&dcomp, &root).unwrap();
+            let target = (!window.is_invalid()).then(|| {
+                let target = dcomp.CreateTargetForHwnd(window, false).unwrap();
+                target.SetRoot(&root).unwrap();
+                dcomp.Commit().unwrap();
+                target
+            });
+            Shared {
+                dcomp: Some(dcomp),
+                root: Some(root),
+                tree: Some(tree),
+                target,
+                tiles: Tiles::new(),
+                sink_to_tile: HashMap::new(),
+                tile_to_sink: HashMap::new(),
+                handles_to_close: Vec::new(),
+            }
+        };
+        let dev = PresentDevice::Standalone {
+            device,
+            context,
+            adapter_name: "software".into(),
+        };
+        let stats = Arc::new(AtomicStats::default());
+        let layer =
+            WindowsVideoLayer::start(shared, dev, None, DecodeAdapter::System, window, stats);
+        Some(layer.unwrap())
+    }
+
+    const TILE: TileId = TileId(1);
+    const SINK: SinkId = SinkId(7);
+    const SIZE: (u32, u32) = (64, 48);
+
+    fn placed(visible: bool) -> TilePlacement {
+        TilePlacement {
+            rect: LogicalRect {
+                x: 10.0,
+                y: 54.0,
+                width: 1260.0,
+                height: 656.0,
+            },
+            scale: 1.0,
+            visible,
+            z_order: 0,
+            fit: ScaleFit::Contain,
+            part: Part::WHOLE,
+        }
+    }
+
+    fn picture(pool: &UploadPool, sink: SinkId) -> PresentedFrame {
+        let (width, height) = SIZE;
+        let now = Instant::now();
+        let picture = Nv12Picture::new(width, height).unwrap();
+        PresentedFrame {
+            frame: 1,
+            presentation: now,
+            timestamp_us: 1,
+            picture: DecodedFrame {
+                sink,
+                surface: pool.upload(&picture).unwrap().unwrap(),
+                width,
+                height,
+                visible: Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                color: ColorDescription {
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                    full_range: false,
+                },
+                key: true,
+                rtp_time: 0,
+                capture_time: None,
+                arrival: now,
+                decoded: now,
+                decode_time: Duration::ZERO,
+            },
+        }
+    }
+
+    /// `TILE` shows a picture of `SINK` that came from the pool.
+    fn shown_tile() -> Option<(Arc<WindowsVideoLayer>, UploadPool)> {
+        show_tile(layer_without_window()?)
+    }
+
+    fn show_tile(layer: Arc<WindowsVideoLayer>) -> Option<(Arc<WindowsVideoLayer>, UploadPool)> {
+        let device = GpuDevice::software_only();
+        let pool = UploadPool::new(&device, SIZE.0, SIZE.1, 30).unwrap();
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, placed(true));
+        layer.send_frame(picture(&pool, SINK), Instant::now());
+        until("the picture is in its tile", || {
+            layer.tile_content_size(TILE) == Some(SIZE)
+        });
+        Some((layer, pool))
+    }
+
+    /// Whether a visual has the content of this number: 1 is that of the first picture shown.
+    fn has_content(layer: &WindowsVideoLayer, content: u64) -> bool {
+        layer.shared.lock().unwrap().tiles.uses(content)
+    }
+
+    fn next_overdue(layer: &WindowsVideoLayer) -> Option<Instant> {
+        layer.shared.lock().unwrap().tiles.next_overdue()
+    }
+
+    /// `SINK` goes; when its last picture has waited too long.
+    fn sink_ends(layer: &WindowsVideoLayer) -> Instant {
+        layer.sink_removed(SINK);
+        until("the layer has heard of it", || {
+            next_overdue(layer).is_some()
+        });
+        next_overdue(layer).unwrap()
+    }
+
+    #[test]
+    fn the_last_picture_of_a_sink_that_is_gone_stays_in_its_visual_until_the_window_has_drawn() {
+        for taken_away in [false, true] {
+            let Some((layer, pool)) = shown_tile() else {
+                return;
+            };
+            until("the decoder has its surface back", || pool.held() == 0);
+            sink_ends(&layer);
+            layer.place(TILE, placed(true));
+            layer.commit_deferred();
+            assert_eq!(layer.tile_content_size(TILE), Some(SIZE));
+
+            if taken_away {
+                layer.unbind_tile(TILE);
+            }
+            layer.place(TILE, placed(false));
+            assert!(has_content(&layer, 1));
+            layer.commit_deferred();
+            let drawn = Instant::now();
+            assert!(has_content(&layer, 1), "a copy covers the place it left");
+            assert_eq!(layer.tile_content_size(TILE), None);
+            until("the copy is taken off", || !has_content(&layer, 1));
+            assert!(drawn.elapsed() >= FRAME_SHOWN_LIMIT - Duration::from_millis(5));
+            assert_eq!(layer.stats().placements_overdue, 0);
+            until("its swap chain is gone too", || {
+                layer.stats().surface_handles_open == 0
+            });
+        }
+    }
+
+    #[test]
+    fn the_thread_takes_the_last_picture_of_a_sink_that_is_gone_off_when_no_window_frame_comes() {
+        for taken_away in [false, true] {
+            let Some((layer, _pool)) = shown_tile() else {
+                return;
+            };
+            let limit = sink_ends(&layer);
+            assert!(limit <= Instant::now() + WINDOW_FRAME_LIMIT);
+            if taken_away {
+                layer.unbind_tile(TILE);
+            }
+            until("it is taken off", || !has_content(&layer, 1));
+            assert!(Instant::now() >= limit);
+            until("it is counted", || layer.stats().placements_overdue == 1);
+            assert_eq!(layer.tile_content_size(TILE), None);
+            assert_eq!(next_overdue(&layer), None);
+            assert_eq!(layer.stats().surface_handles_open, 0);
+        }
+    }
+
+    #[test]
+    fn a_new_sinks_picture_is_shown_in_the_tile_of_a_sink_that_is_gone() {
+        let next = SinkId(8);
+        // While the last picture is there, and when it was taken off.
+        for later in [Duration::ZERO, WINDOW_FRAME_LIMIT * 2] {
+            let Some((layer, pool)) = shown_tile() else {
+                return;
+            };
+            sink_ends(&layer);
+            layer.bind_sink(TILE, next);
+            assert_eq!(layer.tile_content_size(TILE), None);
+            std::thread::sleep(later);
+            layer.send_frame(picture(&pool, next), Instant::now());
+            until("the new picture is in the tile", || {
+                layer.tile_content_size(TILE) == Some(SIZE)
+            });
+            let overdue = layer.stats().placements_overdue;
+            std::thread::sleep(WINDOW_FRAME_LIMIT + MOST_SLEEP);
+            assert_eq!(layer.tile_content_size(TILE), Some(SIZE));
+            assert_eq!(layer.stats().placements_overdue, overdue);
+        }
+    }
+
+    #[test]
+    fn the_thread_hides_a_tile_when_no_window_frame_comes() {
+        let Some((layer, _pool)) = shown_tile() else {
+            return;
+        };
+        let asked = Instant::now();
+        layer.place(TILE, placed(false));
+        assert!(next_overdue(&layer).is_some());
+        until("it is counted", || layer.stats().placements_overdue == 1);
+        assert!(asked.elapsed() >= WINDOW_FRAME_LIMIT);
+        assert_eq!(next_overdue(&layer), None);
+        assert!(has_content(&layer, 1), "its sink is alive");
+    }
+
+    #[test]
+    fn a_window_takes_a_new_layer_when_the_last_one_ended_with_copies_and_leaving_tiles_on_it() {
+        // SAFETY: a window of a system class that is never shown, destroyed below.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let window = window.unwrap();
+        for _ in 0..3 {
+            let Some(layer) = layer_on(window) else {
+                break;
+            };
+            let (layer, _pool) = show_tile(layer).unwrap();
+            layer.place(TILE, placed(false));
+            layer.commit_deferred();
+            assert!(has_content(&layer, 1), "a copy is there");
+            layer.place(TILE, placed(true));
+            layer.unbind_tile(TILE);
+            layer.shutdown();
+            assert_eq!(layer.stats().surface_handles_open, 0);
+        }
+        // SAFETY: the window made above, on its own thread.
+        unsafe { DestroyWindow(window) }.unwrap();
     }
 }

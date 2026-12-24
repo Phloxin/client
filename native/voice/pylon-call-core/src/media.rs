@@ -51,12 +51,15 @@ use pylon_voice_audio::Feeder;
 use crate::{
     CallEvent, CallEventSink, VideoDevice, VideoOutputBuilder,
     args::WatchVideo,
-    capture, dial,
+    capture,
+    debug_stats::{DebugNews, received_sounds},
+    dial,
     e2ee::KeyChange,
     emit,
     path::{Change, Death, Flow, PathLoss, PathWatch, restart_settled},
     preview::is_preview,
     report::{Reporter, SinkInfo},
+    session::{SessionEvent, SessionEventSink},
     sinks::{Grant, Landed, Retry, Sinks, Step, source_tile_key},
     transports::{TransportBudget, TransportSlot},
     view_roles::{
@@ -233,6 +236,8 @@ pub struct Media {
     stream_overrides: HashMap<u64, (f32, bool)>,
     /// Ensures `CallEvent::VideoRecoveryNeeded` is emitted once per unusable device.
     recovery_reported: bool,
+    /// Where the reports go for the debug views, while somebody looks at them.
+    debug: Option<SessionEventSink>,
     /// Where a test puts each video sink's pictures, in place of those the network brings.
     #[cfg(test)]
     feeds: Option<tests::Feeds>,
@@ -375,6 +380,7 @@ impl Media {
             peer_overrides: HashMap::new(),
             stream_overrides: HashMap::new(),
             recovery_reported: false,
+            debug: None,
             #[cfg(test)]
             feeds: None,
         }
@@ -392,6 +398,30 @@ impl Media {
         self.member_names = member_names;
         self.deafened = deafened;
         self
+    }
+
+    pub fn with_debug(mut self, sink: Option<SessionEventSink>) -> Self {
+        self.debug = sink;
+        self
+    }
+
+    pub fn debug(&self) -> Option<SessionEventSink> {
+        self.debug.clone()
+    }
+
+    /// Where the reports go for the debug views from now on; `None` when nobody looks any more.
+    pub fn set_debug(&mut self, sink: Option<SessionEventSink>) {
+        if let Some(reporter) = &self.reporter {
+            reporter.set_debug(sink.clone());
+        }
+        self.debug = sink;
+    }
+
+    /// Tells the debug views what `news` makes. It is not made while nobody looks.
+    pub fn tell_debug(&self, news: impl FnOnce() -> DebugNews) {
+        if let Some(sink) = &self.debug {
+            sink(SessionEvent::Debug(news()));
+        }
     }
 
     /// Updates the display name used when announcing new tiles for `client`.
@@ -1006,6 +1036,9 @@ impl Media {
         // rebuilds, so both values are always restated on the new reporter.
         reporter.set_deafened(self.deafened);
         reporter.set_stream_bus(self.stream_bus_gain, self.stream_bus_ramp);
+        if self.debug.is_some() {
+            reporter.set_debug(self.debug.clone());
+        }
         let talking = reporter.take_talking();
         self.reporter = Some(reporter);
         let (inputs, events) = forward_media(events, notices, talking)?;
@@ -1776,6 +1809,12 @@ impl Media {
                     self.recovery_reported = true;
                     self.emit_ui(CallEvent::VideoRecoveryNeeded(reason));
                 }
+                self.tell_debug(|| {
+                    received_sounds(&stats, |sink| {
+                        let info = self.infos.get(&sink)?;
+                        Some((info.sender.clone(), info.stream_key.is_some()))
+                    })
+                });
                 if let Some(reporter) = &self.reporter {
                     reporter.stats(stats);
                 }
@@ -3680,5 +3719,32 @@ pub(crate) mod tests {
         media.watch_tile(tile, false, &mut matcher);
         assert_eq!(media.take_watch_requests(), vec![]);
         assert_eq!(media.remote_videos()[0].watch, WatchState::No);
+    }
+
+    #[test]
+    fn a_report_for_the_debug_views_is_not_even_made_while_nobody_looks() {
+        let made = std::cell::Cell::new(0);
+        let news = || {
+            made.set(made.get() + 1);
+            DebugNews::Server("ws://voice".into())
+        };
+        let told = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&told);
+        let sink: SessionEventSink = Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut media = Media::new(Snowflake::parse("1").unwrap(), None, None);
+        let tell = |media: &Media| {
+            media.tell_debug(news);
+            (made.get(), told.load(Ordering::Relaxed))
+        };
+        assert_eq!(tell(&media), (0, 0));
+        media.set_debug(Some(sink));
+        assert_eq!(tell(&media), (1, 1));
+        // The next session's goes on as this one's did.
+        let next = Media::new(Snowflake::parse("1").unwrap(), None, None).with_debug(media.debug());
+        assert_eq!(tell(&next), (2, 2));
+        media.set_debug(None);
+        assert_eq!(tell(&media), (2, 2));
     }
 }

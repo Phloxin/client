@@ -1,15 +1,13 @@
 // Audio tab (Playback, Microphone, Streams) and the isolated 25 Hz microphone level meter entity.
 
 use gpui::{Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
-use pylon_call_api::{
-    Cue, DeviceEntry, StoredEchoReference, StoredNoiseSuppression, StoredProfile,
-};
+use pylon_call_api::{DeviceEntry, StoredEchoReference, StoredNoiseSuppression, StoredProfile};
 use pylon_client_state::{
     Action, Changed,
     text::{DeviceKind, device_trouble_text, mic_test_status_text},
 };
 use pylon_ui::{
-    Icon, theme,
+    theme,
     widgets::{
         Button, ButtonSize, ButtonVariant, Select, SelectModel, SelectOption, Slider, SliderModel,
         SliderStyle, Toggle,
@@ -20,6 +18,7 @@ use super::{
     SettingsBackend, row_divider, section_card, setting_row, slider_with_readout, stacked_row,
     warning_note,
 };
+use crate::views::profile::named;
 
 const LEVEL_FLOOR_DBFS: f32 = -60.0;
 const LEVEL_CEILING_DBFS: f32 = -5.0;
@@ -113,6 +112,28 @@ fn echo_reference_from_id(id: &str) -> StoredEchoReference {
     }
 }
 
+/// The value a slider sent last, until the settings have it: what they say before that is older.
+#[derive(Default)]
+pub(super) struct Sent(Option<f32>);
+
+impl Sent {
+    /// The slider sends `value` while the settings have `stored`. One they have already and that
+    /// nothing else is on its way before would not come back: a slider let go tells its value again.
+    pub(super) fn send(&mut self, value: f32, stored: f32) {
+        if self.0.is_some() || value != stored {
+            self.0 = Some(value);
+        }
+    }
+
+    /// Whether settings with this value are older than what the slider shows.
+    pub(super) fn is_ahead_of(&mut self, stored: f32) -> bool {
+        if self.0 == Some(stored) {
+            self.0 = None;
+        }
+        self.0.is_some()
+    }
+}
+
 /// Live microphone meter and voice-gate threshold control.
 ///
 /// Subscribes only to `Changed::METER | Changed::SETTINGS` so 25 Hz level updates never notify
@@ -120,6 +141,7 @@ fn echo_reference_from_id(id: &str) -> StoredEchoReference {
 pub(crate) struct MicMeterView {
     backend: SettingsBackend,
     gate_slider: Entity<Slider>,
+    sent_threshold: Sent,
     #[cfg(test)]
     pub(crate) notify_count: std::rc::Rc<std::cell::Cell<usize>>,
     #[cfg(test)]
@@ -139,6 +161,7 @@ impl MicMeterView {
         };
 
         let backend_gate = backend.clone();
+        let this = cx.weak_entity();
         let gate_slider = cx.new(|cx| {
             Slider::new(
                 SliderModel::new(0.0, 100.0, 1.0, initial_threshold, DEFAULT_GATE_THRESHOLD)
@@ -150,7 +173,8 @@ impl MicMeterView {
             .live_level(Some(initial_level))
             .on_change(move |value, _window, cx| {
                 let mut audio = backend_gate.model(cx).core.settings.audio.clone();
-                audio.gate_threshold = value;
+                let stored = std::mem::replace(&mut audio.gate_threshold, value);
+                let _ = this.update(cx, |this, _| this.sent_threshold.send(value, stored));
                 backend_gate.act(Action::SetAudio(audio), cx);
             })
         });
@@ -176,6 +200,7 @@ impl MicMeterView {
                 )
             };
             let settings_changed = changed.intersects(Changed::SETTINGS);
+            let dragged = settings_changed && this.sent_threshold.is_ahead_of(threshold);
             this.gate_slider.update(cx, |slider, cx| {
                 let mut dirty = false;
                 if (slider.live_level.unwrap_or(-1.0) - level_frac).abs() > 1e-4 {
@@ -187,7 +212,7 @@ impl MicMeterView {
                         slider.model.disabled = is_hifi;
                         dirty = true;
                     }
-                    if (slider.model.value - threshold).abs() > 1e-4 {
+                    if !dragged && (slider.model.value - threshold).abs() > 1e-4 {
                         slider.model.value = slider.model.snap_and_clamp(threshold);
                         dirty = true;
                     }
@@ -202,6 +227,7 @@ impl MicMeterView {
         Self {
             backend,
             gate_slider,
+            sent_threshold: Sent::default(),
             #[cfg(test)]
             notify_count,
             #[cfg(test)]
@@ -299,7 +325,7 @@ impl Render for MicMeterView {
                             ),
                     ),
             )
-            .child(self.gate_slider.clone())
+            .child(named("settings-gate", self.gate_slider.clone()))
             .child(
                 div()
                     .flex()
@@ -330,23 +356,23 @@ pub(crate) struct AudioTabView {
     backend: SettingsBackend,
     output_select: Entity<Select>,
     output_volume: Entity<Slider>,
-    sounds_volume: Entity<Slider>,
     input_select: Entity<Select>,
     mic_meter: Entity<MicMeterView>,
     noise_suppression_select: Entity<Select>,
     echo_reference_select: Entity<Select>,
     attenuation_amount: Entity<Slider>,
+    sent_volume: Sent,
+    sent_amount: Sent,
     #[cfg(test)]
     pub(crate) notify_count: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl AudioTabView {
     pub(crate) fn new(backend: SettingsBackend, cx: &mut Context<Self>) -> Self {
-        let (audio, sounds, devices) = {
+        let (audio, devices) = {
             let model = backend.model(cx);
             (
                 model.core.settings.audio.clone(),
-                model.core.settings.sounds.clone(),
                 model.core.devices.clone(),
             )
         };
@@ -366,6 +392,7 @@ impl AudioTabView {
         });
 
         let backend_out_vol = backend.clone();
+        let this = cx.weak_entity();
         let output_volume = cx.new(|cx| {
             let pct = (audio.master_volume.clamp(0.0, 1.0) * 100.0).round();
             Slider::new(
@@ -374,24 +401,10 @@ impl AudioTabView {
             )
             .on_change(move |value, _window, cx| {
                 let mut audio = backend_out_vol.model(cx).core.settings.audio.clone();
-                audio.master_volume = (value / 100.0).clamp(0.0, 1.0);
+                let volume = (value / 100.0).clamp(0.0, 1.0);
+                let stored = std::mem::replace(&mut audio.master_volume, volume);
+                let _ = this.update(cx, |this, _| this.sent_volume.send(volume, stored));
                 backend_out_vol.act(Action::SetAudio(audio), cx);
-            })
-        });
-
-        let backend_snd_vol = backend.clone();
-        let sounds_volume = cx.new(|cx| {
-            let pct = (sounds.volume.clamp(0.0, 1.0) * 100.0).round();
-            Slider::new(
-                SliderModel::new(0.0, 100.0, 1.0, pct, 50.0)
-                    .with_wheel_step(5.0)
-                    .with_disabled(!sounds.on),
-                cx,
-            )
-            .on_change(move |value, _window, cx| {
-                let mut sounds = backend_snd_vol.model(cx).core.settings.sounds.clone();
-                sounds.volume = (value / 100.0).clamp(0.0, 1.0);
-                backend_snd_vol.act(Action::SetSounds(sounds), cx);
             })
         });
 
@@ -439,6 +452,7 @@ impl AudioTabView {
         });
 
         let backend_attn = backend.clone();
+        let this = cx.weak_entity();
         let attenuation_amount = cx.new(|cx| {
             Slider::new(
                 SliderModel::new(0.0, 100.0, 1.0, audio.attenuation.amount, 50.0)
@@ -448,7 +462,8 @@ impl AudioTabView {
             )
             .on_change(move |value, _window, cx| {
                 let mut audio = backend_attn.model(cx).core.settings.audio.clone();
-                audio.attenuation.amount = value;
+                let stored = std::mem::replace(&mut audio.attenuation.amount, value);
+                let _ = this.update(cx, |this, _| this.sent_amount.send(value, stored));
                 backend_attn.act(Action::SetAudio(audio), cx);
             })
         });
@@ -471,23 +486,23 @@ impl AudioTabView {
             backend,
             output_select,
             output_volume,
-            sounds_volume,
             input_select,
             mic_meter,
             noise_suppression_select,
             echo_reference_select,
             attenuation_amount,
+            sent_volume: Sent::default(),
+            sent_amount: Sent::default(),
             #[cfg(test)]
             notify_count,
         }
     }
 
     fn sync_from_model(&mut self, cx: &mut Context<Self>) {
-        let (audio, sounds, devices) = {
+        let (audio, devices) = {
             let model = self.backend.model(cx);
             (
                 model.core.settings.audio.clone(),
-                model.core.settings.sounds.clone(),
                 model.core.devices.clone(),
             )
         };
@@ -498,17 +513,12 @@ impl AudioTabView {
             sel.model.selected_id = Some(audio.output_device.clone());
             cx.notify();
         });
+        let dragged = self.sent_volume.is_ahead_of(audio.master_volume);
         self.output_volume.update(cx, |sl, cx| {
             let pct = (audio.master_volume.clamp(0.0, 1.0) * 100.0).round();
-            if sl.model.set_value(pct) {
+            if !dragged && sl.model.set_value(pct) {
                 cx.notify();
             }
-        });
-        self.sounds_volume.update(cx, |sl, cx| {
-            sl.model.disabled = !sounds.on;
-            let pct = (sounds.volume.clamp(0.0, 1.0) * 100.0).round();
-            sl.model.value = sl.model.snap_and_clamp(pct);
-            cx.notify();
         });
         self.input_select.update(cx, |sel, cx| {
             sel.model.set_options(device_options(&devices.inputs));
@@ -532,9 +542,12 @@ impl AudioTabView {
             }
             cx.notify();
         });
+        let dragged = self.sent_amount.is_ahead_of(audio.attenuation.amount);
         self.attenuation_amount.update(cx, |sl, cx| {
             sl.model.disabled = !audio.attenuation.enabled;
-            sl.model.value = sl.model.snap_and_clamp(audio.attenuation.amount);
+            if !dragged {
+                sl.model.value = sl.model.snap_and_clamp(audio.attenuation.amount);
+            }
             cx.notify();
         });
     }
@@ -546,10 +559,6 @@ impl AudioTabView {
     #[cfg(test)]
     pub(crate) fn output_volume(&self) -> Entity<Slider> {
         self.output_volume.clone()
-    }
-    #[cfg(test)]
-    pub(crate) fn sounds_volume(&self) -> Entity<Slider> {
-        self.sounds_volume.clone()
     }
     #[cfg(test)]
     pub(crate) fn output_select(&self) -> Entity<Select> {
@@ -575,11 +584,10 @@ impl AudioTabView {
 
 impl Render for AudioTabView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (audio, sounds, input_trouble, output_trouble, mic_test_active) = {
+        let (audio, input_trouble, output_trouble, mic_test_active) = {
             let model = self.backend.model(cx);
             (
                 model.core.settings.audio.clone(),
-                model.core.settings.sounds.clone(),
                 model.core.devices.input_trouble.clone(),
                 model.core.devices.output_trouble.clone(),
                 model.ui.mic_test_active,
@@ -590,7 +598,6 @@ impl Render for AudioTabView {
             "{:.0}%",
             (audio.master_volume.clamp(0.0, 1.0) * 100.0).round()
         );
-        let snd_pct = format!("{:.0}%", (sounds.volume.clamp(0.0, 1.0) * 100.0).round());
         let attn_pct = format!("{:.0}%", audio.attenuation.amount.round());
 
         // Playback section
@@ -609,50 +616,10 @@ impl Render for AudioTabView {
                 "Output volume",
                 Some(SharedString::from("Overall call playback loudness.")),
                 false,
-                slider_with_readout(self.output_volume.clone(), out_pct, false),
-            )
-            .into_any_element(),
-        );
-        playback_items.push(row_divider().into_any_element());
-
-        let backend_sounds_toggle = self.backend.clone();
-        playback_items.push(
-            Toggle::new("settings-call-sounds", sounds.on)
-                .label("Call sounds")
-                .description("Play join, leave, mute, and incoming call chimes.")
-                .on_change(move |on, _, cx| {
-                    let mut sounds = backend_sounds_toggle.model(cx).core.settings.sounds.clone();
-                    sounds.on = on;
-                    backend_sounds_toggle.act(Action::SetSounds(sounds), cx);
-                })
-                .into_any_element(),
-        );
-
-        let backend_preview = self.backend.clone();
-        playback_items.push(
-            setting_row(
-                "Call sounds volume",
-                None,
-                !sounds.on,
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::SPACE_3))
-                    .child(
-                        Button::new("settings-cue-preview", "Preview")
-                            .icon(Icon::PlayerPlayFilled)
-                            .variant(ButtonVariant::Secondary)
-                            .size(ButtonSize::Sm)
-                            .disabled(!sounds.on)
-                            .on_click(move |_, cx| {
-                                backend_preview.act(Action::PreviewCue(Cue::SomeoneJoined), cx);
-                            }),
-                    )
-                    .child(slider_with_readout(
-                        self.sounds_volume.clone(),
-                        snd_pct,
-                        !sounds.on,
-                    )),
+                named(
+                    "settings-output-volume",
+                    slider_with_readout(self.output_volume.clone(), out_pct, false),
+                ),
             )
             .into_any_element(),
         );
@@ -799,7 +766,10 @@ impl Render for AudioTabView {
                 "Amount",
                 Some(SharedString::from("How much to lower stream audio.")),
                 !attn.enabled,
-                slider_with_readout(self.attenuation_amount.clone(), attn_pct, !attn.enabled),
+                named(
+                    "settings-attn-amount",
+                    slider_with_readout(self.attenuation_amount.clone(), attn_pct, !attn.enabled),
+                ),
             )
             .into_any_element(),
             Toggle::new("settings-attn-others", attn.others)

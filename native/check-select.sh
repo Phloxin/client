@@ -31,7 +31,7 @@ else
   hit 'native/voice|src/renderer/src/assets/soundpacks/tts' && SEL_VOICE=1 SEL_CLIENT=1
   hit 'native/voice/pylon-voice-(audio|capture|playout)' && SEL_ENGINE=1
   hit 'native/voice' && SEL_FMT=1
-  hit 'native/client' && SEL_CLIENT=1 SEL_FMT_CLIENT=1
+  hit 'native/client|resources/tray' && SEL_CLIENT=1 SEL_FMT_CLIENT=1
   hit 'src/renderer/src/lib/(soup|e2ee)|src/renderer/src/components/nativeVoice|src/main|src/preload' && SEL_JS=1
 fi
 true

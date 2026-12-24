@@ -37,6 +37,8 @@ pub enum ClientEvent {
     MicLevel(MicLevel),
     /// Once a second.
     TileStats(Vec<TileStats>),
+    /// Once a second, only while asked for.
+    DebugStats(Arc<DebugStats>),
     ChannelChanged {
         from: Option<ChannelId>,
         to: Option<ChannelId>,
@@ -105,6 +107,8 @@ pub struct ChannelInfo {
     pub name: String,
     pub kind: ChannelKind,
     pub participants: Vec<ClientId>,
+    /// A server-relative `/files/` path.
+    pub icon: Option<String>,
 }
 
 /// Threads are left out.
@@ -362,4 +366,73 @@ pub struct TileStats {
     pub fps: f32,
     pub hardware: Option<bool>,
     pub codec: String,
+}
+
+/// What the call is doing on the wire, for whoever wants to know why a stream looks as it does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DebugStats {
+    /// The voice server.
+    pub server: String,
+    /// The way there and back. `None`: not measured yet.
+    pub rtt_ms: Option<f32>,
+    /// One entry for each stream we send or get.
+    pub streams: Vec<StreamStats>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamStats {
+    pub of: StreamOf,
+    pub codec: String,
+    /// What encodes or decodes it. `None`: not known.
+    pub coder: Option<String>,
+    /// Whether that is the graphics card. `None`: not known.
+    pub hardware: Option<bool>,
+    /// Those of the figures that have a source.
+    pub figures: BTreeMap<Figure, f64>,
+}
+
+/// Which stream.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StreamOf {
+    OurMic,
+    OurShare,
+    OurShareSound,
+    OurCamera,
+    Voice(ClientId),
+    Video(TileKey),
+    ShareSound(ClientId),
+}
+
+/// One thing that is counted or measured of a stream. Times are in milliseconds, `Kbps` and
+/// `AvailableKbps` in thousands of bits a second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Figure {
+    Kbps,
+    AvailableKbps,
+    Fps,
+    Width,
+    Height,
+    EncodeMs,
+    DecodeMs,
+    Rtt,
+    /// The share of the packets that were lost.
+    LossShare,
+    Lost,
+    Nacks,
+    Plis,
+    KeyFrames,
+    Decoded,
+    Presented,
+    DroppedIncomplete,
+    DroppedBehind,
+    DroppedDecode,
+    DroppedLate,
+    DroppedNoSurface,
+    SyncOffsetMs,
+    SyncHoldMs,
+    JitterMs,
+    BufferMs,
+    ConcealedMs,
+    FramesSkipped,
+    GapP95Ms,
 }

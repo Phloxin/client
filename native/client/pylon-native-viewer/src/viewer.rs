@@ -1177,6 +1177,7 @@ impl Render for ViewerView {
                         visible: false,
                         z_order: 0,
                         fit: ScaleFit::Contain,
+                        part: Default::default(),
                     },
                 );
             }

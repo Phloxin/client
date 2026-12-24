@@ -34,6 +34,7 @@ use std::{
 
 use pylon_call_api::{
     CallEnd, CallPhase, CallQuality, ChangedBy, ChannelId, EventLink, Notice, RemoteVideo, TileKey,
+    VideoSource,
 };
 use pylon_media::{
     MicEvent, MicStats, RecvEvent, RecvStats, SinkId,
@@ -77,7 +78,9 @@ use crate::{
     attenuation::AttenuationController,
     audio::{self, DeviceNotice, MicSetup, event_line},
     auth::{AccountSession, AuthError, ProactiveRefreshGuard},
+    camera::CameraInput,
     cues::CueClips,
+    debug_stats::DebugNews,
     dial,
     directory::{Directory, DirectoryChanges, DirectorySink, RingsSink},
     e2ee::{Call, Effect},
@@ -92,6 +95,7 @@ use crate::{
     rings::{RING_TICK_INTERVAL_MS, RingNotification},
     settings::{CaptureSettings, NativeSettings, capture_echo_reference, capture_input_mode},
     settings_store::SettingsStore,
+    share::source::ShareInput,
     timers::{Pending, Phase, Timer, Timers, next_report},
     transports::TransportBudget,
     video_caps,
@@ -166,6 +170,8 @@ pub(crate) enum SessionEvent {
     Sources(Vec<RemoteVideo>),
     LocalSound(bool),
     Quality(Option<CallQuality>),
+    /// Only while asked for (`CallCommand::SetDebugStats`).
+    Debug(DebugNews),
 }
 
 pub(crate) type SessionEventSink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
@@ -2051,6 +2057,8 @@ impl VoiceSession {
                 Input::Mic(event) => {
                     if let MicEvent::Stats(stats) = &event {
                         self.on_mic_stats(stats);
+                        self.media
+                            .tell_debug(|| DebugNews::Mic(Box::new(stats.clone())));
                     }
                     match self.mic.as_mut().map(|mic| mic.event(event)) {
                         Some(Err(lost)) => Err(broken(lost)),
@@ -2066,6 +2074,7 @@ impl VoiceSession {
                     Ok(())
                 }
                 Input::Sending(news) => {
+                    self.tell_engine_report(&news);
                     self.send(|sending, cx| sending.input(news, cx));
                     self.flush(link).await
                 }
@@ -2118,6 +2127,10 @@ impl VoiceSession {
                     }
                     CallCommand::SetMonitor(on) => {
                         self.on_set_monitor(on);
+                        Ok(())
+                    }
+                    CallCommand::SetDebugStats(on) => {
+                        self.on_set_debug_stats(on);
                         Ok(())
                     }
                     CallCommand::SetMasterVolume(volume) => {
@@ -2697,6 +2710,7 @@ impl VoiceSession {
             }
         };
         self.url = Some(url);
+        self.tell_server();
         link.voice = Some(socket);
         link.voice_heard = Heard::now();
         self.live = true;
@@ -2739,6 +2753,33 @@ impl VoiceSession {
         self.quality.on_mic_stats(stats);
         if self.quality_tick_at.is_none() && self.outage.is_none() {
             self.quality_tick_at = Some(StdInstant::now() + QUALITY_INTERVAL);
+        }
+    }
+
+    /// The debug views opened, or closed: from now on the engines' reports are handed on, or no
+    /// longer.
+    fn on_set_debug_stats(&mut self, on: bool) {
+        let sink = self.session_events.clone().filter(|_| on);
+        self.media.set_debug(sink);
+        self.tell_server();
+    }
+
+    fn tell_server(&self) {
+        if let Some(url) = &self.url {
+            self.media.tell_debug(|| DebugNews::Server(url.clone()));
+        }
+    }
+
+    /// Hands on what our share's or our camera's engine reported.
+    fn tell_engine_report(&self, news: &SendingInput) {
+        let (source, event) = match news {
+            SendingInput::Share(ShareInput::Engine(_, event)) => (VideoSource::Screen, event),
+            SendingInput::Camera(CameraInput::Engine(_, event)) => (VideoSource::Camera, event),
+            _ => return,
+        };
+        if let pylon_media::Event::Stats(stats) = &**event {
+            self.media
+                .tell_debug(|| DebugNews::Sending(source, Box::new(stats.clone())));
         }
     }
 
@@ -3107,7 +3148,9 @@ impl VoiceSession {
             Arc::new(move |sources: Vec<RemoteVideo>| sink(SessionEvent::Sources(sources)))
                 as SourcesSink
         });
+        let debug = self.media.debug();
         self.media = Media::new(self.me.clone(), self.dump.clone(), feeder)
+            .with_debug(debug)
             .with_media_via(self.media_via)
             .with_watch(self.watch.clone())
             .with_device(self.video_device.clone())

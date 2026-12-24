@@ -1,14 +1,30 @@
-//! The model of the call client: all of its rules, without a window, runtime, I/O, or clock.
+//! The model of the client: calls, chat and the desktop around them, all of its rules, without a
+//! window, runtime, I/O, or clock.
 
+pub mod access;
 pub mod action;
 mod actions;
+pub mod admin;
 pub mod avatars;
 pub mod call;
+pub mod chat;
+mod chat_actions;
+mod chat_events;
+mod chat_state;
 pub mod cues;
+pub mod debug;
+pub mod desktop;
+pub mod embeds;
 mod events;
+pub mod files;
 pub mod keys;
+pub mod polls;
+pub mod profile;
+pub mod servers;
+mod settle;
 pub mod stream_view;
 pub mod text;
+mod unanswered;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{BitOr, BitOrAssign};
@@ -21,25 +37,41 @@ use pylon_call_api::{
     KeyAction, KeyStatus, Listing, MicLevel, NativeSettings, RemoteVideo, Rings, ShareSource,
     ShareState, SoundApp, StoredInputMode, TileKey, TileStats, VideoSource, ViewRole, WatchState,
 };
+use pylon_chat_api::{ChatCommand, ChatEvent, Epoch};
 
+pub use jiff::tz::TimeZone;
+
+pub use access::PersonRights;
 pub use action::{
     Action, ChannelError, KeySource, MissedCall, OpenMenu, Page, SettingsTab, SharePickerState,
     SharePickerTab, SidebarTab, TimedNotice, UiState,
 };
+pub use admin::{Admin, AdminAction};
 pub use avatars::AvatarStore;
 pub use call::{
     AbsentStatus, CallBarEntry, CallButtonState, ChannelRow, ConfirmAction, ConfirmDialog,
-    ConnectionBarView, ConnectionQuality, E2eeListener, E2eeSummary, IncomingCallCard, MemberRow,
-    MemberStatusIcon, MoveTargetKind, PeopleRow, PeopleSection,
+    ConnectionBarView, ConnectionQuality, DmCall, E2eeListener, E2eeSummary, IncomingCallCard,
+    MemberRow, MemberStatusIcon, MoveTargetKind, PeopleRow, PeopleSection,
 };
+pub use chat_actions::{ChatAction, DeskAction, TabAction};
+pub use chat_events::{ARRIVAL_HOLD, DM_WAIT};
+pub use chat_state::{APP_TITLE, ChatState, MENTION_MATCHES_MAX, MentionMatch};
+pub use debug::{DebugAction, DebugFigures};
+pub use desktop::{DesktopRequest, FileWrite, StoredFiles, TrayState, TrayVoice};
+pub use files::FileAction;
+pub use polls::{PollAccess, PollAction, Polls};
+pub use profile::MeAction;
+pub use servers::ServerAction;
+pub use settle::LAYOUT_WRITE_DELAY;
 pub use stream_view::{
     FocusResolution, GRID_GAP, GridLayout, LOADING_DELAY, StageTile, StreamPartition, TilePosition,
     TileVisualState,
 };
 pub use text::{Banner, BannerAction, BannerKind, DeviceKind};
+pub use unanswered::Sending;
 
 /// Duration that a floating notice stays visible before expiring.
-pub const NOTICE_DURATION: Duration = Duration::from_secs(5);
+pub const NOTICE_DURATION: Duration = Duration::from_secs(6);
 
 /// Duration that stage overlay controls remain visible after pointer movement.
 pub const STAGE_CHROME_DURATION: Duration = Duration::from_secs(4);
@@ -68,6 +100,35 @@ impl Changed {
     pub const SETTINGS: Self = Self(1 << 6);
     pub const METER: Self = Self(1 << 7);
     pub const BANNER: Self = Self(1 << 8);
+    /// The tabs and panes, their titles and unread dots, and where the stage is mounted.
+    pub const TABS: Self = Self(1 << 9);
+    /// The feed of a chat on screen; `ChatState::feed_revision` says of which.
+    pub const CHAT_FEED: Self = Self(1 << 10);
+    /// Drafts the model replaced, reply bar, waiting files, sends on their way.
+    pub const COMPOSER: Self = Self(1 << 11);
+    pub const PROFILE: Self = Self(1 << 12);
+    /// The Files tabs.
+    pub const FILES: Self = Self(1 << 13);
+    /// The server's traffic.
+    pub const TRAFFIC: Self = Self(1 << 14);
+    /// The bell and the inbox.
+    pub const INBOX: Self = Self(1 << 15);
+    /// The picture and file viewers.
+    pub const VIEWER: Self = Self(1 << 16);
+    /// The saved servers and the server dialog.
+    pub const BOOKMARKS: Self = Self(1 << 17);
+    /// Title, tray, badge, flashing and notifications: `Outcome::desktop` has what to do.
+    pub const DESKTOP: Self = Self(1 << 18);
+    /// Who is typing in a chat on screen.
+    pub const TYPING: Self = Self(1 << 19);
+    /// Roles, groups and what channels' administrators set.
+    pub const ROSTER: Self = Self(1 << 20);
+    /// Bans, invites, the server's own facts and settings, and the dialogs about them.
+    pub const ADMIN: Self = Self(1 << 21);
+    /// What plays in the chat.
+    pub const PLAYER: Self = Self(1 << 22);
+    /// The figures of the call's streams.
+    pub const DEBUG: Self = Self(1 << 23);
     pub const ALL: Self = Self(
         Self::SIGN_IN.0
             | Self::SIDEBAR.0
@@ -77,7 +138,22 @@ impl Changed {
             | Self::OVERLAY.0
             | Self::SETTINGS.0
             | Self::METER.0
-            | Self::BANNER.0,
+            | Self::BANNER.0
+            | Self::TABS.0
+            | Self::CHAT_FEED.0
+            | Self::COMPOSER.0
+            | Self::PROFILE.0
+            | Self::FILES.0
+            | Self::TRAFFIC.0
+            | Self::INBOX.0
+            | Self::VIEWER.0
+            | Self::BOOKMARKS.0
+            | Self::DESKTOP.0
+            | Self::TYPING.0
+            | Self::ROSTER.0
+            | Self::ADMIN.0
+            | Self::PLAYER.0
+            | Self::DEBUG.0,
     );
 
     pub const fn bits(self) -> u32 {
@@ -119,13 +195,33 @@ impl BitOrAssign for Changed {
     }
 }
 
-/// Output of every model entry point: which views changed, which commands go to the core, and
-/// when the model next needs a `tick` due to time alone.
+/// Output of every model entry point: which views changed, what the program is to do, and when the
+/// model next needs a `tick` due to time alone.
 #[derive(Debug, Clone, Default)]
 pub struct Outcome {
     pub changed: Changed,
+    /// For the call core, in order.
     pub commands: Vec<ClientCommand>,
+    /// For the chat core, in order, each with the session it belongs to.
+    pub chat: Vec<(Epoch, ChatCommand)>,
+    /// For the desktop, in order.
+    pub desktop: Vec<DesktopRequest>,
+    /// To be written, each in the place of what the file held.
+    pub files: Vec<FileWrite>,
     pub wake_at: Option<Instant>,
+}
+
+impl Outcome {
+    /// Adds a later outcome to this one: what is to be done follows, and the later time to be
+    /// called is the one that counts.
+    pub fn then(&mut self, later: Self) {
+        self.changed.insert(later.changed);
+        self.commands.extend(later.commands);
+        self.chat.extend(later.chat);
+        self.desktop.extend(later.desktop);
+        self.files.extend(later.files);
+        self.wake_at = later.wake_at;
+    }
 }
 
 /// State slices owned by the call core, replaced whole as events arrive.
@@ -181,12 +277,38 @@ impl Default for CoreState {
 }
 
 /// What the model must know and the core cannot tell it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct HostState {
     pub video: VideoHost,
     pub window: WindowHost,
     pub start: StartHost,
     pub keys: BTreeMap<KeyAction, KeyStatus>,
+    /// The system's time zone. UTC until the program says.
+    pub zone: jiff::tz::TimeZone,
+    /// The system writes times of day with 12 hours.
+    pub twelve_hour: bool,
+    /// The desktop shows notifications.
+    pub notifications: bool,
+    /// The system has been without input for this long, when last read. `None`: not known.
+    pub idle: Option<Duration>,
+    /// The build we connect as, such as "0.1.9 (Linux)".
+    pub app_version: Option<String>,
+}
+
+impl Default for HostState {
+    fn default() -> Self {
+        Self {
+            video: VideoHost::default(),
+            window: WindowHost::default(),
+            start: StartHost::default(),
+            keys: BTreeMap::new(),
+            zone: jiff::tz::TimeZone::UTC,
+            twelve_hour: false,
+            notifications: false,
+            idle: None,
+            app_version: None,
+        }
+    }
 }
 
 /// Video layer state reported by the host program.
@@ -242,6 +364,16 @@ pub enum HostChange {
     Window(WindowHost),
     Start(StartHost),
     Key(KeyAction, KeyStatus),
+    /// The system's time zone, when it is first read and whenever it has changed.
+    Zone(jiff::tz::TimeZone),
+    /// Whether the system writes times of day with 12 hours.
+    TwelveHour(bool),
+    /// Whether the desktop shows notifications.
+    Notifications(bool),
+    /// The answer to `DesktopRequest::ReadIdle`.
+    Idle(Option<Duration>),
+    /// The build we connect as.
+    AppVersion(String),
 }
 
 /// Single source of truth for everything the call client window displays and every rule governing
@@ -251,6 +383,13 @@ pub struct ClientModel {
     pub core: CoreState,
     pub host: HostState,
     pub ui: UiState,
+    pub chat: ChatState,
+    /// Polls being made, voted on and looked into.
+    pub polls: Polls,
+    /// Roles, groups, bans, invites and what is set of channels.
+    pub admin: Admin,
+    /// The figures of the call's streams.
+    pub debug: DebugFigures,
 
     // Internal rule bookkeeping (not directly rendered by views).
     pub(crate) next_notice_id: u64,
@@ -264,6 +403,8 @@ pub struct ClientModel {
     pub(crate) last_shown_ring_secs: Vec<(ChannelId, u64)>,
     pub(crate) last_ended_marker: Option<(ChannelId, CallEnd)>,
     pub(crate) loading_notified: BTreeSet<TileKey>,
+    /// A microphone test, during which our own ring is dark, ran when views were last told.
+    pub(crate) mic_test_seen: bool,
 }
 
 impl Default for ClientModel {
@@ -278,6 +419,10 @@ impl ClientModel {
             core: CoreState::default(),
             host: HostState::default(),
             ui: UiState::default(),
+            chat: ChatState::default(),
+            polls: Polls::default(),
+            admin: Admin::default(),
+            debug: DebugFigures::default(),
             next_notice_id: 1,
             key_tracker: keys::KeyTracker::new(),
             last_view_roles: Vec::new(),
@@ -289,6 +434,7 @@ impl ClientModel {
             last_shown_ring_secs: Vec::new(),
             last_ended_marker: None,
             loading_notified: BTreeSet::new(),
+            mic_test_seen: false,
         }
     }
 
@@ -302,6 +448,53 @@ impl ClientModel {
 
     // ── Public entry points ────────────────────────────────────────────────
 
+    /// Takes what the files held when the program started. Before the first event.
+    pub fn load(&mut self, stored: StoredFiles, now: Instant) -> Outcome {
+        let at = self.unix_now(now);
+        self.chat.drafts = chat::desk::DraftStore::load(stored.drafts, at);
+        self.chat.bookmarks = chat::desk::Bookmarks::new(stored.bookmarks.bookmarks);
+        self.chat.layouts = stored.layouts;
+        self.finish(Changed::BOOKMARKS, Vec::new(), now)
+    }
+
+    /// Applies an event emitted by the chat core, with the session it belongs to.
+    pub fn chat_event(&mut self, epoch: Epoch, event: ChatEvent, now: Instant) -> Outcome {
+        self.on_chat_event(epoch, event, now);
+        self.finish(Changed::EMPTY, Vec::new(), now)
+    }
+
+    /// The end of every entry point: the parts are brought in step, and what they ask for is
+    /// gathered.
+    fn finish(
+        &mut self,
+        mut changed: Changed,
+        mut commands: Vec<ClientCommand>,
+        now: Instant,
+    ) -> Outcome {
+        self.close_due_polls(now);
+        self.settle(now);
+        self.look_at_polls(now);
+        if self.mic_test_seen != self.ui.mic_test_active {
+            self.mic_test_seen = self.ui.mic_test_active;
+            if self.core.local_sound {
+                changed.insert(Changed::SIDEBAR | Changed::CALL_BAR);
+            }
+        }
+        let gathered = std::mem::take(&mut self.chat.gathered);
+        changed.insert(gathered.changed);
+        commands.extend(gathered.commands);
+        self.reconcile_view_roles(&mut commands);
+        self.follow_debug(&mut commands);
+        Outcome {
+            changed,
+            commands,
+            chat: gathered.chat,
+            desktop: gathered.desktop,
+            files: gathered.files,
+            wake_at: self.compute_wake_at(now),
+        }
+    }
+
     /// Applies an event emitted by the call core.
     pub fn event(&mut self, event: ClientEvent, now: Instant) -> Outcome {
         let mut changed = Changed::EMPTY;
@@ -309,10 +502,15 @@ impl ClientModel {
 
         match event {
             ClientEvent::Account(account) => {
-                self.on_account(account, &mut changed, &mut commands);
+                self.on_account(account, now, &mut changed, &mut commands);
             }
             ClientEvent::Directory(directory) => {
-                self.on_directory(directory, &mut changed, &mut commands);
+                let prev = Arc::clone(&self.core.directory);
+                let joined = self.on_directory(directory, &mut changed, &mut commands);
+                self.on_directory_changed(&prev, now);
+                if let Some((channel, joined)) = joined {
+                    self.tell_joined(&joined, &channel);
+                }
             }
             ClientEvent::Call(call) => {
                 self.on_call(call, now, &mut changed, &mut commands);
@@ -420,19 +618,14 @@ impl ClientModel {
             ClientEvent::VideoOutputLost(_reason) => {
                 changed.insert(Changed::STAGE | Changed::BANNER);
             }
+            ClientEvent::DebugStats(stats) => self.on_debug_stats(&stats, now),
             ClientEvent::Heartbeat => {}
             ClientEvent::Ended => {
                 self.core.ended = true;
             }
         }
 
-        self.reconcile_view_roles(&mut commands);
-
-        Outcome {
-            changed,
-            commands,
-            wake_at: self.compute_wake_at(now),
-        }
+        self.finish(changed, commands, now)
     }
 
     /// Applies a host-side change (video layer, window state, startup flags, keybind status).
@@ -483,6 +676,17 @@ impl ClientModel {
                     );
                     self.apply_key_effect(effect, &mut changed, &mut commands);
                 }
+                if self.ui.stage_only && prev.fullscreen && !window.fullscreen {
+                    // Left from outside: the desktop's own way out of fullscreen.
+                    self.ui.stage_only = false;
+                    changed.insert(Changed::TABS);
+                }
+                if !prev.focused && window.focused {
+                    self.focus_gained();
+                }
+                if !prev.minimised && window.minimised {
+                    self.flush_files(now);
+                }
             }
             HostChange::Start(start) => {
                 if start.rejoined_after_crash {
@@ -506,15 +710,30 @@ impl ClientModel {
                     changed.insert(Changed::SETTINGS);
                 }
             }
+            HostChange::Zone(zone) => {
+                if self.host.zone != zone {
+                    self.host.zone = zone;
+                    self.times_changed();
+                }
+            }
+            HostChange::TwelveHour(on) => {
+                let before = self.uses_12_hours();
+                self.host.twelve_hour = on;
+                if before != self.uses_12_hours() {
+                    self.times_changed();
+                }
+            }
+            HostChange::Notifications(on) => {
+                if self.host.notifications != on {
+                    self.host.notifications = on;
+                    changed.insert(Changed::SETTINGS);
+                }
+            }
+            HostChange::Idle(idle) => self.on_idle(idle, now),
+            HostChange::AppVersion(version) => self.host.app_version = Some(version),
         }
 
-        self.reconcile_view_roles(&mut commands);
-
-        Outcome {
-            changed,
-            commands,
-            wake_at: self.compute_wake_at(now),
-        }
+        self.finish(changed, commands, now)
     }
 
     /// Applies a user or keyboard action.
@@ -523,13 +742,7 @@ impl ClientModel {
         let mut commands = Vec::new();
 
         self.dispatch_action(action, now, &mut changed, &mut commands);
-        self.reconcile_view_roles(&mut commands);
-
-        Outcome {
-            changed,
-            commands,
-            wake_at: self.compute_wake_at(now),
-        }
+        self.finish(changed, commands, now)
     }
 
     /// Advances time-driven state (expiries, loading thresholds, stage chrome auto-hide, and
@@ -537,9 +750,8 @@ impl ClientModel {
     pub fn tick(&mut self, now: Instant, unix_ms: u64) -> Outcome {
         self.clock_anchor = Some((now, unix_ms));
         let mut changed = Changed::EMPTY;
-        let mut commands = Vec::new();
 
-        // 1. Notices (5 s)
+        // 1. Notices (6 s)
         let notices_before = self.ui.notices.len();
         self.ui.notices.retain(|n| now < n.expires_at);
         if self.ui.notices.len() != notices_before {
@@ -613,13 +825,7 @@ impl ClientModel {
             }
         }
 
-        self.reconcile_view_roles(&mut commands);
-
-        Outcome {
-            changed,
-            commands,
-            wake_at: self.compute_wake_at(now),
-        }
+        self.finish(changed, Vec::new(), now)
     }
 
     /// Returns the tiles currently laid out on the stage in drawing order (main area, then
@@ -938,12 +1144,14 @@ impl ClientModel {
 
     /// Sidebar voice channel rows.
     pub fn channel_rows(&self, now: Instant) -> Vec<ChannelRow> {
-        call::channel_rows(self, now)
+        let mut rows = call::channel_rows(self, now);
+        rows.retain(|row| self.sees(&row.id));
+        rows
     }
 
     /// Sidebar people rows.
     pub fn people_rows(&self) -> Vec<PeopleRow> {
-        call::people_rows(self)
+        self.filter_people(call::people_rows(self))
     }
 
     /// DM call bar participant entries for `channel`.
@@ -954,6 +1162,11 @@ impl ClientModel {
     /// Call button state for a DM channel.
     pub fn dm_call_button_state(&self, channel: &ChannelId) -> CallButtonState {
         call::dm_call_button_state(self, channel)
+    }
+
+    /// Whether a direct chat has a call, and whether we are in it.
+    pub fn dm_call(&self, channel: &ChannelId) -> Option<DmCall> {
+        call::dm_call(self, channel)
     }
 
     /// Elapsed call timer string (`m:ss` or `h:mm:ss`) for a DM call we are in, or `None`.
@@ -1003,20 +1216,10 @@ impl ClientModel {
         ) {
             return false;
         }
-        let Some(active_ch) = self.active_channel() else {
-            return false;
-        };
         if matches!(self.ui.page, Page::Settings | Page::SignIn) {
             return false;
         }
-        if self.host.window.fullscreen {
-            return true;
-        }
-        match &self.ui.page {
-            Page::Stage => true,
-            Page::CallPage(dm) => dm == active_ch,
-            Page::Settings | Page::SignIn => false,
-        }
+        self.stage_owner().is_some()
     }
 
     pub(crate) fn reconcile_view_roles(&mut self, commands: &mut Vec<ClientCommand>) {
@@ -1045,12 +1248,9 @@ impl ClientModel {
     }
 
     pub(crate) fn emit_cue(&self, cue: Cue, commands: &mut Vec<ClientCommand>) {
-        cues::maybe_push_cue(
-            commands,
-            cue,
-            self.core.settings.sounds.on,
-            self.effective_deafened(),
-        );
+        if self.cue_may_play(cue) {
+            commands.push(ClientCommand::PlayCue(cue));
+        }
     }
 
     pub(crate) fn push_notice(&mut self, text: String, now: Instant) {
@@ -1075,7 +1275,7 @@ impl ClientModel {
     fn visible_call_elapsed_secs(&self, now: Instant) -> Option<u64> {
         let active_ch = self.active_channel()?;
         let joined_at = self.ui.call_joined_at?;
-        if matches!(&self.ui.page, Page::CallPage(dm) if dm == active_ch) {
+        if self.shows_call_bar_of(active_ch) {
             Some(now.saturating_duration_since(joined_at).as_secs())
         } else {
             None
@@ -1129,6 +1329,18 @@ impl ClientModel {
             if due > now {
                 consider(due);
             }
+        }
+        if self.stage_only_without_stream()
+            && let Some(until) = self.stream_baseline_until
+            && until > now
+        {
+            consider(until);
+        }
+        if let Some(due) = self.chat_wake_at(now) {
+            consider(due);
+        }
+        if let Some(due) = self.poll_wake_at(now) {
+            consider(due);
         }
 
         earliest

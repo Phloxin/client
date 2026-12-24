@@ -1,61 +1,28 @@
-use std::io::Cursor;
 use std::sync::Arc;
-use std::time::Duration;
 
-use gpui::{
-    App, FontWeight, ImageFrame, IntoElement, ObjectFit, ParentElement, Pixels, RenderImage,
-    RenderOnce, Styled, StyledImage, Window, div, img, px,
-};
-use image::ImageReader;
-
+use crate::pictures::{MAX_PICTURE_DIMENSION, decode_first_frame};
 use crate::theme;
+use gpui::{
+    App, FontWeight, IntoElement, ObjectFit, ParentElement, Pixels, RenderImage, RenderOnce,
+    Styled, StyledImage, Window, div, img, px,
+};
 
 /// Maximum encoded avatar payload accepted for decoding (8 MiB).
 pub const MAX_AVATAR_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum avatar width or height accepted before allocating pixel buffers.
-pub const MAX_AVATAR_DIMENSION: u32 = 4096;
-/// Maximum total pixel count accepted before allocating pixel buffers.
-pub const MAX_AVATAR_PIXELS: u64 = 4096 * 4096;
+pub const MAX_AVATAR_DIMENSION: u32 = MAX_PICTURE_DIMENSION;
 
 /// Decodes a PNG, JPEG, WebP, or GIF image into a single-frame GPUI `RenderImage`.
 ///
-/// Enforces byte and dimension bounds before allocating decoded pixels, takes the first frame
-/// for animated GIFs, and swizzles RGBA8 pixels to BGRA8 for GPUI.
+/// Enforces byte and dimension bounds before allocating decoded pixels and takes the first frame
+/// of an animation.
 pub fn decode_avatar_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
         return None;
     }
-
-    let reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let (width, height) = reader.into_dimensions().ok()?;
-    if width == 0
-        || height == 0
-        || width > MAX_AVATAR_DIMENSION
-        || height > MAX_AVATAR_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_AVATAR_PIXELS
-    {
-        tracing::warn!(
-            width,
-            height,
-            "rejected avatar image outside dimension bounds"
-        );
-        return None;
-    }
-
-    let decoded = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .decode()
-        .ok()?;
-    let mut rgba = decoded.into_rgba8().into_raw();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-
-    let frame = ImageFrame::from_bgra(width, height, rgba, Duration::ZERO).ok()?;
-    Some(Arc::new(RenderImage::from_frames([frame])))
+    decode_first_frame(bytes)
+        .inspect_err(|error| tracing::warn!(%error, "rejected avatar image"))
+        .ok()
 }
 
 /// Extracts the uppercase fallback initial from a display name.
@@ -230,8 +197,8 @@ impl RenderOnce for Avatar {
             };
             div()
                 .absolute()
-                .right(px(-2.0))
-                .bottom(px(-2.0))
+                .right(px(-3.0))
+                .bottom(px(-3.0))
                 .size(px(outer_dot))
                 .rounded_full()
                 .bg(theme::background())
@@ -262,6 +229,8 @@ impl RenderOnce for Avatar {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
     use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 

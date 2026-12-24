@@ -53,6 +53,9 @@ pub mod op {
     pub const HEARTBEAT_ACK: u32 = 4;
     /// VoiceStateUpdate: join, move, leave, mute, deafen.
     pub const VOICE_STATE_UPDATE: u32 = 5;
+    /// PresenceUpdate: sets our status, our status message and when the message clears itself.
+    /// Nothing answers it but an op 0; what changed comes back as a `PresenceUpdate` dispatch.
+    pub const PRESENCE_UPDATE: u32 = 6;
     /// A voice ticket (server to client): after an op 5 that moved us from no channel into one,
     /// or in answer to op 14.
     pub const VOICE_TICKET: u32 = 7;
@@ -182,6 +185,28 @@ pub fn join_voice(channel_id: &Snowflake, self_mute: bool, self_deaf: bool, nonc
 pub fn leave_voice(nonce: &str) -> String {
     json!({ "op": op::VOICE_STATE_UPDATE, "data": { "channel_id": null }, "nonce": nonce })
         .to_string()
+}
+
+/// Op 6. A `None` leaves that part out, and the server leaves it as it is; `Some(None)` clears the
+/// status message. The server refuses a frame with neither a status nor a message, and
+/// `clear_after_secs` without the message it is for.
+pub fn update_presence(
+    status: Option<PresenceStatus>,
+    status_message: Option<Option<&str>>,
+    clear_after_secs: Option<u64>,
+    nonce: &str,
+) -> String {
+    let mut data = serde_json::Map::new();
+    if let Some(status) = status {
+        data.insert("status".into(), json!(status));
+    }
+    if let Some(message) = status_message {
+        data.insert("status_message".into(), json!(message));
+    }
+    if let Some(secs) = clear_after_secs {
+        data.insert("status_clear_after_secs".into(), json!(secs));
+    }
+    json!({ "op": op::PRESENCE_UPDATE, "data": data, "nonce": nonce }).to_string()
 }
 
 /// Op 14.
@@ -338,7 +363,7 @@ pub struct Client {
 }
 
 /// Effective presence status of a roster member.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PresenceStatus {
     Online,
@@ -355,6 +380,87 @@ pub struct PresenceUpdate {
     pub client_id: Snowflake,
     #[serde(default)]
     pub status: PresenceStatus,
+    #[serde(default)]
+    pub status_message: Option<String>,
+    /// When `status_message` clears itself, in milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub status_expires_at: Option<u64>,
+    /// When the client was last visibly online, in milliseconds since the Unix epoch. Sent only
+    /// while it reads as offline.
+    #[serde(default)]
+    pub last_seen: Option<u64>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub client_type: ClientType,
+}
+
+/// What a client is connected with, as its presence tells.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ClientType {
+    /// `desktop`, `mobile`, `web` or `unknown`.
+    #[serde(default)]
+    pub device: String,
+    /// The label the client gave in its Identify, `unknown` while it reads as offline.
+    #[serde(default)]
+    pub version: String,
+}
+
+/// A caller's read cursor in one channel: an entry of `Ready.read_states`, and the
+/// `ReadStateUpdated` dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReadyReadState {
+    pub channel_id: Snowflake,
+    /// `None` before the first message was read.
+    #[serde(default)]
+    pub last_acknowledged_message_id: Option<Snowflake>,
+}
+
+/// What a channel's record holds for its chat, beside what `Channel` reads of the same object: in
+/// `Ready.channels`, `ChannelCreated` and `ChannelUpdated`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChannelChat {
+    pub id: Snowflake,
+    /// The newest message in the channel.
+    #[serde(default)]
+    pub last_message_id: Option<Snowflake>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// A server-relative `/files/` path, empty without an icon.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub channel_icon: String,
+    /// How many may be in it. `None` or 0: no limit.
+    #[serde(default)]
+    pub user_limit: Option<u32>,
+    /// The overwrites of its rights, as sent: whoever shows them reads each one, so that one of a
+    /// kind it does not know costs only itself.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub overwrites: Vec<Value>,
+}
+
+/// What a client's record holds for its profile, beside what `Client` reads of the same object: in
+/// `Ready.clients`, `NewUser` and `ClientModified`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ClientProfile {
+    pub id: Snowflake,
+    #[serde(default)]
+    pub about: Option<String>,
+    /// The roles they were given, as sent.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub role_ids: Vec<Value>,
+    /// Their groups and whatever else is carried for show, as sent: a kind nobody knows yet costs
+    /// only itself.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub vanity: Vec<Value>,
+}
+
+/// What the Ready dispatch holds for chat, beside what `Ready` reads of the same data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ReadyChat {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub read_states: Vec<ReadyReadState>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub channels: Vec<ChannelChat>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub clients: Vec<ClientProfile>,
 }
 
 /// `ClientKicked` dispatch payload.
@@ -381,6 +487,12 @@ pub struct ServerInfo {
     pub name: String,
     #[serde(default)]
     pub version: String,
+    /// Who may register: `open` or `invite`.
+    #[serde(default)]
+    pub registration: Option<String>,
+    /// The server's limits by name, as it sent them.
+    #[serde(default)]
+    pub limits: Option<Value>,
 }
 
 /// A live screen-share stream entry in `Ready.streams`.
@@ -513,6 +625,28 @@ impl VoiceStatePatch {
 pub struct LoginRequest<'a> {
     pub username: &'a str,
     pub password: &'a str,
+    pub device_name: &'a str,
+}
+
+/// The register request body (`POST /auth/register`), which `Login` answers. No `Debug`: it holds
+/// the password.
+#[derive(Clone, Serialize)]
+pub struct RegisterRequest<'a> {
+    pub username: &'a str,
+    pub password: &'a str,
+    pub device_name: &'a str,
+    /// The invite's code, where the server asks for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<&'a str>,
+}
+
+/// The password reset request body (`POST /auth/recovery`), which `Login` answers. No `Debug`: it
+/// holds the reset code and the new password.
+#[derive(Clone, Serialize)]
+pub struct RecoveryRequest<'a> {
+    pub username: &'a str,
+    pub code: &'a str,
+    pub new_password: &'a str,
     pub device_name: &'a str,
 }
 
@@ -782,5 +916,137 @@ mod tests {
         .unwrap();
         assert_eq!(info.name, "Home");
         assert_eq!(info.version, "1.2.3");
+    }
+
+    #[test]
+    fn a_presence_change_sends_only_what_it_changes_and_null_clears_the_message() {
+        let read = |text: String| serde_json::from_str::<Value>(&text).unwrap();
+        assert_eq!(
+            read(update_presence(
+                Some(PresenceStatus::DoNotDisturb),
+                None,
+                None,
+                "p-1"
+            )),
+            json!({ "op": 6, "data": { "status": "do_not_disturb" }, "nonce": "p-1" })
+        );
+        assert_eq!(
+            read(update_presence(
+                Some(PresenceStatus::Offline),
+                Some(Some("lunch")),
+                Some(1800),
+                "p-2"
+            )),
+            json!({
+                "op": 6,
+                "data": {
+                    "status": "offline",
+                    "status_message": "lunch",
+                    "status_clear_after_secs": 1800
+                },
+                "nonce": "p-2"
+            })
+        );
+        assert_eq!(
+            read(update_presence(None, Some(None), None, "p-3")),
+            json!({ "op": 6, "data": { "status_message": null }, "nonce": "p-3" })
+        );
+    }
+
+    /// A Ready as the backend serializes it, its nulls and empty strings included.
+    #[test]
+    fn a_ready_reads_as_the_calls_part_and_as_the_chats() {
+        let data = json!({
+            "clients": [
+                { "id": "1", "name": "alice", "avatar": "", "about": "hi", "role_ids": [], "vanity": [] },
+                { "id": "2", "name": "bob", "avatar": "/files/avatars/2/b.png", "about": null, "role_ids": ["5"], "vanity": [] }
+            ],
+            "voice_states": [],
+            "channels": [
+                { "id": "10", "name": "Lobby", "description": "all", "channel_icon": "/files/icons/10/i.png", "type": "voice", "user_limit": null, "position": 0, "last_message_id": "900", "participant_ids": null, "overwrites": [], "parent_id": null, "owner_id": null, "root_message_id": null, "archived": false },
+                { "id": "20", "name": "dm", "description": null, "channel_icon": "", "type": "dm", "user_limit": null, "position": null, "last_message_id": null, "participant_ids": ["1", "2"], "overwrites": [], "parent_id": null, "owner_id": null, "root_message_id": null, "archived": false }
+            ],
+            "read_states": [
+                { "channel_id": "10", "last_acknowledged_message_id": "899" },
+                { "channel_id": "20", "last_acknowledged_message_id": null }
+            ],
+            "presences": [
+                { "client_id": "1", "status": "away", "status_message": "lunch", "status_expires_at": 1_800_000_000_000u64, "last_seen": null, "client_type": { "device": "desktop", "version": "0.1.8 (Linux)" } },
+                { "client_id": "2", "status": "offline", "status_message": null, "status_expires_at": null, "last_seen": 1_700_000_000_000u64, "client_type": { "device": "desktop", "version": "unknown" } }
+            ],
+            "streams": [],
+            "rings": [],
+            "rooms": []
+        });
+        let ready: Ready = serde_json::from_value(data.clone()).unwrap();
+        let away = &ready.presences[0];
+        assert_eq!(away.status, PresenceStatus::Away);
+        assert_eq!(away.status_message.as_deref(), Some("lunch"));
+        assert_eq!(away.status_expires_at, Some(1_800_000_000_000));
+        assert_eq!(away.last_seen, None);
+        assert_eq!(away.client_type.device, "desktop");
+        assert_eq!(away.client_type.version, "0.1.8 (Linux)");
+        assert_eq!(ready.presences[1].last_seen, Some(1_700_000_000_000));
+
+        let chat: ReadyChat = serde_json::from_value(data).unwrap();
+        let id = |text: &str| Snowflake::parse(text).unwrap();
+        assert_eq!(
+            chat.read_states,
+            [
+                ReadyReadState {
+                    channel_id: id("10"),
+                    last_acknowledged_message_id: Some(id("899")),
+                },
+                ReadyReadState {
+                    channel_id: id("20"),
+                    last_acknowledged_message_id: None,
+                },
+            ]
+        );
+        assert_eq!(chat.channels[0].last_message_id, Some(id("900")));
+        assert_eq!(chat.channels[0].description.as_deref(), Some("all"));
+        assert_eq!(chat.channels[0].channel_icon, "/files/icons/10/i.png");
+        assert_eq!(chat.channels[1].last_message_id, None);
+        assert_eq!(chat.channels[1].channel_icon, "");
+        assert_eq!(chat.clients[0].about.as_deref(), Some("hi"));
+        assert_eq!(chat.clients[1].about, None);
+    }
+
+    #[test]
+    fn what_a_server_leaves_out_reads_as_nothing() {
+        let presence: PresenceUpdate =
+            serde_json::from_value(json!({ "client_id": "1", "status": "online" })).unwrap();
+        assert_eq!(presence.status_message, None);
+        assert_eq!(presence.client_type, ClientType::default());
+        let chat: ReadyChat =
+            serde_json::from_value(json!({ "clients": [], "read_states": null })).unwrap();
+        assert_eq!(chat, ReadyChat::default());
+        let bare: ServerInfo = serde_json::from_value(json!({ "name": "Home" })).unwrap();
+        assert_eq!((bare.registration, bare.limits), (None, None));
+        let whole: ServerInfo = serde_json::from_value(json!({
+            "name": "Home",
+            "version": "1.2.3",
+            "registration": "invite",
+            "limits": { "attachment_bytes": 524_288_000 }
+        }))
+        .unwrap();
+        assert_eq!(whole.registration.as_deref(), Some("invite"));
+        assert_eq!(whole.limits.unwrap()["attachment_bytes"], 524_288_000);
+    }
+
+    #[test]
+    fn registering_leaves_the_invite_out_where_there_is_none() {
+        let mut request = RegisterRequest {
+            username: "ana",
+            password: "pw",
+            device_name: "desk",
+            invite: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({ "username": "ana", "password": "pw", "device_name": "desk" })
+        );
+        request.invite = Some("ABC");
+        assert_eq!(serde_json::to_value(&request).unwrap()["invite"], "ABC");
     }
 }

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::{App, Context, Entity, FocusHandle, Window, div, prelude::*, px};
 use pylon_client_state::{Action, Changed, ConfirmDialog};
 use pylon_ui::{
-    theme,
+    emoji_text, theme,
     widgets::{Button, ButtonSize, ButtonVariant, Modal},
 };
 
@@ -118,7 +118,7 @@ fn open_confirm_modal<V: 'static>(
                     .text_size(px(theme::TEXT_MD))
                     .line_height(theme::line_height_for(theme::TEXT_MD, 1.5))
                     .text_color(theme::text_2())
-                    .child(body_text.clone())
+                    .child(emoji_text(body_text.clone()))
                     .into_any_element()
             })
             .footer(move |_window, _cx| {

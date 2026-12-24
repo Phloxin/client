@@ -1,6 +1,6 @@
 // Active-call persistence for crash recovery (`client-active-call.json`).
 //
-// Written on a background executor whenever a call connects or mute, deafen, channel, or watched
+// Written by the thread that writes the other files, one after the other, whenever a call connects or mute, deafen, channel, or watched
 // tiles change; deleted when the call ends, on sign-out, or on a clean quit. Read by a restarted
 // worker to rejoin with the same mute/deafen/watched state, falling back to muted when unreadable.
 

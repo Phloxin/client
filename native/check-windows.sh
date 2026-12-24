@@ -84,7 +84,7 @@ echo "laptop: $(tr -d '\r\n' < "$TMP/host")"
 # skipping editor/agent metadata (.claude).
 tar -czhf "$TMP/native-src.tgz" -C "$ROOT" --exclude=.git --exclude=.claude --exclude=target --exclude-vcs-ignores \
   native/media-engine native/voice native/audio-capture-core native/client pylon-e2ee \
-  src/renderer/src/assets/soundpacks/tts || fail "packing the sources failed"
+  src/renderer/src/assets/soundpacks/tts resources/tray || fail "packing the sources failed"
 echo "packed $(du -h "$TMP/native-src.tgz" | cut -f1) of sources"
 
 for f in "$TMP/native-src.tgz" "$NATIVE/check.ps1" "$NATIVE/check-slow-tests.txt" "$NATIVE/check-known-warnings.txt"; do

@@ -5,10 +5,13 @@ edition = "2024"
 publish = false
 
 [dependencies]
+pylon-emoji = { path = "../pylon-emoji" }
 gpui = { path = "../vendor/gpui/crates/gpui", default-features = false, features = ["font-kit", "wayland"] }
 gpui_platform = { path = "../vendor/gpui/crates/gpui_platform", default-features = false, features = ["font-kit", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 tracing = "0.1"
+pylon-markdown = { path = "../pylon-markdown" }
+pylon-highlight = { path = "../pylon-highlight" }
 
 [dev-dependencies]
 gpui = { path = "../vendor/gpui/crates/gpui", default-features = false, features = ["font-kit", "wayland", "test-support"] }

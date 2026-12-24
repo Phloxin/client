@@ -4,19 +4,34 @@
 // placeholder surface for unwatched, loading, refused/failed, and video-off states, with name
 // plates, focus-ring keyboard navigation, click/double-click, and right-click / Menu context menus.
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    App, Bounds, CursorStyle, ElementId, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, Pixels, RenderImage, SharedString, Window, canvas, div,
-    prelude::*, px, rgba,
+    App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, RenderImage, Rgba, SharedString, Window,
+    canvas, div, prelude::*, px, rgba,
 };
 use pylon_call_api::{TileKey, VideoSource};
-use pylon_client_state::{Action, OpenMenu, StageTile, TileVisualState};
-use pylon_ui::{Avatar, AvatarSize, Icon, avatar_initial, icon, theme, widgets::MenuAnchor};
-use pylon_video_layer::{ScaleFit, TileId, VideoLayerHandle};
+use pylon_client_state::{
+    Action, Changed, OpenMenu, StageTile, TileVisualState, debug::box_lines::Line,
+};
+use pylon_ui::{
+    Avatar, AvatarSize, Icon, avatar_initial, code_font, emoji_text, icon,
+    motion::{EASE, Glide, Moves, moves},
+    theme,
+    widgets::MenuAnchor,
+};
+use pylon_video_layer::{ScaleFit, TileId};
 
-use crate::{stage_hole::StageHoles, views::tile_menu::set_tile_menu_anchor};
+use crate::{
+    stage_hole::{Pictures, StageHoles},
+    views::{connection::ViewApp, tile_menu::set_tile_menu_anchor},
+};
 
 /// Action dispatch sink shared by `StageView`, `tile.rs`, and GPUI tests.
 pub type ActionSink = Rc<dyn Fn(Action, &mut App)>;
@@ -30,6 +45,49 @@ pub(crate) fn tile_element_id(key: &TileKey) -> String {
     format!("stage-tile-{}-{kind}", key.client.as_str())
 }
 
+/// How long what lies over a picture takes to come and to go.
+pub(super) const FADE: Duration = Duration::from_millis(150);
+
+/// Aims `glide` at being there or not, and tells how opaque that is now and whether it changes.
+pub(super) fn fade(glide: &mut Glide, there: bool, cx: &App) -> (f32, bool) {
+    let now = cx.background_executor().now();
+    let to = if there { 1.0 } else { 0.0 };
+    if moves(Moves::Always, cx) {
+        glide.aim(to, now, FADE, EASE);
+    } else {
+        *glide = Glide::resting(to);
+    }
+    glide.at(now, FADE, EASE)
+}
+
+/// Whether the pointer is over an element, for what fades in there.
+#[derive(Clone)]
+struct Pointed(Entity<(bool, Glide)>);
+
+impl Pointed {
+    fn at(id: String, window: &mut Window, cx: &mut App) -> Self {
+        let id = SharedString::from(id);
+        Self(window.use_keyed_state(id, cx, |_, _| (false, Glide::resting(0.0))))
+    }
+
+    fn set(&self, over: bool, cx: &mut App) {
+        self.0.update(cx, |(pointed, _), cx| {
+            *pointed = over;
+            cx.notify();
+        });
+    }
+
+    fn opacity(&self, window: &mut Window, cx: &mut App) -> f32 {
+        let (opacity, moving) = self
+            .0
+            .update(cx, |(pointed, glide), cx| fade(glide, *pointed, cx));
+        if moving {
+            window.request_animation_frame();
+        }
+        opacity
+    }
+}
+
 /// Inputs required to render one video or placeholder tile.
 pub struct TileRenderSpec<'a> {
     pub tile: &'a StageTile,
@@ -39,9 +97,10 @@ pub struct TileRenderSpec<'a> {
     pub is_strip: bool,
     pub is_focused: bool,
     pub is_fullscreen: bool,
-    pub chrome_visible: bool,
+    /// How opaque the stage's controls are; none while they are not there.
+    pub chrome: Option<f32>,
     pub focus_handle: FocusHandle,
-    pub layer: Option<VideoLayerHandle>,
+    pub layer: Option<Rc<dyn Pictures>>,
     pub avatar: Option<Arc<RenderImage>>,
     pub holes: &'a StageHoles,
     pub on_action: ActionSink,
@@ -78,7 +137,11 @@ fn render_placeholder_avatar(
 }
 
 /// Renders a single stage tile (focused main tile, uniform grid tile, or strip thumbnail).
-pub fn render_tile(spec: TileRenderSpec<'_>, _window: &Window) -> impl IntoElement {
+pub fn render_tile(
+    spec: TileRenderSpec<'_>,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
     let TileRenderSpec {
         tile,
         tile_id,
@@ -87,7 +150,7 @@ pub fn render_tile(spec: TileRenderSpec<'_>, _window: &Window) -> impl IntoEleme
         is_strip,
         is_focused,
         is_fullscreen,
-        chrome_visible,
+        chrome,
         focus_handle,
         layer,
         avatar,
@@ -215,16 +278,20 @@ pub fn render_tile(spec: TileRenderSpec<'_>, _window: &Window) -> impl IntoEleme
 
         let placeholder_body = match &tile.visual {
             TileVisualState::Unwatched => {
+                let play_id = format!("{}-play", tile_element_id(&key));
+                let pointed = Pointed::at(format!("{play_id}-pointed"), window, cx);
+                let shown = pointed.opacity(window, cx);
                 let play_btn = div()
+                    .debug_selector({
+                        let play_id = play_id.clone();
+                        move || play_id.clone()
+                    })
                     .absolute()
                     .size(px(play_size))
                     .rounded_full()
                     .flex_none()
-                    .bg(gpui::rgba(0x00000073))
-                    .opacity(0.0)
-                    .group_hover("unwatched-tile", |s| {
-                        s.opacity(1.0).bg(gpui::rgba(0x0000009e))
-                    })
+                    .bg(gpui::rgba(0x0000009e))
+                    .opacity(shown)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -234,8 +301,9 @@ pub fn render_tile(spec: TileRenderSpec<'_>, _window: &Window) -> impl IntoEleme
                         gpui::rgb(0xffffff),
                     ));
                 div()
+                    .id(ElementId::Name(SharedString::from(play_id)))
+                    .on_hover(move |over, _, cx| pointed.set(*over, cx))
                     .size_full()
-                    .group("unwatched-tile")
                     .flex()
                     .items_center()
                     .justify_center()
@@ -367,13 +435,13 @@ pub fn render_tile(spec: TileRenderSpec<'_>, _window: &Window) -> impl IntoEleme
     //   overlay chrome visibility so fullscreen playback stays unobstructed while idle.
     // - Outside fullscreen, focused tiles show their plate top-left (paired with the top-right
     //   viewer badge) while grid and strip tiles show their plate bottom-left.
-    let show_plate = if is_fullscreen {
-        is_focused && !is_strip && chrome_visible
+    let plate_opacity = if is_fullscreen {
+        chrome.filter(|_| is_focused && !is_strip)
     } else {
-        true
+        Some(1.0)
     };
 
-    if show_plate {
+    if let Some(opacity) = plate_opacity {
         let plate_id = format!("{}-plate", tile_element_id(&key));
         let plate_debug = plate_id.clone();
         let is_top_plate = is_focused && !is_strip;
@@ -381,6 +449,7 @@ pub fn render_tile(spec: TileRenderSpec<'_>, _window: &Window) -> impl IntoEleme
             .id(ElementId::Name(SharedString::from(plate_id)))
             .debug_selector(move || plate_debug.clone())
             .absolute()
+            .opacity(opacity)
             .when(is_top_plate, |el| {
                 el.left(px(theme::SPACE_3)).top(px(theme::SPACE_3))
             })
@@ -408,7 +477,7 @@ pub fn render_tile(spec: TileRenderSpec<'_>, _window: &Window) -> impl IntoEleme
                     }))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
-                    .child(tile.name.clone()),
+                    .child(emoji_text(tile.name.clone())),
             )
             .when(tile.audio_muted, |el| {
                 el.child(icon(Icon::VolumeOff, px(12.0), theme::danger()))
@@ -416,7 +485,157 @@ pub fn render_tile(spec: TileRenderSpec<'_>, _window: &Window) -> impl IntoEleme
         container = container.child(plate);
     }
 
+    if !is_strip && tile.watched {
+        container = container.child(DebugBox {
+            key,
+            under_plate: is_focused,
+        });
+    }
+
     container
+}
+
+/// Whose figures the boxes on the tiles show. Without it no tile has one.
+#[derive(Clone)]
+pub(crate) struct DebugBoxes(pub(crate) ViewApp);
+
+impl gpui::Global for DebugBoxes {}
+
+/// The box with a stream's figures in the corner of its tile, while the setting has it. It is a view
+/// of its own, so that the figures of every second draw it anew by themselves.
+#[derive(IntoElement)]
+struct DebugBox {
+    key: TileKey,
+    /// The focused tile's name has the corner: the box goes under it.
+    under_plate: bool,
+}
+
+impl RenderOnce for DebugBox {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(DebugBoxes(app)) = cx.try_global::<DebugBoxes>().cloned() else {
+            return div().into_any_element();
+        };
+        let key = self.key;
+        let id = format!("{}-debug", tile_element_id(&key));
+        let view = window.use_keyed_state(SharedString::from(id), cx, |_, cx| {
+            DebugBoxView::new(app, key, cx)
+        });
+        div()
+            .absolute()
+            .left(px(theme::SPACE_3))
+            .top(px(if self.under_plate {
+                54.0
+            } else {
+                theme::SPACE_3
+            }))
+            .right(px(theme::SPACE_3))
+            .flex()
+            .child(view)
+            .into_any_element()
+    }
+}
+
+const DEBUG_LABEL: u32 = 0xffffff9e;
+
+/// Darker than the plate of a name: its words are small, half of them grey, and a white picture
+/// under the box must not take them away.
+fn debug_ground() -> Rgba {
+    Rgba {
+        a: 0.9,
+        ..theme::plate()
+    }
+}
+
+struct DebugBoxView {
+    app: ViewApp,
+    key: TileKey,
+}
+
+impl DebugBoxView {
+    fn new(app: ViewApp, key: TileKey, cx: &mut Context<Self>) -> Self {
+        app.subscribe(cx, |_, changed, cx| {
+            if changed.intersects(Changed::DEBUG | Changed::SETTINGS) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self { app, key }
+    }
+}
+
+impl Render for DebugBoxView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lines = self.app.read_model(cx, |m| {
+            let tiles = m.stage_tiles(Instant::now());
+            let tile = tiles.iter().find(|tile| tile.key == self.key)?;
+            m.debug_box(tile)
+        });
+        let Some(lines) = lines else {
+            return div().into_any_element();
+        };
+        let name = format!("{}-debug", tile_element_id(&self.key));
+        // White on a dark ground in every theme: it lies over a picture.
+        let label = |line: &Line| div().text_color(rgba(DEBUG_LABEL)).child(line.label);
+        let labels = lines.iter().map(label);
+        div()
+            .debug_selector(move || name.clone())
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(6.0))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(debug_ground())
+            .flex()
+            .gap(px(10.0))
+            .font(code_font(cx))
+            .text_size(px(theme::TEXT_XS))
+            .line_height(px(theme::TEXT_XS * 1.35))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .children(labels),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .children(lines.iter().map(render_debug_value)),
+            )
+            .into_any_element()
+    }
+}
+
+/// A line's value, amber when it is worth a look, with whether the graphics card codes the stream.
+fn render_debug_value(line: &Line) -> impl IntoElement + use<> {
+    const AMBER: u32 = 0xfbbf24;
+    const GREEN: u32 = 0x4ade80;
+    let chip = line.hardware.map(|hardware| {
+        let (text, color) = if hardware {
+            ("HW", GREEN)
+        } else {
+            ("SW", AMBER)
+        };
+        div()
+            .flex_none()
+            .px(px(4.0))
+            .rounded(px(3.0))
+            .bg(rgba(0xffffff1f))
+            .text_size(px(10.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(gpui::rgb(color))
+            .child(text)
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_color(gpui::rgb(if line.warns { AMBER } else { 0xffffff }))
+        .child(div().min_w_0().truncate().child(line.value.clone()))
+        .children(chip)
 }
 
 #[cfg(test)]
@@ -440,7 +659,7 @@ mod tests {
     }
 
     impl Render for TileHarness {
-        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let actions = Rc::clone(&self.actions);
             let on_action: ActionSink = Rc::new(move |action, _| {
                 actions.borrow_mut().push(action);
@@ -454,7 +673,7 @@ mod tests {
                     is_strip: self.is_strip,
                     is_focused: self.is_focused,
                     is_fullscreen: self.is_fullscreen,
-                    chrome_visible: self.chrome_visible,
+                    chrome: self.chrome_visible.then_some(1.0),
                     focus_handle: self.focus_handle.clone(),
                     layer: None,
                     avatar: None,
@@ -462,6 +681,7 @@ mod tests {
                     on_action,
                 },
                 window,
+                cx,
             ))
         }
     }
@@ -593,5 +813,156 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("stage-tile-2-screen-plate").is_some());
+    }
+
+    /// The box of a tile that is watched and in the main area, over a preset that has figures.
+    #[gpui::test]
+    fn a_tile_has_the_box_while_the_setting_is_on_and_never_in_the_strip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{fixture::apply_fixture, views::connection::test_store::TestAppStore};
+        use pylon_call_api::ClientEvent;
+
+        let now = Instant::now();
+        let mut store = TestAppStore::new();
+        apply_fixture(&mut store.model, "connection-info", now, 1_700_000_000_000).unwrap();
+        let mut settings = (*store.model.core.settings).clone();
+        settings.video.debug_info = true;
+        let _ = store
+            .model
+            .event(ClientEvent::Settings(Arc::new(settings)), now);
+        let tile = store.model.stage_tiles(now);
+        let tile = tile.into_iter().find(|tile| tile.name == "mia").unwrap();
+        let name = format!("{}-debug", tile_element_id(&tile.key)).leak();
+        let store = cx.new(|_| store);
+        cx.set_global(DebugBoxes(ViewApp::Test(store.clone())));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            window.resize(size(px(600.0), px(400.0)));
+            TileHarness {
+                tile,
+                is_strip: false,
+                is_focused: false,
+                is_fullscreen: false,
+                chrome_visible: true,
+                focus_handle: cx.focus_handle(),
+                holes: StageHoles::new(),
+                actions: Rc::default(),
+            }
+        });
+        cx.run_until_parked();
+        let place = cx.debug_bounds("stage-tile-2-screen").unwrap();
+        let free = cx.debug_bounds(name).unwrap();
+        assert_eq!(free.top() - place.top(), px(theme::SPACE_3 + 1.0));
+
+        // Under the name of the focused tile.
+        let change = |change: fn(&mut TileHarness), cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |harness, cx| {
+                change(harness);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        change(|harness| harness.is_focused = true, cx);
+        let under = cx.debug_bounds(name).unwrap();
+        let plate = cx.debug_bounds("stage-tile-2-screen-plate").unwrap();
+        assert!(under.top() > plate.bottom());
+
+        // Off, and on again, without the tile being drawn anew by its own view.
+        for on in [false, true] {
+            store.update(cx, |store, cx| {
+                let mut settings = (*store.model.core.settings).clone();
+                settings.video.debug_info = on;
+                store.event(ClientEvent::Settings(Arc::new(settings)), cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds(name).is_some(), on);
+        }
+        change(|harness| harness.is_strip = true, cx);
+        assert!(cx.debug_bounds(name).is_none());
+    }
+
+    /// `over` laid over `under`, which nothing shines through.
+    fn blend(over: Rgba, under: Rgba) -> Rgba {
+        let mix = |over_: f32, under: f32| over_ * over.a + under * (1.0 - over.a);
+        Rgba {
+            r: mix(over.r, under.r),
+            g: mix(over.g, under.g),
+            b: mix(over.b, under.b),
+            a: 1.0,
+        }
+    }
+
+    /// How well two colours are told apart, as the web's rules for readable text count it: 1 to 21.
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let light = |color: Rgba| {
+            let [r, g, b] = [color.r, color.g, color.b].map(|part| {
+                if part <= 0.04045 {
+                    part / 12.92
+                } else {
+                    ((part + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn the_words_of_the_figures_can_be_read_over_a_white_and_a_black_picture() {
+        for picture in [0xffffff, 0x808080, 0x000000].map(gpui::rgb) {
+            let ground = blend(debug_ground(), picture);
+            for word in [DEBUG_LABEL, 0xffffffff, 0xfbbf24ff, 0x4ade80ff] {
+                let word = blend(rgba(word), ground);
+                let told = contrast(word, ground);
+                assert!(told >= 7.0, "{word:?} on {ground:?}: {told}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn the_box_of_figures_has_its_dark_ground_under_all_of_it(cx: &mut gpui::TestAppContext) {
+        use crate::{fixture::apply_fixture, views::connection::test_store::TestAppStore};
+
+        let now = Instant::now();
+        let mut store = TestAppStore::new();
+        apply_fixture(&mut store.model, "debug-box", now, 1_700_000_000_000).unwrap();
+        let tiles = store.model.stage_tiles(now);
+        let tile = tiles.into_iter().find(|tile| tile.name == "mia").unwrap();
+        let name = format!("{}-debug", tile_element_id(&tile.key)).leak();
+        let store = cx.new(|_| store);
+        cx.set_global(DebugBoxes(ViewApp::Test(store)));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            window.resize(size(px(600.0), px(400.0)));
+            TileHarness {
+                tile,
+                is_strip: false,
+                is_focused: true,
+                is_fullscreen: false,
+                chrome_visible: true,
+                focus_handle: cx.focus_handle(),
+                holes: StageHoles::new(),
+                actions: Rc::default(),
+            }
+        });
+        cx.run_until_parked();
+        let shown = cx.debug_bounds(name).expect("the box");
+        let grounds = cx.update(|window, _| {
+            let scale = window.scale_factor();
+            let ground = gpui::Background::from(debug_ground());
+            let quads = window.painted_quads().into_iter();
+            quads
+                .filter(|quad| quad.background == ground)
+                .map(|quad| quad.bounds.map(|at| at.0 / scale))
+                .collect::<Vec<_>>()
+        });
+        let covers = |ground: &Bounds<f32>| {
+            let off = |a: Pixels, b: f32| (f32::from(a) - b).abs();
+            off(shown.left(), ground.origin.x) < 1.0
+                && off(shown.top(), ground.origin.y) < 1.0
+                && off(shown.size.width, ground.size.width) < 1.0
+                && off(shown.size.height, ground.size.height) < 1.0
+        };
+        assert!(grounds.iter().any(covers), "{shown:?} {grounds:?}");
     }
 }

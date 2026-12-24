@@ -134,10 +134,10 @@ fn mute_and_deafen_toggles_play_pinned_cues_even_while_deafened() {
 }
 
 #[test]
-fn call_sounds_off_silences_all_cues_including_pinned_ones() {
+fn a_file_from_when_one_switch_silenced_every_sound_silences_all_cues_including_pinned_ones() {
     let mut h = Harness::new();
-    let mut settings = NativeSettings::default();
-    settings.sounds.on = false;
+    let settings: NativeSettings =
+        serde_json::from_str(r#"{ "sounds": { "on": false } }"#).unwrap();
     h.event(ClientEvent::Settings(Arc::new(settings)));
 
     let out = h.sign_in_online(id(1), "example.com");

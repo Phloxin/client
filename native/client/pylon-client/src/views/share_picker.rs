@@ -31,7 +31,7 @@ use pylon_call_api::{
 };
 use pylon_client_state::{Action, Changed, ClientModel, SharePickerTab};
 use pylon_ui::{
-    Icon, theme,
+    Icon, emoji_text, theme,
     widgets::{
         Button, ButtonSize, ButtonVariant, Modal, SegmentedChoice, SegmentedOption, Select,
         SelectOption,
@@ -1148,14 +1148,14 @@ fn render_sound_apps_list(
                                     })
                                     .text_color(theme::text())
                                     .whitespace_nowrap()
-                                    .child(app.name.clone()),
+                                    .child(emoji_text(app.name.clone())),
                             )
                             .children(app.binary.as_ref().map(|bin| {
                                 div()
                                     .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_3())
                                     .whitespace_nowrap()
-                                    .child(bin.clone())
+                                    .child(emoji_text(bin.clone()))
                             })),
                     )
             });
@@ -1441,7 +1441,7 @@ fn render_windows_source_section(
                                             })
                                             .whitespace_nowrap()
                                             .overflow_hidden()
-                                            .child(src_title),
+                                            .child(emoji_text(src_title)),
                                     ),
                             )
                             .into_any_element()
@@ -1628,6 +1628,7 @@ mod tests {
                     name: "General".into(),
                     kind: ChannelKind::Voice,
                     participants: Vec::new(),
+                    icon: None,
                 }],
                 clients: BTreeMap::new(),
                 voice: BTreeMap::new(),

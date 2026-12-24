@@ -1,7 +1,8 @@
 // libavcodec's Quick Sync (`h264_qsv`) or NVENC (`h264_nvenc`) H264 encoder, or AMD's (`h264_amf`,
 // `av1_amf`), behind our own D3D11 video processor. Sizes are limited as on Linux.
 //
-// AMD's has never run: it is used only where `PYLON_MEDIA_AMF` asks for it (device.rs).
+// AMD's H264 encoder is on by default; AV1 stays opt-in (`PYLON_MEDIA_AMF=av1`) because RDNA 3
+// codes 1080 lines as 1082 without a 1080-line crop.
 
 use std::{ptr, sync::Arc, time::Instant};
 
@@ -16,7 +17,7 @@ use super::{
 use crate::{
     Error, VideoCodec,
     video::{
-        EncoderConfig, FrameEncoder, Packet, Preview, buffer_bits,
+        EncoderConfig, EncoderInfo, FrameEncoder, Packet, Preview, buffer_bits,
         ffi::{self, Buffer, Codec, Frame, Options, check},
         preview::PreviewWorker,
         sizing::{EncodeLimits, Resizes, encoded_size},
@@ -636,6 +637,10 @@ impl FrameEncoder for D3d11Encoder {
         }
         self.preview.as_ref().is_some_and(|worker| worker.offer(PreviewFrame { frame: Frame(frame), width, height }))
     }
+
+    fn info(&self) -> Option<EncoderInfo> {
+        Some(EncoderInfo { name: self.name(), hardware: true })
+    }
 }
 
 impl D3d11Encoder {
@@ -662,6 +667,8 @@ impl D3d11Encoder {
         // SAFETY: frames are owned by guards, the codec lives in self.
         unsafe {
             // The frame rate stays: one frame in `divisor` gets `divisor` times the budget.
+            // Keeping `framerate` fixed on the open encoder also avoids an extra IDR on `h264_amf`,
+            // which emits a key frame when its framerate property changes dynamically.
             let given = bitrate.saturating_mul(u64::from(divisor.max(1)));
             if open.bitrate != given {
                 // Changed on the open encoder with the next frame, no key frame.
@@ -671,7 +678,7 @@ impl D3d11Encoder {
             }
             // NVENC's buffer (and AMF's) follows the bitrate asked for, not the one given: with a divisor
             // the encoder's clock runs `divisor` times fast, and a quarter of the asked bitrate is
-            // 250 ms of real time. Never run (no NVENC hardware to try it on yet).
+            // 250 ms of real time.
             if self.backend != Backend::QuickSync {
                 let buffer = buffer_bits(bitrate);
                 if (*open.codec.0).rc_buffer_size != buffer {

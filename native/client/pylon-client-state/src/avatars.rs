@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use pylon_call_api::{ClientCommand, ClientId, Directory};
+use pylon_call_api::{ChannelId, ClientCommand, ClientId, Directory};
 
 /// Cached avatar image bytes, deduplicated by source string, with request tracking so each
 /// `(client, source)` pair is fetched at most once while active.
@@ -9,6 +9,8 @@ use pylon_call_api::{ClientCommand, ClientId, Directory};
 pub struct AvatarStore {
     bytes_by_source: BTreeMap<String, Arc<[u8]>>,
     client_source: BTreeMap<ClientId, String>,
+    /// The channels' own icons, which are fetched and held like people's pictures.
+    channel_source: BTreeSet<(ChannelId, String)>,
     requested: BTreeSet<(ClientId, String)>,
 }
 
@@ -19,8 +21,9 @@ impl AvatarStore {
 
     /// Reconciles the store with a new directory snapshot.
     ///
-    /// Evicts sources that no remaining client references and returns `FetchAvatar` commands for
-    /// each `(client, source)` pair not yet requested or loaded.
+    /// Evicts sources that no remaining client or channel references and returns `FetchAvatar`
+    /// commands for each `(client, source)` pair not yet requested or loaded. For the icon of a
+    /// channel the channel's id stands in the client's place.
     pub fn sync_directory(&mut self, directory: &Directory) -> Vec<ClientCommand> {
         let mut next_client_source: BTreeMap<ClientId, String> = BTreeMap::new();
         let mut active_sources: BTreeSet<String> = BTreeSet::new();
@@ -35,11 +38,20 @@ impl AvatarStore {
             }
         }
 
+        let mut next_channel_source = BTreeSet::new();
+        for channel in &directory.channels {
+            if let Some(source) = channel.icon.as_deref()
+                && !source.is_empty()
+            {
+                active_sources.insert(source.to_owned());
+                next_channel_source.insert((channel.id.clone(), source.to_owned()));
+            }
+        }
+
         // Drop request records for clients whose avatar changed, cleared, or left the directory.
-        self.requested.retain(|(client, source)| {
-            next_client_source
-                .get(client)
-                .is_some_and(|current| current == source)
+        self.requested.retain(|asked| {
+            next_client_source.get(&asked.0) == Some(&asked.1)
+                || next_channel_source.contains(asked)
         });
 
         // Drop cached bytes for sources no client references any longer.
@@ -47,7 +59,8 @@ impl AvatarStore {
             .retain(|source, _| active_sources.contains(source));
 
         let mut commands = Vec::new();
-        for (client, source) in &next_client_source {
+        let of_channels = next_channel_source.iter().map(|(id, source)| (id, source));
+        for (client, source) in next_client_source.iter().chain(of_channels) {
             let key = (client.clone(), source.clone());
             if self.bytes_by_source.contains_key(source) {
                 self.requested.insert(key);
@@ -62,10 +75,11 @@ impl AvatarStore {
         }
 
         self.client_source = next_client_source;
+        self.channel_source = next_channel_source;
         commands
     }
 
-    /// Stores fetched avatar bytes if any current client still references `source`.
+    /// Stores fetched avatar bytes if any current client or channel still references `source`.
     /// Returns `true` if the cache was updated or the response matches a tracked source.
     pub fn apply_avatar(
         &mut self,
@@ -73,7 +87,9 @@ impl AvatarStore {
         source: String,
         bytes: Option<Arc<[u8]>>,
     ) -> bool {
-        let still_referenced = self.client_source.values().any(|active| active == &source);
+        let mut active = (self.client_source.values())
+            .chain(self.channel_source.iter().map(|(_, source)| source));
+        let still_referenced = active.any(|active| active == &source);
         if !still_referenced {
             return false;
         }
@@ -88,6 +104,7 @@ impl AvatarStore {
     pub fn clear(&mut self) {
         self.bytes_by_source.clear();
         self.client_source.clear();
+        self.channel_source.clear();
         self.requested.clear();
     }
 

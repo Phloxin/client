@@ -9,6 +9,7 @@ mod app;
 mod call_file;
 mod cli;
 mod fixture;
+mod place;
 mod root;
 mod stage_hole;
 mod views;
@@ -25,34 +26,33 @@ use std::{
     time::Duration,
 };
 
-use gpui::{
-    App, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
-    prelude::*, px, size,
-};
+use gpui::{App, Bounds, WindowBounds, WindowDecorations, WindowOptions, prelude::*, px, size};
 use pylon_client_host::{
     crash::{install_panic_hook, resolve_data_dir, unbiased_now_ms},
     heartbeat::{HEARTBEAT_INTERVAL, HeartbeatWriter, WorkerPulse},
-    instance::{InstanceError, InstanceLock},
+    instance::{InstanceError, InstanceLock, SecondStart, hand_off},
     layer_glue::WindowHandles,
     log_file::RotatingLogWriter,
     program::{APP_ID, Program},
     supervisor,
 };
+use pylon_ui::theme;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing_subscriber::EnvFilter;
 
 use crate::{
-    app::{AppStart, ClientApp, ControlCommand},
+    app::{AppStart, ClientApp, ControlCommand, SeeThroughChange},
     cli::{Cli, ParseOutcome, ProcessRole},
     root::{AlreadyRunningView, FrameStats, RootView},
 };
 
 const PROGRAM: Program = Program::CLIENT;
-const DEFAULT_WIDTH: f32 = 1280.0;
-const DEFAULT_HEIGHT: f32 = 800.0;
-const MIN_WIDTH: f32 = 720.0;
-const MIN_HEIGHT: f32 = 480.0;
+const MIN_WIDTH: f32 = 800.0;
+const MIN_HEIGHT: f32 = 500.0;
+/// With `--test-hooks`, `restart` in it has a solid window become see-through only at the next start,
+/// as on Windows, and `at-once` when that is chosen, as on Linux.
+const SEE_THROUGH_VAR: &str = "PYLON_CLIENT_SEE_THROUGH_CHANGE";
 const LAST_HEARTBEAT_WAIT: Duration = Duration::from_millis(250);
 const LIVE_STATS_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -82,7 +82,14 @@ fn main() -> ExitCode {
         let _lock = match InstanceLock::try_acquire(&data_dir) {
             Ok(lock) => lock,
             Err(InstanceError::AlreadyRunning) => {
-                return launch_already_running_window(&data_dir, cli.stay);
+                // The window there comes forward, with the invite this start may have been given.
+                return match hand_off(&data_dir, &SecondStart::new(raw_args)) {
+                    Ok(_) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("{}: {err}", PROGRAM.name);
+                        launch_already_running_window(&data_dir, cli.stay)
+                    }
+                };
             }
             Err(err) => {
                 eprintln!("{} supervisor: {err}", PROGRAM.name);
@@ -97,6 +104,12 @@ fn main() -> ExitCode {
     pylon_media::memory::return_large_blocks_to_the_system();
 
     if cli.already_running {
+        let saved = app::load_settings(&data_dir.join("settings.json"));
+        // The small window is solid: nothing of it is made to be seen through.
+        theme::set_look(theme::Look {
+            opacity: None,
+            ..app::look_of(&saved.appearance)
+        });
         run_already_running_window(cli.stay);
         return ExitCode::SUCCESS;
     }
@@ -236,11 +249,29 @@ fn run_worker(cli: Cli, data_dir: std::path::PathBuf, pipe_token: Option<String>
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)), cx);
+            // The name Windows shows on notifications, before the first window.
+            #[cfg(windows)]
+            cx.set_app_identity(APP_ID, "Pylon");
+
+            if cli.test_hooks {
+                match std::env::var(SEE_THROUGH_VAR).as_deref() {
+                    Ok("restart") => app::set_see_through_change(SeeThroughChange::AtRestart),
+                    Ok("at-once") => app::set_see_through_change(SeeThroughChange::AtOnce),
+                    _ => {}
+                }
+            }
+            let saved = cli
+                .fixture
+                .is_none()
+                .then(|| app::load_settings(&data_dir.join("settings.json")));
+            // The first frame is drawn in it already.
+            let look = saved.as_ref().map(|saved| app::look_of(&saved.appearance));
+            let look = look.unwrap_or_default();
+            theme::set_look(look);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(place::to_open_at(saved.as_ref(), cx)),
                 window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: app::behind(&look),
                 window_decorations: Some(WindowDecorations::Server),
                 app_id: Some(APP_ID.to_string()),
                 inactive_frame_interval: None,
@@ -259,6 +290,7 @@ fn run_worker(cli: Cli, data_dir: std::path::PathBuf, pipe_token: Option<String>
 
             let handle = cx.open_window(options, move |window, cx| {
                 let handles = WindowHandles::of(window);
+                window.set_window_title(pylon_client_state::APP_TITLE);
                 let app = cx.new(|cx| {
                     ClientApp::start(
                         AppStart {
@@ -269,6 +301,7 @@ fn run_worker(cli: Cli, data_dir: std::path::PathBuf, pipe_token: Option<String>
                             pulse: pulse_win,
                             exit_code: exit_win,
                             handles,
+                            window: window.window_handle(),
                         },
                         cx,
                     )
@@ -277,9 +310,18 @@ fn run_worker(cli: Cli, data_dir: std::path::PathBuf, pipe_token: Option<String>
                 // Forward OS wake notifications to the core so sockets and media recover immediately.
                 let wake_app = app.downgrade();
                 cx.on_system_wake(move |cx| {
-                    let _ = wake_app.update(cx, |app, _| app.notify_system_wake());
+                    let _ = wake_app.update(cx, |app, cx| app.notify_system_wake(cx));
                 })
                 .detach();
+
+                app.update(cx, |_, cx| {
+                    cx.observe_window_bounds(window, |app, window, cx| {
+                        app.window_moved(place::of(window), cx);
+                    })
+                    .detach();
+                    cx.observe_keystrokes(|app, _, _, _| app.input_seen())
+                        .detach();
+                });
 
                 // Last-chance teardown hook for Windows `WM_ENDSESSION` and direct app quits.
                 let quit_app = app.downgrade();

@@ -327,6 +327,8 @@ fn rename_corrupt_file(path: &Path) -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use pylon_call_api::{Cue, NotificationRow, SoundState};
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -399,6 +401,39 @@ mod tests {
         store.flush();
         let loaded = NativeSettings::load(&path).unwrap();
         assert!((loaded.sounds.volume - 0.8).abs() < 1e-4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_old_switch_for_every_sound_turns_the_rows_off_once_and_is_gone_from_the_next_write() {
+        let joined = NotificationRow::Sound(Cue::SomeoneJoined);
+        let poked = NotificationRow::Sound(Cue::Poked);
+        let dir = temp_dir("sound-switch");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            r#"{ "version": 1, "sounds": { "on": false, "volume": 0.25 } }"#,
+        )
+        .unwrap();
+
+        let (store, notice) = SettingsStore::open(Some(path.clone()), None);
+        assert!(notice.is_none());
+        let read = store.snapshot();
+        assert_eq!(read.notifications.sound_state(joined), SoundState::Off);
+        assert_eq!(read.notifications.sound_state(poked), SoundState::Off);
+        assert_eq!(read.sounds.volume, 0.25);
+        store.update(|s| {
+            s.notifications.sounds.insert(joined, SoundState::On);
+        });
+        drop(store);
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["sounds"], serde_json::json!({ "volume": 0.25 }));
+
+        let (store, _) = SettingsStore::open(Some(path.clone()), None);
+        let read = store.snapshot();
+        assert_eq!(read.notifications.sound_state(joined), SoundState::On);
+        assert_eq!(read.notifications.sound_state(poked), SoundState::Off);
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 

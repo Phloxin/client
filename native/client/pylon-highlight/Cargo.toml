@@ -1,0 +1,9 @@
+[package]
+name = "pylon-highlight"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Syntax highlighting of code blocks and text files as token ranges. std only.
+
+[dependencies]

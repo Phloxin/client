@@ -2,10 +2,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use pylon_call_api::{
-    AccountState, CallPhase, ChannelId, ChannelKind, ClientCommand, ClientId, Cue, KeyAction,
-    Optimize, ShareSound, ShareState, TileKey, WatchState,
+    AccountState, CallPhase, ChannelId, ChannelKind, ClientCommand, ClientId, Cue,
+    InterfaceSettings, KeyAction, KeyCombo, Optimize, ShareSound, ShareState, TileKey, WatchState,
 };
 
+use crate::chat::layout::{AppShortcut, GroupTab};
+use crate::chat_state::LandOn;
+use crate::profile::{JOIN_WATCH_WAIT, PendingWatch};
 use crate::{
     Action, Changed, ClientModel, ConfirmAction, MoveTargetKind, Page, STAGE_CHROME_DURATION,
     SettingsTab, SharePickerState, SharePickerTab, call, keys, stream_view,
@@ -30,6 +33,7 @@ impl ClientModel {
                     && !password.expose().is_empty()
                     && matches!(self.core.account, AccountState::SignedOut(_))
                 {
+                    self.chat.signing_in = Some(user.clone());
                     commands.push(ClientCommand::SignIn {
                         server,
                         user,
@@ -52,6 +56,11 @@ impl ClientModel {
             Action::Quit => {
                 if !self.ui.quitting {
                     self.ui.quitting = true;
+                    self.keep_unsent(now);
+                    self.flush_files(now);
+                    for effect in self.chat.desktop.close_all() {
+                        self.chat.request_desktop(effect.into());
+                    }
                     commands.push(ClientCommand::Shutdown);
                     changed.insert(Changed::DOCK | Changed::BANNER);
                 }
@@ -70,21 +79,13 @@ impl ClientModel {
             }
             Action::SelectDm(ch) => {
                 self.leave_settings_if_open(changed, commands);
-                self.ui.selected_dm = Some(ch.clone());
-                self.ui.page = Page::CallPage(ch.clone());
-                self.ui.return_page = Page::CallPage(ch.clone());
-                if self.ui.missed_calls.remove(&ch).is_some() {
-                    changed.insert(Changed::SIDEBAR);
-                }
+                self.show_chat(ch.clone(), false);
+                self.ui.missed_calls.remove(&ch);
                 changed.insert(Changed::CALL_BAR | Changed::STAGE | Changed::SIDEBAR);
             }
             Action::SelectStage => {
                 self.leave_settings_if_open(changed, commands);
-                if matches!(self.core.account, AccountState::Online { .. }) {
-                    self.ui.page = Page::Stage;
-                    self.ui.return_page = Page::Stage;
-                    changed.insert(Changed::STAGE | Changed::CALL_BAR);
-                }
+                self.show_streams();
             }
             Action::ToggleChannelCollapsed(ch) => {
                 if !self.ui.collapsed_channels.remove(&ch) {
@@ -94,9 +95,10 @@ impl ClientModel {
             }
             Action::OpenSettings(tab) => {
                 if self.ui.page != Page::Settings {
-                    self.ui.return_page = self.ui.page.clone();
                     self.ui.page = Page::Settings;
-                    self.ui.open_menu = None;
+                    if self.ui.open_menu.take().is_some() {
+                        changed.insert(Changed::OVERLAY);
+                    }
                     changed.insert(Changed::SETTINGS | Changed::STAGE | Changed::DOCK);
                 }
                 if self.ui.settings_tab != tab {
@@ -109,6 +111,7 @@ impl ClientModel {
                 if self.ui.settings_tab != tab {
                     self.ui.settings_tab = tab;
                     self.ui.capturing_key = None;
+                    self.ui.capturing_shortcut = None;
                     changed.insert(Changed::SETTINGS);
                     self.sync_settings_audio_probes(changed, commands);
                 }
@@ -117,10 +120,14 @@ impl ClientModel {
                 self.leave_settings_if_open(changed, commands);
             }
             Action::JoinChannel(target) => {
-                self.request_join_channel(target, false, changed, commands);
+                self.request_join_channel(target.clone(), false, changed, commands);
+                self.keep_direct_tab(&target, commands);
             }
             Action::CallUser(target_client) => {
                 self.request_call_user(target_client, changed, commands);
+            }
+            Action::JoinAndWatch { channel, client } => {
+                self.request_join_and_watch(channel, client, false, now, changed, commands);
             }
             Action::LeaveCall => {
                 if self.can_leave_call() {
@@ -143,11 +150,9 @@ impl ClientModel {
             }
             Action::AnswerRing(channel) => {
                 self.ui.confirm = None;
-                self.ui.selected_dm = Some(channel.clone());
                 self.leave_settings_if_open(changed, commands);
-                self.ui.page = Page::CallPage(channel.clone());
-                self.ui.return_page = Page::CallPage(channel.clone());
-                self.ui.missed_calls.remove(&channel);
+                self.show_chat(channel.clone(), false);
+                self.answer_missed_call(&channel, changed);
                 self.request_join_channel(channel, true, changed, commands);
                 changed.insert(Changed::OVERLAY | Changed::CALL_BAR | Changed::STAGE);
             }
@@ -161,6 +166,7 @@ impl ClientModel {
                         .any(|r| r.channel == channel)
                 {
                     self.core.rings.incoming.retain(|r| r.channel != channel);
+                    self.ring_ended(&channel);
                     commands.push(ClientCommand::DeclineRing(channel));
                     changed.insert(Changed::OVERLAY | Changed::SIDEBAR);
                 }
@@ -198,7 +204,7 @@ impl ClientModel {
                 if self.all_tiles().contains(&tile) {
                     self.ensure_tile_watched(&tile, now, changed, commands);
                     self.ui.selected_tile = Some(tile);
-                    self.ui.want_fullscreen = !self.host.window.fullscreen;
+                    self.toggle_stage_only(changed);
                     changed.insert(Changed::STAGE);
                 }
             }
@@ -233,18 +239,7 @@ impl ClientModel {
             }
             Action::FocusClientStream(client) => {
                 if let Some(tile) = stream_view::preferred_tile_of(&self.all_tiles(), &client) {
-                    self.leave_settings_if_open(changed, commands);
-                    if let Some(ch) = self.active_channel().cloned() {
-                        if self.is_dm_channel(&ch) {
-                            self.ui.selected_dm = Some(ch.clone());
-                            self.ui.page = Page::CallPage(ch);
-                        } else {
-                            self.ui.page = Page::Stage;
-                        }
-                    }
-                    self.ensure_tile_watched(&tile, now, changed, commands);
-                    self.ui.selected_tile = Some(tile);
-                    changed.insert(Changed::STAGE | Changed::CALL_BAR);
+                    self.focus_stream(tile, now, changed, commands);
                 }
             }
             Action::ToggleStripCollapsed => {
@@ -271,7 +266,25 @@ impl ClientModel {
                 }
             }
             Action::ToggleFullscreen => {
-                self.ui.want_fullscreen = !self.host.window.fullscreen;
+                self.toggle_stage_only(changed);
+                changed.insert(Changed::STAGE);
+            }
+            Action::ToggleTheatre => self.toggle_theatre(changed),
+            Action::ZoomStream { closer, at } => {
+                self.zoom_stream(|zoom| zoom.stepped(closer, at), changed);
+            }
+            Action::MoveZoom { to } => {
+                self.zoom_stream(|zoom| zoom.moved_to(to.0, to.1), changed);
+            }
+            Action::ToggleWindowFullscreen => {
+                if self.ui.stage_only {
+                    // The stage alone has no window of its own to stay in.
+                    self.ui.stage_only = false;
+                    self.ui.want_fullscreen = false;
+                    changed.insert(Changed::TABS);
+                } else {
+                    self.ui.want_fullscreen = !self.host.window.fullscreen;
+                }
                 changed.insert(Changed::STAGE);
             }
             Action::ToggleShare => {
@@ -391,21 +404,34 @@ impl ClientModel {
                 sounds.clamp();
                 commands.push(ClientCommand::SetSounds(sounds));
             }
-            Action::SetInterface(mut iface) => {
-                iface.clamp();
-                let mut settings = (*self.core.settings).clone();
-                if settings.interface.sidebar_width != iface.sidebar_width {
-                    changed.insert(Changed::SIDEBAR);
+            Action::SetInterface(iface) => self.set_interface(iface, changed, commands),
+            Action::SetChat(chat) => commands.push(ClientCommand::SetChat(chat)),
+            Action::SetMotion(motion) => commands.push(ClientCommand::SetMotion(motion)),
+            Action::SetAppearance(mut appearance) => {
+                appearance.clamp();
+                commands.push(ClientCommand::SetAppearance(appearance));
+            }
+            Action::SetPlayer(mut player) => {
+                player.clamp();
+                commands.push(ClientCommand::SetPlayer(player));
+            }
+            Action::Admin(action) => self.act_on_admin(action, now),
+            Action::Poll(action) => self.act_on_poll(action, now),
+            Action::Debug(action) => self.act_on_debug(action, now),
+            Action::SetGeneral(mut general) => {
+                general.clamp();
+                commands.push(ClientCommand::SetGeneral(general));
+            }
+            Action::SetNotifications(notifications) => {
+                commands.push(ClientCommand::SetNotifications(notifications));
+            }
+            Action::SetShortcuts(shortcuts) => {
+                commands.push(ClientCommand::SetShortcuts(shortcuts));
+            }
+            Action::SetWindowBounds(bounds) => {
+                if self.core.settings.window_bounds != bounds {
+                    commands.push(ClientCommand::SetWindowBounds(bounds));
                 }
-                if settings.interface.call_bar_expanded != iface.call_bar_expanded {
-                    changed.insert(Changed::CALL_BAR);
-                }
-                if settings.interface != iface {
-                    settings.interface = iface.clone();
-                    self.core.settings = Arc::new(settings);
-                    changed.insert(Changed::SETTINGS);
-                }
-                commands.push(ClientCommand::SetInterface(iface));
             }
             Action::SetMicTest(on) => {
                 if self.ui.page == Page::Settings
@@ -462,16 +488,32 @@ impl ClientModel {
                     self.ui.capturing_key = None;
                 } else {
                     self.ui.capturing_key = Some(action);
+                    self.ui.capturing_shortcut = None;
                 }
                 changed.insert(Changed::SETTINGS);
             }
             Action::CancelKeyCapture => {
-                if self.ui.capturing_key.take().is_some() {
+                let shortcut = self.ui.capturing_shortcut.take().is_some();
+                if self.ui.capturing_key.take().is_some() || shortcut {
                     changed.insert(Changed::SETTINGS);
                 }
             }
+            Action::StartShortcutCapture(shortcut) => {
+                self.ui.capturing_key = None;
+                self.ui.capturing_shortcut =
+                    (self.ui.capturing_shortcut != Some(shortcut)).then_some(shortcut);
+                changed.insert(Changed::SETTINGS);
+            }
+            Action::ClearShortcut(shortcut) => {
+                self.ui.capturing_shortcut = None;
+                self.set_shortcut(shortcut, None, commands);
+                changed.insert(Changed::SETTINGS);
+            }
             Action::KeyCaptured(combo) => {
-                if let Some(action) = self.ui.capturing_key.take() {
+                if let Some(shortcut) = self.ui.capturing_shortcut.take() {
+                    self.set_shortcut(shortcut, Some(combo), commands);
+                    changed.insert(Changed::SETTINGS);
+                } else if let Some(action) = self.ui.capturing_key.take() {
                     let mut keys = self.core.settings.keys.clone();
                     match action {
                         KeyAction::Mute => keys.mute = Some(combo),
@@ -536,11 +578,12 @@ impl ClientModel {
                     changed.insert(Changed::OVERLAY);
                     match dialog.action {
                         ConfirmAction::Join(ch) => {
-                            self.request_join_channel(ch, true, changed, commands);
+                            self.request_join_channel(ch.clone(), true, changed, commands);
+                            self.keep_direct_tab(&ch, commands);
                         }
                         ConfirmAction::CallUser(client) => {
                             if self.is_link_connected() {
-                                commands.push(ClientCommand::CallUser(client));
+                                self.call_new_direct(client, commands);
                             }
                         }
                         ConfirmAction::SignOut => {
@@ -548,6 +591,25 @@ impl ClientModel {
                                 commands.push(ClientCommand::SignOut);
                             }
                         }
+                        ConfirmAction::JoinAndWatch(channel, client) => {
+                            self.request_join_and_watch(
+                                channel, client, true, now, changed, commands,
+                            );
+                        }
+                        ConfirmAction::DeleteMessage { channel, message } => {
+                            self.delete_message(channel, message);
+                        }
+                        ConfirmAction::DeleteFile { channel, file } => {
+                            self.delete_file(channel, file);
+                        }
+                        ConfirmAction::ClosePoll { channel, message } => {
+                            self.close_poll(channel, message);
+                        }
+                        ConfirmAction::RemovePollOption {
+                            channel,
+                            message,
+                            answer,
+                        } => self.remove_poll_option(channel, message, answer),
                     }
                 }
             }
@@ -567,8 +629,165 @@ impl ClientModel {
                 commands.push(ClientCommand::RestartVideo);
             }
             Action::Escape => {
-                self.handle_escape(now, changed, commands);
+                self.escape_layers(now);
             }
+
+            Action::Tabs(action) => self.act_on_tabs(action, now),
+            Action::Chat(action) => self.act_on_chat(action, now),
+            Action::OpenDirect(client) => self.open_direct(client),
+            Action::Files(action) => self.act_on_files(action, now),
+            Action::Me(action) => self.act_on_me(action, now),
+            Action::Servers(action) => self.act_on_servers(action, now),
+            Action::Desk(action) => self.act_on_desk(action, now),
+        }
+    }
+
+    /// The mark of a missed call goes from its row.
+    fn answer_missed_call(&mut self, channel: &ChannelId, changed: &mut Changed) {
+        if self.ui.missed_calls.remove(channel).is_some() {
+            changed.insert(Changed::SIDEBAR);
+        }
+    }
+
+    /// A DM's call that was just started or joined from its preview tab pins the tab.
+    fn keep_direct_tab(&mut self, channel: &ChannelId, commands: &[ClientCommand]) {
+        let joining = matches!(commands.last(), Some(ClientCommand::Join(to)) if to == channel);
+        if joining
+            && self.is_dm_channel(channel)
+            && let Some(tab) = self.front_chat_tab(channel)
+        {
+            let pinned = self.chat.layout.pin(tab);
+            self.chat.tabs(pinned);
+        }
+    }
+
+    /// Watches a stream and focuses it, with the stage brought to the front.
+    pub(crate) fn focus_stream(
+        &mut self,
+        tile: TileKey,
+        now: Instant,
+        changed: &mut Changed,
+        commands: &mut Vec<ClientCommand>,
+    ) {
+        self.leave_settings_if_open(changed, commands);
+        self.show_streams();
+        self.ensure_tile_watched(&tile, now, changed, commands);
+        self.ui.selected_tile = Some(tile);
+        changed.insert(Changed::STAGE | Changed::CALL_BAR);
+    }
+
+    /// Calls somebody with whom there is no DM yet; its chat comes to the front with the call.
+    fn call_new_direct(&mut self, client: ClientId, commands: &mut Vec<ClientCommand>) {
+        self.chat.land_on = Some(LandOn {
+            tab: GroupTab::Chat,
+            channel: None,
+            from: self.active_channel().cloned(),
+        });
+        commands.push(ClientCommand::CallUser(client));
+    }
+
+    fn request_join_and_watch(
+        &mut self,
+        channel: ChannelId,
+        client: ClientId,
+        skip_confirm: bool,
+        now: Instant,
+        changed: &mut Changed,
+        commands: &mut Vec<ClientCommand>,
+    ) {
+        if self.active_channel() == Some(&channel) {
+            if let Some(tile) = stream_view::preferred_tile_of(&self.all_tiles(), &client) {
+                self.focus_stream(tile, now, changed, commands);
+            }
+            return;
+        }
+        let before = commands.len();
+        self.request_join_channel(channel.clone(), skip_confirm, changed, commands);
+        if commands.len() > before {
+            self.chat.watch = Some(PendingWatch {
+                channel: channel.clone(),
+                client,
+                until: now + JOIN_WATCH_WAIT,
+                joining: false,
+            });
+            self.chat.land_on = Some(LandOn {
+                tab: GroupTab::Streams,
+                channel: Some(channel),
+                from: None,
+            });
+        } else if let Some(dialog) = &mut self.ui.confirm
+            && dialog.action == ConfirmAction::Join(channel.clone())
+        {
+            dialog.action = ConfirmAction::JoinAndWatch(channel, client);
+        }
+    }
+
+    pub(crate) fn set_interface(
+        &mut self,
+        mut iface: InterfaceSettings,
+        changed: &mut Changed,
+        commands: &mut Vec<ClientCommand>,
+    ) {
+        iface.clamp();
+        let mut settings = (*self.core.settings).clone();
+        if settings.interface.sidebar_width != iface.sidebar_width {
+            changed.insert(Changed::SIDEBAR);
+        }
+        if settings.interface.call_bar_expanded != iface.call_bar_expanded {
+            changed.insert(Changed::CALL_BAR);
+        }
+        if settings.interface != iface {
+            settings.interface = iface.clone();
+            self.core.settings = Arc::new(settings);
+            changed.insert(Changed::SETTINGS);
+        }
+        commands.push(ClientCommand::SetInterface(iface));
+    }
+
+    /// Keeps on disk whom we are signed in as, or that we are not: a session resumed after a crash
+    /// comes with nothing but its token.
+    pub(crate) fn keep_account(
+        &mut self,
+        server: &str,
+        user: &str,
+        commands: &mut Vec<ClientCommand>,
+    ) {
+        let held = &self.core.settings.interface;
+        if held.server == server && held.user == user {
+            return;
+        }
+        let iface = InterfaceSettings {
+            server: server.to_owned(),
+            user: user.to_owned(),
+            // That was the other account's.
+            away_for_idle: false,
+            ..held.clone()
+        };
+        // Both callers have everything drawn anew.
+        self.set_interface(iface, &mut Changed::default(), commands);
+    }
+
+    fn set_shortcut(
+        &mut self,
+        shortcut: AppShortcut,
+        combo: Option<KeyCombo>,
+        commands: &mut Vec<ClientCommand>,
+    ) {
+        let mut shortcuts = self.core.settings.shortcuts.clone();
+        let slot = match shortcut {
+            AppShortcut::NextTab => &mut shortcuts.next_tab,
+            AppShortcut::PreviousTab => &mut shortcuts.previous_tab,
+            AppShortcut::CloseTab => &mut shortcuts.close_tab,
+            AppShortcut::ReopenTab => &mut shortcuts.reopen_tab,
+            AppShortcut::Tab(index) => match shortcuts.tabs.get_mut(index) {
+                Some(slot) => slot,
+                None => return,
+            },
+            AppShortcut::LastTab => &mut shortcuts.last_tab,
+        };
+        if *slot != combo {
+            *slot = combo;
+            commands.push(ClientCommand::SetShortcuts(Box::new(shortcuts)));
         }
     }
 
@@ -740,11 +959,9 @@ impl ClientModel {
             .map(|c| c.id.clone());
 
         if let Some(dm_id) = existing_dm_id {
-            self.ui.selected_dm = Some(dm_id.clone());
             self.leave_settings_if_open(changed, commands);
-            self.ui.page = Page::CallPage(dm_id.clone());
-            self.ui.return_page = Page::CallPage(dm_id.clone());
-            self.ui.missed_calls.remove(&dm_id);
+            self.show_chat(dm_id.clone(), true);
+            self.answer_missed_call(&dm_id, changed);
             self.request_join_channel(dm_id, false, changed, commands);
             return;
         }
@@ -773,7 +990,7 @@ impl ClientModel {
             }
         }
 
-        commands.push(ClientCommand::CallUser(target_client));
+        self.call_new_direct(target_client, commands);
     }
 
     pub(crate) fn on_click_tile(
@@ -847,64 +1064,6 @@ impl ClientModel {
         }
     }
 
-    pub(crate) fn handle_escape(
-        &mut self,
-        now: Instant,
-        changed: &mut Changed,
-        commands: &mut Vec<ClientCommand>,
-    ) {
-        // 1. Key capture
-        if self.ui.capturing_key.take().is_some() {
-            changed.insert(Changed::SETTINGS);
-            return;
-        }
-        // 2. Menu or select
-        if self.ui.open_menu.take().is_some() {
-            if self.ui.stage_chrome_visible {
-                self.ui.stage_chrome_hide_at = Some(now + STAGE_CHROME_DURATION);
-            }
-            changed.insert(Changed::OVERLAY);
-            return;
-        }
-        // 3. Tooltip
-        if self.ui.active_tooltip.take().is_some() {
-            changed.insert(Changed::OVERLAY);
-            return;
-        }
-        // 4. Dialog (confirmation or share picker)
-        if self.ui.confirm.take().is_some() {
-            changed.insert(Changed::OVERLAY);
-            return;
-        }
-        if self.ui.share_picker.is_some() {
-            self.close_share_picker_if_open(changed, commands);
-            return;
-        }
-        // 5. Incoming call overlay
-        if !self.core.rings.incoming.is_empty() && !self.ui.hide_incoming_overlay {
-            self.ui.hide_incoming_overlay = true;
-            changed.insert(Changed::OVERLAY);
-            return;
-        }
-        // 6. Fullscreen
-        if self.host.window.fullscreen {
-            self.ui.want_fullscreen = false;
-            changed.insert(Changed::STAGE);
-            return;
-        }
-        // 7. Settings page
-        if self.ui.page == Page::Settings {
-            self.leave_settings_if_open(changed, commands);
-            return;
-        }
-        // 8. Focused tile (only when unfocusing changes what is shown)
-        let focus = self.focus_resolution();
-        if focus.can_unfocus {
-            self.ui.selected_tile = None;
-            changed.insert(Changed::STAGE);
-        }
-    }
-
     pub(crate) fn leave_settings_if_open(
         &mut self,
         changed: &mut Changed,
@@ -914,6 +1073,7 @@ impl ClientModel {
             return;
         }
         self.ui.capturing_key = None;
+        self.ui.capturing_shortcut = None;
         if self.ui.mic_test_active {
             self.ui.mic_test_active = false;
             commands.push(ClientCommand::SetMicTest(false));
@@ -922,10 +1082,10 @@ impl ClientModel {
             self.ui.level_meter_active = false;
             commands.push(ClientCommand::SetLevelMeter(false));
         }
-        self.ui.page = if matches!(self.core.account, AccountState::SignedOut(_)) {
-            Page::SignIn
+        self.ui.page = if matches!(self.core.account, AccountState::Online { .. }) {
+            Page::Stage
         } else {
-            self.ui.return_page.clone()
+            Page::SignIn
         };
         changed.insert(Changed::SETTINGS | Changed::STAGE | Changed::DOCK | Changed::METER);
     }

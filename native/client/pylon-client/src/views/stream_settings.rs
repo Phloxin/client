@@ -18,7 +18,7 @@ use pylon_call_api::{
 };
 use pylon_client_state::{Action, Changed, ClientModel, OpenMenu};
 use pylon_ui::{
-    Icon, theme,
+    Icon, emoji_text, theme,
     widgets::{
         Button, ButtonSize, ButtonVariant, Modal, SegmentedChoice, SegmentedOption, Select,
         SelectModel, SelectOption,
@@ -709,7 +709,7 @@ fn render_sound_apps_panel(
                         div()
                             .text_size(px(theme::TEXT_SM))
                             .text_color(theme::text())
-                            .child(app.name.clone()),
+                            .child(emoji_text(app.name.clone())),
                     )
             });
 
@@ -804,6 +804,7 @@ mod tests {
                     name: "General".into(),
                     kind: ChannelKind::Voice,
                     participants: Vec::new(),
+                    icon: None,
                 }],
                 clients: BTreeMap::new(),
                 voice: BTreeMap::new(),

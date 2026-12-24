@@ -119,7 +119,7 @@ macro_rules! handed_on {
     };
 }
 
-/// A share's frames through the GPU's encoder: Quick Sync, NVENC, or AMD's where it is switched on.
+/// A share's frames through the GPU's encoder: Quick Sync, NVENC, or AMD's.
 pub struct HardwareShare {
     encoder: D3d11Encoder,
     device: Arc<Device>,
@@ -159,7 +159,7 @@ impl FrameEncoder for HardwareShare {
     }
 
     fn info(&self) -> Option<EncoderInfo> {
-        Some(EncoderInfo { name: self.encoder.name(), hardware: true })
+        self.encoder.info()
     }
 }
 

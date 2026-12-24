@@ -13,7 +13,7 @@ use std::{
 
 use gpui::{App, Context, Entity, Window, div, point, prelude::*, px};
 use pylon_call_api::{AudioLevel, ShareState, TileKey, VideoSource};
-use pylon_client_state::{Action, Changed, ClientModel, OpenMenu, StageTile};
+use pylon_client_state::{Action, Changed, ClientModel, DebugAction, OpenMenu, StageTile};
 use pylon_ui::{
     Icon,
     widgets::{ContextMenu, MenuAnchor, MenuEntry, SliderModel},
@@ -21,7 +21,10 @@ use pylon_ui::{
 
 use crate::{
     app::{ClientApp, ModelChanged},
-    views::tile::ActionSink,
+    views::{
+        connection::ViewApp,
+        tile::{ActionSink, DebugBoxes},
+    },
 };
 
 thread_local! {
@@ -192,6 +195,7 @@ pub(crate) fn build_tile_menu_entries(
             disabled: false,
             shortcut: None,
         });
+        entries.extend(debug_entries(model));
         return entries;
     }
 
@@ -272,6 +276,19 @@ pub(crate) fn build_tile_menu_entries(
     });
 
     entries.push(MenuEntry::Item {
+        id: "theatre".into(),
+        label: if model.ui.theatre {
+            "Exit theatre".into()
+        } else {
+            "Theatre mode".into()
+        },
+        icon: Some(Icon::Movie),
+        checked: None,
+        danger: false,
+        disabled: false,
+        shortcut: None,
+    });
+    entries.push(MenuEntry::Item {
         id: "fullscreen".into(),
         label: if is_fullscreen {
             "Exit fullscreen".into()
@@ -288,8 +305,23 @@ pub(crate) fn build_tile_menu_entries(
         disabled: false,
         shortcut: Some("F".into()),
     });
+    entries.extend(debug_entries(model));
 
     entries
+}
+
+/// "Debug Information", ticked while the box is on the tiles: on all of them at once, and it stays.
+fn debug_entries(model: &ClientModel) -> [MenuEntry; 2] {
+    let item = MenuEntry::Item {
+        id: "debug-information".into(),
+        label: "Debug Information".into(),
+        icon: Some(Icon::InfoCircle),
+        checked: Some(model.core.settings.video.debug_info),
+        danger: false,
+        disabled: false,
+        shortcut: None,
+    };
+    [MenuEntry::Separator, item]
 }
 
 /// Maps an activated tile-menu item id to the sequence of `ClientModel` actions to dispatch.
@@ -332,6 +364,7 @@ pub(crate) fn actions_for_tile_menu_item(
             out.push(Action::ToggleFullscreen);
             out
         }
+        "theatre" => vec![Action::CloseMenu, Action::ToggleTheatre],
         "toggle-pause" => {
             let next_paused = !tile.paused;
             let pause_action = match tile.key.source {
@@ -381,6 +414,8 @@ pub(crate) struct TileMenuController {
     menu: Entity<ContextMenu>,
     active_tile: Rc<RefCell<Option<StageTile>>>,
     active_fullscreen: Rc<Cell<bool>>,
+    /// Whether the box is on the tiles, for the entry that turns it.
+    active_debug: Rc<Cell<bool>>,
     last_opened_key: Option<TileKey>,
 }
 
@@ -394,9 +429,11 @@ impl TileMenuController {
     ) -> Self {
         let active_tile: Rc<RefCell<Option<StageTile>>> = Rc::new(RefCell::new(None));
         let active_fullscreen = Rc::new(Cell::new(false));
+        let active_debug = Rc::new(Cell::new(false));
 
         let tile_for_action = Rc::clone(&active_tile);
         let fs_for_action = Rc::clone(&active_fullscreen);
+        let debug_for_action = Rc::clone(&active_debug);
         let dispatch_action = Rc::clone(&on_action);
 
         let tile_for_slider = Rc::clone(&active_tile);
@@ -410,6 +447,13 @@ impl TileMenuController {
                     let Some(tile) = tile_for_action.borrow().clone() else {
                         return;
                     };
+                    if item_id == "debug-information" {
+                        let on = !debug_for_action.get();
+                        dispatch_action(Action::CloseMenu, cx);
+                        let action = DebugAction::ShowOnTiles(on);
+                        dispatch_action(Action::Debug(action), cx);
+                        return;
+                    }
                     let fs = fs_for_action.get();
                     for action in actions_for_tile_menu_item(item_id, &tile, fs) {
                         dispatch_action(action, cx);
@@ -434,6 +478,7 @@ impl TileMenuController {
             menu,
             active_tile,
             active_fullscreen,
+            active_debug,
             last_opened_key: None,
         }
     }
@@ -477,6 +522,7 @@ impl TileMenuController {
         let entries = build_tile_menu_entries(model, &tile, is_fullscreen);
         *self.active_tile.borrow_mut() = Some(tile);
         self.active_fullscreen.set(is_fullscreen);
+        self.active_debug.set(model.core.settings.video.debug_info);
 
         let needs_open =
             self.last_opened_key.as_ref() != Some(&key) || !self.menu.read(cx).is_open();
@@ -519,6 +565,8 @@ pub struct TileMenuView {
 
 impl TileMenuView {
     pub fn new(app: Entity<ClientApp>, cx: &mut Context<Self>) -> Self {
+        // The menu turns the boxes on; the tiles read them from here.
+        cx.set_global(DebugBoxes(ViewApp::live(app.clone())));
         cx.subscribe(&app, |_this, app, ev: &ModelChanged, cx| {
             let menu_open = matches!(
                 app.read(cx).model().ui.open_menu,
@@ -550,7 +598,7 @@ impl TileMenuView {
 impl Render for TileMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.app.read(cx).model().clone();
-        let is_fullscreen = window.is_fullscreen() || model.host.window.fullscreen;
+        let is_fullscreen = model.ui.stage_only;
         self.controller
             .sync_and_render(&model, is_fullscreen, Instant::now(), window, cx)
     }
@@ -619,6 +667,7 @@ mod tests {
                     name: "General".into(),
                     kind: ChannelKind::Voice,
                     participants: Vec::new(),
+                    icon: None,
                 }],
                 clients,
                 voice: BTreeMap::new(),
@@ -795,7 +844,8 @@ mod tests {
         assert!(matches!(entries[3], MenuEntry::Separator));
         assert!(matches!(entries[4], MenuEntry::Item { ref id, .. } if id == "focus-stream"));
         assert!(matches!(entries[5], MenuEntry::Item { ref id, .. } if id == "toggle-watch"));
-        assert!(matches!(entries[6], MenuEntry::Item { ref id, .. } if id == "fullscreen"));
+        assert!(matches!(entries[6], MenuEntry::Item { ref id, .. } if id == "theatre"));
+        assert!(matches!(entries[7], MenuEntry::Item { ref id, .. } if id == "fullscreen"));
 
         // Wheel up on embedded slider increases stream volume from 100% to 105%.
         // Menu anchored at (40, 40): padding(8) + header + separator + compact row mute(28) + gap(6).
@@ -870,7 +920,7 @@ mod tests {
             )
         }));
 
-        // Re-open and activate "Fullscreen" (down, down, enter).
+        // Re-open and activate "Fullscreen" (down three times, enter).
         cx.update(|_window, cx| {
             view.update(cx, |h, cx| {
                 let _ = h.model.borrow_mut().act(
@@ -881,9 +931,44 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("down down enter");
+        cx.simulate_keystrokes("down down down enter");
         cx.run_until_parked();
         assert!(view.read_with(cx, |h, _| h.model.borrow().wants_fullscreen()));
+    }
+
+    #[gpui::test]
+    fn the_menu_of_a_stream_turns_theatre_mode_on_and_off(cx: &mut gpui::TestAppContext) {
+        let now = Instant::now();
+        let ana_cam = TileKey {
+            client: ClientId::from(3),
+            source: VideoSource::Camera,
+        };
+        let mut model = seed_model_with_remote_and_own_tiles(now);
+        let menu = Action::OpenMenu(OpenMenu::TileMenu(ana_cam.clone()));
+        let _ = model.act(menu.clone(), now);
+        set_tile_menu_anchor(MenuAnchor::Point(point(px(60.0), px(60.0))));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            window.resize(size(px(1280.0), px(800.0)));
+            TileMenuHarness::new(model, now, cx)
+        });
+        cx.run_until_parked();
+        for (label, on) in [("Theatre mode", true), ("Exit theatre", false)] {
+            let entries =
+                view.read_with(cx, |h, cx| h.controller.menu.read(cx).model.entries.clone());
+            let is_it = |entry: &MenuEntry| {
+                matches!(entry, MenuEntry::Item { id, label: says, .. }
+                    if id == "theatre" && says == label)
+            };
+            assert!(entries.iter().any(is_it), "{label}: {entries:?}");
+            cx.simulate_keystrokes("down down enter");
+            cx.run_until_parked();
+            assert_eq!(view.read_with(cx, |h, _| h.model.borrow().ui.theatre), on);
+            view.update(cx, |h, cx| {
+                let _ = h.model.borrow_mut().act(menu.clone(), now);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]
@@ -916,7 +1001,8 @@ mod tests {
         assert!(matches!(entries[1], MenuEntry::Separator));
         assert!(matches!(entries[2], MenuEntry::Item { ref id, .. } if id == "focus-stream"));
         assert!(matches!(entries[3], MenuEntry::Item { ref id, .. } if id == "toggle-watch"));
-        assert!(matches!(entries[4], MenuEntry::Item { ref id, .. } if id == "fullscreen"));
+        assert!(matches!(entries[4], MenuEntry::Item { ref id, .. } if id == "theatre"));
+        assert!(matches!(entries[5], MenuEntry::Item { ref id, .. } if id == "fullscreen"));
     }
 
     #[gpui::test]
@@ -1090,5 +1176,25 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, ClientCommand::StopCamera))
         }));
+    }
+
+    #[test]
+    fn debug_information_is_the_last_entry_of_every_tile_and_ticked_while_it_is_on() {
+        let now = Instant::now();
+        let mut model = seed_model_with_remote_and_own_tiles(now);
+        for on in [false, true] {
+            let mut settings = (*model.core.settings).clone();
+            settings.video.debug_info = on;
+            let _ = model.event(ClientEvent::Settings(Arc::new(settings)), now);
+            let tiles = model.stage_tiles(now);
+            assert!(tiles.iter().any(|tile| tile.is_self));
+            for tile in &tiles {
+                let entries = build_tile_menu_entries(&model, tile, false);
+                let Some(MenuEntry::Item { id, checked, .. }) = entries.last() else {
+                    panic!("no entry at the end");
+                };
+                assert_eq!((id.as_str(), *checked), ("debug-information", Some(on)));
+            }
+        }
     }
 }

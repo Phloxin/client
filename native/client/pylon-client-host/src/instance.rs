@@ -1,4 +1,5 @@
-// Single-instance advisory file lock for a client data directory.
+// Single-instance advisory file lock for a client data directory, and the handoff from a second
+// start to the instance that runs (`hand_off`, `InstanceListener`).
 //
 // Held by the supervisor for its entire lifetime and released automatically by the OS when the
 // process exits or is killed. Using a separate `--data-dir` obtains an independent lock.
@@ -9,6 +10,12 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+
+mod handoff;
+mod invite;
+
+pub use handoff::{FocusRequest, HandOffError, InstanceListener, SecondStart, hand_off};
+pub use invite::Invite;
 
 /// File name of the exclusive lock inside the program's data directory.
 pub const LOCK_FILE: &str = "client.lock";
@@ -70,6 +77,8 @@ impl InstanceLock {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     struct TestDir(PathBuf);
@@ -103,7 +112,17 @@ mod tests {
 
         drop(first);
 
-        let third = InstanceLock::try_acquire(&dir.0).expect("lock succeeds after drop");
+        // A process that another test starts at this moment has a copy of every open file until it
+        // runs its program, the released lock's among them.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let third = loop {
+            match InstanceLock::try_acquire(&dir.0) {
+                Err(InstanceError::AlreadyRunning) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                taken => break taken.expect("lock succeeds after drop"),
+            }
+        };
         assert_eq!(third.path(), dir.0.join(LOCK_FILE));
     }
 

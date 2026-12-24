@@ -10,6 +10,7 @@ use pylon_call_api::{
     ShareRequest, ShareSound, ShareState, ShareTarget, SignInError, StoredInputMode, TileStats,
     VideoSource, WatchState,
 };
+use pylon_client_state::chat::layout::Content;
 use pylon_client_state::text::{
     call_end_text, device_trouble_text, notice_text, sign_in_error_text,
 };
@@ -201,6 +202,7 @@ fn switching_phase_hides_old_channel_tiles_immediately() {
     h.sign_in_online(id(1), "example.com");
     h.event(ClientEvent::Directory(sample_directory()));
     h.connect_call(id(100));
+    h.act(Action::SelectStage);
     h.event(ClientEvent::Video(vec![remote_video(
         2,
         VideoSource::Screen,
@@ -528,7 +530,10 @@ fn call_user_opens_existing_dm_or_sends_call_user_with_confirmation_in_call() {
 
     // Calling Mia (who has existing 1:1 DM 200) opens DM 200 and joins it.
     let out = h.act(Action::CallUser(id(2)));
-    assert_eq!(h.model.ui.page, Page::CallPage(id(200)));
+    assert_eq!(h.model.ui.page, Page::Stage);
+    let front = h.model.chat.layout.active_tab().unwrap();
+    assert_eq!(front.content, Content::Chat(id(200)));
+    assert!(front.pinned);
     assert!(
         out.commands
             .iter()
@@ -897,10 +902,10 @@ fn set_interface_updates_clamped_sidebar_width_and_call_bar_optimistically() {
     );
 
     let mut iface = h.model.core.settings.interface.clone();
-    iface.sidebar_width = 50.0; // below 180.0 clamp
+    iface.sidebar_width = 50.0; // below 204.0 clamp
     iface.call_bar_expanded = true;
     let out = h.act(Action::SetInterface(iface));
-    assert_eq!(h.model.core.settings.interface.sidebar_width, 180.0);
+    assert_eq!(h.model.core.settings.interface.sidebar_width, 204.0);
     assert!(h.model.core.settings.interface.call_bar_expanded);
     assert!(out.changed.contains(Changed::SIDEBAR));
     assert!(out.changed.contains(Changed::CALL_BAR));

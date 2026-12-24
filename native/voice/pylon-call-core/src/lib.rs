@@ -10,6 +10,7 @@ mod camera;
 mod capture;
 pub mod client;
 pub mod cues;
+mod debug_stats;
 mod dial;
 pub mod directory;
 mod e2ee;
@@ -59,11 +60,16 @@ pub use api::MAX_AVATAR_BYTES;
 pub use attenuation::{AttenuationController, AttenuationSettings, BusRamp};
 pub use audio::{DeviceNotice, MicTestHandle};
 pub use auth::{
-    AccountSession, AuthError, AuthTiming, LOGOUT_TIMEOUT, RefreshTokenSink, SessionNotice,
+    AccountSession, AuthError, AuthTiming, BodyFactory, BodyStream, LOGOUT_TIMEOUT,
+    RefreshTokenSink, STREAM_IDLE_TIMEOUT, SessionNotice, UPLOAD_ANSWER_TIMEOUT, next_chunk,
+    probe_server, recover_at, register_at,
 };
-pub use client::{ClientConfig, TestRoutes, run_client};
+pub use client::{
+    ClientConfig, SessionLifecycle, SessionLifecycleSink, TestRoutes, run_client,
+    run_client_with_lifecycle,
+};
 pub use directory::{Directory, DirectoryChanges, DirectorySink, RingsSink};
-pub use event_bus::{BusConfig, BusEvent, BusSnapshot, EventBus};
+pub use event_bus::{BusConfig, BusEvent, BusSnapshot, EventBus, EventBusSender};
 pub use pylon_call_api::{
     CallEnd, CallPhase, CallQuality, ChangedBy, Cue, DeviceEntry, Listing, Notice, RemoteVideo,
     ShareOptions, ShareRequest, ShareSource, ShareState, SoundApp, TileKey, VideoSource,
@@ -163,6 +169,8 @@ pub enum CallCommand {
     SetEchoReference(EchoReference),
     SetMicSettings(MicSettings),
     SetMonitor(bool),
+    /// Whether to hand on the engines' reports for the debug views.
+    SetDebugStats(bool),
     SetMasterVolume(f32),
     SetPeerAudio {
         client_id: Snowflake,

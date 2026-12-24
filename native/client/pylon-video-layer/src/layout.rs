@@ -32,6 +32,55 @@ pub struct PhysicalRect {
     pub height: i32,
 }
 
+/// The part of a tile that is shown, spread over all of the tile: 0 to 1 of its width and height, the
+/// black edges beside its picture included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Part {
+    pub const WHOLE: Part = Part {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
+
+    /// The smallest part, as a share of the tile's width and height.
+    const SMALLEST: f32 = 1.0 / 64.0;
+
+    /// This part moved and sized to lie inside the tile and to have a size; all of the tile when it
+    /// is none at all.
+    fn kept_inside(self) -> Part {
+        if ![self.x, self.y, self.w, self.h]
+            .iter()
+            .all(|side| side.is_finite())
+        {
+            return Part::WHOLE;
+        }
+        let (w, h) = (
+            self.w.clamp(Self::SMALLEST, 1.0),
+            self.h.clamp(Self::SMALLEST, 1.0),
+        );
+        Part {
+            x: self.x.clamp(0.0, 1.0 - w),
+            y: self.y.clamp(0.0, 1.0 - h),
+            w,
+            h,
+        }
+    }
+}
+
+impl Default for Part {
+    fn default() -> Self {
+        Self::WHOLE
+    }
+}
+
 /// Placement of a tile reported by GPUI's paint callback.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TilePlacement {
@@ -40,6 +89,8 @@ pub struct TilePlacement {
     pub visible: bool,
     pub z_order: i32,
     pub fit: ScaleFit,
+    /// What of the tile is shown in `rect`, larger than it is when it is not the whole.
+    pub part: Part,
 }
 
 /// Source crop rectangle in floating-point pixel coordinates inside the coded surface.
@@ -162,6 +213,114 @@ pub fn fit_picture(
     }
 }
 
+/// One side of a picture of which a part of the tile is shown, by its start and length.
+struct Side {
+    /// Of the tile, in pixels of the screen.
+    tile: (i32, i32),
+    /// Of the picture when all of the tile is shown.
+    whole: (i32, i32),
+    /// Of what is shown of the picture then, in its own pixels.
+    crop: (f64, f64),
+    /// Of the part, 0 to 1 of the tile.
+    part: (f32, f32),
+}
+
+/// What is left of a `Side`.
+struct Cut {
+    shown: (i32, i32),
+    crop: (f64, f64),
+    /// False when nothing of the picture is in the part, only the black edge beside it: `shown` is
+    /// then a pixel at the edge the picture is behind.
+    seen: bool,
+}
+
+impl Side {
+    fn cut(self) -> Cut {
+        let (start, length) = (f64::from(self.tile.0), f64::from(self.tile.1));
+        let end = start + length;
+        let larger = 1.0 / f64::from(self.part.1);
+        // The whole picture as large as it is now, much of it outside the tile.
+        let from =
+            start + (f64::from(self.whole.0) - start - f64::from(self.part.0) * length) * larger;
+        let across = f64::from(self.whole.1) * larger;
+        let (first, last) = (from.max(start).round(), (from + across).min(end).round());
+        let seen = last > first;
+        let first = first.clamp(start, end - 1.0);
+        let last = last.clamp(first + 1.0, end);
+
+        let (crop_start, crop_length) = self.crop;
+        let crop_end = crop_start + crop_length;
+        let least = crop_length.min(1.0);
+        let at = |pixel: f64| crop_start + (pixel - from) / across * crop_length;
+        let crop_first = at(first).clamp(crop_start, crop_end - least);
+        let crop_last = at(last).clamp(crop_first + least, crop_end);
+        Cut {
+            shown: (first as i32, (last - first) as i32),
+            crop: (crop_first, crop_last - crop_first),
+            seen,
+        }
+    }
+}
+
+/// `fit_picture` when only `part` of the container is shown, as large as the container. The source
+/// lies inside `visible` and is never empty; the last value is false when the picture is outside
+/// the part.
+fn cut_picture(
+    container: PhysicalRect,
+    visible: Rect,
+    fit: ScaleFit,
+    part: Part,
+) -> (PhysicalRect, SourceCrop, bool) {
+    let (dst, crop) = fit_picture(container, visible, fit);
+    let part = part.kept_inside();
+    let empty =
+        container.width <= 0 || container.height <= 0 || visible.width == 0 || visible.height == 0;
+    if part == Part::WHOLE || empty {
+        return (dst, crop, true);
+    }
+    let across = Side {
+        tile: (container.x, container.width),
+        whole: (dst.x, dst.width),
+        crop: (crop.x, crop.width),
+        part: (part.x, part.w),
+    }
+    .cut();
+    let down = Side {
+        tile: (container.y, container.height),
+        whole: (dst.y, dst.height),
+        crop: (crop.y, crop.height),
+        part: (part.y, part.h),
+    }
+    .cut();
+    (
+        PhysicalRect {
+            x: across.shown.0,
+            y: down.shown.0,
+            width: across.shown.1,
+            height: down.shown.1,
+        },
+        SourceCrop {
+            x: across.crop.0,
+            y: down.crop.0,
+            width: across.crop.1,
+            height: down.crop.1,
+        },
+        across.seen && down.seen,
+    )
+}
+
+/// `fit_picture` when only `part` of the container is shown, as large as the container: exactly the
+/// same for `Part::WHOLE`. The source lies inside `visible` and is never empty.
+pub fn fit_part(
+    container: PhysicalRect,
+    visible: Rect,
+    fit: ScaleFit,
+    part: Part,
+) -> (PhysicalRect, SourceCrop) {
+    let (dst, crop, _) = cut_picture(container, visible, fit, part);
+    (dst, crop)
+}
+
 /// Validates and clamps a source crop strictly inside `(coded_width, coded_height)` so Wayland
 /// `wp_viewport.set_source` and D3D11 source rects never receive out-of-bounds or zero dimensions.
 pub fn clamp_source_crop(
@@ -213,12 +372,41 @@ pub fn fit_logical_contain(container: LogicalRect, content: (u32, u32), scale: f
         height: content.1,
     };
     let (dst, _) = fit_picture(phys_container, visible, ScaleFit::Contain);
+    logical(dst, scale)
+}
+
+fn logical(rect: PhysicalRect, scale: f32) -> LogicalRect {
     LogicalRect {
-        x: dst.x as f32 / scale,
-        y: dst.y as f32 / scale,
-        width: dst.width as f32 / scale,
-        height: dst.height as f32 / scale,
+        x: rect.x as f32 / scale,
+        y: rect.y as f32 / scale,
+        width: rect.width as f32 / scale,
+        height: rect.height as f32 / scale,
     }
+}
+
+/// Where the picture of a tile is that shows `part` of itself, snapped to the pixels the video layer
+/// uses, as `fit_logical_contain` is for a whole one. None when nothing of the picture is in the
+/// part.
+pub fn fit_logical_part(
+    container: LogicalRect,
+    content: (u32, u32),
+    scale: f32,
+    fit: ScaleFit,
+    part: Part,
+) -> Option<LogicalRect> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let visible = Rect {
+        x: 0,
+        y: 0,
+        width: content.0,
+        height: content.1,
+    };
+    let (dst, _, seen) = cut_picture(snap_physical(container, scale), visible, fit, part);
+    seen.then(|| logical(dst, scale))
 }
 
 /// Where the picture of a Wayland tile goes: the rectangle, in whole logical pixels of the window's
@@ -239,6 +427,36 @@ pub fn video_destination(
         ScaleFit::Contain => fit_logical_contain(tile, (visible.width, visible.height), scale),
         ScaleFit::Cover => snap_logical(tile, scale),
     };
+    let destination = over_hole(hole, inset, underlap_logical);
+    let (_, crop) = fit_picture(destination, visible, fit);
+    (destination, crop)
+}
+
+/// `video_destination` of a tile that shows `part` of itself: exactly the same for `Part::WHOLE`.
+pub fn video_destination_of_part(
+    tile: LogicalRect,
+    scale: f32,
+    inset: (f32, f32),
+    visible: Rect,
+    fit: ScaleFit,
+    underlap_logical: i32,
+    part: Part,
+) -> (PhysicalRect, SourceCrop) {
+    if part.kept_inside() == Part::WHOLE {
+        return video_destination(tile, scale, inset, visible, fit, underlap_logical);
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (dst, crop) = fit_part(snap_physical(tile, scale), visible, fit, part);
+    let destination = over_hole(logical(dst, scale), inset, underlap_logical);
+    (destination, crop)
+}
+
+/// The hole moved by `inset`, its edges outward to whole pixels and `underlap_logical` further.
+fn over_hole(hole: LogicalRect, inset: (f32, f32), underlap_logical: i32) -> PhysicalRect {
     // An edge on a whole pixel but for the rounding of `f32` is on it.
     const ROUNDING: f32 = 1.0 / 256.0;
     let (x, y) = (hole.x + inset.0, hole.y + inset.1);
@@ -246,22 +464,24 @@ pub fn video_destination(
     let y0 = (y + ROUNDING).floor() as i32 - underlap_logical;
     let x1 = (x + hole.width - ROUNDING).ceil() as i32 + underlap_logical;
     let y1 = (y + hole.height - ROUNDING).ceil() as i32 + underlap_logical;
-    let destination = PhysicalRect {
+    PhysicalRect {
         x: x0,
         y: y0,
         width: (x1 - x0).max(0),
         height: (y1 - y0).max(0),
-    };
-    let (_, crop) = fit_picture(destination, visible, fit);
-    (destination, crop)
+    }
 }
 
-/// Returns true when moving from `prev` to `next` shrinks either dimension of a visible tile.
-pub fn is_shrink(prev: Option<PhysicalRect>, next: PhysicalRect) -> bool {
+/// Returns true when a visible tile that goes from `prev` to `next` leaves a part of `prev`
+/// uncovered.
+pub fn uncovers(prev: Option<PhysicalRect>, next: PhysicalRect) -> bool {
     let Some(prev) = prev else {
         return false;
     };
-    next.width < prev.width || next.height < prev.height
+    next.x > prev.x
+        || next.y > prev.y
+        || next.x + next.width < prev.x + prev.width
+        || next.y + next.height < prev.y + prev.height
 }
 
 #[cfg(test)]
@@ -395,15 +615,15 @@ mod tests {
     }
 
     #[test]
-    fn shrink_detection_distinguishes_grow_move_and_shrink() {
+    fn a_tile_uncovers_a_part_of_its_place_when_it_moves_or_shrinks_but_not_when_it_grows() {
         let base = PhysicalRect {
             x: 10,
             y: 10,
             width: 800,
             height: 600,
         };
-        assert!(!is_shrink(None, base));
-        assert!(!is_shrink(
+        assert!(!uncovers(None, base));
+        assert!(uncovers(
             Some(base),
             PhysicalRect {
                 x: 50,
@@ -412,7 +632,7 @@ mod tests {
                 height: 600
             }
         ));
-        assert!(!is_shrink(
+        assert!(!uncovers(
             Some(base),
             PhysicalRect {
                 x: 10,
@@ -421,7 +641,17 @@ mod tests {
                 height: 700
             }
         ));
-        assert!(is_shrink(
+        // Larger, but not over all of where it was.
+        assert!(uncovers(
+            Some(base),
+            PhysicalRect {
+                x: 10,
+                y: 40,
+                width: 900,
+                height: 700
+            }
+        ));
+        assert!(uncovers(
             Some(base),
             PhysicalRect {
                 x: 10,
@@ -430,7 +660,7 @@ mod tests {
                 height: 600
             }
         ));
-        assert!(is_shrink(
+        assert!(uncovers(
             Some(base),
             PhysicalRect {
                 x: 10,
@@ -589,6 +819,306 @@ mod tests {
                     assert_eq!(snap_physical(hole, scale), dst, "{tile:?} at {scale}");
                 }
             }
+        }
+    }
+
+    /// Numbers that are the same in every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn between(&mut self, low: f32, high: f32) -> f32 {
+            low + (high - low) * (self.below(1 << 20) as f32 / (1 << 20) as f32)
+        }
+    }
+
+    #[test]
+    fn a_tile_shown_whole_is_placed_exactly_as_without_parts() {
+        for scale in SCALES {
+            for tile in tiles() {
+                for (w, h) in PICTURES {
+                    for fit in [ScaleFit::Contain, ScaleFit::Cover] {
+                        let container = snap_physical(tile, scale);
+                        assert_eq!(
+                            fit_part(container, whole(w, h), fit, Part::WHOLE),
+                            fit_picture(container, whole(w, h), fit)
+                        );
+                        let inset = (12.0, 24.0);
+                        assert_eq!(
+                            video_destination_of_part(
+                                tile,
+                                scale,
+                                inset,
+                                whole(w, h),
+                                fit,
+                                1,
+                                Part::WHOLE
+                            ),
+                            video_destination(tile, scale, inset, whole(w, h), fit, 1)
+                        );
+                    }
+                    assert_eq!(
+                        fit_logical_part(tile, (w, h), scale, ScaleFit::Contain, Part::WHOLE),
+                        Some(fit_logical_contain(tile, (w, h), scale))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_shows_that_much_of_the_picture_as_large_as_the_tile() {
+        let container = PhysicalRect {
+            x: 100,
+            y: 50,
+            width: 1600,
+            height: 900,
+        };
+        let part = Part {
+            x: 0.5,
+            y: 0.25,
+            w: 0.25,
+            h: 0.25,
+        };
+        let (dst, crop) = fit_part(container, whole(1920, 1080), ScaleFit::Contain, part);
+        assert_eq!(dst, container);
+        let expected = SourceCrop {
+            x: 960.0,
+            y: 270.0,
+            width: 480.0,
+            height: 270.0,
+        };
+        assert_eq!(crop, expected);
+
+        // A picture whose first pixels are not visible.
+        let visible = Rect {
+            x: 16,
+            y: 8,
+            width: 1920,
+            height: 1080,
+        };
+        let (_, crop) = fit_part(container, visible, ScaleFit::Contain, part);
+        assert_eq!((crop.x, crop.y), (976.0, 278.0));
+    }
+
+    #[test]
+    fn the_black_edges_beside_a_picture_grow_with_it_and_go_out_of_the_tile() {
+        // The picture is 300 to 900 of the 1200.
+        let container = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 600,
+        };
+        let part = |x| Part {
+            x,
+            y: 0.0,
+            w: 0.5,
+            h: 0.5,
+        };
+        let shown = |x| fit_part(container, whole(600, 600), ScaleFit::Contain, part(x));
+        let (dst, crop) = shown(0.0);
+        assert_eq!((dst.x, dst.width), (600, 600));
+        assert_eq!((crop.x, crop.width), (0.0, 300.0));
+        let (dst, crop) = shown(0.25);
+        assert_eq!((dst.x, dst.width), (0, 1200));
+        assert_eq!((crop.x, crop.width), (0.0, 600.0));
+        let (dst, crop) = shown(0.5);
+        assert_eq!((dst.x, dst.width), (0, 600));
+        assert_eq!((crop.x, crop.width), (300.0, 300.0));
+    }
+
+    #[test]
+    fn a_part_beside_the_picture_leaves_no_hole_and_still_has_a_source() {
+        let tile = LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1200.0,
+            height: 600.0,
+        };
+        for (x, at) in [(0.0, 1199), (0.875, 0)] {
+            let part = Part {
+                x,
+                y: 0.5,
+                w: 0.125,
+                h: 0.125,
+            };
+            let hole = fit_logical_part(tile, (600, 600), 1.0, ScaleFit::Contain, part);
+            assert_eq!(hole, None);
+            let (dst, crop) = fit_part(
+                snap_physical(tile, 1.0),
+                whole(600, 600),
+                ScaleFit::Contain,
+                part,
+            );
+            assert_eq!((dst.x, dst.width), (at, 1));
+            assert!(crop.width >= 1.0, "{crop:?}");
+        }
+    }
+
+    #[test]
+    fn no_zoom_pan_or_size_gives_a_source_outside_its_picture_or_an_empty_one() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut zoom, mut x, mut y) = (1.0_f32, 0.0_f32, 0.0_f32);
+        let mut tile = LogicalRect {
+            x: 10.0,
+            y: 54.0,
+            width: 1260.0,
+            height: 656.0,
+        };
+        let mut visible = whole(1920, 1080);
+        let mut scale = 1.0;
+        let mut zoomed = 0;
+        for step in 0..10_000 {
+            match rng.below(8) {
+                0..=2 => {
+                    let by = [1.25, 0.8][rng.below(2) as usize];
+                    zoom = (zoom * by).clamp(1.0, 8.0);
+                }
+                3 | 4 => {
+                    // Past the edges too, as a drag asks for.
+                    x = rng.between(-0.2, 1.2);
+                    y = rng.between(-0.2, 1.2);
+                }
+                5 => {
+                    tile = LogicalRect {
+                        x: rng.between(-50.0, 400.0),
+                        y: rng.between(-50.0, 400.0),
+                        width: rng.between(0.2, 3900.0),
+                        height: rng.between(0.2, 2200.0),
+                    };
+                }
+                6 => scale = SCALES[rng.below(6) as usize],
+                _ => {
+                    visible = Rect {
+                        x: rng.below(9) as u32,
+                        y: rng.below(9) as u32,
+                        width: 1 + rng.below(3840) as u32,
+                        height: 1 + rng.below(2160) as u32,
+                    };
+                }
+            }
+            let part = Part {
+                x,
+                y,
+                w: 1.0 / zoom,
+                h: 1.0 / zoom,
+            };
+            zoomed += usize::from(part.w < 1.0);
+            // A decoder's surface is as large as the picture or larger.
+            let coded = (
+                visible.x + visible.width + rng.below(17) as u32,
+                visible.y + visible.height + rng.below(17) as u32,
+            );
+            let container = snap_physical(tile, scale);
+            for fit in [ScaleFit::Contain, ScaleFit::Cover] {
+                let physical = fit_part(container, visible, fit, part);
+                let logical =
+                    video_destination_of_part(tile, scale, (12.0, 24.0), visible, fit, 1, part);
+                for (dst, crop) in [physical, logical] {
+                    let case = format!("{step}: {tile:?} at {scale}, {visible:?}, {part:?}");
+                    if dst.width <= 0 || dst.height <= 0 {
+                        assert!(container.width <= 0 || container.height <= 0, "{case}");
+                        continue;
+                    }
+                    const ROUNDING: f64 = 1e-6;
+                    let (left, top) = (f64::from(visible.x), f64::from(visible.y));
+                    assert!(crop.x >= left && crop.y >= top, "{case} {crop:?}");
+                    let right = left + f64::from(visible.width) + ROUNDING;
+                    let bottom = top + f64::from(visible.height) + ROUNDING;
+                    assert!(crop.x + crop.width <= right, "{case} {crop:?}");
+                    assert!(crop.y + crop.height <= bottom, "{case} {crop:?}");
+                    let least = 1.0 - ROUNDING;
+                    assert!(
+                        crop.width >= least && crop.height >= least,
+                        "{case} {crop:?}"
+                    );
+
+                    let kept = clamp_source_crop(crop, coded.0, coded.1).expect(&case);
+                    // As the protocol carries it: in 256ths of a pixel, cut off.
+                    let sent = |v: f64| (v * 256.0) as i64;
+                    assert!(sent(kept.width) > 0 && sent(kept.height) > 0, "{case}");
+                    let end = sent(kept.x) + sent(kept.width);
+                    assert!(end <= i64::from(coded.0) * 256, "{case} {kept:?}");
+                    let end = sent(kept.y) + sent(kept.height);
+                    assert!(end <= i64::from(coded.1) * 256, "{case} {kept:?}");
+                }
+                // What is drawn lies on the tile.
+                let (dst, _) = physical;
+                if container.width > 0 && container.height > 0 {
+                    assert!(dst.x >= container.x && dst.y >= container.y);
+                    assert!(dst.x + dst.width <= container.x + container.width);
+                    assert!(dst.y + dst.height <= container.y + container.height);
+                }
+            }
+        }
+        assert!(zoomed > 5_000, "{zoomed}");
+    }
+
+    #[test]
+    fn a_part_that_is_none_is_the_whole_and_one_past_an_edge_ends_there() {
+        let container = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 450,
+        };
+        let shown = |x, w| {
+            let part = Part { x, y: 0.0, w, h: w };
+            fit_part(container, whole(1600, 900), ScaleFit::Contain, part)
+        };
+        assert_eq!(shown(f32::NAN, 0.5), shown(0.0, 1.0));
+        assert_eq!(shown(0.0, f32::INFINITY), shown(0.0, 1.0));
+        assert_eq!(shown(3.0, 0.5), shown(0.5, 0.5));
+        assert_eq!(shown(-1.0, 0.5), shown(0.0, 0.5));
+        assert!(shown(0.0, 0.0).1.width > 0.0);
+    }
+
+    #[test]
+    fn the_hole_of_a_part_is_covered_by_the_destination_of_the_layer() {
+        let mut rng = Rng(77);
+        for tile in tiles().step_by(7) {
+            let scale = SCALES[rng.below(6) as usize];
+            let (w, h) = PICTURES[rng.below(6) as usize];
+            let size = 1.0 / rng.between(1.0, 8.0);
+            let part = Part {
+                x: rng.between(0.0, 1.0 - size),
+                y: rng.between(0.0, 1.0 - size),
+                w: size,
+                h: size,
+            };
+            let hole = fit_logical_part(tile, (w, h), scale, ScaleFit::Contain, part);
+            let Some(hole) = hole else { continue };
+            let (dst, _) = video_destination_of_part(
+                tile,
+                scale,
+                (0.0, 0.0),
+                whole(w, h),
+                ScaleFit::Contain,
+                1,
+                part,
+            );
+            assert!(
+                holds(dst, hole.x, hole.y, hole.width, hole.height),
+                "{tile:?} at {scale}, {part:?}: {dst:?} {hole:?}"
+            );
+            let (physical, _) = fit_part(
+                snap_physical(tile, scale),
+                whole(w, h),
+                ScaleFit::Contain,
+                part,
+            );
+            assert_eq!(snap_physical(hole, scale), physical);
         }
     }
 }

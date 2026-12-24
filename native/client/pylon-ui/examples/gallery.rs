@@ -17,6 +17,9 @@ use pylon_ui::{
     Avatar, AvatarSize, FONT_FAMILY, Icon, Presence, PylonAssets, decode_avatar_image, theme,
 };
 
+#[path = "gallery/pages.rs"]
+mod pages;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InitialOverlay {
     None,
@@ -526,7 +529,7 @@ impl Render for GalleryView {
             .w_full()
             .h(px(48.0))
             .px(px(16.0))
-            .bg(theme::call_bar())
+            .bg(theme::ground(theme::Ground::Composer))
             .border_b_1()
             .border_color(theme::border())
             .flex()
@@ -1176,6 +1179,9 @@ impl Render for GalleryView {
 }
 
 fn main() {
+    if pages::open_requested() {
+        return;
+    }
     let opts = parse_cli();
     application()
         .with_assets(PylonAssets)

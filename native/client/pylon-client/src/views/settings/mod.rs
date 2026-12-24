@@ -1,7 +1,13 @@
-// Settings page with Audio, Video, and Keys tabs. Every control acts and saves immediately.
+// Settings page, a tab for each part. Every control acts and saves immediately.
 
+mod account;
+mod appearance;
 mod audio;
+mod general;
 mod keys;
+mod notification_rows;
+mod notifications;
+mod shortcuts;
 mod video;
 
 #[cfg(test)]
@@ -17,7 +23,11 @@ use pylon_ui::{
     widgets::{Button, ButtonSize, ButtonVariant, Scrollbar},
 };
 
-use self::{audio::AudioTabView, keys::KeysTabView, video::VideoTabView};
+use self::{
+    account::AccountTabView, appearance::AppearanceTabView, audio::AudioTabView,
+    general::GeneralTabView, keys::KeysTabView, notifications::NotificationsTabView,
+    video::VideoTabView,
+};
 use crate::app::{ClientApp, ModelChanged};
 
 /// Shared handle giving the settings page and its child tabs access to the model and actions.
@@ -68,15 +78,21 @@ impl SettingsBackend {
     }
 }
 
-/// Three-tab settings page. Subscribes only to `Changed::SETTINGS` so 25 Hz `MicLevel` updates
+/// The settings page and its tabs. Subscribes only to `Changed::SETTINGS` so 25 Hz `MicLevel` updates
 /// repaint only the nested `MicMeterView` entity.
 pub struct SettingsView {
     backend: SettingsBackend,
+    general_tab: Entity<GeneralTabView>,
+    account_tab: Entity<AccountTabView>,
+    appearance_tab: Entity<AppearanceTabView>,
+    notifications_tab: Entity<NotificationsTabView>,
     audio_tab: Entity<AudioTabView>,
     video_tab: Entity<VideoTabView>,
     keys_tab: Entity<KeysTabView>,
     scroll_handle: ScrollHandle,
     scroll_hovered: bool,
+    /// The tab the page was last drawn with: another one begins at its top.
+    drawn_tab: Option<SettingsTab>,
     #[cfg(test)]
     notify_count: std::rc::Rc<std::cell::Cell<usize>>,
 }
@@ -91,6 +107,10 @@ impl SettingsView {
         is_wayland: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let general_tab = cx.new(|cx| GeneralTabView::new(backend.clone(), cx));
+        let account_tab = cx.new(|cx| AccountTabView::new(backend.clone(), cx));
+        let appearance_tab = cx.new(|cx| AppearanceTabView::new(backend.clone(), cx));
+        let notifications_tab = cx.new(|cx| NotificationsTabView::new(backend.clone(), cx));
         let audio_tab = cx.new(|cx| AudioTabView::new(backend.clone(), cx));
         let video_tab = cx.new(|cx| VideoTabView::new(backend.clone(), cx));
         let keys_tab = cx.new(|cx| KeysTabView::new(backend.clone(), is_wayland, cx));
@@ -110,11 +130,16 @@ impl SettingsView {
 
         Self {
             backend,
+            general_tab,
+            account_tab,
+            appearance_tab,
+            notifications_tab,
             audio_tab,
             video_tab,
             keys_tab,
             scroll_handle: ScrollHandle::new(),
             scroll_hovered: false,
+            drawn_tab: None,
             #[cfg(test)]
             notify_count,
         }
@@ -123,7 +148,12 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_tab = self.backend.model(cx).ui.settings_tab;
+        let model = self.backend.model(cx);
+        let active_tab = model.ui.settings_tab;
+        let connected = model.server_host().is_some();
+        if self.drawn_tab.replace(active_tab) != Some(active_tab) {
+            self.scroll_handle.set_offset(gpui::Point::default());
+        }
         let backend_close = self.backend.clone();
 
         let tab_button = |id: &'static str, label: &'static str, ic: Icon, tab: SettingsTab| {
@@ -135,13 +165,13 @@ impl Render for SettingsView {
                 .px(px(12.0))
                 .rounded(px(theme::RADIUS_MD))
                 .bg(if active {
-                    gpui::rgba(0xf0a63c1f)
+                    theme::faded(theme::primary(), 0.12)
                 } else {
                     gpui::rgba(0x00000000)
                 })
                 .border_1()
                 .border_color(if active {
-                    gpui::rgba(0xf0a63c33)
+                    theme::faded(theme::primary(), 0.20)
                 } else {
                     gpui::rgba(0x00000000)
                 })
@@ -179,6 +209,12 @@ impl Render for SettingsView {
         };
 
         let content = match active_tab {
+            SettingsTab::General => self.general_tab.clone().into_any_element(),
+            // There is no account to show the settings of.
+            SettingsTab::Account if !connected => self.general_tab.clone().into_any_element(),
+            SettingsTab::Account => self.account_tab.clone().into_any_element(),
+            SettingsTab::Appearance => self.appearance_tab.clone().into_any_element(),
+            SettingsTab::Notifications => self.notifications_tab.clone().into_any_element(),
             SettingsTab::Audio => self.audio_tab.clone().into_any_element(),
             SettingsTab::Video => self.video_tab.clone().into_any_element(),
             SettingsTab::Keys => self.keys_tab.clone().into_any_element(),
@@ -241,6 +277,27 @@ impl Render for SettingsView {
                             .flex()
                             .items_center()
                             .gap(px(theme::SPACE_2))
+                            .flex_wrap()
+                            .child(tab_button(
+                                "settings-tab-general",
+                                "General",
+                                Icon::Settings,
+                                SettingsTab::General,
+                            ))
+                            .when(connected, |el| {
+                                el.child(tab_button(
+                                    "settings-tab-account",
+                                    "Account",
+                                    Icon::User,
+                                    SettingsTab::Account,
+                                ))
+                            })
+                            .child(tab_button(
+                                "settings-tab-appearance",
+                                "Appearance",
+                                Icon::Palette,
+                                SettingsTab::Appearance,
+                            ))
                             .child(tab_button(
                                 "settings-tab-audio",
                                 "Audio",
@@ -258,6 +315,12 @@ impl Render for SettingsView {
                                 "Keys",
                                 Icon::AdjustmentsHorizontal,
                                 SettingsTab::Keys,
+                            ))
+                            .child(tab_button(
+                                "settings-tab-notifications",
+                                "Notifications",
+                                Icon::BellRinging,
+                                SettingsTab::Notifications,
                             )),
                     ),
             )
@@ -325,19 +388,22 @@ pub(crate) fn section_card(
                 .text_color(theme::text())
                 .child(title.into()),
         )
-        .child(
-            div()
-                .w_full()
-                .p(px(theme::SPACE_4))
-                .rounded(px(theme::RADIUS_XL))
-                .bg(gpui::rgba(0x0a0d104d))
-                .border_1()
-                .border_color(theme::hairline())
-                .flex()
-                .flex_col()
-                .gap(px(theme::SPACE_3))
-                .children(children),
-        )
+        .child(card(children))
+}
+
+/// The frame of a section, without a heading.
+pub(crate) fn card(children: impl IntoIterator<Item = gpui::AnyElement>) -> gpui::Div {
+    div()
+        .w_full()
+        .p(px(theme::SPACE_4))
+        .rounded(px(theme::RADIUS_XL))
+        .bg(theme::faded(theme::well(), 0.30))
+        .border_1()
+        .border_color(theme::hairline())
+        .flex()
+        .flex_col()
+        .gap(px(theme::SPACE_3))
+        .children(children)
 }
 
 /// Horizontal hairline divider between rows inside a section card.
@@ -345,7 +411,8 @@ pub(crate) fn row_divider() -> gpui::Div {
     div().w_full().h(px(1.0)).bg(theme::hairline())
 }
 
-/// Two-column setting row with label/description on the left and a control on the right.
+/// Two-column setting row with label/description on the left and a control on the right, or under
+/// them where the page is too narrow for both.
 pub(crate) fn setting_row(
     label: impl Into<SharedString>,
     description: Option<SharedString>,
@@ -387,6 +454,7 @@ pub(crate) fn setting_row(
         .flex()
         .items_center()
         .justify_between()
+        .flex_wrap()
         .gap(px(theme::SPACE_4))
         .child(left)
         .child(div().flex_none().child(control))

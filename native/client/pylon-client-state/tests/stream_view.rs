@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use pylon_call_api::{ClientCommand, ClientEvent, TileKey, VideoSource, ViewRole, WatchState};
 use pylon_client_state::stream_view::{
-    FocusResolution, GRID_GAP, StreamPartition, layout_uniform_tiles, partition_stream_view,
+    FocusResolution, GRID_GAP, StreamPartition, Zoom, layout_uniform_tiles, partition_stream_view,
     preferred_tile_of, resolve_stream_focus, sort_tiles,
 };
 use pylon_client_state::{
@@ -497,6 +497,7 @@ fn self_preview_hides_when_unseen_but_stays_live_on_window_blur() {
     h.sign_in_online(id(1), "example.com");
     h.event(ClientEvent::Directory(sample_directory()));
     h.connect_call(id(100));
+    h.act(Action::SelectStage);
     h.host(HostChange::Window(WindowHost {
         minimised: false,
         fullscreen: false,
@@ -581,6 +582,7 @@ fn view_roles_follow_focused_grid_and_thumbnail_and_only_send_on_change() {
     h.sign_in_online(id(1), "example.com");
     h.event(ClientEvent::Directory(sample_directory()));
     h.connect_call(id(100));
+    h.act(Action::SelectStage);
 
     // Two watched remote tiles -> Grid roles.
     let out = h.event(ClientEvent::Video(vec![
@@ -626,6 +628,7 @@ fn keeps_display_awake_requires_call_unminimised_and_unpaused_received_picture()
     assert!(!h.model.keeps_display_awake());
 
     h.connect_call(id(100));
+    h.act(Action::SelectStage);
     // Own share alone does NOT keep display awake (only received pictures count).
     h.event(ClientEvent::Share(live_share(Some(1), false)));
     assert!(!h.model.keeps_display_awake());
@@ -770,4 +773,198 @@ fn tile_visual_states_cover_unwatched_loading_playing_paused_refused_failed_and_
         h.model.stage_tiles(h.now)[0].visual,
         TileVisualState::VideoOff
     );
+}
+
+// ── Zoom ───────────────────────────────────────────────────────────────────
+
+/// The zoom as the web client keeps it: a scale, and where in pixels of the tile the upper left
+/// corner of the scaled picture is.
+#[derive(Clone, Copy)]
+struct Scaled {
+    z: f64,
+    x: f64,
+    y: f64,
+}
+
+impl Scaled {
+    /// Its wheel.
+    fn wheel(self, closer: bool, (cx, cy): (f64, f64), (w, h): (f64, f64)) -> Scaled {
+        let z = (self.z * if closer { 1.25 } else { 1.0 / 1.25 }).clamp(1.0, 8.0);
+        if (z - 1.0).abs() < 1e-9 {
+            return Scaled {
+                z: 1.0,
+                x: 0.0,
+                y: 0.0,
+            };
+        }
+        let s = z / self.z;
+        Scaled {
+            z,
+            x: (cx - (cx - self.x) * s).clamp(w * (1.0 - z), 0.0),
+            y: (cy - (cy - self.y) * s).clamp(h * (1.0 - z), 0.0),
+        }
+    }
+
+    /// Its drag of the picture.
+    fn drag(self, (dx, dy): (f64, f64), (w, h): (f64, f64)) -> Scaled {
+        Scaled {
+            z: self.z,
+            x: (self.x + dx).clamp(w * (1.0 - self.z), 0.0),
+            y: (self.y + dy).clamp(h * (1.0 - self.z), 0.0),
+        }
+    }
+
+    /// Its press on the small map, at a share of the map's width and height.
+    fn jump(self, (fx, fy): (f64, f64), (w, h): (f64, f64)) -> Scaled {
+        let z = self.z;
+        Scaled {
+            z,
+            x: (-(fx - 0.5 / z) * w * z).clamp(w * (1.0 - z), 0.0),
+            y: (-(fy - 0.5 / z) * h * z).clamp(h * (1.0 - z), 0.0),
+        }
+    }
+
+    /// The outline on its small map.
+    fn outline(self, (w, h): (f64, f64)) -> (f64, f64, f64) {
+        (-self.x / (w * self.z), -self.y / (h * self.z), 1.0 / self.z)
+    }
+}
+
+#[track_caller]
+fn same(zoom: Zoom, scaled: Scaled, tile: (f64, f64), case: &str) {
+    let (x, y, size) = zoom.shown();
+    let outline = scaled.outline(tile);
+    for (ours, theirs) in [(x, outline.0), (y, outline.1), (size, outline.2)] {
+        let off = (f64::from(ours) - theirs).abs();
+        assert!(off < 1e-4, "{case}: {:?} and {outline:?}", zoom.shown());
+    }
+}
+
+#[test]
+fn the_wheel_a_drag_and_the_small_map_move_the_zoom_as_in_the_web_client() {
+    enum Do {
+        Closer(f64, f64),
+        Back(f64, f64),
+        /// In pixels of the tile.
+        Drag(f64, f64),
+        Jump(f64, f64),
+    }
+    use Do::{Back, Closer, Drag, Jump};
+    let cases: [(&str, Vec<Do>); 9] = [
+        ("one step at the middle", vec![Closer(0.5, 0.5)]),
+        ("one step at a corner", vec![Closer(0.0, 1.0)]),
+        (
+            "several points",
+            vec![Closer(0.2, 0.9), Closer(0.7, 0.1), Closer(0.5, 0.5)],
+        ),
+        (
+            "back at another point, against an edge",
+            vec![Closer(0.0, 0.0), Closer(0.0, 0.0), Back(1.0, 1.0)],
+        ),
+        (
+            "back to the whole",
+            vec![
+                Closer(0.3, 0.3),
+                Closer(0.3, 0.3),
+                Back(0.9, 0.1),
+                Back(0.5, 0.5),
+            ],
+        ),
+        ("back from the whole", vec![Back(0.4, 0.4)]),
+        (
+            "to the most and once more",
+            (0..12).map(|_| Closer(0.9, 0.25)).collect(),
+        ),
+        (
+            "dragged, and past an edge",
+            vec![
+                Closer(0.5, 0.5),
+                Closer(0.5, 0.5),
+                Drag(-60.0, 25.0),
+                Drag(5000.0, -5000.0),
+                Drag(-10.0, 10.0),
+            ],
+        ),
+        (
+            "the small map, its corner and its middle",
+            vec![
+                Closer(0.1, 0.1),
+                Closer(0.1, 0.1),
+                Jump(0.6, 0.4),
+                Jump(1.0, 0.0),
+            ],
+        ),
+    ];
+    for tile in [(1280.0, 720.0), (1033.6, 911.3), (300.0, 900.0)] {
+        for (name, steps) in &cases {
+            let mut zoom = Zoom::NONE;
+            let mut scaled = Scaled {
+                z: 1.0,
+                x: 0.0,
+                y: 0.0,
+            };
+            for step in steps {
+                let at = |x: f64, y: f64| (x as f32, y as f32);
+                let point = |x: f64, y: f64| (x * tile.0, y * tile.1);
+                (zoom, scaled) = match *step {
+                    Closer(x, y) => (
+                        zoom.stepped(true, at(x, y)),
+                        scaled.wheel(true, point(x, y), tile),
+                    ),
+                    Back(x, y) => (
+                        zoom.stepped(false, at(x, y)),
+                        scaled.wheel(false, point(x, y), tile),
+                    ),
+                    Drag(dx, dy) => {
+                        let (x, y, size) = zoom.shown();
+                        let by = |d: f64, side: f64| (d / side) as f32 * size;
+                        (
+                            zoom.moved_to(x - by(dx, tile.0), y - by(dy, tile.1)),
+                            scaled.drag((dx, dy), tile),
+                        )
+                    }
+                    Jump(x, y) => (
+                        zoom.centered_on(x as f32, y as f32),
+                        scaled.jump((x, y), tile),
+                    ),
+                };
+                same(zoom, scaled, tile, name);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_point_under_the_pointer_stays_while_no_edge_is_in_the_way() {
+    let at = (0.4, 0.6);
+    let under = |zoom: Zoom| {
+        let (x, y, size) = zoom.shown();
+        (x + at.0 * size, y + at.1 * size)
+    };
+    let mut zoom = Zoom::NONE;
+    for closer in [true, true, true, false, true, true, false, false] {
+        zoom = zoom.stepped(closer, at);
+        let (x, y) = under(zoom);
+        assert!(
+            (x - at.0).abs() < 1e-5 && (y - at.1).abs() < 1e-5,
+            "{zoom:?}"
+        );
+    }
+}
+
+#[test]
+fn a_zoom_ends_at_eight_times_and_the_same_steps_back_end_at_the_whole() {
+    let mut zoom = Zoom::NONE;
+    for _ in 0..7 {
+        zoom = zoom.stepped(true, (0.3, 0.8));
+    }
+    for _ in 0..7 {
+        assert!(!zoom.is_none());
+        zoom = zoom.stepped(false, (0.6, 0.1));
+    }
+    assert!(zoom.is_none(), "{zoom:?}");
+    for _ in 0..30 {
+        zoom = zoom.stepped(true, (1.0, 1.0));
+    }
+    assert_eq!(zoom.shown(), (0.875, 0.875, 0.125));
 }

@@ -1,4 +1,5 @@
-// Keys tab: input mode selector, Wayland/missing-key hints, and Mute/Deafen/Talk captures.
+// Keys tab: input mode selector, Wayland/missing-key hints, the Mute/Deafen/Talk captures, and under
+// them the tabs' shortcuts (`shortcuts.rs`).
 
 use gpui::{Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
 use pylon_call_api::{KeyAction, KeyCombo, KeySettings, KeyStatus, StoredInputMode};
@@ -11,7 +12,7 @@ use pylon_ui::{
     widgets::{Button, ButtonSize, ButtonVariant, KeyCapture, SegmentedChoice, SegmentedOption},
 };
 
-use super::{SettingsBackend, row_divider, section_card, setting_row, warning_note};
+use super::{SettingsBackend, row_divider, section_card, setting_row, shortcuts, warning_note};
 
 const WAYLAND_PTT_NOTE: &str = "Some desktops do not report when a key is let go. If you stay audible after letting go, choose Toggle to talk.";
 const MISSING_TALK_KEY_NOTE: &str = "Set a key, or nobody will hear you.";
@@ -165,6 +166,7 @@ impl KeysTabView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
                     .gap(px(theme::SPACE_4))
                     .child(
                         div()
@@ -236,24 +238,28 @@ impl Render for KeysTabView {
                     "Choose how your microphone turns on during a call.",
                 )),
                 false,
-                SegmentedChoice::new(
-                    "settings-input-mode",
-                    vec![
-                        SegmentedOption::new("voice", "Voice activity"),
-                        SegmentedOption::new("ptt", "Push to talk"),
-                        SegmentedOption::new("toggle", "Toggle to talk"),
-                    ],
-                    mode_index,
-                )
-                .on_change(move |_, id, _, cx| {
-                    let mut audio = backend_mode.model(cx).core.settings.audio.clone();
-                    audio.input_mode = match id {
-                        "ptt" => StoredInputMode::PushToTalk,
-                        "toggle" => StoredInputMode::ToggleToTalk,
-                        _ => StoredInputMode::VoiceActivity,
-                    };
-                    backend_mode.act(Action::SetAudio(audio), cx);
-                }),
+                div()
+                    .debug_selector(|| "settings-input-mode".to_owned())
+                    .child(
+                        SegmentedChoice::new(
+                            "settings-input-mode",
+                            vec![
+                                SegmentedOption::new("voice", "Voice activity"),
+                                SegmentedOption::new("ptt", "Push to talk"),
+                                SegmentedOption::new("toggle", "Toggle to talk"),
+                            ],
+                            mode_index,
+                        )
+                        .on_change(move |_, id, _, cx| {
+                            let mut audio = backend_mode.model(cx).core.settings.audio.clone();
+                            audio.input_mode = match id {
+                                "ptt" => StoredInputMode::PushToTalk,
+                                "toggle" => StoredInputMode::ToggleToTalk,
+                                _ => StoredInputMode::VoiceActivity,
+                            };
+                            backend_mode.act(Action::SetAudio(audio), cx);
+                        }),
+                    ),
             )
             .into_any_element(),
         ];
@@ -303,5 +309,6 @@ impl Render for KeysTabView {
                     ),
                 ],
             ))
+            .child(shortcuts::render(&self.backend, cx))
     }
 }

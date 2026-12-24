@@ -5578,7 +5578,9 @@ name = "pylon-call-core"
 version = "0.1.0"
 dependencies = [
  "audio-capture-core",
+ "bytes",
  "futures-util",
+ "http-body",
  "pylon-call-api",
  "pylon-media",
  "pylon-video-count",
@@ -5600,6 +5602,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "pylon-chat-api"
+version = "0.1.0"
+dependencies = [
+ "pylon-voice-signal",
+ "serde",
+]
+
+[[package]]
+name = "pylon-chat-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "pylon-call-core",
+ "pylon-chat-api",
+ "pylon-voice-signal",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pylon-client"
 version = "0.1.0"
 dependencies = [
@@ -5607,6 +5633,8 @@ dependencies = [
  "gpui_platform",
  "pylon-call-api",
  "pylon-call-core",
+ "pylon-chat-api",
+ "pylon-chat-core",
  "pylon-client-host",
  "pylon-client-state",
  "pylon-global-keys",
@@ -5628,6 +5656,7 @@ dependencies = [
  "futures-lite",
  "gpui",
  "libc",
+ "pylon-call-api",
  "pylon-call-core",
  "pylon-media",
  "pylon-video-layer",
@@ -5637,14 +5666,23 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wayland-client",
+ "wayland-protocols",
  "windows",
+ "zbus 6.8.0",
 ]
 
 [[package]]
 name = "pylon-client-state"
 version = "0.1.0"
 dependencies = [
+ "jiff",
  "pylon-call-api",
+ "pylon-chat-api",
+ "pylon-emoji",
+ "pylon-markdown",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5665,6 +5703,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pylon-emoji"
+version = "0.1.0"
+
+[[package]]
 name = "pylon-global-keys"
 version = "0.1.0"
 dependencies = [
@@ -5676,6 +5718,14 @@ dependencies = [
  "tracing",
  "windows",
 ]
+
+[[package]]
+name = "pylon-highlight"
+version = "0.1.0"
+
+[[package]]
+name = "pylon-markdown"
+version = "0.1.0"
 
 [[package]]
 name = "pylon-media"
@@ -5728,6 +5778,9 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "pylon-emoji",
+ "pylon-highlight",
+ "pylon-markdown",
  "tracing",
 ]
 

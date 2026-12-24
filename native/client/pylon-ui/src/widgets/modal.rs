@@ -5,6 +5,8 @@ use gpui::{
     MouseDownEvent, MouseUpEvent, Pixels, SharedString, Window, deferred, div, prelude::*, px,
 };
 
+use crate::emoji_text::emoji_text;
+use crate::motion::{DIALOG, GROUND, Moves, appears};
 use crate::theme;
 
 /// Plain-Rust model for a modal dialog's focus ring and scrim press-and-release cancel rule.
@@ -123,6 +125,12 @@ impl Modal {
         self.model.focusable_count = handles.len();
         self.focus_ring = handles;
         self
+    }
+
+    /// Replaces what Tab goes through, for a dialog whose fields come and go.
+    pub fn set_focus_ring(&mut self, handles: Vec<FocusHandle>) {
+        self.model.focusable_count = handles.len();
+        self.focus_ring = handles;
     }
 
     pub fn body(mut self, builder: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
@@ -244,7 +252,7 @@ impl Render for Modal {
                     .text_size(px(theme::TEXT_LG))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .child(self.title.clone()),
+                    .child(emoji_text(self.title.clone())),
             )
             .children(body_el.map(|body| {
                 div()
@@ -258,7 +266,7 @@ impl Render for Modal {
                     .w_full()
                     .px(px(16.0))
                     .py(px(12.0))
-                    .bg(gpui::rgba(0x0a0d1066))
+                    .bg(theme::faded(theme::well(), 0.40))
                     .border_t_1()
                     .border_color(theme::hairline())
                     .flex()
@@ -324,7 +332,8 @@ impl Render for Modal {
                     }
                 }),
             )
-            .child(dialog);
+            .child(appears(dialog, "dialog-appears", DIALOG, Moves::Overlays));
+        let scrim = appears(scrim, "ground-appears", GROUND, Moves::Overlays);
 
         deferred(scrim).with_priority(40).into_any_element()
     }

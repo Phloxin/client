@@ -7,6 +7,8 @@
 //   crash 1 within 60 s -> restart full (audio + video)
 //   crash 2 within 60 s -> restart audio-only (`--no-video`, safe mode)
 //   crash 3 within 60 s -> stop and explain why.
+// The window that explains it is a whole client, which its user may sign in with and go on using. One
+// that has lived longer than those 60 s is supervised like any other worker.
 // A worker whose call is over for good is never restarted, however it ends.
 
 use std::{
@@ -25,6 +27,7 @@ use crate::{
     crash::{resolve_data_dir, unbiased_now_ms, wall_now_ms},
     heartbeat::{HeartbeatSnapshot, WorkerPhase, write_atomic},
     program::{OnThirdFailure, Program},
+    token_pipe,
 };
 
 /// Exit status returned by a worker in safe mode to request a fresh normal worker with video on
@@ -35,6 +38,8 @@ const SESSION_HEARTBEAT_TIMEOUT_MS: u64 = 5_000;
 const WINDOW_HEARTBEAT_TIMEOUT_MS: u64 = 15_000;
 const STARTUP_GRACE_MS: u64 = 12_000;
 const CRASH_WINDOW_MS: u64 = 60_000;
+/// How long the window that explains the crashes has to live to be a client in use.
+const IN_USE_AFTER: Duration = Duration::from_millis(CRASH_WINDOW_MS);
 const SUSPEND_WALL_JUMP_MS: u64 = 5_000;
 const SUSPEND_UNBIASED_MAX_MS: u64 = 2_000;
 const LOOK_EVERY: Duration = Duration::from_millis(250);
@@ -245,9 +250,13 @@ impl Drop for HeartbeatFile {
     }
 }
 
-/// Private framing prefix written by worker stdout to hand rotated refresh tokens to the
-/// supervisor's RAM. Consumed by the supervisor and never logged, printed, or written to disk.
+/// What stands before a refresh token on the worker's pipe to the supervisor, which keeps the token
+/// in its memory. It is never logged, printed, or written to disk.
 const TOKEN_PIPE_PREFIX: &str = "\x1ePYLON_SUPERVISOR_TOKEN:";
+
+/// What the supervisor writes into that pipe itself once the worker has ended: everything the worker
+/// wrote stands before it. The pipe's own end may never come, where something else holds it open.
+const WORKER_ENDED: &str = "\x1ePYLON_SUPERVISOR_WORKER_ENDED\n";
 
 #[derive(Serialize, Deserialize)]
 struct StdinTokenInit {
@@ -275,8 +284,10 @@ fn read_initial_refresh_token(mut reader: impl BufRead) -> Option<String> {
     parsed.refresh_token.filter(|t| !t.is_empty())
 }
 
-/// Worker-side entry point reading the supervisor's initial refresh token from stdin.
+/// Worker-side entry point reading the supervisor's initial refresh token from stdin. It also takes the
+/// pipe that the later ones go back on, so a worker calls it before it starts any other program.
 pub fn read_initial_refresh_token_from_stdin() -> Option<String> {
+    token_pipe::take();
     let stdin = std::io::stdin();
     read_initial_refresh_token(stdin.lock())
 }
@@ -291,37 +302,55 @@ pub fn emit_refresh_token_to_parent(token: &str) {
     if token.is_empty() || token.contains(['\n', '\r']) {
         return;
     }
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    let _ = lock.write_all(format_refresh_token_line(token).as_bytes());
-    let _ = lock.flush();
+    token_pipe::tell(&format_refresh_token_line(token));
 }
 
-/// Pumps worker stdout lines: captures private refresh-token updates into `latest` (RAM only)
-/// without forwarding or logging them, while passing any ordinary stdout lines through.
+/// Worker-side helper saying that the user signed out: a worker started after this one is given no
+/// token.
+pub fn emit_signed_out_to_parent() {
+    token_pipe::tell(&format_refresh_token_line(""));
+}
+
+/// Reads the lines a worker writes to its supervisor, until the worker has ended: captures its
+/// refresh tokens into `latest` (RAM only) without forwarding or logging them, while passing any
+/// other line through. An empty token is one that a sign-out took back.
+///
+/// It reads bytes, and looks for a token anywhere in a line: neither a line that is no text nor half a
+/// line before a token may lose it or have it printed.
 fn pump_worker_stdout(
     mut reader: impl BufRead,
     latest: Arc<Mutex<Option<String>>>,
     mut passthrough: impl Write,
 ) {
-    let mut line = String::new();
+    let prefix = TOKEN_PIPE_PREFIX.as_bytes();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if let Some(tok) = trimmed.strip_prefix(TOKEN_PIPE_PREFIX) {
-                    if !tok.is_empty() {
-                        *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(tok.to_string());
-                    }
-                    continue;
-                }
-                let _ = passthrough.write_all(line.as_bytes());
-                let _ = passthrough.flush();
-            }
+        if !matches!(reader.read_until(b'\n', &mut line), Ok(1..)) {
+            return;
+        }
+        if place_of(WORKER_ENDED.as_bytes(), &line).is_some() {
+            return;
+        }
+        let Some(at) = place_of(prefix, &line) else {
+            let _ = passthrough.write_all(&line);
+            let _ = passthrough.flush();
+            continue;
+        };
+        let _ = passthrough.write_all(&line[..at]);
+        let _ = passthrough.flush();
+        // Without its end it may be cut short.
+        let token = line[at + prefix.len()..].strip_suffix(b"\n");
+        let token = token.and_then(|token| std::str::from_utf8(token).ok());
+        if let Some(token) = token {
+            let token = token.trim_end_matches('\r').to_owned();
+            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
         }
     }
+}
+
+fn place_of(what: &[u8], line: &[u8]) -> Option<usize> {
+    line.windows(what.len()).position(|part| part == what)
 }
 
 /// Runs the supervisor parent loop, re-execing the current executable with `--worker`.
@@ -399,6 +428,16 @@ fn supervise(
     data_dir: &Path,
     command: impl Fn(&WorkerStart<'_>) -> Command,
 ) -> u8 {
+    supervise_with(program, data_dir, IN_USE_AFTER, command)
+}
+
+/// The same, where the window that explains the crashes counts as in use after another time.
+fn supervise_with(
+    program: Program,
+    data_dir: &Path,
+    in_use_after: Duration,
+    command: impl Fn(&WorkerStart<'_>) -> Command,
+) -> u8 {
     let mut log = SupervisorLog::open(program, data_dir);
     let state_file = active_call_path(program, data_dir);
     // Remove any stale active-call file left behind by a previous power cut before spawning the
@@ -415,6 +454,7 @@ fn supervise(
     let mut banner: Option<String> = None;
     let mut after_crashes: Option<String> = None;
     let mut showing_after_crashes = false;
+    // `None` until a worker tells one, and empty once its user signed out.
     let latest_refresh_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let code = loop {
@@ -435,10 +475,17 @@ fn supervise(
                 .clone()
         };
         cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        // Once the supervisor holds an in-memory refresh token (or is showing the final crash
-        // explanation), spawned workers never inherit `PYLON_PASSWORD`.
+        let tokens = token_pipe::for_worker(&mut cmd);
+        if let Err(err) = &tokens {
+            log.line(&format!(
+                "{} supervisor: no pipe for the worker's sign-in ({err}): a restart will ask for it",
+                program.name
+            ));
+        }
+        // Once the supervisor was told a refresh token, also one that a sign-out took back since (or
+        // is showing the crash explanation), spawned workers never inherit `PYLON_PASSWORD`.
         if current_token.is_some() || showing_after_crashes {
             cmd.env_remove(pylon_call_core::args::PASSWORD_VAR);
         }
@@ -461,24 +508,26 @@ fn supervise(
         // supervisor is gone.
         let mut lifeline = child.stdin.take();
         if let Some(stdin) = &mut lifeline {
-            write_initial_refresh_token(stdin, current_token.as_deref());
+            let token = current_token.as_deref().filter(|token| !token.is_empty());
+            write_initial_refresh_token(stdin, token);
         }
-        let stdout_pump = child.stdout.take().and_then(|stdout| {
+        let token_pump = tokens.ok().and_then(|(read, write)| {
             let latest = Arc::clone(&latest_refresh_token);
-            std::thread::Builder::new()
+            let pump = std::thread::Builder::new()
                 .name("supervisor-token-pipe".into())
-                .spawn(move || {
-                    pump_worker_stdout(BufReader::new(stdout), latest, std::io::stdout());
-                })
-                .ok()
+                .spawn(move || pump_worker_stdout(BufReader::new(read), latest, std::io::stdout()));
+            Some((pump.ok()?, write))
         });
 
         let mut monitor = HeartbeatMonitor::new(unbiased_now_ms(), wall_now_ms());
         let end = watch_worker(program, &mut child, &mut monitor, &heartbeat);
         drop(lifeline);
-        if let Some(handle) = stdout_pump {
-            let _ = handle.join();
+        if let Some((pump, mut write)) = token_pump {
+            // Everything the worker told is taken in before the next one starts.
+            let _ = write.write_all(WORKER_ENDED.as_bytes());
+            let _ = pump.join();
         }
+        let lived = unbiased_now_ms().saturating_sub(monitor.worker_started_unbiased_ms);
         let reason = match end {
             WorkerEnd::Finished(code) => break code,
             WorkerEnd::RestartNormal => {
@@ -494,13 +543,15 @@ fn supervise(
             }
             WorkerEnd::Failed(reason) => reason,
         };
-        if showing_after_crashes {
+        if showing_after_crashes && u128::from(lived) < in_use_after.as_millis() {
             log.line(&format!(
                 "{} supervisor: final crash-notice worker failed ({reason}); exiting",
                 program.name
             ));
             break 1;
         }
+        // It was in use, and what it told of its user is worth keeping again.
+        showing_after_crashes = false;
         match policy.on_worker_failure(unbiased_now_ms(), &reason, monitor.call_over()) {
             RestartDecision::RestartFull => {
                 log.line(&format!(
@@ -681,6 +732,8 @@ mod tests {
     use std::{sync::mpsc, thread::JoinHandle};
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::notifications::private_bus::end_with_this_thread;
     use crate::{
         exit::{Asked, Ends, Exit},
         heartbeat::{HeartbeatWriter, WorkerPulse},
@@ -1214,6 +1267,26 @@ mod tests {
         if does == "refused" {
             pulse.ended("login refused: wrong password");
         }
+        if does == "tells-tokens" {
+            let given = read_initial_refresh_token_from_stdin();
+            let tokens = Path::new(&dir).join("tokens");
+            let noted = fs::read_to_string(&tokens).unwrap_or_default();
+            let given = given.unwrap_or("none".into());
+            fs::write(&tokens, format!("{noted}{given}\n")).unwrap();
+            #[cfg(target_os = "linux")]
+            if noted.is_empty() {
+                let look =
+                    "test -e /proc/self/fd/$PYLON_SUPERVISOR_TOKEN_PIPE && echo yes || echo no";
+                let inherited = Command::new("sh").args(["-c", look]).output().unwrap();
+                fs::write(Path::new(&dir).join("inherited"), inherited.stdout).unwrap();
+            }
+            match noted.lines().count() {
+                0 => emit_refresh_token_to_parent("made-up"),
+                1 => emit_signed_out_to_parent(),
+                _ => std::process::exit(0),
+            }
+            std::process::exit(7);
+        }
         if does == "restart-75-then-finish" {
             let count = before.lines().count() + 1;
             let exit_code = match count {
@@ -1384,6 +1457,11 @@ mod tests {
     fn supervise_stand_ins(dir: &TestDir, does: &str) -> (u8, usize) {
         let code = supervise(Program::VIEWER, &dir.0, |worker| {
             let mut command = Command::new(std::env::current_exe().unwrap());
+            // Those in a call are there to notice the end of their supervisor by themselves.
+            #[cfg(target_os = "linux")]
+            if !does.starts_with("calls-until-") {
+                end_with_this_thread(&mut command);
+            }
             command
                 .args(["--exact", "supervisor::tests::stand_in_worker_process"])
                 .env(
@@ -1395,6 +1473,121 @@ mod tests {
         });
         let starts = fs::read_to_string(dir.0.join("starts")).unwrap();
         (code, starts.lines().count())
+    }
+
+    /// What a worker leaves running, and how it ends itself.
+    #[cfg(target_os = "linux")]
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    /// A browser that was started for a link has the worker's standard output, and here every other
+    /// descriptor too, and may run for hours.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_left_running_by_a_worker_does_not_keep_the_supervisor_waiting() {
+        let dir = TestDir::new("left-running");
+        let began = Instant::now();
+        let code = supervise(Program::CLIENT, &dir.0, |_| sh("sleep 4 & exit 0"));
+        let took = began.elapsed();
+        assert_eq!(code, 0);
+        assert!(took < Duration::from_secs(2), "it waited {took:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_left_running_by_a_worker_that_crashed_does_not_hold_up_the_next_one() {
+        let dir = TestDir::new("left-running-crash");
+        let starts = Mutex::new(Vec::new());
+        let began = Instant::now();
+        supervise(Program::CLIENT, &dir.0, |_| {
+            let mut starts = starts.lock().unwrap();
+            starts.push(began.elapsed());
+            if starts.len() == 1 {
+                sh("sleep 4 & exit 7")
+            } else {
+                sh("exit 0")
+            }
+        });
+        let second = starts.lock().unwrap()[1];
+        assert!(
+            second < Duration::from_secs(2),
+            "it started after {second:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_window_that_explains_the_crashes_is_supervised_once_it_was_in_use() {
+        let dir = TestDir::new("in-use");
+        let starts = Mutex::new(Vec::new());
+        let in_use_after = Duration::from_millis(500);
+        let code = supervise_with(Program::CLIENT, &dir.0, in_use_after, |worker| {
+            let mut starts = starts.lock().unwrap();
+            starts.push(worker.after_crashes.is_some());
+            match starts.len() {
+                1..=3 => sh("exit 7"),
+                // Its user signs in there and uses it, and then it crashes.
+                4 => sh("sleep 1; exit 7"),
+                _ => sh("exit 0"),
+            }
+        });
+        let starts = starts.into_inner().unwrap();
+        assert_eq!(starts.len(), 5, "the one in use was not replaced");
+        assert!(starts[3], "the fourth explains the crashes");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn a_token_is_taken_in_after_a_line_that_is_no_text() {
+        let mut out = b"driver: \xe4rger\n".to_vec();
+        out.extend_from_slice(format_refresh_token_line("rt-new").as_bytes());
+        let latest = Arc::new(Mutex::new(None));
+        pump_worker_stdout(out.as_slice(), Arc::clone(&latest), std::io::sink());
+        assert_eq!(*latest.lock().unwrap(), Some("rt-new".to_string()));
+    }
+
+    #[test]
+    fn a_token_after_half_a_line_is_taken_in_and_not_printed() {
+        let mut out = b"Loading... ".to_vec();
+        out.extend_from_slice(format_refresh_token_line("rt-secret").as_bytes());
+        let latest = Arc::new(Mutex::new(None));
+        let mut passed = Vec::new();
+        pump_worker_stdout(out.as_slice(), Arc::clone(&latest), &mut passed);
+        assert_eq!(passed, b"Loading... ");
+        assert_eq!(*latest.lock().unwrap(), Some("rt-secret".to_string()));
+    }
+
+    /// A worker that is killed can leave a token cut short, and the supervisor's own mark right behind
+    /// it. Nothing after the mark is waited for.
+    #[test]
+    fn a_token_cut_short_by_the_workers_end_does_not_take_the_place_of_the_one_before() {
+        for end in ["", WORKER_ENDED] {
+            let mut out = format_refresh_token_line("rt-whole");
+            out.push_str(format_refresh_token_line("rt-cut").trim_end());
+            out.push_str(end);
+            let latest = Arc::new(Mutex::new(None));
+            let mut passed = Vec::new();
+            pump_worker_stdout(out.as_bytes(), Arc::clone(&latest), &mut passed);
+            assert_eq!(*latest.lock().unwrap(), Some("rt-whole".to_string()));
+            assert!(passed.is_empty());
+        }
+    }
+
+    /// Three workers one after the other, each noting the token it was started with: the first tells a
+    /// token and crashes, the second tells of a sign-out and crashes, the third ends. A program that
+    /// the first starts sees no pipe.
+    #[test]
+    fn a_token_told_reaches_the_next_worker_and_one_that_was_signed_out_no_other() {
+        let dir = TestDir::new("tokens");
+        let (code, starts) = supervise_stand_ins(&dir, "tells-tokens");
+        assert_eq!((code, starts), (0, 3));
+        let noted = |name: &str| fs::read_to_string(dir.0.join(name)).unwrap_or_default();
+        assert_eq!(noted("tokens"), "none\nmade-up\nnone\n");
+        #[cfg(target_os = "linux")]
+        assert_eq!(noted("inherited"), "no\n");
     }
 
     #[test]
@@ -1490,7 +1683,10 @@ mod tests {
     /// ran on, or `None` when it did for 5 s, and what its call was told.
     fn kill_the_supervisor_of_a_call(sign: &str) -> (Option<Duration>, String) {
         let dir = TestDir::new(sign);
-        let mut supervisor = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        #[cfg(target_os = "linux")]
+        end_with_this_thread(&mut command);
+        let mut supervisor = command
             .args(["--exact", "supervisor::tests::stand_in_supervisor_process"])
             .env(STAND_IN_SUPERVISOR, format!("calls-until-{sign}"))
             .env(STAND_IN_DIR, &dir.0)
@@ -1549,7 +1745,8 @@ mod tests {
     fn stop_and_continue_the_job(stopped: Duration) -> (usize, String) {
         use std::{io::Read as _, os::unix::process::CommandExt as _};
         let dir = TestDir::new(&format!("job-{}", stopped.as_millis()));
-        let mut supervisor = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut supervisor = end_with_this_thread(&mut command)
             .args(["--exact", "supervisor::tests::stand_in_supervisor_process"])
             .arg("--nocapture")
             .env(STAND_IN_SUPERVISOR, "healthy")

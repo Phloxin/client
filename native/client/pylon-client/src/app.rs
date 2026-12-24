@@ -3,6 +3,31 @@
 // Owns `ClientModel`, the background `pylon-core` channel, the active `VideoLayerHandle` and its
 // `RecoveryDriver`, display wake inhibition, decoded avatar images, permanent `TileId` mappings,
 // hidden-tile placement bookkeeping, active-call file persistence, and graceful quit/shutdown.
+//
+// What the model asks for beyond the call is carried out in the modules below, each its own
+// `impl ClientApp`: chat commands, files and the desktop (`desk`, `keyring`, `stored`,
+// `services`), pictures (`pictures`), waiting files' texts (`texts`), dialogs and the clipboard
+// (`exchange`), files opened with other programs (`open_with`), and the harness's side of chat
+// (`control`, `dump`).
+
+mod control;
+mod desk;
+mod dump;
+#[allow(dead_code)] // Called by the views that attach, save, copy and open links.
+mod exchange;
+mod keyring;
+mod look;
+mod open_with;
+#[allow(dead_code)] // Called by the views that draw pictures.
+mod pictures;
+mod services;
+mod stored;
+mod system;
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;
+mod texts;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -15,31 +40,40 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{Context, EventEmitter, RenderImage};
+use gpui::{AnyWindowHandle, App, Context, EventEmitter, RenderImage, Task};
 use pylon_call_api::{
-    AccountState, CallPhase, ChannelId, ClientCommand, ClientCore, ClientEvent, ClientId,
-    KeyAction, KeyEvent, KeyName, KeySettings, NativeSettings, ResumeCall, Secret, ShareState,
-    SinkId, StoredInputMode, TileKey, VideoSource,
+    AccountState, AppearanceSettings, CallPhase, ChannelId, ClientCommand, ClientCore, ClientEvent,
+    ClientId, KeyAction, KeyEvent, KeyName, KeySettings, NativeSettings, ResumeCall, Secret,
+    ShareState, SinkId, StoredInputMode, TileKey, VideoSource,
 };
 use pylon_call_core::{AudioBackend, ClientConfig, DecodeAdapter, RefreshTokenSink, TestRoutes};
+use pylon_chat_api::{ChatCore, ChatEvent, ChatEventSink, Epoch};
+use pylon_chat_core::{ChatConfig, chat_channel, run_chat};
 use pylon_client_host::{
     awake::DisplayAwake,
     crash::{unbiased_now_ms, wall_now_ms},
     heartbeat::WorkerPulse,
+    instance::Invite,
     layer_glue::{CurrentLayer, WindowHandles, output_on, use_for_call, video_output_builder},
     parent,
     program::APP_ID,
     recovery_driver::{Attempted, Recovered, RecoveryDriver},
+    reduced_motion,
     supervisor::{self, RESTART_NORMAL_EXIT_CODE},
+    tray::TrayEvent,
 };
 use pylon_client_state::{
-    Action, Changed, ClientModel, HostChange, KeySource as StateKeySource, Page, SettingsTab,
-    StartHost, VideoState, WindowHost,
+    Action, Changed, ClientModel, HostChange, KeySource as StateKeySource, Outcome, Page,
+    ServerAction, SettingsTab, StartHost, VideoState, WindowHost,
+    chat::{layout::PaneId, rows::RowsChange},
 };
 use pylon_global_keys::{
     ComboMatcher, GlobalKeys, KeySource, KeySourceMerger, Modifiers as KeyModifiers, ParentWindow,
 };
-use pylon_ui::avatar::decode_avatar_image;
+use pylon_ui::{
+    avatar::decode_avatar_image,
+    motion::{self, MotionSwitches},
+};
 use pylon_video_layer::{
     GPU_OPEN_DEADLINE, LogicalRect, ScaleFit, TileId, TilePlacement, VideoLayerConfig,
     VideoLayerHandle,
@@ -51,8 +85,29 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::{
     call_file::{ClientActiveCall, resolve_restart_call},
     cli::{Cli, ProcessRole},
-    fixture::apply_fixture,
+    fixture::{FixtureChat, FixtureCore, apply_fixture},
 };
+
+use self::{
+    desk::Desk,
+    open_with::Openings,
+    pictures::Pictures,
+    services::{DesktopEvent, DesktopServices, NoServices, Services, TellDesktop},
+    system::Clock,
+    texts::WaitingTexts,
+};
+
+pub use self::control::ChatControl;
+pub use self::control::{FeedScroll, ScrollTo};
+pub(crate) use self::exchange::{Cutter, Uncut, data_url, picture_of_data_url};
+pub use self::look::{
+    SeeThroughChange, behind, look_of, needs_restart, set_see_through_change, theme_of,
+};
+#[allow(unused_imports)] // For the views that draw pictures.
+pub use self::pictures::{PictureKey, PictureState, ShownPicture};
+pub use self::texts::TextState;
+#[cfg(test)]
+pub(crate) use self::texts::start_of;
 
 /// How often the video layer is polled for device loss and picture dimensions.
 const LAYER_CHECK_INTERVAL: Duration = Duration::from_millis(50);
@@ -62,6 +117,16 @@ const MODEL_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Maximum wait for `ClientEvent::Ended` after `on_window_should_close` sends `Shutdown`.
 const QUIT_WAIT_LIMIT: Duration = Duration::from_secs(9);
+
+/// How long the call core may take to end when a new worker is to go on with its session: a token
+/// it is just renewing is handed over by then, and the old one is not taken a second time.
+const RESTART_WAIT_LIMIT: Duration = Duration::from_secs(3);
+
+/// How long the way out may wait for drafts and tabs to be written.
+const SAVE_WAIT_LIMIT: Duration = Duration::from_secs(1);
+
+/// How often the system's clock settings are read again.
+const CLOCK_READ_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Polling interval while waiting for graceful shutdown to finish.
 const QUIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -113,15 +178,22 @@ pub enum ControlCommand {
         tab: Option<String>,
     },
     CloseSettings,
+    /// Changes the look, as the Appearance page does. What is left out is as a new client has it.
+    Appearance(AppearanceSettings),
     Keystroke {
         key: String,
     },
     Quit,
+    /// The chat's commands.
+    #[serde(untagged)]
+    Chat(ChatControl),
 }
 
 /// Messages arriving on the interface thread from background threads.
 enum Wake {
     Core(ClientEvent),
+    Chat(Epoch, Box<ChatEvent>),
+    Desktop(DesktopEvent),
     Layer(Attempted<VideoLayerHandle>),
     GlobalKey(KeyEvent),
     SupervisorGone,
@@ -172,6 +244,7 @@ pub struct AppStart {
     pub pulse: Arc<WorkerPulse>,
     pub exit_code: Arc<AtomicU8>,
     pub handles: WindowHandles,
+    pub window: AnyWindowHandle,
 }
 
 /// Central GPUI entity owning `ClientModel`, the core bridge, video layer lifecycle, and view
@@ -179,6 +252,15 @@ pub struct AppStart {
 pub struct ClientApp {
     model: ClientModel,
     core: Option<Arc<dyn ClientCore>>,
+    chat: Option<Arc<dyn ChatCore>>,
+    /// What outcomes asked for beyond calls and is still to be done.
+    noted: Outcome,
+    desk: Desk,
+    pictures: Pictures,
+    waiting_texts: WaitingTexts,
+    openings: Openings,
+    clock: Clock,
+    /// `None` in a fixture, whose core answers at once and has no video to give.
     core_thread: Option<JoinHandle<()>>,
     layer: Option<VideoLayerHandle>,
     current_layer: CurrentLayer<VideoLayerHandle>,
@@ -204,7 +286,8 @@ pub struct ClientApp {
     last_saved_call: Option<ClientActiveCall>,
     fallback_user: String,
     auto_join_channel: Option<String>,
-    wake_timer_gen: u64,
+    /// Wakes the model when time alone changes something; a new one takes its place.
+    wake_timer: Option<Task<()>>,
 
     pulse: Arc<WorkerPulse>,
     exit_code: Arc<AtomicU8>,
@@ -214,6 +297,8 @@ pub struct ClientApp {
     restart_normal_requested: bool,
     last_page: Page,
     last_video_error: String,
+    /// Tells the supervisor that the user signed out, so that no worker after this one signs them in.
+    tell_signed_out: Box<dyn Fn()>,
 }
 
 impl ClientApp {
@@ -224,7 +309,7 @@ impl ClientApp {
 
         let is_fixture = start.cli.fixture.is_some();
         let settings_path = start.data_dir.join("settings.json");
-        let saved_settings = load_initial_settings(&settings_path);
+        let saved_settings = load_settings(&settings_path);
         let force_software = saved_settings.video.software_only;
 
         let (wake_tx, wake_rx) = unbounded_channel();
@@ -305,6 +390,18 @@ impl ClientApp {
 
         let _ = model.host(HostChange::Video(initial_video_state), now);
 
+        // Before the first event: drafts, saved servers and tabs, and what the system says.
+        let mut asked = if is_fixture {
+            Outcome::default()
+        } else {
+            model.load(stored::read_stored(&start.data_dir), now)
+        };
+        let mut clock = Clock::of_system();
+        asked.then(model.host(HostChange::AppVersion(system::version_label()), now));
+        for change in clock.read() {
+            asked.then(model.host(change, now));
+        }
+
         if let Some(fixture_name) = &start.cli.fixture {
             if let Err(err) = apply_fixture(&mut model, fixture_name, now, unix_ms) {
                 tracing::error!(%err, "failed to load fixture");
@@ -334,10 +431,13 @@ impl ClientApp {
         }
 
         // Spawn `pylon-core` tokio runtime (2 worker threads, 8 MiB stack) when not in fixture
-        // mode.
+        // mode. The chat core runs beside the call core on it, on the call core's session.
+        let chat: Option<Arc<dyn ChatCore>>;
         let (core, core_thread): (Option<Arc<dyn ClientCore>>, Option<JoinHandle<()>>) =
             if is_fixture {
-                (None, None)
+                let (made_up_core, made_up_chat) = fixture_cores(&model, unix_ms, &wake_tx);
+                chat = Some(made_up_chat);
+                (Some(made_up_core), None)
             } else {
                 start.pulse.active();
                 let (cmd_tx, cmd_rx) = unbounded_channel();
@@ -364,11 +464,22 @@ impl ClientApp {
                     via: TestRoutes {
                         voice_via: start.cli.voice_via.clone(),
                         media_via: start.cli.media_via,
-                        api_base: None,
-                        ws_url: None,
+                        api_base: start.cli.api_via.clone(),
+                        ws_url: start.cli.events_via.clone(),
                         test_sources: start.cli.test_hooks,
                     },
                 };
+                let (chat_handle, chat_inbox) = chat_channel();
+                let on_session_lifecycle = chat_handle.lifecycle_sink();
+                chat = Some(Arc::new(chat_handle));
+                let chat_config = ChatConfig {
+                    device_name: default_device_name(),
+                    api_base: start.cli.api_via.clone(),
+                };
+                let chat_wake_tx = wake_tx.clone();
+                let chat_events: ChatEventSink = Arc::new(move |epoch, event| {
+                    let _ = chat_wake_tx.send(Wake::Chat(epoch, Box::new(event)));
+                });
                 let core_wake_tx = wake_tx.clone();
                 let core_exit_tx = wake_tx.clone();
                 let core_pulse = Arc::clone(&start.pulse);
@@ -391,7 +502,14 @@ impl ClientApp {
                             .enable_all()
                             .build()
                             .expect("tokio runtime");
-                        rt.block_on(pylon_call_core::run_client(config, cmd_rx, event_sink));
+                        rt.spawn(run_chat(chat_config, chat_inbox, chat_events));
+                        rt.block_on(pylon_call_core::run_client_with_lifecycle(
+                            config,
+                            system::version_label(),
+                            on_session_lifecycle,
+                            cmd_rx,
+                            event_sink,
+                        ));
                         let _ = core_exit_tx.send(Wake::CoreExited);
                     })
                     .expect("spawn pylon-core thread");
@@ -428,9 +546,58 @@ impl ClientApp {
             None
         };
 
+        // A harness and a fixture leave the desktop alone: its requests are only written down.
+        let apart = is_fixture || start.cli.test_hooks;
+        let desktop_wake_tx = wake_tx.clone();
+        let tell: TellDesktop = Arc::new(move |event| {
+            let _ = desktop_wake_tx.send(Wake::Desktop(event));
+        });
+        let services: Box<dyn Services> = if apart {
+            Box::new(NoServices)
+        } else {
+            Box::new(DesktopServices::start(&start.handles, &tell, cx))
+        };
+        // On Windows GPUI shows the notifications, and there is always a way to.
+        if apart || cfg!(windows) {
+            asked.then(model.host(HostChange::Notifications(true), now));
+        }
+        // A fixture can run beside the real client on the same folder.
+        let opened = if is_fixture {
+            "opened-in-fixture"
+        } else {
+            "opened"
+        };
+        let openings = Openings::in_folder(start.data_dir.join(opened));
+        let mut desk = Desk::new(services, Some(start.window), saved_settings.window_bounds);
+        if apart {
+            desk = desk.logged();
+            cx.set_global(exchange::PicturesOfOurOwn::default());
+        }
+        if !is_fixture {
+            desk = desk.on_folder(&start.data_dir, &tell);
+        }
+        // A worker started again after a crash was asked for this before.
+        if let Some(invite) = start
+            .cli
+            .invite
+            .clone()
+            .filter(|_| start.cli.banner.is_none())
+        {
+            let Invite { host, code } = invite;
+            let open = Action::Servers(ServerAction::OpenInvite { host, code });
+            asked.then(model.act(open, now));
+        }
+
         let mut app = Self {
             model,
             core,
+            chat,
+            noted: Outcome::default(),
+            desk,
+            pictures: Pictures::default(),
+            waiting_texts: WaitingTexts::default(),
+            openings,
+            clock,
             core_thread,
             layer,
             current_layer,
@@ -453,7 +620,7 @@ impl ClientApp {
             last_saved_call: None,
             fallback_user,
             auto_join_channel: start.cli.join_channel.clone(),
-            wake_timer_gen: 0,
+            wake_timer: None,
             pulse: start.pulse,
             exit_code: start.exit_code,
             quitting: false,
@@ -462,15 +629,20 @@ impl ClientApp {
             restart_normal_requested: false,
             last_page,
             last_video_error: String::new(),
+            tell_signed_out: Box::new(supervisor::emit_signed_out_to_parent),
         };
 
         // Kick off session resume (crash restart) or CLI auto sign-in (`--join` + PYLON_PASSWORD).
         if !is_fixture && start.cli.after_crashes.is_none() {
-            app.maybe_start_initial_session(&start.cli, &saved_settings, start.pipe_token);
+            app.maybe_start_initial_session(&start.cli, &saved_settings, start.pipe_token, cx);
         }
 
+        app.set_motion_switches(cx);
+        app.follow_look(cx);
+        app.read_reduced_motion(cx);
         app.sync_tiles_and_layer(cx);
         app.start_background_tasks(wake_rx, cx);
+        app.finish_outcome(asked, cx);
         app
     }
 
@@ -489,6 +661,13 @@ impl ClientApp {
         Self {
             model,
             core: None,
+            chat: None,
+            noted: Outcome::default(),
+            desk: Desk::apart(),
+            pictures: Pictures::default(),
+            waiting_texts: WaitingTexts::default(),
+            openings: Openings::default(),
+            clock: Clock::of_system(),
             core_thread: None,
             layer: None,
             current_layer,
@@ -511,7 +690,7 @@ impl ClientApp {
             last_saved_call: None,
             fallback_user: String::new(),
             auto_join_channel: None,
-            wake_timer_gen: 0,
+            wake_timer: None,
             pulse: WorkerPulse::new(),
             exit_code: Arc::new(AtomicU8::new(0)),
             quitting: false,
@@ -520,7 +699,42 @@ impl ClientApp {
             restart_normal_requested: false,
             last_page,
             last_video_error: String::new(),
+            tell_signed_out: Box::new(|| {}),
         }
+    }
+
+    /// Gives the program its window, where what it decoded lands. The window's views are made with
+    /// the program, so it cannot have it from the start.
+    #[cfg(test)]
+    pub(crate) fn give_window(&mut self, window: AnyWindowHandle) {
+        self.desk.window = Some(window);
+    }
+
+    /// Hands what is asked of the chat core to a test.
+    #[cfg(test)]
+    pub(crate) fn chat_for_test(&mut self, chat: Arc<dyn ChatCore>) {
+        self.chat = Some(chat);
+    }
+
+    /// Puts the fixtures' own server behind a model that a preset made.
+    #[cfg(test)]
+    pub(crate) fn serve_for_test(&mut self, unix_ms: u64, cx: &mut Context<Self>) {
+        let (wake_tx, wake_rx) = unbounded_channel();
+        let (core, chat) = fixture_cores(&self.model, unix_ms, &wake_tx);
+        (self.core, self.chat) = (Some(core), Some(chat));
+        self.start_background_tasks(wake_rx, cx);
+    }
+
+    /// The chat core said this in the first session.
+    #[cfg(test)]
+    pub(crate) fn hear_for_test(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+        self.process_wake_batch(vec![Wake::Chat(1, Box::new(event))], cx);
+    }
+
+    /// The call core said this.
+    #[cfg(test)]
+    pub(crate) fn hear_core_for_test(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
+        self.process_wake_batch(vec![Wake::Core(event)], cx);
     }
 
     fn maybe_start_initial_session(
@@ -528,6 +742,7 @@ impl ClientApp {
         cli: &Cli,
         saved_settings: &NativeSettings,
         pipe_token: Option<String>,
+        cx: &mut Context<Self>,
     ) {
         let Some(core) = &self.core else {
             return;
@@ -581,11 +796,15 @@ impl ClientApp {
                 .to_string();
             if !server.is_empty() && !user.is_empty() {
                 tracing::info!(%server, %user, "signing in from CLI credentials");
-                core.send(ClientCommand::SignIn {
-                    server,
-                    user,
-                    password: Secret::new(password),
-                });
+                // Through the model, which then knows whom we are signed in as.
+                self.act(
+                    Action::SignIn {
+                        server,
+                        user,
+                        password: Secret::new(password),
+                    },
+                    cx,
+                );
             }
         }
     }
@@ -622,8 +841,20 @@ impl ClientApp {
         })
         .detach();
 
+        // The system's clock settings, which the user can change while we run.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CLOCK_READ_INTERVAL).await;
+                let ok = this.update(cx, |app, cx| app.read_clock(cx));
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // 3. Periodic 50 ms video layer poll (loss detection + `tile_content_size`).
-        if self.core.is_some() {
+        if self.core_thread.is_some() {
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(LAYER_CHECK_INTERVAL).await;
@@ -693,7 +924,26 @@ impl ClientApp {
         }
         let now = Instant::now();
         let outcome = self.model.act(action, now);
-        self.finish_outcomes(outcome.changed, outcome.commands, outcome.wake_at, cx);
+        self.finish_outcome(outcome, cx);
+    }
+
+    /// Tells the model something about the program around it.
+    pub fn host(&mut self, change: HostChange, cx: &mut Context<Self>) {
+        let outcome = self.model.host(change, Instant::now());
+        self.finish_outcome(outcome, cx);
+    }
+
+    /// What changed in a pane's list of a chat since this was last called for the two. Told once:
+    /// whoever calls it applies it to its list. The rows are then in `model().rows(pane, channel)`.
+    #[allow(dead_code)] // Called by the view that draws a chat.
+    pub fn update_rows(&mut self, pane: PaneId, channel: &ChannelId) -> RowsChange {
+        self.model.update_rows(pane, channel, Instant::now())
+    }
+
+    /// The user pressed a key or moved the pointer in our window: all there is to tell whether
+    /// they are at the computer where the desktop does not say.
+    pub fn input_seen(&mut self) {
+        self.desk.input_seen();
     }
 
     pub fn update_window_state(&mut self, window: WindowHost, cx: &mut Context<Self>) {
@@ -702,6 +952,9 @@ impl ClientApp {
         }
         let now = Instant::now();
         let lost_focus = self.model.host.window.focused && !window.focused;
+        if !self.model.host.window.focused && window.focused {
+            self.read_reduced_motion(cx);
+        }
         let mut changed = Changed::EMPTY;
         let mut commands = Vec::new();
         let mut wake_at = None;
@@ -713,6 +966,7 @@ impl ClientApp {
         }
 
         let outcome = self.model.host(HostChange::Window(window), now);
+        let outcome = self.noted(outcome);
         changed |= outcome.changed;
         commands.extend(outcome.commands);
         merge_wake(&mut wake_at, outcome.wake_at);
@@ -854,6 +1108,8 @@ impl ClientApp {
             ControlCommand::CloseSettings => {
                 self.act(Action::CloseSettings, cx);
             }
+            ControlCommand::Appearance(look) => self.act(Action::SetAppearance(look), cx),
+            ControlCommand::Chat(command) => self.handle_chat_control(command, cx),
             ControlCommand::Keystroke { .. } | ControlCommand::Quit => {}
         }
     }
@@ -924,7 +1180,6 @@ impl ClientApp {
         let page = match &self.model.ui.page {
             Page::SignIn => "sign_in".to_string(),
             Page::Stage => "stage".to_string(),
-            Page::CallPage(ch) => format!("call_page:{}", ch.as_str()),
             Page::Settings => "settings".to_string(),
         };
         let phase = match &self.model.core.call.phase {
@@ -1024,7 +1279,7 @@ impl ClientApp {
             })
         });
 
-        json!({
+        let mut stats = json!({
             "pid": std::process::id(),
             "account": account,
             "me": me,
@@ -1040,17 +1295,38 @@ impl ClientApp {
             "layer": layer_stats,
             "tiles": tiles,
             "peers": peers,
-        })
+        });
+        // Only where a harness reads it: it holds what people wrote.
+        if let (Some(_), Some(stats)) = (&self.desk.log, stats.as_object_mut()) {
+            stats.insert("chat".into(), self.chat_dump(now));
+        }
+        stats
     }
 
-    pub fn notify_system_wake(&mut self) {
+    pub fn notify_system_wake(&mut self, cx: &mut Context<Self>) {
         self.send_command(ClientCommand::SystemWake);
+        // Whatever fell due while the system slept.
+        self.read_clock(cx);
+        self.run_tick(cx);
     }
 
-    /// Safe-mode "Turn video on": exits with status 75 without sending `Shutdown` or deleting
-    /// `client-active-call.json`, so the supervisor starts a fresh normal worker with video on.
+    fn read_clock(&mut self, cx: &mut Context<Self>) {
+        for change in self.clock.read() {
+            self.host(change, cx);
+        }
+    }
+
+    /// Safe-mode "Turn video on": exits with status 75 and keeps `client-active-call.json`, so the
+    /// supervisor starts a fresh normal worker with video on, which rejoins the call.
+    /// `on_app_quit` ends the call core on the way.
     pub fn trigger_turn_video_on(&mut self, cx: &mut Context<Self>) {
-        tracing::info!("safe-mode turn-video-on requested: exiting with restart status 75");
+        tracing::info!("safe-mode turn-video-on requested");
+        self.trigger_restart(cx);
+    }
+
+    /// The program starts again, in a new window with video on, signed in and in its call as before.
+    pub fn trigger_restart(&mut self, cx: &mut Context<Self>) {
+        tracing::info!("exiting with restart status 75");
         self.restart_normal_requested = true;
         self.exit_ready = true;
         self.exit_code
@@ -1061,7 +1337,8 @@ impl ClientApp {
 
     /// Retries opening the video layer after video degraded to `Off`.
     pub fn trigger_retry_video(&mut self, cx: &mut Context<Self>) {
-        if self.core.is_none() || self.recovery.busy() {
+        // A fixture has no thread of a core and no video layer either: none is opened for it.
+        if self.core_thread.is_none() || self.recovery.busy() {
             return;
         }
         let now = Instant::now();
@@ -1080,7 +1357,7 @@ impl ClientApp {
             let outcome = self
                 .model
                 .host(HostChange::Video(VideoState::Restarting), now);
-            self.finish_outcomes(outcome.changed, outcome.commands, outcome.wake_at, cx);
+            self.finish_outcome(outcome, cx);
         }
     }
 
@@ -1094,18 +1371,13 @@ impl ClientApp {
         if self.quitting {
             return false;
         }
+        self.save_window_place(cx);
         self.quitting = true;
         self.pulse.ended("quit");
-        if let Some(path) = self.state_file.clone() {
-            self.last_saved_call = None;
-            cx.background_executor()
-                .spawn(async move {
-                    ClientActiveCall::remove(&path);
-                })
-                .detach();
-        }
+        self.keep_call(None);
         let now = Instant::now();
         let outcome = self.model.act(Action::Quit, now);
+        let outcome = self.noted(outcome);
         self.shutdown_sent = true;
         self.finish_outcomes(
             outcome.changed | Changed::ALL,
@@ -1113,6 +1385,7 @@ impl ClientApp {
             outcome.wake_at,
             cx,
         );
+        self.desk.leave();
 
         let deadline = Instant::now() + QUIT_WAIT_LIMIT;
         cx.spawn(async move |this, cx| {
@@ -1124,7 +1397,9 @@ impl ClientApp {
                                 .core_thread
                                 .as_ref()
                                 .is_none_or(JoinHandle::is_finished);
-                        if core_done || Instant::now() >= deadline {
+                        let late = Instant::now() >= deadline;
+                        if (core_done && app.desk.has_left()) || late {
+                            app.desk.save_all(SAVE_WAIT_LIMIT);
                             if !core_done {
                                 tracing::warn!(
                                     "call core did not finish within {QUIT_WAIT_LIMIT:?}; quitting anyway"
@@ -1152,26 +1427,44 @@ impl ClientApp {
     /// Synchronous last-chance shutdown hook run from `App::on_app_quit` (covers Windows
     /// `WM_ENDSESSION`, where GPUI grants 200 ms without asking `on_window_should_close`).
     pub fn on_app_quit(&mut self) {
+        if !self.quitting {
+            // Nobody closed the window first: the drafts and tabs that wait are saved now.
+            let outcome = self.model.act(Action::Quit, Instant::now());
+            self.save(outcome.files);
+        }
         if self.restart_normal_requested {
+            self.desk.save_all(APP_QUIT_WAIT_LIMIT);
+            self.send_command(ClientCommand::Shutdown);
+            let deadline = Instant::now() + RESTART_WAIT_LIMIT;
+            while self.core_thread.as_ref().is_some_and(|t| !t.is_finished())
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             self.shutdown_video_layer();
+            self.openings.empty();
             return;
         }
         self.pulse.ended("app quit");
-        if let Some(path) = &self.state_file {
-            ClientActiveCall::remove(path);
-        }
+        self.keep_call(None);
         if !self.shutdown_sent {
             self.shutdown_sent = true;
             self.send_command(ClientCommand::Shutdown);
         }
         let deadline = Instant::now() + APP_QUIT_WAIT_LIMIT;
-        while !self.model.core.ended
-            && self.core_thread.as_ref().is_some_and(|t| !t.is_finished())
+        self.desk.leave();
+        while (!self.desk.has_left()
+            || (!self.model.core.ended
+                && self.core_thread.as_ref().is_some_and(|t| !t.is_finished())))
             && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(5));
         }
+        self.desk
+            .save_all(deadline.saturating_duration_since(Instant::now()));
         self.shutdown_video_layer();
+        // Last, when nothing is written into it any more.
+        self.openings.empty();
     }
 
     // ── Internal event & timer processing ────────────────────────────────────
@@ -1198,8 +1491,12 @@ impl ClientApp {
                     };
                     let signed_out =
                         matches!(event, ClientEvent::Account(AccountState::SignedOut(_)));
+                    if self.ends_a_session(&event) {
+                        (self.tell_signed_out)();
+                    }
 
                     let outcome = self.model.event(event, now);
+                    let outcome = self.noted(outcome);
                     changed |= outcome.changed;
                     commands.extend(outcome.commands);
                     merge_wake(&mut wake_at, outcome.wake_at);
@@ -1230,6 +1527,25 @@ impl ClientApp {
                         &mut wake_at,
                     );
                 }
+                Wake::Chat(epoch, event) => {
+                    let outcome = self.hear_chat(epoch, *event, now, cx);
+                    changed |= outcome.changed;
+                    commands.extend(outcome.commands);
+                    merge_wake(&mut wake_at, outcome.wake_at);
+                }
+                Wake::Desktop(DesktopEvent::Tray(TrayEvent::Quit)) => {
+                    if self.begin_quit(cx) {
+                        cx.quit();
+                    }
+                }
+                Wake::Desktop(event) => {
+                    if let Some(outcome) = self.heard_from_desktop(event, now) {
+                        let outcome = self.noted(outcome);
+                        changed |= outcome.changed;
+                        commands.extend(outcome.commands);
+                        merge_wake(&mut wake_at, outcome.wake_at);
+                    }
+                }
                 Wake::SupervisorGone => {
                     tracing::warn!("supervisor exited unexpectedly; leaving call and quitting");
                     let _ = self.begin_quit(cx);
@@ -1249,6 +1565,7 @@ impl ClientApp {
         {
             self.auto_join_channel = None;
             let outcome = self.model.act(Action::JoinChannel(channel_id), now);
+            let outcome = self.noted(outcome);
             changed |= outcome.changed;
             commands.extend(outcome.commands);
             merge_wake(&mut wake_at, outcome.wake_at);
@@ -1257,10 +1574,39 @@ impl ClientApp {
         self.finish_outcomes(changed, commands, wake_at, cx);
     }
 
+    fn hear_chat(
+        &mut self,
+        epoch: Epoch,
+        event: ChatEvent,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> Outcome {
+        let over = matches!(
+            event,
+            ChatEvent::SessionOpened { .. } | ChatEvent::SessionClosed
+        );
+        let lost = self.pictures_lost_by(&event);
+        let fetched = match &event {
+            ChatEvent::AttachmentBytes { url, .. } => Some(url.clone()),
+            _ => None,
+        };
+        let outcome = self.model.chat_event(epoch, event, now);
+        if over {
+            self.forget_all_pictures(cx);
+        }
+        for key in lost {
+            self.forget_picture(&key, cx);
+        }
+        if let Some(url) = fetched {
+            self.picture_bytes_came(&url, cx);
+        }
+        self.noted(outcome)
+    }
+
     fn run_tick(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         let outcome = self.model.tick(now, wall_now_ms());
-        self.finish_outcomes(outcome.changed, outcome.commands, outcome.wake_at, cx);
+        self.finish_outcome(outcome, cx);
     }
 
     fn poll_layer(&mut self, cx: &mut Context<Self>) {
@@ -1290,6 +1636,7 @@ impl ClientApp {
             {
                 self.last_picture_sizes.insert(key.clone(), size);
                 let outcome = self.model.host(HostChange::PictureSize(key, size), now);
+                let outcome = self.noted(outcome);
                 changed |= outcome.changed;
                 commands.extend(outcome.commands);
                 merge_wake(&mut wake_at, outcome.wake_at);
@@ -1329,6 +1676,7 @@ impl ClientApp {
             },
         };
         let outcome = self.model.host(HostChange::Video(video_state), now);
+        let outcome = self.noted(outcome);
         *changed |= outcome.changed;
         commands.extend(outcome.commands);
     }
@@ -1361,11 +1709,13 @@ impl ClientApp {
                     VideoState::Running
                 };
                 let o1 = self.model.host(HostChange::Video(state), now);
+                let o1 = self.noted(o1);
                 *changed |= o1.changed;
                 commands.extend(o1.commands);
                 merge_wake(wake_at, o1.wake_at);
 
                 let o2 = self.model.host(HostChange::NewLayer, now);
+                let o2 = self.noted(o2);
                 *changed |= o2.changed;
                 commands.extend(o2.commands);
                 merge_wake(wake_at, o2.wake_at);
@@ -1374,6 +1724,7 @@ impl ClientApp {
                 let outcome = self
                     .model
                     .host(HostChange::Video(VideoState::Restarting), now);
+                let outcome = self.noted(outcome);
                 *changed |= outcome.changed;
                 commands.extend(outcome.commands);
                 merge_wake(wake_at, outcome.wake_at);
@@ -1383,6 +1734,7 @@ impl ClientApp {
                 let outcome = self
                     .model
                     .host(HostChange::Video(VideoState::Off { reason }), now);
+                let outcome = self.noted(outcome);
                 *changed |= outcome.changed;
                 commands.extend(outcome.commands);
                 merge_wake(wake_at, outcome.wake_at);
@@ -1401,12 +1753,14 @@ impl ClientApp {
         match event {
             KeyEvent::Status(action, status) => {
                 let outcome = self.model.host(HostChange::Key(action, status), now);
+                let outcome = self.noted(outcome);
                 *changed |= outcome.changed;
                 commands.extend(outcome.commands);
                 merge_wake(wake_at, outcome.wake_at);
             }
             KeyEvent::Captured(combo) => {
                 let outcome = self.model.act(Action::KeyCaptured(combo), now);
+                let outcome = self.noted(outcome);
                 *changed |= outcome.changed;
                 commands.extend(outcome.commands);
                 merge_wake(wake_at, outcome.wake_at);
@@ -1439,6 +1793,7 @@ impl ClientApp {
                 KeyEvent::Captured(combo) => Action::KeyCaptured(combo),
                 KeyEvent::Status(action, status) => {
                     let outcome = self.model.host(HostChange::Key(action, status), now);
+                    let outcome = self.noted(outcome);
                     *changed |= outcome.changed;
                     commands.extend(outcome.commands);
                     merge_wake(wake_at, outcome.wake_at);
@@ -1446,6 +1801,7 @@ impl ClientApp {
                 }
             };
             let outcome = self.model.act(action, now);
+            let outcome = self.noted(outcome);
             *changed |= outcome.changed;
             commands.extend(outcome.commands);
             merge_wake(wake_at, outcome.wake_at);
@@ -1491,6 +1847,12 @@ impl ClientApp {
         self.last_capturing_key = capturing_now;
     }
 
+    /// Carries out all of one outcome.
+    fn finish_outcome(&mut self, outcome: Outcome, cx: &mut Context<Self>) {
+        let outcome = self.noted(outcome);
+        self.finish_outcomes(outcome.changed, outcome.commands, outcome.wake_at, cx);
+    }
+
     fn finish_outcomes(
         &mut self,
         mut changed: Changed,
@@ -1504,6 +1866,12 @@ impl ClientApp {
         }
 
         self.sync_key_bindings(now, &mut changed, &mut wake_at);
+        self.carry_out_noted(&mut changed, &mut wake_at, cx);
+        if changed.intersects(Changed::COMPOSER) {
+            self.follow_waiting_pictures(cx);
+            self.follow_waiting_texts();
+        }
+        self.open_what_arrived(cx);
 
         let tiles_hidden = self.sync_tiles_and_layer(cx);
         if tiles_hidden {
@@ -1511,7 +1879,10 @@ impl ClientApp {
         }
 
         self.display_awake.set(self.model.keeps_display_awake());
-        self.sync_call_file(cx);
+        if let Some(services) = &mut self.desk.services {
+            services.set_system_awake(self.model.keeps_system_awake());
+        }
+        self.sync_call_file();
 
         if let Some(deadline) = wake_at {
             self.schedule_wake_timer(deadline, cx);
@@ -1523,9 +1894,63 @@ impl ClientApp {
             changed.insert(Changed::STAGE | Changed::BANNER);
         }
 
+        // Only what the start has set: a view under test decides for itself whether things move.
+        if changed.intersects(Changed::SETTINGS) && motion::motion_switches(cx).is_some() {
+            self.set_motion_switches(cx);
+        }
+        if changed.intersects(Changed::SETTINGS) {
+            self.follow_look(cx);
+        }
         if !changed.is_empty() {
             cx.emit(ModelChanged(changed));
         }
+    }
+
+    /// Has the settings say what moves. What the system wishes stays as it was said last.
+    fn set_motion_switches(&self, cx: &mut App) {
+        let motion = &self.model.core.settings.motion;
+        let before = motion::motion_switches(cx);
+        let switches = MotionSwitches {
+            enabled: motion.enabled,
+            switch_views: motion.switch_views,
+            user_join: motion.user_join,
+            channel_list: motion.channel_list,
+            new_messages: motion.new_messages,
+            overlays: motion.overlays,
+            stream_focus: motion.stream_focus,
+            tabs: motion.tabs,
+            call_bar: motion.call_bar,
+            system_reduces: before.is_some_and(|before| before.system_reduces),
+        };
+        if before != Some(switches) {
+            motion::set_motion(switches, cx);
+        }
+    }
+
+    /// Asks the system whether things are to move less, and tells the switches once it answers. A
+    /// fixture looks the same on every desktop, and a view under test sets its own switches.
+    fn read_reduced_motion(&self, cx: &mut Context<Self>) {
+        if self.exit_ready || motion::motion_switches(cx).is_none() {
+            return;
+        }
+        let asked = cx
+            .background_executor()
+            .spawn(async { reduced_motion::reduced_motion() });
+        cx.spawn(async move |_, cx| {
+            let system_reduces = asked.await;
+            cx.update(|cx| {
+                let before = motion::motion_switches(cx);
+                if let Some(before) = before.filter(|it| it.system_reduces != system_reduces) {
+                    let switches = MotionSwitches {
+                        system_reduces,
+                        ..before
+                    };
+                    motion::set_motion(switches, cx);
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Reconciles `TileId` allocation, sink bindings, and `place(visible: false)` for tiles that
@@ -1622,6 +2047,7 @@ impl ClientApp {
                             visible: false,
                             z_order: 0,
                             fit: ScaleFit::Contain,
+                            part: Default::default(),
                         },
                     );
                     layer_touched = true;
@@ -1646,6 +2072,7 @@ impl ClientApp {
                             visible: true,
                             z_order: -1,
                             fit: ScaleFit::Contain,
+                            part: Default::default(),
                         },
                     );
                     layer_touched = true;
@@ -1656,30 +2083,46 @@ impl ClientApp {
         layer_touched
     }
 
-    fn sync_call_file(&mut self, cx: &mut Context<Self>) {
+    /// Whether somebody who was signed in, or was being signed in, is not any more: by a sign-out, or
+    /// because the server ended their session. The core says "signed out" also when it starts and when a
+    /// sign-in failed, and what a restart signs in with then still holds.
+    fn ends_a_session(&self, event: &ClientEvent) -> bool {
+        let ClientEvent::Account(AccountState::SignedOut(why)) = event else {
+            return false;
+        };
+        match self.model.core.account {
+            AccountState::Online { .. } => true,
+            AccountState::SigningIn => why.is_none(),
+            AccountState::SignedOut(_) => false,
+        }
+    }
+
+    fn sync_call_file(&mut self) {
         if self.restart_normal_requested || self.quitting {
             return;
         }
-        let Some(path) = self.state_file.clone() else {
+        let desired = self.desired_call_file();
+        if desired != self.last_saved_call {
+            self.keep_call(desired);
+        }
+    }
+
+    /// Has the call that a worker started after this one goes back into written, or its file taken
+    /// away. One thread does these one after the other: of two that overlap, the older could be the
+    /// one that stays, and a restart would open a microphone that was muted since.
+    fn keep_call(&mut self, call: Option<ClientActiveCall>) {
+        let Some(path) = &self.state_file else {
             return;
         };
-        let desired = self.desired_call_file();
-        if desired == self.last_saved_call {
-            return;
-        }
-        self.last_saved_call = desired.clone();
-        cx.background_executor()
-            .spawn(async move {
-                match desired {
-                    Some(state) => {
-                        if let Err(err) = state.write_atomic(&path) {
-                            tracing::warn!(%err, path = %path.display(), "failed to write active call file");
-                        }
-                    }
-                    None => ClientActiveCall::remove(&path),
+        self.last_saved_call = call.clone();
+        match &self.desk.files {
+            Some(files) => files.keep_call(path, call),
+            None => {
+                if let Err(err) = stored::write_call(path, call.as_ref()) {
+                    tracing::warn!(%err, "the call could not be saved");
                 }
-            })
-            .detach();
+            }
+        }
     }
 
     fn desired_call_file(&self) -> Option<ClientActiveCall> {
@@ -1717,20 +2160,13 @@ impl ClientApp {
     }
 
     fn schedule_wake_timer(&mut self, deadline: Instant, cx: &mut Context<Self>) {
-        self.wake_timer_gen = self.wake_timer_gen.wrapping_add(1);
-        let generation = self.wake_timer_gen;
         let wait = deadline.saturating_duration_since(Instant::now());
-        cx.spawn(async move |this, cx| {
+        self.wake_timer = Some(cx.spawn(async move |this, cx| {
             if !wait.is_zero() {
                 cx.background_executor().timer(wait).await;
             }
-            let _ = this.update(cx, |app, cx| {
-                if app.wake_timer_gen == generation {
-                    app.run_tick(cx);
-                }
-            });
-        })
-        .detach();
+            let _ = this.update(cx, |app, cx| app.run_tick(cx));
+        }));
     }
 
     fn schedule_avatar_decode(&mut self, source: String, bytes: Arc<[u8]>, cx: &mut Context<Self>) {
@@ -1749,7 +2185,11 @@ impl ClientApp {
                 if app.model.core.avatars.bytes_for_source(&source).is_some() {
                     app.avatars.decoded.insert(source, decoded);
                     cx.emit(ModelChanged(
-                        Changed::SIDEBAR | Changed::STAGE | Changed::CALL_BAR | Changed::OVERLAY,
+                        Changed::SIDEBAR
+                            | Changed::STAGE
+                            | Changed::CALL_BAR
+                            | Changed::OVERLAY
+                            | Changed::CHAT_FEED,
                     ));
                 }
             });
@@ -1771,6 +2211,28 @@ impl ClientApp {
             layer.shutdown();
         }
     }
+}
+
+/// What a fixture has in the place of the two cores. They speak through `wake`, as the real ones do.
+fn fixture_cores(
+    model: &ClientModel,
+    unix_ms: u64,
+    wake: &UnboundedSender<Wake>,
+) -> (Arc<dyn ClientCore>, Arc<dyn ChatCore>) {
+    let (core_wake, chat_wake) = (wake.clone(), wake.clone());
+    let core = Arc::new(FixtureCore::new(
+        model,
+        Arc::new(move |event| {
+            let _ = core_wake.send(Wake::Core(event));
+        }),
+    ));
+    let chat = FixtureChat::new(
+        unix_ms,
+        Arc::new(move |epoch, event| {
+            let _ = chat_wake.send(Wake::Chat(epoch, Box::new(event)));
+        }),
+    );
+    (Arc::clone(&core) as _, Arc::new(chat.beside(model, core)))
 }
 
 fn merge_wake(slot: &mut Option<Instant>, next: Option<Instant>) {
@@ -1801,7 +2263,7 @@ fn resolve_channel_target(model: &ClientModel, target: &str) -> Option<ChannelId
         .map(|c| c.id.clone())
 }
 
-fn load_initial_settings(path: &Path) -> NativeSettings {
+pub(crate) fn load_settings(path: &Path) -> NativeSettings {
     let Ok(bytes) = std::fs::read(path) else {
         return NativeSettings::default();
     };

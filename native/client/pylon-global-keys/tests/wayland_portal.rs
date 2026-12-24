@@ -1,12 +1,13 @@
 // Integration tests for the Wayland GlobalShortcuts portal backend against a fake portal
-// running on a private dbus-daemon. Never touches the user's real session bus or display :0.
+// running on a private dbus-daemon, which ends with the test program however that ends. Never touches
+// the user's real session bus or display :0.
 
 #![cfg(target_os = "linux")]
 
 use std::{
     collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{net::UnixStream, process::CommandExt},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
@@ -38,26 +39,52 @@ const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 
 static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Has the kernel end the process that `command` starts when this thread ends, so also when this
+/// program is killed. The thread has to outlive the use of the process, as a test's own does.
+fn end_with_this_thread(command: &mut Command) -> &mut Command {
+    use std::ffi::{c_int, c_ulong};
+    // From <sys/prctl.h> and <signal.h>.
+    const PR_SET_PDEATHSIG: c_int = 1;
+    const SIGKILL: c_ulong = 9;
+    // SAFETY: as the C library that std links declares them.
+    unsafe extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+        safe fn getppid() -> c_int;
+    }
+
+    let parent = std::process::id();
+    // SAFETY: between fork and exec it makes two system calls and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Killed before the call above: nobody is left to tell.
+            if getppid() as u32 != parent {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            Ok(())
+        })
+    }
+}
+
 struct PrivateBus {
     child: Child,
     address: String,
-    socket_path: PathBuf,
-    config_path: PathBuf,
 }
 
 impl PrivateBus {
     fn start() -> Self {
         let id = NEXT_BUS_ID.fetch_add(1, Ordering::Relaxed);
-        let socket_path = std::env::temp_dir().join(format!(
-            "pylon-keys-test-dbus-{}-{id}.sock",
-            std::process::id()
-        ));
         let config_path = std::env::temp_dir().join(format!(
             "pylon-keys-test-dbus-{}-{id}.conf",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(&socket_path);
-        let listen_addr = format!("unix:path={}", socket_path.display());
+        // An abstract socket is no file, so none can be left behind.
+        let listen_addr = format!(
+            "unix:abstract=pylon-keys-test-dbus-{}-{id}",
+            std::process::id()
+        );
 
         // Minimal hermetic bus config without servicedirs so no real desktop service can ever be
         // auto-activated during tests.
@@ -89,7 +116,9 @@ impl PrivateBus {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        let mut child = cmd.spawn().expect("spawn private dbus-daemon");
+        let mut child = end_with_this_thread(&mut cmd)
+            .spawn()
+            .expect("spawn private dbus-daemon");
         let stdout = child.stdout.take().expect("dbus-daemon stdout");
         let mut reader = BufReader::new(stdout);
         let mut address = String::new();
@@ -101,13 +130,10 @@ impl PrivateBus {
             !address.is_empty(),
             "private dbus-daemon did not print an address"
         );
+        // It has read it.
+        let _ = std::fs::remove_file(&config_path);
 
-        Self {
-            child,
-            address,
-            socket_path,
-            config_path,
-        }
+        Self { child, address }
     }
 
     fn address(&self) -> &str {
@@ -119,8 +145,6 @@ impl Drop for PrivateBus {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.socket_path);
-        let _ = std::fs::remove_file(&self.config_path);
     }
 }
 
@@ -1105,4 +1129,49 @@ fn portal_toggle_to_talk_anti_repeat_and_mode_switch_releases_held_ptt() {
             KeyEvent::Pressed(KeyAction::Talk),
         ]
     );
+}
+
+const LEFT_ALONE: &str = "PYLON_KEYS_TEST_LEFT_ALONE";
+
+// Does nothing in a run of the tests: the test below starts it in a process of its own.
+#[test]
+fn a_process_that_is_killed_with_its_bus_running() {
+    let Some(tell) = std::env::var_os(LEFT_ALONE) else {
+        return;
+    };
+    let bus = PrivateBus::start();
+    let new = PathBuf::from(&tell).with_extension("new");
+    std::fs::write(&new, bus.child.id().to_string()).unwrap();
+    std::fs::rename(new, tell).unwrap();
+    thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+fn the_bus_is_gone_within_a_second_of_its_test_program_being_killed() {
+    let tell =
+        std::env::temp_dir().join(format!("pylon-keys-test-dbus-{}.pid", std::process::id()));
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "a_process_that_is_killed_with_its_bus_running"])
+        .env(LEFT_ALONE, &tell)
+        .stdout(Stdio::null());
+    let mut program = end_with_this_thread(&mut command).spawn().unwrap();
+    let started = Instant::now();
+    while !tell.exists() {
+        assert!(started.elapsed() < Duration::from_secs(5), "no bus");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let bus = std::fs::read_to_string(&tell).unwrap();
+    std::fs::remove_file(&tell).unwrap();
+    let process = PathBuf::from("/proc").join(bus);
+    let name = std::fs::read_to_string(process.join("comm")).unwrap();
+    assert_eq!(name.trim(), "dbus-daemon");
+
+    program.kill().unwrap();
+    let killed = Instant::now();
+    while process.exists() {
+        assert!(killed.elapsed() < Duration::from_secs(1), "it runs on");
+        thread::sleep(Duration::from_millis(5));
+    }
+    program.wait().unwrap();
 }

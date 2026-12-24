@@ -9,7 +9,9 @@ use gpui::{
 use pylon_client_host::crash::wall_now_ms;
 use pylon_client_state::{Action, Changed, IncomingCallCard};
 use pylon_ui::{
-    Avatar, AvatarSize, Icon, theme,
+    Avatar, AvatarSize, Icon, emoji_text,
+    motion::{DIALOG, GROUND, Moves, appears},
+    theme,
     widgets::{ButtonVariant, IconButton, PylonTooltipExt},
 };
 
@@ -126,6 +128,7 @@ fn render_incoming_overlay(
             let press_flag_down = scrim_press_started.clone();
             let card_id = SharedString::from(format!("incoming-card-{}", card.channel.as_str()));
             let dbg_card_id = card_id.clone();
+            let appears_id = SharedString::from(format!("{card_id}-appears"));
             let decline_id =
                 SharedString::from(format!("incoming-decline-{}", card.channel.as_str()));
             let dbg_decline_id = decline_id.clone();
@@ -133,7 +136,7 @@ fn render_incoming_overlay(
                 SharedString::from(format!("incoming-answer-{}", card.channel.as_str()));
             let dbg_answer_id = answer_id.clone();
 
-            div()
+            let card = div()
                 .id(card_id)
                 .debug_selector(move || dbg_card_id.to_string())
                 .w(px(420.0))
@@ -176,7 +179,7 @@ fn render_incoming_overlay(
                                 .text_size(px(theme::TEXT_LG))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text())
-                                .child(card.caller_name),
+                                .child(emoji_text(card.caller_name)),
                         )
                         .child(
                             div()
@@ -186,7 +189,7 @@ fn render_incoming_overlay(
                                 .text_size(px(theme::TEXT_SM))
                                 .font_features(theme::tabular_nums())
                                 .text_color(theme::text_2())
-                                .child(card.subtitle),
+                                .child(emoji_text(card.subtitle)),
                         )
                         .when_some(card.disconnect_warning, |el, warn| {
                             el.child(
@@ -202,7 +205,7 @@ fn render_incoming_overlay(
                                             .min_w_0()
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::warning())
-                                            .child(warn),
+                                            .child(emoji_text(warn)),
                                     ),
                             )
                         }),
@@ -233,8 +236,8 @@ fn render_incoming_overlay(
                                 answer_action(Action::AnswerRing(ch_answer.clone()), window, cx);
                             }),
                         }),
-                )
-                .into_any_element()
+                );
+            appears(card, appears_id, DIALOG, Moves::Overlays).into_any_element()
         })
         .collect();
 
@@ -244,7 +247,7 @@ fn render_incoming_overlay(
 
     // Never request initial focus when shown: pressing Enter while typing elsewhere must not
     // answer an incoming call, while Tab still navigates into the Decline and Answer buttons.
-    deferred(
+    deferred(appears(
         div()
             .id("incoming-call-scrim")
             .debug_selector(|| "incoming-call-scrim".into())
@@ -270,7 +273,10 @@ fn render_incoming_overlay(
                 }
             })
             .children(card_els),
-    )
+        "incoming-ground",
+        GROUND,
+        Moves::Overlays,
+    ))
     .with_priority(30)
     .into_any_element()
 }
@@ -444,5 +450,34 @@ mod tests {
             Action::DeclineRing(ch) if *ch == ChannelId::from(200)
         ));
         assert!(matches!(recorded[1], Action::HideIncomingOverlay));
+    }
+
+    #[gpui::test]
+    fn the_card_of_a_call_rises_and_can_be_answered_in_its_first_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for on in [true, false] {
+            crate::views::sidebar::moving::tests::motion(|switches| switches.overlays = on, cx);
+            let actions = Rc::new(RefCell::new(Vec::new()));
+            let (_, cx) = cx.add_window_view(|_, cx| IncomingHarness {
+                outside_focus: cx.focus_handle(),
+                cards: vec![sample_card(200, 2, "mia", None)],
+                scrim_press_started: Rc::default(),
+                actions: actions.clone(),
+            });
+            let first = cx.debug_bounds("incoming-card-200").expect("a card").top();
+            let answer = cx.debug_bounds("incoming-answer-200").expect("its button");
+            cx.simulate_click(answer.center(), Default::default());
+            assert!(matches!(actions.borrow()[..], [Action::AnswerRing(_)]));
+            for later in [1000, 16] {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(later));
+                cx.update(|window, cx| window.simulate_next_frame(cx));
+                cx.run_until_parked();
+            }
+            let there = cx.debug_bounds("incoming-card-200").expect("a card").top();
+            assert_eq!(f32::from(first - there), if on { 10.0 } else { 0.0 });
+            assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        }
     }
 }

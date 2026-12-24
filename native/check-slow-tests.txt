@@ -160,3 +160,14 @@ a_sink_that_begins_while_a_decoders_free_hangs_decodes_in_software  # under 2 s
 
 # native/client: pylon-client-host, waits past startup grace and holds a SIGSTOPped process group
 a_job_that_was_stopped_with_its_supervisor_goes_on_with_the_same_worker  # 23.3 s
+
+# native/voice: pylon-call-core (each waits out a real bound when a server or a core never answers)
+a_shutdown_does_not_wait_past_its_time_for_a_refresh_that_is_never_answered  # 2 s (2026-12-24)
+
+# native/client: pylon-client
+turning_video_on_gives_up_a_core_that_does_not_end  # 3 s (2026-12-24)
+
+# native/client: pylon-client-host (each has a bound in real time)
+a_program_left_running_by_a_worker_does_not_keep_the_supervisor_waiting  # under 2 s (2026-12-24)
+a_program_left_running_by_a_worker_that_crashed_does_not_hold_up_the_next_one  # under 2 s (2026-12-24)
+the_window_that_explains_the_crashes_is_supervised_once_it_was_in_use  # under 2 s (2026-12-24)

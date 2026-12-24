@@ -10,11 +10,16 @@ use pylon_client_state::{
     Action, Banner, BannerAction, BannerKind, Changed, MAX_NOTICES, TimedNotice,
 };
 use pylon_ui::{
-    Icon, theme,
+    Icon, emoji_text,
+    motion::{Moves, TOAST, appears},
+    theme,
     widgets::{Button, ButtonSize, ButtonVariant},
 };
 
-use crate::app::{ClientApp, ModelChanged};
+use crate::{
+    app::{ClientApp, ModelChanged},
+    views::header::HEADER_HEIGHT,
+};
 
 type VoidFn = Rc<dyn Fn(&mut Window, &mut App)>;
 type DismissFn = Rc<dyn Fn(u64, &mut Window, &mut App)>;
@@ -90,7 +95,7 @@ fn render_banner(banner: Banner, on_turn_video_on: VoidFn, on_retry_video: VoidF
     div()
         .flex_none()
         .w_full()
-        .bg(theme::canvas())
+        .bg(theme::ground(theme::Ground::Page))
         .child(
             div()
                 .id("top-banner")
@@ -118,7 +123,7 @@ fn render_banner(banner: Banner, on_turn_video_on: VoidFn, on_retry_video: VoidF
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text())
-                                .child(banner.text),
+                                .child(emoji_text(banner.text)),
                         ),
                 )
                 .children(action_el),
@@ -191,7 +196,7 @@ fn render_notices(notices: &[TimedNotice], on_dismiss: DismissFn) -> AnyElement 
                         .min_w_0()
                         .text_size(px(theme::TEXT_SM))
                         .text_color(theme::text())
-                        .child(n.text.clone()),
+                        .child(emoji_text(n.text.clone())),
                 )
                 .child(Icon::X.render(px(14.0), theme::text_3()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -200,17 +205,24 @@ fn render_notices(notices: &[TimedNotice], on_dismiss: DismissFn) -> AnyElement 
                 .on_click(move |_, window, cx| {
                     on_dismiss(id, window, cx);
                 })
-                .into_any_element()
+        })
+        .zip(notices.iter().skip(skip))
+        .map(|(toast, notice)| {
+            let id = ("notice-appears", notice.id);
+            appears(toast, id, TOAST, Moves::Overlays).into_any_element()
         })
         .collect();
 
     deferred(
         div()
             .absolute()
-            .right(px(theme::SPACE_4))
-            .bottom(px(theme::SPACE_4))
+            // Under the middle of the header, over no control of a composer.
+            .top(px(HEADER_HEIGHT + 6.0))
+            .left_0()
+            .right_0()
             .flex()
             .flex_col()
+            .items_center()
             .gap(px(theme::SPACE_2))
             .children(items),
     )
@@ -336,5 +348,69 @@ mod tests {
 
         cx.simulate_click(b3.center(), Default::default());
         assert_eq!(*dismissed.borrow(), vec![3]);
+    }
+
+    #[gpui::test]
+    fn a_toast_covers_no_control_of_a_composer_in_one_pane_or_two(cx: &mut gpui::TestAppContext) {
+        use crate::views::test_window::{DM_MIA, GAMES, connected, open};
+        use pylon_client_state::{TabAction, chat::layout::Side};
+
+        let mut model = connected();
+        model.ui.notices.push(TimedNotice {
+            id: 1,
+            text: "Your microphone is muted".into(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        });
+        let mut w = open(model, cx);
+        w.tab(TabAction::OpenChat(DM_MIA.into()));
+        let clear_of_the_composer = |w: &mut crate::views::test_window::TestWindow<'_>| {
+            let toast = w.bounds("notice-toast-1").expect("the toast is up");
+            for control in ["composer-call", "composer-box"] {
+                let held = w.bounds(control).expect(control);
+                assert!(
+                    !toast.intersects(&held),
+                    "{toast:?} over {control} {held:?}"
+                );
+            }
+            toast
+        };
+        let toast = clear_of_the_composer(&mut w);
+        // Under the middle of the header, which is where it is looked for.
+        assert_eq!(toast.top(), px(HEADER_HEIGHT + 6.0));
+        assert!((toast.center().x - px(640.0)).abs() <= px(1.0), "{toast:?}");
+
+        // Beside another chat, on either side.
+        for side in [Side::Left, Side::Right] {
+            let pinned = w.tab_of(&crate::views::test_window::chat(DM_MIA));
+            w.tab(TabAction::Pin(pinned));
+            w.tab(TabAction::OpenChat(GAMES.into()));
+            w.tab(TabAction::Split { tab: pinned, side });
+            assert_eq!(w.layout().panes().len(), 2);
+            clear_of_the_composer(&mut w);
+            let games = w.tab_of(&crate::views::test_window::chat(GAMES));
+            w.tab(TabAction::Close(games));
+        }
+    }
+
+    #[gpui::test]
+    fn a_toast_drops_in_and_can_be_dismissed_in_its_first_frame(cx: &mut gpui::TestAppContext) {
+        for on in [true, false] {
+            crate::views::sidebar::moving::tests::motion(|switches| switches.overlays = on, cx);
+            let dismissed = Rc::new(RefCell::new(Vec::new()));
+            let notice = TimedNotice {
+                id: 7,
+                text: "Notice".into(),
+                expires_at: Instant::now() + Duration::from_secs(5),
+            };
+            let (_, cx) = cx.add_window_view(|_, _| NoticesHarness {
+                notices: vec![notice],
+                dismissed: dismissed.clone(),
+            });
+            let toast = cx.debug_bounds("notice-toast-7").expect("a toast");
+            let off = if on { px(-18.0) } else { px(0.0) };
+            assert_eq!(toast.top(), px(HEADER_HEIGHT + 6.0) + off);
+            cx.simulate_click(toast.center(), Default::default());
+            assert_eq!(*dismissed.borrow(), [7]);
+        }
     }
 }

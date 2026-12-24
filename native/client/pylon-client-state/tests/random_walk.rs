@@ -7,9 +7,10 @@ use std::time::Duration;
 use pylon_call_api::{
     AccountState, AudioLevel, CallEnd, CallPhase, CallQuality, CallState, ChangedBy, ClientCommand,
     ClientEvent, Cue, DeviceState, DeviceTrouble, Encryption, EventLink, IncomingRing, KeyAction,
-    KeyCombo, KeyStatus, MicLevel, NativeSettings, Notice, Optimize, PreferredCodec, Presence,
-    RemoteVideo, Rings, Secret, ShareOptions, ShareRequest, ShareSound, ShareState, ShareTarget,
-    SignInError, StoredInputMode, TileKey, VideoSource, WatchState,
+    KeyCombo, KeyStatus, MicLevel, NativeSettings, Notice, NotificationRow, Optimize,
+    PreferredCodec, Presence, RemoteVideo, Rings, Secret, ShareOptions, ShareRequest, ShareSound,
+    ShareState, ShareTarget, SignInError, SoundState, StoredInputMode, TileKey, VideoSource,
+    WatchState,
 };
 use pylon_client_state::{
     Action, ClientModel, HostChange, KeySource, OpenMenu, Page, SettingsTab, SharePickerTab,
@@ -243,7 +244,12 @@ fn random_walk_ten_thousand_steps_preserves_all_model_invariants() {
                     }),
                     11 => {
                         let mut s = NativeSettings::default();
-                        s.sounds.on = rng.bool();
+                        for cue in [Cue::MicMuted, Cue::SomeoneJoined, Cue::IncomingCall] {
+                            if rng.bool() {
+                                let row = NotificationRow::Sound(cue);
+                                s.notifications.sounds.insert(row, SoundState::Off);
+                            }
+                        }
                         s.audio.input_mode = match rng.range(3) {
                             0 => StoredInputMode::VoiceActivity,
                             1 => StoredInputMode::PushToTalk,

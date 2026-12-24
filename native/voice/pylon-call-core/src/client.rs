@@ -8,7 +8,8 @@
 // 1 s `ClientEvent::Heartbeat` on the single task that runs the loop.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    iter,
     net::SocketAddr,
     path::PathBuf,
     pin::pin,
@@ -19,8 +20,9 @@ use std::{
 use pylon_call_api::{
     AccountState, AudioSettings, CallEnd, CallPhase, CallQuality, CallState, ChangedBy, ChannelId,
     ClientCommand, ClientEvent, ClientId, DeviceEntry, DeviceState, DeviceTrouble, Directory,
-    Encryption, EventLink, EventSink, Listing, MicLevel, NativeSettings, Notice, RemoteVideo,
-    ResumeCall, Rings, ShareState, SignInError, SinkId, TileKey, TileStats, VideoSource, ViewRole,
+    Encryption, EventLink, EventSink, Listing, MicLevel, NativeSettings, Notice,
+    NotificationSettings, RemoteVideo, ResumeCall, Rings, ShareState, SignInError, SinkId, TileKey,
+    TileStats, VideoSource, ViewRole,
 };
 use pylon_media::video::{
     decode::{DecodeAdapter, DecodeProbe, probe_software},
@@ -30,7 +32,10 @@ use pylon_voice_audio::{
     Device, DeviceLists, DeviceState as AudioDeviceState, Devices as AudioBackend, ReopenState,
     StreamEvent, Way,
 };
-use pylon_voice_signal::{CloseCode, Snowflake, events::Channel};
+use pylon_voice_signal::{
+    CloseCode, Snowflake,
+    events::{Channel, MAX_CLIENT_VERSION_CHARS, PresenceUpdate, ServerInfo, op},
+};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::JoinHandle,
@@ -44,8 +49,9 @@ use crate::{
     audio::DeviceNotice,
     auth::{AccountSession, AuthError, AuthTiming, RefreshTokenSink, SessionNotice},
     cues::CueClips,
+    debug_stats::Gathering,
     directory::Directory as CoreDirectory,
-    event_bus::{BusConfig, BusEvent, EventBus},
+    event_bus::{BusConfig, BusEvent, BusIntake, EventBus, EventBusSender},
     idle_audio::{IdleAudio, IdleEvent},
     media::SharedVideoOutputBuilder,
     net,
@@ -66,6 +72,17 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// Upper bound for `Shutdown` teardown so `ClientEvent::Ended` is always emitted well within the
 /// host's 9 s quit deadline.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(8);
+
+/// How long after each failure `GET /server` is asked again; the last wait repeats.
+const SERVER_INFO_WAITS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
+
+/// How long after a failure `GET /presences` is asked for the second and last time.
+const PRESENCES_WAIT: Duration = Duration::from_secs(5);
 
 /// Grace period for closing the event WebSocket on `SignOut` or `Shutdown`.
 const BUS_CLOSE_WAIT: Duration = Duration::from_secs(2);
@@ -95,6 +112,40 @@ pub struct ClientConfig {
     pub via: TestRoutes,
 }
 
+/// What else lives on the account's session is told, so that it needs no login and no event socket
+/// of its own. `Online` comes first, `SignedOut` last, each once. `epoch` names the session: a later
+/// one has a higher number, and none has 0.
+pub enum SessionLifecycle {
+    /// Signed in, and the event socket is connecting.
+    Online {
+        epoch: u64,
+        /// The host as it was typed.
+        server: String,
+        me: ClientId,
+        account: AccountSession,
+        bus_sender: EventBusSender,
+        /// Every event of the event socket from its start, in order. It ends with the session.
+        bus_events: UnboundedReceiver<BusEvent>,
+    },
+    /// The server's answer to `GET /server`, once for each session. Asked at its start, and again
+    /// until it is answered.
+    ServerInfo { epoch: u64, info: ServerInfo },
+    /// Everybody's presence, fetched after the event socket resumed: what changed while it was away
+    /// may not all have been told. Of a client whose `PresenceUpdate` came in `bus_events` after
+    /// that `Connected`, that update may be the newer. It does not come when the request failed
+    /// twice.
+    Presences {
+        epoch: u64,
+        presences: Vec<PresenceUpdate>,
+    },
+    /// Signed out, or ended by the server or by the client's shutdown. It comes before the account's
+    /// tokens are revoked or cleared.
+    SignedOut { epoch: u64 },
+}
+
+/// Called from the client's loop, a call's included; must return at once.
+pub type SessionLifecycleSink = Arc<dyn Fn(SessionLifecycle) + Send + Sync>;
+
 /// Runs the persistent client loop until `ClientCommand::Shutdown` (or the command channel closes)
 /// and emits `ClientEvent::Ended` before returning.
 ///
@@ -105,7 +156,47 @@ pub async fn run_client(
     commands: UnboundedReceiver<ClientCommand>,
     events: EventSink,
 ) {
-    let driver = pin!(run_client_driver(config, commands, Arc::clone(&events)));
+    run_client_beating(config, None, None, commands, events).await;
+}
+
+/// `run_client`, telling `on_session_lifecycle` of each session. `client_version` is what others see
+/// us connected with, "0.1.9 (Linux)"; the server takes no more than its first
+/// `MAX_CLIENT_VERSION_CHARS` characters.
+pub async fn run_client_with_lifecycle(
+    config: ClientConfig,
+    client_version: String,
+    on_session_lifecycle: SessionLifecycleSink,
+    commands: UnboundedReceiver<ClientCommand>,
+    events: EventSink,
+) {
+    let label = client_version
+        .chars()
+        .take(MAX_CLIENT_VERSION_CHARS)
+        .collect();
+    run_client_beating(
+        config,
+        Some(label),
+        Some(on_session_lifecycle),
+        commands,
+        events,
+    )
+    .await;
+}
+
+async fn run_client_beating(
+    config: ClientConfig,
+    client_version: Option<String>,
+    on_session_lifecycle: Option<SessionLifecycleSink>,
+    commands: UnboundedReceiver<ClientCommand>,
+    events: EventSink,
+) {
+    let driver = pin!(run_client_driver(
+        config,
+        client_version,
+        on_session_lifecycle,
+        commands,
+        Arc::clone(&events)
+    ));
     let mut beat = tokio::time::interval(HEARTBEAT_INTERVAL);
     beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut driver = driver;
@@ -127,6 +218,112 @@ struct OnlineSession {
     link: Link,
     link_state: EventLink,
     has_ready: bool,
+    /// Asks for the server's name and limits for as long as the session lives.
+    _server_info: TaskGuard,
+}
+
+/// A task that ends when this is dropped.
+struct TaskGuard(JoinHandle<()>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Asks until there is an answer, after each failure once `waits` gives how long to wait first.
+/// `None` when it gives no more.
+async fn until_answered<T, Asked: Future<Output = Result<T, AuthError>>>(
+    what: &str,
+    waits: impl IntoIterator<Item = Duration>,
+    mut ask: impl FnMut() -> Asked,
+) -> Option<T> {
+    let mut waits = waits.into_iter();
+    loop {
+        match ask().await {
+            Ok(answer) => return Some(answer),
+            Err(error) => {
+                let wait = waits.next();
+                warn!(%error, again_in = ?wait, "{what} failed");
+                tokio::time::sleep(wait?).await;
+            }
+        }
+    }
+}
+
+/// Fetches everybody's presence after the event socket resumed, for the directory and for whoever
+/// is told of the session.
+struct PresenceRepair {
+    epoch: u64,
+    account: AccountSession,
+    answers: UnboundedSender<BgResult>,
+    asking: Mutex<Option<TaskGuard>>,
+}
+
+impl PresenceRepair {
+    /// The directory belongs to the call while there is one, so what was fetched goes to it the way
+    /// every change does: as dispatches on the bus.
+    fn watch(self, intake: BusIntake) -> crate::event_bus::BusWatch {
+        let intake = Arc::new(intake);
+        // Whose presence the server told since the socket resumed. That is not older than what was
+        // fetched, so it stands.
+        let told = Arc::new(Mutex::new(HashSet::<String>::new()));
+        Box::new(move |event| match event {
+            BusEvent::Connected { resumed, .. } => {
+                let mut asking = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+                // A fetch from before is out of date, and a Ready follows where nothing resumed.
+                *asking = None;
+                if !*resumed {
+                    return;
+                }
+                told.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                let (epoch, account) = (self.epoch, self.account.clone());
+                let (answers, intake) = (self.answers.clone(), Arc::clone(&intake));
+                let told = Arc::clone(&told);
+                *asking = Some(TaskGuard(tokio::spawn(async move {
+                    let ask = || {
+                        let account = account.clone();
+                        async move { account.presences().await }
+                    };
+                    let Some(presences) =
+                        until_answered("GET /presences", [PRESENCES_WAIT], ask).await
+                    else {
+                        return;
+                    };
+                    {
+                        // Held to the end, so that an update that comes now goes in after these.
+                        let told = told.lock().unwrap_or_else(|e| e.into_inner());
+                        for presence in &presences {
+                            if !told.contains(presence.client_id.as_str()) {
+                                intake.dispatch(
+                                    "PresenceUpdate",
+                                    serde_json::json!({
+                                        "client_id": presence.client_id,
+                                        "status": presence.status,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    let _ = answers.send(BgResult::Presences { epoch, presences });
+                })));
+            }
+            BusEvent::Frame(frame) if frame.op == op::DISPATCH => {
+                let client = match frame.event.as_deref() {
+                    Some("PresenceUpdate") => &frame.data["client_id"],
+                    // A kick makes its client offline.
+                    Some("ClientKicked") => &frame.data["client"]["id"],
+                    _ => return,
+                };
+                if let Some(client) = client.as_str() {
+                    told.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(client.into());
+                }
+            }
+            _ => {}
+        })
+    }
 }
 
 /// In-flight sign-in or session-resume task.
@@ -141,7 +338,11 @@ struct AuthTask {
 enum BgResult {
     ServerInfo {
         epoch: u64,
-        name: String,
+        info: Box<ServerInfo>,
+    },
+    Presences {
+        epoch: u64,
+        presences: Vec<PresenceUpdate>,
     },
     Avatar {
         epoch: u64,
@@ -187,12 +388,21 @@ struct ClientState {
     device_name: String,
     video_output: Option<SharedVideoOutputBuilder>,
     on_refresh_token: Option<RefreshTokenSink>,
+    /// The newest session whose token `on_refresh_token` was given, or that a sign-out ended: it is
+    /// given none of an older one.
+    newest_token: Arc<Mutex<u64>>,
+    on_session_lifecycle: Option<SessionLifecycleSink>,
+    /// What others see us connected with; `None` leaves the bus its own label.
+    client_version: Option<String>,
     audio_backend: AudioBackend,
     via: TestRoutes,
     events: EventSink,
 
     // Retained across calls and sessions.
     settings_store: SettingsStore,
+    /// Where the call saves the settings it was started with and what it was told since. It writes
+    /// them whole, so to the file it would write the sections it knows nothing new of as they were.
+    call_settings: Option<SettingsStore>,
     startup_notice: Option<Notice>,
     settings: NativeSettings,
     muted: bool,
@@ -236,6 +446,8 @@ struct ClientState {
     local_sound: bool,
     local_talking: bool,
     quality: Option<CallQuality>,
+    /// The streams' figures, while somebody looks at them.
+    debug: Option<Gathering>,
     encryption: Encryption,
     pending_server_name: Option<String>,
 
@@ -266,7 +478,7 @@ impl ClientState {
         let (link_state_tx, link_state_rx) = unbounded_channel();
         let (idle_looks, idle_found) = LiveLooks::new();
         let video_output = config.video_output.map(|b| Arc::new(Mutex::new(b)));
-        let cue_clips = match CueClips::load() {
+        let cue_clips = match CueClips::load_pack(settings.notifications.soundpack) {
             Ok(clips) => Some(clips),
             Err(err) => {
                 warn!(%err, "failed to load embedded sound cues");
@@ -278,10 +490,14 @@ impl ClientState {
             device_name: config.device_name,
             video_output,
             on_refresh_token: config.on_refresh_token,
+            newest_token: Arc::default(),
+            on_session_lifecycle: None,
+            client_version: None,
             audio_backend: config.audio_backend,
             via: config.via,
             events,
             settings_store,
+            call_settings: None,
             startup_notice,
             settings,
             muted: false,
@@ -315,6 +531,7 @@ impl ClientState {
             local_sound: false,
             local_talking: false,
             quality: None,
+            debug: None,
             encryption: Encryption::default(),
             pending_server_name: None,
             bg_tx,
@@ -332,6 +549,12 @@ impl ClientState {
 
     fn emit(&self, event: ClientEvent) {
         (self.events)(event);
+    }
+
+    fn tell_lifecycle(&self, event: SessionLifecycle) {
+        if let Some(sink) = &self.on_session_lifecycle {
+            sink(event);
+        }
     }
 
     fn emit_account(&mut self, next: AccountState) {
@@ -559,8 +782,9 @@ impl ClientState {
         let device_name = self.device_name.clone();
         let api_base = self.via.api_base.clone();
         let server_req = server.clone();
+        let sink = self.token_sink(epoch);
         let handle = tokio::spawn(async move {
-            match api_base {
+            let account = match api_base {
                 Some(base) => {
                     AccountSession::login_at_base(
                         &tls,
@@ -575,7 +799,11 @@ impl ClientState {
                 None => {
                     AccountSession::login(&tls, &server_req, &user, &password, &device_name).await
                 }
+            }?;
+            if let Some(sink) = sink {
+                account.set_refresh_token_sink(sink);
             }
+            Ok(account)
         });
         self.auth_task = Some(AuthTask {
             epoch,
@@ -613,20 +841,11 @@ impl ClientState {
 
         let tls = self.tls.clone();
         let api_base = self.via.api_base.clone();
-        let server_req = server.clone();
+        let api_base = api_base.unwrap_or_else(|| pylon_voice_signal::events::api_base(&server));
+        let sink = self.token_sink(epoch);
         let handle = tokio::spawn(async move {
-            match api_base {
-                Some(base) => {
-                    AccountSession::from_refresh_token_at_base(
-                        &tls,
-                        base,
-                        refresh_token,
-                        AuthTiming::default(),
-                    )
-                    .await
-                }
-                None => AccountSession::from_refresh_token(&tls, &server_req, refresh_token).await,
-            }
+            let timing = AuthTiming::default();
+            AccountSession::resume_at_base(&tls, api_base, refresh_token, timing, sink).await
         });
         self.auth_task = Some(AuthTask {
             epoch,
@@ -634,6 +853,19 @@ impl ClientState {
             resume_call: call,
             handle,
         });
+    }
+
+    /// `on_refresh_token` for the session `epoch`.
+    fn token_sink(&self, epoch: u64) -> Option<RefreshTokenSink> {
+        let sink = self.on_refresh_token.clone()?;
+        let newest = Arc::clone(&self.newest_token);
+        Some(Arc::new(move |token| {
+            let mut newest = newest.lock().unwrap_or_else(|e| e.into_inner());
+            if epoch >= *newest {
+                *newest = epoch;
+                sink(token);
+            }
+        }))
     }
 
     fn cancel_auth_task(&mut self) {
@@ -659,9 +891,6 @@ impl ClientState {
                 return;
             }
         };
-        if let Some(sink) = self.on_refresh_token.clone() {
-            account.set_refresh_token_sink(sink);
-        }
         let Some(client) = account.client() else {
             self.emit_account(AccountState::SignedOut(Some(SignInError::BadServer(
                 "authentication answer carried no client record".into(),
@@ -678,7 +907,39 @@ impl ClientState {
         if let Some(ws_url) = &self.via.ws_url {
             bus_config.ws_url = ws_url.clone();
         }
-        let bus = EventBus::start(self.tls.clone(), account.clone(), bus_config);
+        if let Some(label) = &self.client_version {
+            bus_config.client_version = label.clone();
+        }
+        let (tap, tapped) = match self.on_session_lifecycle {
+            Some(_) => {
+                let (tap, tapped) = unbounded_channel();
+                (Some(tap), Some(tapped))
+            }
+            None => (None, None),
+        };
+        let presences = PresenceRepair {
+            epoch,
+            account: account.clone(),
+            answers: self.bg_tx.clone(),
+            asking: Mutex::new(None),
+        };
+        let bus = EventBus::start_watched(
+            self.tls.clone(),
+            account.clone(),
+            bus_config,
+            tap,
+            |intake| presences.watch(intake),
+        );
+        if let Some(bus_events) = tapped {
+            self.tell_lifecycle(SessionLifecycle::Online {
+                epoch,
+                server: server.clone(),
+                me: me.clone(),
+                account: account.clone(),
+                bus_sender: bus.sender(),
+                bus_events,
+            });
+        }
         let mut link = Link::new(
             bus,
             proactive_refresh,
@@ -698,19 +959,23 @@ impl ClientState {
             let _ = link_state_tx.send((epoch, state));
         })));
 
-        // Fetch the server display name off the loop without stalling sign-in or heartbeats.
+        // Fetch the server's name and limits off the loop without stalling sign-in or heartbeats.
         let bg_tx = self.bg_tx.clone();
         let account_info = account.clone();
-        tokio::spawn(async move {
-            if let Ok(info) = account_info.server_info().await
-                && !info.name.trim().is_empty()
-            {
+        let server_info = TaskGuard(tokio::spawn(async move {
+            let last = *SERVER_INFO_WAITS.last().expect("it is not empty");
+            let waits = SERVER_INFO_WAITS.into_iter().chain(iter::repeat(last));
+            let ask = || {
+                let account = account_info.clone();
+                async move { account.server_info().await }
+            };
+            if let Some(info) = until_answered("GET /server", waits, ask).await {
                 let _ = bg_tx.send(BgResult::ServerInfo {
                     epoch,
-                    name: info.name,
+                    info: Box::new(info),
                 });
             }
-        });
+        }));
 
         self.pending_join = resume_call.map(|c| c.channel);
         self.start_net_watch(&server);
@@ -722,6 +987,7 @@ impl ClientState {
             link,
             link_state: EventLink::Reconnecting { attempt: 0 },
             has_ready: false,
+            _server_info: server_info,
         });
     }
 
@@ -731,8 +997,12 @@ impl ClientState {
         self.pending_join = None;
         self.pending_server_name = None;
         self.session_gen += 1;
+        *self.newest_token.lock().unwrap_or_else(|e| e.into_inner()) = self.session_gen;
 
         if let Some(mut online) = self.online.take() {
+            self.tell_lifecycle(SessionLifecycle::SignedOut {
+                epoch: online.epoch,
+            });
             drop(online.link.proactive_refresh.take());
             online.link.events.close(BUS_CLOSE_WAIT).await;
             if call_logout {
@@ -747,18 +1017,28 @@ impl ClientState {
     }
 
     async fn shutdown_all(&mut self, deadline: Instant) {
-        self.cancel_auth_task();
+        if let Some(task) = self.auth_task.take() {
+            // The token that a resume's refresh brings would be lost with the program.
+            let until = deadline.min(Instant::now() + BUS_CLOSE_WAIT);
+            let _ = timeout_at(until, task.handle).await;
+        }
         self.stop_net_watch();
         self.pending_join = None;
         self.stop_idle_audio(Some(deadline)).await;
         self.idle_pickers
             .stop(StdInstant::now(), &mut self.idle_looks);
         if let Some(mut online) = self.online.take() {
+            self.tell_lifecycle(SessionLifecycle::SignedOut {
+                epoch: online.epoch,
+            });
             drop(online.link.proactive_refresh.take());
             let close_wait = deadline
                 .saturating_duration_since(Instant::now())
                 .min(BUS_CLOSE_WAIT);
-            let _ = timeout_at(deadline, online.link.events.close(close_wait)).await;
+            let close = online.link.events.close(close_wait);
+            // A refresh still out would end with the program, and its new token be lost.
+            let refresh = online.account.finish_refresh(close_wait);
+            let _ = timeout_at(deadline, async { tokio::join!(close, refresh) }).await;
         }
         let store = self.settings_store.clone();
         let flush = tokio::task::spawn_blocking(move || store.flush());
@@ -924,6 +1204,44 @@ impl ClientState {
         self.spawn_decline_ring_with(account, epoch, channel);
     }
 
+    /// Saves a section of the settings that is the program's own and that no call reads.
+    fn set_program_section(&mut self, command: ClientCommand) {
+        match command {
+            ClientCommand::SetChat(chat) => self.settings.chat = chat,
+            ClientCommand::SetMotion(motion) => self.settings.motion = motion,
+            ClientCommand::SetAppearance(mut appearance) => {
+                appearance.clamp();
+                self.settings.appearance = appearance;
+            }
+            ClientCommand::SetPlayer(mut player) => {
+                player.clamp();
+                self.settings.player = player;
+            }
+            ClientCommand::SetGeneral(mut general) => {
+                general.clamp();
+                self.settings.general = general;
+            }
+            ClientCommand::SetNotifications(notifications) => {
+                self.switch_sound_pack(&notifications);
+                self.settings.notifications = notifications;
+            }
+            ClientCommand::SetShortcuts(shortcuts) => self.settings.shortcuts = *shortcuts,
+            ClientCommand::SetWindowBounds(bounds) => self.settings.window_bounds = bounds,
+            _ => return,
+        }
+        self.persist_settings();
+        self.emit_settings();
+    }
+
+    /// The call and the audio outside one play from the same clips, so both have the new pack.
+    fn switch_sound_pack(&self, next: &NotificationSettings) {
+        if let Some(clips) = &self.cue_clips
+            && let Err(error) = clips.switch_pack(next.soundpack)
+        {
+            warn!(%error, "the sound pack stays as it is");
+        }
+    }
+
     /// Handles commands that update retained client state or idle pickers without touching a call.
     fn handle_non_call_command(&mut self, cmd: ClientCommand) {
         match cmd {
@@ -1047,6 +1365,16 @@ impl ClientState {
                 self.persist_settings();
                 self.emit_settings();
             }
+            ClientCommand::SetChat(_)
+            | ClientCommand::SetMotion(_)
+            | ClientCommand::SetAppearance(_)
+            | ClientCommand::SetPlayer(_)
+            | ClientCommand::SetGeneral(_)
+            | ClientCommand::SetNotifications(_)
+            | ClientCommand::SetShortcuts(_)
+            | ClientCommand::SetWindowBounds(_) => self.set_program_section(cmd),
+            // The next call hands its reports on from its start.
+            ClientCommand::SetDebugStats(on) => self.debug = on.then(Gathering::new),
             ClientCommand::SetLevelMeter(on) => {
                 self.level_meter = on;
                 if let Some(idle) = &self.idle_audio {
@@ -1157,8 +1485,13 @@ impl ClientState {
     ) -> Option<ChannelId> {
         let in_call = in_call_orders.is_some();
         match bg {
-            BgResult::ServerInfo { epoch, name } => {
+            BgResult::ServerInfo { epoch, info } => {
                 if epoch != self.session_gen {
+                    return None;
+                }
+                let name = info.name.clone();
+                self.tell_lifecycle(SessionLifecycle::ServerInfo { epoch, info: *info });
+                if name.trim().is_empty() {
                     return None;
                 }
                 if in_call {
@@ -1168,6 +1501,12 @@ impl ClientState {
                 {
                     let dir = online.link.directory.build();
                     self.emit(ClientEvent::Directory(dir));
+                }
+                None
+            }
+            BgResult::Presences { epoch, presences } => {
+                if epoch == self.session_gen {
+                    self.tell_lifecycle(SessionLifecycle::Presences { epoch, presences });
                 }
                 None
             }
@@ -1306,7 +1645,7 @@ impl ClientState {
             self.muted,
             self.deafened,
         );
-        setup.settings_store = Some(self.settings_store.clone());
+        setup.settings_store = Some(SettingsStore::in_memory(self.settings.clone()));
         setup.watched_tiles = self.watched.clone();
         setup.tile_view_roles = self
             .view_roles
@@ -1378,11 +1717,30 @@ impl ClientState {
                 }
             }
             SessionEvent::Quality(quality) => {
+                if quality.is_none()
+                    && let Some(debug) = &mut self.debug
+                {
+                    debug.clear();
+                }
                 if quality.is_some() || self.quality.is_some() {
                     self.quality = quality;
                     self.emit(ClientEvent::Quality(quality));
                 }
             }
+            SessionEvent::Debug(news) => {
+                if let Some(debug) = &mut self.debug {
+                    debug.news(news);
+                }
+            }
+        }
+    }
+
+    /// Drops what our share's or our camera's engine reported once it no longer runs.
+    fn sent_figures_end(&mut self, source: VideoSource, state: &ShareState) {
+        if *state == ShareState::Off
+            && let Some(debug) = &mut self.debug
+        {
+            debug.sending_ended(source);
         }
     }
 
@@ -1497,8 +1855,12 @@ impl ClientState {
             }
             CallEvent::VideoSinkRemoved(sink) => {
                 self.sink_to_tile.remove(&sink);
+                if let Some(debug) = &mut self.debug {
+                    debug.video_gone(sink);
+                }
             }
             CallEvent::VideoStats(rows) => {
+                let looked_at = self.debug.is_some().then(|| rows.clone());
                 let stats: Vec<TileStats> = rows
                     .into_iter()
                     .map(|row| {
@@ -1523,6 +1885,10 @@ impl ClientState {
                         }
                     })
                     .collect();
+                if let (Some(debug), Some(rows)) = (&mut self.debug, looked_at) {
+                    let tiles = stats.iter().map(|stats| stats.tile.clone());
+                    debug.watched(tiles.zip(rows).collect());
+                }
                 self.emit(ClientEvent::TileStats(stats));
             }
             CallEvent::VideoRecoveryNeeded(reason) => {
@@ -1530,12 +1896,14 @@ impl ClientState {
             }
             CallEvent::Share(state) => {
                 if self.share_state != state {
+                    self.sent_figures_end(VideoSource::Screen, &state);
                     self.share_state = state.clone();
                     self.emit(ClientEvent::Share(state));
                 }
             }
             CallEvent::Camera(state) => {
                 if self.camera_state != state {
+                    self.sent_figures_end(VideoSource::Camera, &state);
                     self.camera_state = state.clone();
                     self.emit(ClientEvent::Camera(state));
                 }
@@ -1553,6 +1921,13 @@ impl ClientState {
                 }
             }
             CallEvent::Notice(notice) => {
+                if matches!(notice, Notice::HiFiFailed(_))
+                    && let Some(call) = &self.call_settings
+                {
+                    // The call went back to the profile it had: that is what is saved.
+                    let audio = call.snapshot().audio;
+                    self.settings_store.update(|saved| saved.audio = audio);
+                }
                 self.emit(ClientEvent::Notice(notice));
             }
             CallEvent::RingEvent(RingNotification::Missed(info)) => {
@@ -1624,6 +1999,7 @@ impl ClientState {
             let _ = sess_ev_tx.send(ev);
         });
         let setup = self.build_call_setup(&server, decodes, ui_events.clone(), session_events);
+        self.call_settings = setup.settings_store.clone();
 
         // Forward any active picker subscriptions so the picker keeps refreshing in-call.
         if self.share_sources_wanted {
@@ -1634,6 +2010,9 @@ impl ClientState {
         }
         if self.mic_test {
             let _ = call_cmd_tx.send(CallCommand::SetMonitor(true));
+        }
+        if self.debug.is_some() {
+            let _ = call_cmd_tx.send(CallCommand::SetDebugStats(true));
         }
 
         let mut active_channel = channel.id.clone();
@@ -1735,6 +2114,13 @@ impl ClientState {
                                 self.emit_call();
                                 let _ = call_cmd_tx.send(CallCommand::SwitchChannel(dm_ch));
                             }
+                        }
+                    }
+                    () = Gathering::due(&mut self.debug) => {
+                        if let Some(debug) = &self.debug {
+                            let rtt_ms = self.quality.and_then(|quality| quality.rtt_ms);
+                            let stats = debug.stats(&me, rtt_ms);
+                            self.emit(ClientEvent::DebugStats(Arc::new(stats)));
                         }
                     }
                     cmd = commands.recv() => {
@@ -1840,6 +2226,7 @@ impl ClientState {
                                     level.gain,
                                     level.muted,
                                 );
+                                self.persist_settings();
                                 self.emit_settings();
                                 let _ = call_cmd_tx.send(CallCommand::SetPeerAudio {
                                     client_id: client,
@@ -1854,6 +2241,7 @@ impl ClientState {
                                     level.gain,
                                     level.muted,
                                 );
+                                self.persist_settings();
                                 self.emit_settings();
                                 let _ = call_cmd_tx.send(CallCommand::SetStreamAudio {
                                     client_id: client,
@@ -1940,6 +2328,18 @@ impl ClientState {
                                 self.persist_settings();
                                 self.emit_settings();
                             }
+                            ClientCommand::SetChat(_)
+                            | ClientCommand::SetMotion(_)
+                            | ClientCommand::SetAppearance(_)
+                            | ClientCommand::SetPlayer(_)
+                            | ClientCommand::SetGeneral(_)
+                            | ClientCommand::SetNotifications(_)
+                            | ClientCommand::SetShortcuts(_)
+                            | ClientCommand::SetWindowBounds(_) => self.set_program_section(cmd),
+                            ClientCommand::SetDebugStats(on) => {
+                                self.debug = on.then(Gathering::new);
+                                let _ = call_cmd_tx.send(CallCommand::SetDebugStats(on));
+                            }
                             ClientCommand::SetLevelMeter(on) => {
                                 self.level_meter = on;
                             }
@@ -1999,6 +2399,9 @@ impl ClientState {
             self.on_call_event(ev, &mut active_channel, &mut joined_once);
         }
 
+        if let Some(debug) = &mut self.debug {
+            debug.call_ended();
+        }
         online.link.set_ui_events(None);
         online.link.commands = Commands::default();
         online.link.orders = None;
@@ -2010,6 +2413,9 @@ impl ClientState {
                 .then(|| online.link.directory.build())
         });
         let bus_terminal = online.link.bus_terminal.take();
+        self.call_settings = None;
+        let store = self.settings_store.clone();
+        drop(tokio::task::spawn_blocking(move || store.flush()));
         self.online = Some(online);
         if let Some(dir) = updated_dir {
             self.emit(ClientEvent::Directory(dir));
@@ -2098,10 +2504,14 @@ async fn run_client_driver_with_net_rx(
 
 async fn run_client_driver(
     config: ClientConfig,
+    client_version: Option<String>,
+    on_session_lifecycle: Option<SessionLifecycleSink>,
     commands: UnboundedReceiver<ClientCommand>,
     events: EventSink,
 ) {
-    let state = ClientState::new(config, events);
+    let mut state = ClientState::new(config, events);
+    state.client_version = client_version;
+    state.on_session_lifecycle = on_session_lifecycle;
     run_client_loop(state, commands, true).await;
 }
 
@@ -3520,6 +3930,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_token_sink_is_given_no_token_of_a_session_replaced_or_signed_out() {
+        let cluster = FakeCluster::start(ServerBehavior::default()).await;
+        let handed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let handed_by = Arc::clone(&handed);
+        let settings_path = temp_settings_path("token-sink");
+        let config = cluster.client_config(
+            settings_path.clone(),
+            Some(Arc::new(move |token| handed_by.lock().unwrap().push(token))),
+        );
+        let mut state = ClientState::new(config, Arc::new(|_| {}));
+        let of = |state: &ClientState, epoch| state.token_sink(epoch).unwrap();
+        let (first, second) = (of(&state, 1), of(&state, 2));
+        first("first".into());
+        second("second".into());
+        first("late".into());
+        assert_eq!(*handed.lock().unwrap(), ["first", "second"]);
+        state.session_gen = 2;
+        state.sign_out(None, false).await;
+        second("after the sign-out".into());
+        assert_eq!(*handed.lock().unwrap(), ["first", "second"]);
+        of(&state, state.session_gen + 1)("next".into());
+        assert_eq!(*handed.lock().unwrap(), ["first", "second", "next"]);
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    #[tokio::test]
     async fn resume_session_joins_with_requested_mute_and_deafen() {
         let mut cluster = FakeCluster::start(ServerBehavior::default()).await;
         let tokens = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -4189,13 +4625,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_video_on_demand_states_capabilities_without_auto_watch_and_supports_tile_roles()
-    {
-        // With video_output provided (non-safe mode), run_client must state video capabilities
-        // in SetCapabilities even though no kinds are auto-watched, and Watch/SetViewRoles must
-        // work by TileKey for both shares and cameras.
+    async fn a_client_with_video_output_states_video_codecs_before_anything_is_watched() {
+        // With a video output (not safe mode) the client states what video it receives at the
+        // join, though no kind is watched by itself. The settings ask for decoding in software, so
+        // that no GPU is asked and the test holds on a machine without one.
         let mut cluster = FakeCluster::start(ServerBehavior::default()).await;
         let settings_path = temp_settings_path("video-on-demand");
+        let mut settings = NativeSettings::default();
+        settings.video.software_only = true;
+        settings.save_atomic(&settings_path).unwrap();
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let (ev_tx, mut ev_rx) = unbounded_channel();
         let sink: EventSink = Arc::new(move |ev| {
@@ -5104,5 +5542,940 @@ mod tests {
         wait_event(&mut ev_rx, |ev| matches!(ev, ClientEvent::Ended)).await;
         timeout(WAIT, runner).await.unwrap().unwrap();
         let _ = std::fs::remove_file(settings_net);
+    }
+
+    /// What lives beside calls on the account's session and event socket.
+    mod beside_calls {
+        use pylon_call_api::{
+            AppShortcutSettings, AppearanceSettings, ChatSettings, ClockFormat, Cue,
+            GeneralSettings, MessageDisplay, MotionSettings, NotificationRow, NotificationSettings,
+            PlayerSettings, Presence, SidebarSide, SoundPack, ThemeId, WindowBounds,
+        };
+        use pylon_voice_signal::events::{self, PresenceStatus, PresenceUpdate};
+        use std::sync::atomic::AtomicBool;
+        use tokio::net::TcpStream;
+
+        use super::*;
+
+        const LEAVE_DELAY: Duration = Duration::from_millis(400);
+
+        /// Stands in front of the cluster's HTTP: answers `GET /server` itself, with all a server
+        /// says there, and `GET /presences`, and counts both. Everything else goes on to the
+        /// cluster.
+        #[derive(Default)]
+        struct Front {
+            asked_server: AtomicUsize,
+            /// How many of the first `GET /server` are refused.
+            server_refusals: AtomicUsize,
+            asked_presences: AtomicUsize,
+            presences_delay: Mutex<Duration>,
+        }
+
+        fn everybodys_presence() -> Value {
+            json!([
+                { "client_id": ME, "status": "online", "status_message": null, "status_expires_at": null, "last_seen": null, "client_type": { "device": "desktop", "version": "0.1.9 (Linux)" } },
+                { "client_id": PEER, "status": "away", "status_message": "lunch", "status_expires_at": null, "last_seen": null, "client_type": { "device": "desktop", "version": "0.1.8 (Windows)" } }
+            ])
+        }
+
+        async fn front(upstream: &str) -> (String, Arc<Front>) {
+            let upstream = upstream.strip_prefix("http://").unwrap().to_string();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let front = Arc::new(Front::default());
+            let front_by = Arc::clone(&front);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let upstream = upstream.clone();
+                    let front = Arc::clone(&front_by);
+                    tokio::spawn(async move {
+                        let mut head = Vec::new();
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let Ok(byte) = stream.read_u8().await else {
+                                return;
+                            };
+                            head.push(byte);
+                        }
+                        let (status, body) = if head.starts_with(b"GET /server ") {
+                            let before = front.asked_server.fetch_add(1, Ordering::SeqCst);
+                            if before < front.server_refusals.load(Ordering::SeqCst) {
+                                (503, json!({ "code": "unavailable" }))
+                            } else {
+                                (
+                                    200,
+                                    json!({
+                                        "name": "Loopback Guild",
+                                        "version": "0.1.9",
+                                        "registration": "open",
+                                        "limits": { "message_content_chars": 16_384 }
+                                    }),
+                                )
+                            }
+                        } else if head.starts_with(b"GET /presences ") {
+                            front.asked_presences.fetch_add(1, Ordering::SeqCst);
+                            let delay = *front.presences_delay.lock().unwrap();
+                            sleep(delay).await;
+                            (200, everybodys_presence())
+                        } else {
+                            let mut on = TcpStream::connect(upstream).await.unwrap();
+                            on.write_all(&head).await.unwrap();
+                            let _ = tokio::io::copy_bidirectional(&mut stream, &mut on).await;
+                            return;
+                        };
+                        let body = body.to_string();
+                        let answer = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(answer.as_bytes()).await;
+                    });
+                }
+            });
+            (base, front)
+        }
+
+        /// Refusals and a ticket that answer requests numbered `p-`, which no call made. Their
+        /// codes are those a call would act on if the answer were its own.
+        fn answers_to_others() -> [Value; 4] {
+            let refusal = |nonce: &str, of: u32, code: &str| json!({ "op": op::ERROR, "nonce": nonce, "data": { "op": of, "code": code, "message": "no" } });
+            [
+                refusal("p-1", op::PRESENCE_UPDATE, "invalid_request"),
+                refusal("p-2", op::REQUEST_VOICE_TICKET, "not_in_voice"),
+                refusal("p-3", op::VOICE_STATE_UPDATE, "voice_unavailable"),
+                json!({ "op": op::VOICE_TICKET, "nonce": "p-4", "data": { "ticket": "another's", "voice_endpoint": "ws://127.0.0.1:1" } }),
+            ]
+        }
+
+        #[derive(Default)]
+        struct Relay {
+            /// Whether a client that asks to resume is told it did. The cluster starts it afresh
+            /// each time, and what it says to that is kept from the client.
+            resumes: AtomicBool,
+            /// What each Identify called the client.
+            versions: Mutex<Vec<String>>,
+        }
+
+        /// Stands in front of the cluster's event socket. When the client joins, switches or
+        /// leaves, it is given `answers_to_others` before the cluster hears of it, so they come
+        /// while the client waits for its own answer.
+        async fn answer_others_first(upstream: String, relay: Arc<Relay>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/ws?v=1", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let upstream = upstream.clone();
+                    let relay = Arc::clone(&relay);
+                    tokio::spawn(async move {
+                        let mut resumed = false;
+                        let mut client = accept_async(MaybeTlsStream::Plain(stream)).await.unwrap();
+                        let mut server = net::connect(&net::tls_config(), &upstream).await.unwrap();
+                        loop {
+                            tokio::select! {
+                                Some(Ok(message)) = client.next() => {
+                                    if let Message::Text(text) = &message {
+                                        let frame: Value = serde_json::from_str(text).unwrap();
+                                        if frame["op"] == op::IDENTIFY {
+                                            let version = frame["data"]["version"].as_str().unwrap();
+                                            relay.versions.lock().unwrap().push(version.into());
+                                            resumed = relay.resumes.load(Ordering::SeqCst)
+                                                && frame["data"].get("resume").is_some();
+                                            if resumed {
+                                                let answer = json!({ "op": op::IDENTIFIED, "data": { "session_id": "3001", "resumed": true, "heartbeat_interval_ms": 10_000 } });
+                                                client.send(Message::text(answer.to_string())).await.unwrap();
+                                            }
+                                        }
+                                        if frame["op"] == op::VOICE_STATE_UPDATE
+                                            && frame["data"].get("channel_id").is_some()
+                                        {
+                                            for answer in answers_to_others() {
+                                                let answer = Message::text(answer.to_string());
+                                                client.send(answer).await.unwrap();
+                                            }
+                                        }
+                                    }
+                                    if server.send(message).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Some(Ok(message)) = server.next() => {
+                                    if resumed && let Message::Text(text) = &message {
+                                        let frame: Value = serde_json::from_str(text).unwrap();
+                                        if frame["op"] == op::IDENTIFIED || frame["event"] == "Ready" {
+                                            continue;
+                                        }
+                                    }
+                                    if client.send(message).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                else => return,
+                            }
+                        }
+                    });
+                }
+            });
+            url
+        }
+
+        struct Beside {
+            cluster: FakeCluster,
+            front: Arc<Front>,
+            relay: Arc<Relay>,
+            commands: UnboundedSender<ClientCommand>,
+            events: UnboundedReceiver<ClientEvent>,
+            lifecycle: UnboundedReceiver<SessionLifecycle>,
+            runner: JoinHandle<()>,
+            settings_path: PathBuf,
+        }
+
+        impl Beside {
+            async fn start(tag: &str) -> Self {
+                Self::start_refusing(tag, 0).await
+            }
+
+            /// The first `refusals` times the client asks for `GET /server` it is refused.
+            async fn start_refusing(tag: &str, refusals: usize) -> Self {
+                let cluster = FakeCluster::start(ServerBehavior {
+                    leave_delay: LEAVE_DELAY,
+                    ..ServerBehavior::default()
+                })
+                .await;
+                let settings_path = temp_settings_path(tag);
+                let mut config = cluster.client_config(settings_path.clone(), None);
+                let (api_base, front) = front(&cluster.api_base).await;
+                front.server_refusals.store(refusals, Ordering::SeqCst);
+                let relay = Arc::new(Relay::default());
+                config.via.api_base = Some(api_base);
+                config.via.ws_url =
+                    Some(answer_others_first(cluster.ws_url.clone(), Arc::clone(&relay)).await);
+                let (commands, commands_rx) = unbounded_channel();
+                let (events_tx, events) = unbounded_channel();
+                let (lifecycle_tx, lifecycle) = unbounded_channel();
+                let runner = tokio::spawn(run_client_with_lifecycle(
+                    config,
+                    "9.8.7 (Test)".into(),
+                    Arc::new(move |event| {
+                        let _ = lifecycle_tx.send(event);
+                    }),
+                    commands_rx,
+                    Arc::new(move |event| {
+                        let _ = events_tx.send(event);
+                    }),
+                ));
+                Self {
+                    cluster,
+                    front,
+                    relay,
+                    commands,
+                    events,
+                    lifecycle,
+                    runner,
+                    settings_path,
+                }
+            }
+
+            fn sign_in(&self) {
+                self.commands
+                    .send(ClientCommand::SignIn {
+                        server: "loopback.test".into(),
+                        user: "alice".into(),
+                        password: Secret::new("secret".into()),
+                    })
+                    .unwrap();
+            }
+
+            /// Signs in and waits for the first Ready.
+            async fn online(&mut self) {
+                self.sign_in();
+                wait_event(&mut self.events, |event| {
+                    matches!(event, ClientEvent::Account(AccountState::Online { .. }))
+                })
+                .await;
+            }
+
+            async fn join(&mut self, channel: &str) {
+                self.commands
+                    .send(ClientCommand::Join(sf(channel)))
+                    .unwrap();
+                self.phase(|phase| {
+                    matches!(phase, CallPhase::Connected { channel: now, .. } if *now == sf(channel))
+                })
+                .await;
+            }
+
+            /// Waits until the directory has the peer's presence as wanted.
+            async fn peer_is(&mut self, wanted: Presence) {
+                wait_event(&mut self.events, |event| {
+                    matches!(event, ClientEvent::Directory(directory)
+                        if directory.clients.get(&sf(PEER)).is_some_and(|c| c.presence == wanted))
+                })
+                .await;
+            }
+
+            async fn presences(&mut self) -> Vec<PresenceUpdate> {
+                loop {
+                    if let SessionLifecycle::Presences { presences, .. } = self.told().await {
+                        return presences;
+                    }
+                }
+            }
+
+            fn peer_presence(&self, status: &str) {
+                self.cluster.push_ws_json(json!({
+                    "op": op::DISPATCH, "seq": 80, "event": "PresenceUpdate",
+                    "data": { "client_id": PEER, "status": status }
+                }));
+            }
+
+            async fn told(&mut self) -> SessionLifecycle {
+                timeout(WAIT, self.lifecycle.recv())
+                    .await
+                    .expect("timed out waiting for the lifecycle")
+                    .expect("the client ended")
+            }
+
+            /// Waits until the call's phase is as wanted. A join that failed fails the test.
+            async fn phase(&mut self, wanted: impl Fn(&CallPhase) -> bool) -> CallState {
+                let event = wait_event(&mut self.events, |event| {
+                    assert!(
+                        !matches!(event, ClientEvent::Notice(Notice::JoinFailed { .. })),
+                        "{event:?}"
+                    );
+                    matches!(event, ClientEvent::Call(state) if wanted(&state.phase))
+                })
+                .await;
+                let ClientEvent::Call(state) = event else {
+                    unreachable!()
+                };
+                state
+            }
+
+            async fn end(mut self) {
+                self.commands.send(ClientCommand::Shutdown).unwrap();
+                wait_event(&mut self.events, |event| {
+                    matches!(event, ClientEvent::Ended)
+                })
+                .await;
+                timeout(WAIT, self.runner).await.unwrap().unwrap();
+                let _ = std::fs::remove_file(self.settings_path);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_session_is_told_online_then_what_the_server_says_then_signed_out_once_each() {
+            let mut client = Beside::start("lifecycle").await;
+            let mut epochs = Vec::new();
+            for sign_in in 1..=2 {
+                client.sign_in();
+                let SessionLifecycle::Online {
+                    epoch,
+                    server,
+                    me,
+                    account,
+                    mut bus_events,
+                    ..
+                } = client.told().await
+                else {
+                    panic!("not online first");
+                };
+                assert_eq!(server, "loopback.test");
+                assert_eq!(me, sf(ME));
+                assert!(account.is_authenticated());
+
+                let SessionLifecycle::ServerInfo { epoch: of, info } = client.told().await else {
+                    panic!("no server info after online");
+                };
+                assert_eq!(of, epoch);
+                assert_eq!(info.name, "Loopback Guild");
+                assert_eq!(info.registration.as_deref(), Some("open"));
+                assert_eq!(info.limits.unwrap()["message_content_chars"], 16_384);
+                assert_eq!(client.front.asked_server.load(Ordering::SeqCst), sign_in);
+
+                if sign_in == 1 {
+                    client.commands.send(ClientCommand::SignOut).unwrap();
+                } else {
+                    client.commands.send(ClientCommand::Shutdown).unwrap();
+                }
+                let SessionLifecycle::SignedOut { epoch: of } = client.told().await else {
+                    panic!("something between the server info and the end");
+                };
+                assert_eq!(of, epoch);
+                // The tap ends with the session.
+                timeout(WAIT, async { while bus_events.recv().await.is_some() {} })
+                    .await
+                    .unwrap();
+                epochs.push(epoch);
+            }
+            assert!(0 < epochs[0] && epochs[0] < epochs[1], "{epochs:?}");
+            timeout(WAIT, client.runner).await.unwrap().unwrap();
+            assert!(client.lifecycle.recv().await.is_none(), "told once more");
+            assert_eq!(client.front.asked_server.load(Ordering::SeqCst), 2);
+            let _ = std::fs::remove_file(client.settings_path);
+        }
+
+        #[tokio::test]
+        async fn a_call_joins_switches_and_leaves_whatever_answers_others_get_on_its_socket() {
+            let mut client = Beside::start("others-answers").await;
+            client.sign_in();
+            let SessionLifecycle::Online {
+                bus_sender,
+                mut bus_events,
+                ..
+            } = client.told().await
+            else {
+                panic!("not online first");
+            };
+            wait_event(&mut client.events, |event| {
+                matches!(event, ClientEvent::Account(AccountState::Online { .. }))
+            })
+            .await;
+
+            // Each order meets the others' answers before its own.
+            client
+                .commands
+                .send(ClientCommand::Join(sf(LOBBY)))
+                .unwrap();
+            client
+                .phase(|phase| matches!(phase, CallPhase::Connected { channel, .. } if *channel == sf(LOBBY)))
+                .await;
+
+            // During the call a frame goes out beside it, and what comes in is told beside it.
+            let presence = events::update_presence(Some(PresenceStatus::Away), None, None, "p-9");
+            bus_sender.send(presence.clone()).await.unwrap();
+            loop {
+                let frame = client.cluster.next_op().await;
+                if frame["op"] == op::PRESENCE_UPDATE {
+                    assert_eq!(frame, serde_json::from_str::<Value>(&presence).unwrap());
+                    break;
+                }
+            }
+            client.cluster.push_ws_json(json!({
+                "op": op::DISPATCH, "seq": 90, "event": "MessageCreated",
+                "data": { "id": "901", "channel_id": LOBBY }
+            }));
+            let mut refusals = 0;
+            timeout(WAIT, async {
+                loop {
+                    match bus_events.recv().await.unwrap() {
+                        BusEvent::Frame(frame) if frame.op == op::ERROR => refusals += 1,
+                        BusEvent::Frame(frame)
+                            if frame.event.as_deref() == Some("MessageCreated") =>
+                        {
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(refusals, 3);
+
+            client
+                .commands
+                .send(ClientCommand::Join(sf(ROOM_2)))
+                .unwrap();
+            client
+                .phase(|phase| matches!(phase, CallPhase::Connected { channel, .. } if *channel == sf(ROOM_2)))
+                .await;
+
+            // The leave is over when the server says so, not at a refusal of something else.
+            let left_at = Instant::now();
+            client.commands.send(ClientCommand::Leave).unwrap();
+            let state = client.phase(|phase| matches!(phase, CallPhase::None)).await;
+            assert!(left_at.elapsed() >= LEAVE_DELAY, "{:?}", left_at.elapsed());
+            assert_eq!(state.ended, Some((sf(ROOM_2), CallEnd::Left)));
+            client.end().await;
+        }
+
+        #[tokio::test]
+        async fn everybodys_presence_is_fetched_once_after_a_resumed_socket_and_not_after_a_fresh_one()
+         {
+            let mut client = Beside::start("presences").await;
+            client.online().await;
+            let asked = |client: &Beside| client.front.asked_presences.load(Ordering::SeqCst);
+            assert_eq!(asked(&client), 0);
+
+            // The peer went away while the socket was gone, which no dispatch told.
+            client.relay.resumes.store(true, Ordering::SeqCst);
+            client.commands.send(ClientCommand::SystemWake).unwrap();
+            client.peer_is(Presence::Away).await;
+            let presences = client.presences().await;
+            assert_eq!(presences.len(), 2);
+            assert_eq!(presences[1].client_id, sf(PEER));
+            assert_eq!(presences[1].status, PresenceStatus::Away);
+            assert_eq!(presences[1].status_message.as_deref(), Some("lunch"));
+            assert_eq!(presences[1].client_type.version, "0.1.8 (Windows)");
+            assert_eq!(asked(&client), 1);
+
+            // The same in a call, where the directory is the call's.
+            client.join(LOBBY).await;
+            client.peer_presence("online");
+            client.peer_is(Presence::Online).await;
+            client.commands.send(ClientCommand::SystemWake).unwrap();
+            client.peer_is(Presence::Away).await;
+            client.presences().await;
+            assert_eq!(asked(&client), 2);
+            client.commands.send(ClientCommand::Leave).unwrap();
+            client.phase(|phase| matches!(phase, CallPhase::None)).await;
+
+            // A fresh session has everybody's presence in its Ready.
+            client.relay.resumes.store(false, Ordering::SeqCst);
+            client.commands.send(ClientCommand::SystemWake).unwrap();
+            client.peer_is(Presence::Online).await;
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(asked(&client), 2);
+            client.end().await;
+        }
+
+        #[tokio::test]
+        async fn a_presence_told_while_everybodys_is_fetched_stands() {
+            let mut client = Beside::start("presence-race").await;
+            client.online().await;
+            *client.front.presences_delay.lock().unwrap() = Duration::from_millis(400);
+            client.relay.resumes.store(true, Ordering::SeqCst);
+            client.commands.send(ClientCommand::SystemWake).unwrap();
+            timeout(WAIT, async {
+                while client.front.asked_presences.load(Ordering::SeqCst) == 0 {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            client.peer_presence("do_not_disturb");
+            client.peer_is(Presence::DoNotDisturb).await;
+
+            // The answer that says otherwise is older, and is handed on as it is.
+            assert_eq!(client.presences().await[1].status, PresenceStatus::Away);
+            client.peer_presence("offline");
+            let mut seen = Vec::new();
+            wait_event(&mut client.events, |event| {
+                if let ClientEvent::Directory(directory) = event {
+                    seen.push(directory.clients[&sf(PEER)].presence);
+                }
+                seen.last() == Some(&Presence::Offline)
+            })
+            .await;
+            assert!(!seen.contains(&Presence::Away), "{seen:?}");
+            client.end().await;
+        }
+
+        #[tokio::test]
+        async fn what_the_server_says_comes_once_although_it_refused_at_first() {
+            let mut client = Beside::start_refusing("server-retry", 1).await;
+            client.sign_in();
+            assert!(matches!(
+                client.told().await,
+                SessionLifecycle::Online { .. }
+            ));
+            let SessionLifecycle::ServerInfo { info, .. } = client.told().await else {
+                panic!("no server info");
+            };
+            assert_eq!(info.name, "Loopback Guild");
+            assert_eq!(client.front.asked_server.load(Ordering::SeqCst), 2);
+            client.end().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_server_is_asked_again_after_2_5_and_15_s_and_then_every_minute() {
+            let started = Instant::now();
+            let mut asked = Vec::new();
+            let last = *SERVER_INFO_WAITS.last().unwrap();
+            let waits = SERVER_INFO_WAITS.into_iter().chain(iter::repeat(last));
+            let answer = until_answered("a test", waits, || {
+                asked.push(started.elapsed().as_secs());
+                let answer = match asked.len() {
+                    8 => Ok("here"),
+                    _ => Err(AuthError::Transient("not yet".into())),
+                };
+                async move { answer }
+            })
+            .await;
+            assert_eq!(answer, Some("here"));
+            assert_eq!(asked, [0, 2, 7, 22, 82, 142, 202, 262]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn everybodys_presence_is_asked_for_twice_at_most() {
+            let started = Instant::now();
+            let mut asked = Vec::new();
+            let answer = until_answered("a test", [PRESENCES_WAIT], || {
+                asked.push(started.elapsed().as_secs());
+                async { Err::<(), _>(AuthError::Transient("no".into())) }
+            })
+            .await;
+            assert_eq!(answer, None);
+            assert_eq!(asked, [0, 5]);
+        }
+
+        #[tokio::test]
+        async fn others_see_the_version_the_program_gives_cut_to_what_the_server_takes() {
+            let mut client = Beside::start("version").await;
+            client.online().await;
+            assert_eq!(*client.relay.versions.lock().unwrap(), ["9.8.7 (Test)"]);
+            client.end().await;
+
+            for (given, seen) in [
+                (Some("1".repeat(40)), "1".repeat(32)),
+                (None, net::CLIENT_NAME.to_string()),
+            ] {
+                let cluster = FakeCluster::start(ServerBehavior::default()).await;
+                let settings_path = temp_settings_path("version-of");
+                let mut config = cluster.client_config(settings_path.clone(), None);
+                let relay = Arc::new(Relay::default());
+                config.via.ws_url =
+                    Some(answer_others_first(cluster.ws_url.clone(), Arc::clone(&relay)).await);
+                let (commands, commands_rx) = unbounded_channel();
+                let (events_tx, mut events) = unbounded_channel();
+                let sink: EventSink = Arc::new(move |event| {
+                    let _ = events_tx.send(event);
+                });
+                let runner = tokio::spawn(async move {
+                    match given {
+                        Some(version) => {
+                            let nothing: SessionLifecycleSink = Arc::new(|_| {});
+                            run_client_with_lifecycle(config, version, nothing, commands_rx, sink)
+                                .await;
+                        }
+                        None => run_client(config, commands_rx, sink).await,
+                    }
+                });
+                commands
+                    .send(ClientCommand::SignIn {
+                        server: "loopback.test".into(),
+                        user: "alice".into(),
+                        password: Secret::new("secret".into()),
+                    })
+                    .unwrap();
+                wait_event(&mut events, |event| {
+                    matches!(event, ClientEvent::Account(AccountState::Online { .. }))
+                })
+                .await;
+                assert_eq!(*relay.versions.lock().unwrap(), [seen]);
+                commands.send(ClientCommand::Shutdown).unwrap();
+                timeout(WAIT, runner).await.unwrap().unwrap();
+                let _ = std::fs::remove_file(settings_path);
+            }
+        }
+
+        fn sections() -> NativeSettings {
+            NativeSettings {
+                chat: ChatSettings {
+                    message_display: MessageDisplay::Compact,
+                    sidebar_side: SidebarSide::Right,
+                    clock: ClockFormat::H24,
+                },
+                motion: MotionSettings {
+                    tabs: false,
+                    ..MotionSettings::default()
+                },
+                appearance: AppearanceSettings {
+                    theme: ThemeId::Aurora,
+                    ..AppearanceSettings::default()
+                },
+                player: PlayerSettings {
+                    volume: 40,
+                    muted: true,
+                },
+                general: GeneralSettings {
+                    auto_idle_minutes: 45,
+                    keep_system_awake: true,
+                    ..GeneralSettings::default()
+                },
+                notifications: NotificationSettings {
+                    soundpack: SoundPack::TeamSpeakTts,
+                    os_rows: BTreeMap::from([(NotificationRow::Mention, false)]),
+                    ..NotificationSettings::default()
+                },
+                shortcuts: AppShortcutSettings {
+                    close_tab: None,
+                    ..AppShortcutSettings::default()
+                },
+                window_bounds: Some(WindowBounds {
+                    x: 10,
+                    y: 20,
+                    width: 1280,
+                    height: 800,
+                    maximized: false,
+                }),
+                ..NativeSettings::default()
+            }
+        }
+
+        /// The eight commands, each with whether the settings told in answer hold its section.
+        #[allow(clippy::type_complexity)]
+        fn section_commands() -> [(ClientCommand, fn(&NativeSettings) -> bool); 8] {
+            let new = sections();
+            [
+                (ClientCommand::SetChat(new.chat), |s| {
+                    s.chat == sections().chat
+                }),
+                (ClientCommand::SetMotion(new.motion), |s| {
+                    s.motion == sections().motion
+                }),
+                (ClientCommand::SetAppearance(new.appearance), |s| {
+                    s.appearance == sections().appearance
+                }),
+                (ClientCommand::SetPlayer(new.player), |s| {
+                    s.player == sections().player
+                }),
+                (ClientCommand::SetGeneral(new.general), |s| {
+                    s.general == sections().general
+                }),
+                (ClientCommand::SetNotifications(new.notifications), |s| {
+                    s.notifications == sections().notifications
+                }),
+                (ClientCommand::SetShortcuts(Box::new(new.shortcuts)), |s| {
+                    s.shortcuts == sections().shortcuts
+                }),
+                (ClientCommand::SetWindowBounds(new.window_bounds), |s| {
+                    s.window_bounds == sections().window_bounds
+                }),
+            ]
+        }
+
+        /// What a client started anew on that file has for settings.
+        async fn read_back(settings_path: PathBuf) -> NativeSettings {
+            let cluster = FakeCluster::start(ServerBehavior::default()).await;
+            let (commands, commands_rx) = unbounded_channel();
+            let (events_tx, mut events) = unbounded_channel();
+            let runner = tokio::spawn(run_client(
+                cluster.client_config(settings_path, None),
+                commands_rx,
+                Arc::new(move |event| {
+                    let _ = events_tx.send(event);
+                }),
+            ));
+            let event = wait_event(&mut events, |event| {
+                matches!(event, ClientEvent::Settings(_))
+            })
+            .await;
+            commands.send(ClientCommand::Shutdown).unwrap();
+            timeout(WAIT, runner).await.unwrap().unwrap();
+            let ClientEvent::Settings(settings) = event else {
+                unreachable!()
+            };
+            NativeSettings::clone(&settings)
+        }
+
+        #[tokio::test]
+        async fn each_section_is_told_when_set_and_there_after_a_restart() {
+            let mut client = Beside::start("sections").await;
+            for (command, holds) in section_commands() {
+                client.commands.send(command).unwrap();
+                wait_event(
+                    &mut client.events,
+                    |event| matches!(event, ClientEvent::Settings(s) if holds(s)),
+                )
+                .await;
+            }
+            let path = client.settings_path.with_extension("kept.json");
+            let written = client.settings_path.clone();
+            client.commands.send(ClientCommand::Shutdown).unwrap();
+            timeout(WAIT, client.runner).await.unwrap().unwrap();
+            std::fs::rename(&written, &path).unwrap();
+            assert_eq!(read_back(path.clone()).await, sections());
+            let _ = std::fs::remove_file(path);
+        }
+
+        /// The call saves its volumes and devices with what it knows of the other sections, which is
+        /// what they were when it began.
+        #[tokio::test]
+        async fn what_is_set_during_a_call_is_not_undone_by_what_the_call_saves() {
+            let mut client = Beside::start("sections-in-call").await;
+            client.online().await;
+            client.join(LOBBY).await;
+            for (command, holds) in section_commands() {
+                client.commands.send(command).unwrap();
+                wait_event(
+                    &mut client.events,
+                    |event| matches!(event, ClientEvent::Settings(s) if holds(s)),
+                )
+                .await;
+            }
+            let mut sounds = NativeSettings::default().sounds;
+            sounds.volume = 0.125;
+            let audio = AudioSettings {
+                master_volume: 0.5,
+                ..AudioSettings::default()
+            };
+            let level = pylon_call_api::AudioLevel {
+                gain: 1.5,
+                muted: false,
+            };
+            client
+                .commands
+                .send(ClientCommand::SetSounds(sounds.clone()))
+                .unwrap();
+            client
+                .commands
+                .send(ClientCommand::SetAudio(audio.clone()))
+                .unwrap();
+            client
+                .commands
+                .send(ClientCommand::SetPeerAudio {
+                    client: sf(PEER),
+                    level,
+                })
+                .unwrap();
+            client.commands.send(ClientCommand::Leave).unwrap();
+            client.phase(|phase| matches!(phase, CallPhase::None)).await;
+
+            let written = client.settings_path.clone();
+            let path = written.with_extension("kept.json");
+            client.commands.send(ClientCommand::Shutdown).unwrap();
+            timeout(WAIT, client.runner).await.unwrap().unwrap();
+            std::fs::rename(&written, &path).unwrap();
+            let read = read_back(path.clone()).await;
+            let mut expected = NativeSettings {
+                audio,
+                sounds,
+                ..sections()
+            };
+            expected.set_peer_audio("loopback.test", PEER, 1.5, false);
+            assert_eq!(read, expected);
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[tokio::test]
+        async fn a_profile_the_call_could_not_take_is_saved_as_the_one_it_went_back_to() {
+            use pylon_call_api::StoredProfile;
+
+            let cluster = FakeCluster::start(ServerBehavior::default()).await;
+            let settings_path = temp_settings_path("profile");
+            let config = cluster.client_config(settings_path.clone(), None);
+            let mut state = ClientState::new(config, Arc::new(|_| {}));
+            state.settings.audio.profile = StoredProfile::Hifi;
+            state.settings.chat = sections().chat;
+            state.persist_settings();
+            let call = NativeSettings::default();
+            assert_eq!(call.audio.profile, StoredProfile::Speech);
+            state.call_settings = Some(SettingsStore::in_memory(call));
+            state.on_call_event(
+                CallEvent::Notice(Notice::HiFiFailed("no encoder".into())),
+                &mut sf(LOBBY),
+                &mut true,
+            );
+            let saved = state.settings_store.snapshot();
+            assert_eq!(saved.audio.profile, StoredProfile::Speech);
+            assert_eq!(saved.chat, sections().chat);
+            drop(state);
+            let _ = std::fs::remove_file(settings_path);
+        }
+
+        #[tokio::test]
+        async fn another_sound_pack_is_what_the_next_cue_plays_from_in_a_call() {
+            let cluster = FakeCluster::start(ServerBehavior::default()).await;
+            let settings_path = temp_settings_path("pack");
+            let config = cluster.client_config(settings_path.clone(), None);
+            let (commands, commands_rx) = unbounded_channel();
+            let (events_tx, mut events) = unbounded_channel();
+            let state = ClientState::new(
+                config,
+                Arc::new(move |event| {
+                    let _ = events_tx.send(event);
+                }),
+            );
+            let clips = state.cue_clips.clone().unwrap();
+            let runner = tokio::spawn(run_client_loop(state, commands_rx, true));
+            commands
+                .send(ClientCommand::SignIn {
+                    server: "loopback.test".into(),
+                    user: "alice".into(),
+                    password: Secret::new("secret".into()),
+                })
+                .unwrap();
+            wait_event(&mut events, |event| {
+                matches!(event, ClientEvent::Account(AccountState::Online { .. }))
+            })
+            .await;
+            commands.send(ClientCommand::Join(sf(LOBBY))).unwrap();
+            wait_event(&mut events, |event| {
+                matches!(event, ClientEvent::Call(state) if matches!(state.phase, CallPhase::Connected { .. }))
+            })
+            .await;
+
+            let played = async |count: usize| {
+                timeout(WAIT, async {
+                    while clips.asked().len() < count {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                clips.asked()
+            };
+            let cue = Cue::SomeoneJoined;
+            commands.send(ClientCommand::PlayCue(cue)).unwrap();
+            assert_eq!(played(1).await, [(SoundPack::Default, cue)]);
+            commands
+                .send(ClientCommand::SetNotifications(sections().notifications))
+                .unwrap();
+            commands.send(ClientCommand::PlayCue(cue)).unwrap();
+            assert_eq!(
+                played(2).await,
+                [(SoundPack::Default, cue), (SoundPack::TeamSpeakTts, cue)]
+            );
+            commands.send(ClientCommand::Shutdown).unwrap();
+            timeout(WAIT, runner).await.unwrap().unwrap();
+            let _ = std::fs::remove_file(settings_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_debug_views_figures_come_once_a_second_and_only_while_asked_for() {
+        let mut cluster = FakeCluster::start(ServerBehavior::default()).await;
+        let settings_path = temp_settings_path("debug-stats");
+        let config = cluster.client_config(settings_path.clone(), None);
+        let (commands, commands_rx) = unbounded_channel();
+        let (events_tx, mut events) = unbounded_channel();
+        let runner = tokio::spawn(run_client(
+            config,
+            commands_rx,
+            Arc::new(move |event| {
+                let _ = events_tx.send(event);
+            }),
+        ));
+        commands
+            .send(ClientCommand::SignIn {
+                server: "loopback.test".into(),
+                user: "alice".into(),
+                password: Secret::new("secret".into()),
+            })
+            .unwrap();
+        wait_event(&mut events, |event| {
+            matches!(event, ClientEvent::Account(AccountState::Online { .. }))
+        })
+        .await;
+        commands.send(ClientCommand::Join(sf(LOBBY))).unwrap();
+        cluster.wait_asked("CreateSource").await;
+        // How many come in a while, and the server the last one names.
+        let mut told = async |ms: u64| {
+            while events.try_recv().is_ok() {}
+            sleep(Duration::from_millis(ms)).await;
+            let (mut count, mut server) = (0, None);
+            while let Ok(event) = events.try_recv() {
+                if let ClientEvent::DebugStats(stats) = event {
+                    count += 1;
+                    server = Some(stats.server.clone());
+                }
+            }
+            (count, server)
+        };
+        assert_eq!(told(1500).await.0, 0);
+        commands.send(ClientCommand::SetDebugStats(true)).unwrap();
+        let (count, server) = told(2500).await;
+        assert!((1..=3).contains(&count), "{count} in 2.5 s");
+        let server = server.unwrap();
+        assert!(server.starts_with("ws://127.0.0.1:"), "{server}");
+        assert!(!server.contains("/voice"), "{server}");
+        commands.send(ClientCommand::SetDebugStats(false)).unwrap();
+        // One may have been on its way.
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(told(1500).await.0, 0);
+
+        commands.send(ClientCommand::Shutdown).unwrap();
+        timeout(WAIT, runner).await.unwrap().unwrap();
+        let _ = std::fs::remove_file(settings_path);
     }
 }

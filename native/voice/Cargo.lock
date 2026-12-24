@@ -2646,7 +2646,9 @@ name = "pylon-call-core"
 version = "0.1.0"
 dependencies = [
  "audio-capture-core",
+ "bytes",
  "futures-util",
+ "http-body",
  "opusic-sys",
  "pylon-call-api",
  "pylon-media",
@@ -2666,6 +2668,32 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "pylon-chat-api"
+version = "0.1.0"
+dependencies = [
+ "pylon-voice-signal",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pylon-chat-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "pylon-call-api",
+ "pylon-call-core",
+ "pylon-chat-api",
+ "pylon-voice-signal",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

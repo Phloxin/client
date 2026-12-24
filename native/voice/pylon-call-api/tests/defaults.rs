@@ -44,7 +44,6 @@ fn the_defaults_of_a_new_settings_file() {
     assert_eq!(settings.keys.deafen, None);
     assert_eq!(settings.keys.talk, None);
 
-    assert!(settings.sounds.on);
     assert_eq!(settings.sounds.volume, 0.5);
 
     assert_eq!(settings.interface.server, "");

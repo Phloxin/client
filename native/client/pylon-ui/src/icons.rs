@@ -1,108 +1,181 @@
 use gpui::{Hsla, Pixels, Styled, Svg, svg};
 
-/// Typed catalog of embedded vector icons (Tabler outline/filled and Pylon signal arcs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Icon {
-    // Outline icons
-    Microphone,
-    MicrophoneOff,
-    Headphones,
-    HeadphonesOff,
-    ScreenShare,
-    ScreenShareOff,
-    Video,
-    VideoOff,
-    Settings,
-    DoorExit,
-    ShieldExclamation,
-    Volume,
-    Volume2,
-    VolumeOff,
-    MoodSilence,
-    Phone,
-    PhoneOff,
-    AlertTriangle,
-    Eye,
-    EyeOff,
-    Maximize,
-    Minimize,
-    ChevronUp,
-    ChevronDown,
-    ChevronRight,
-    X,
-    Check,
-    LayoutGrid,
-    Focus2,
-    AdjustmentsHorizontal,
-    DeviceDesktop,
-    AppWindow,
-    Search,
+/// Declares the catalog: one line per icon gives its variant, asset path and embedded bytes.
+macro_rules! icons {
+    ($($(#[$doc:meta])* $name:ident => $file:literal,)+) => {
+        /// Typed catalog of embedded vector icons (Tabler outline/filled and Pylon signal arcs).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Icon {
+            $($(#[$doc])* $name,)+
+        }
 
-    // Filled icons
-    MicrophoneFilled,
-    VideoFilled,
-    LockFilled,
-    PlayerPlayFilled,
-    PlayerPauseFilled,
-    PhoneFilled,
+        impl Icon {
+            /// Returns every icon in catalog order.
+            pub const fn all() -> &'static [Icon] {
+                &[$(Self::$name,)+]
+            }
 
-    // Pylon signal strength icons (0 to 3 lit arc pairs)
-    Signal0,
-    Signal1,
-    Signal2,
-    Signal3,
+            /// Asset path used by GPUI's `svg().path(...)` and `PylonAssets`.
+            pub const fn path(self) -> &'static str {
+                match self {
+                    $(Self::$name => concat!("icons/", $file, ".svg"),)+
+                }
+            }
+
+            /// Raw embedded SVG bytes.
+            pub const fn bytes(self) -> &'static [u8] {
+                match self {
+                    $(Self::$name => {
+                        include_bytes!(concat!("../assets/icons/", $file, ".svg"))
+                    })+
+                }
+            }
+        }
+    };
+}
+
+icons! {
+    Microphone => "outline/microphone",
+    MicrophoneOff => "outline/microphone-off",
+    Headphones => "outline/headphones",
+    HeadphonesOff => "outline/headphones-off",
+    ScreenShare => "outline/screen-share",
+    ScreenShareOff => "outline/screen-share-off",
+    Video => "outline/video",
+    VideoOff => "outline/video-off",
+    Settings => "outline/settings",
+    DoorExit => "outline/door-exit",
+    ShieldExclamation => "outline/shield-exclamation",
+    Volume => "outline/volume",
+    Volume2 => "outline/volume-2",
+    VolumeOff => "outline/volume-off",
+    MoodSilence => "outline/mood-silence",
+    Phone => "outline/phone",
+    PhoneOff => "outline/phone-off",
+    AlertTriangle => "outline/alert-triangle",
+    Eye => "outline/eye",
+    EyeOff => "outline/eye-off",
+    Maximize => "outline/maximize",
+    Minimize => "outline/minimize",
+    ChevronUp => "outline/chevron-up",
+    ChevronDown => "outline/chevron-down",
+    ChevronRight => "outline/chevron-right",
+    X => "outline/x",
+    Check => "outline/check",
+    LayoutGrid => "outline/layout-grid",
+    Focus2 => "outline/focus-2",
+    AdjustmentsHorizontal => "outline/adjustments-horizontal",
+    DeviceDesktop => "outline/device-desktop",
+    AppWindow => "outline/app-window",
+    Search => "outline/search",
+    Activity => "outline/activity",
+    Adjustments => "outline/adjustments",
+    AlignLeft2 => "outline/align-left-2",
+    ArrowBackUp => "outline/arrow-back-up",
+    ArrowBarToRight => "outline/arrow-bar-to-right",
+    ArrowDown => "outline/arrow-down",
+    ArrowUp => "outline/arrow-up",
+    Ban => "outline/ban",
+    Bell => "outline/bell",
+    BellRinging => "outline/bell-ringing",
+    BreadOff => "outline/bread-off",
+    Broadcast => "outline/broadcast",
+    Checkbox => "outline/checkbox",
+    ChevronLeft => "outline/chevron-left",
+    CircleCheck => "outline/circle-check",
+    Clock => "outline/clock",
+    ClockStop => "outline/clock-stop",
+    CornerDownLeft => "outline/corner-down-left",
+    Copy => "outline/copy",
+    DeviceDesktopOff => "outline/device-desktop-off",
+    DeviceGamepad2 => "outline/device-gamepad-2",
+    Dots => "outline/dots",
+    Download => "outline/download",
+    ExternalLink => "outline/external-link",
+    File => "outline/file",
+    FileText => "outline/file-text",
+    Files => "outline/files",
+    Filter => "outline/filter",
+    HandFinger => "outline/hand-finger",
+    HourglassLow => "outline/hourglass-low",
+    Inbox => "outline/inbox",
+    InfoCircle => "outline/info-circle",
+    Key => "outline/key",
+    Keyboard => "outline/keyboard",
+    LayoutColumns => "outline/layout-columns",
+    LayoutRows => "outline/layout-rows",
+    Link => "outline/link",
+    Loader2 => "outline/loader-2",
+    Lock => "outline/lock",
+    Message => "outline/message",
+    Message2 => "outline/message-2",
+    Minus => "outline/minus",
+    MoodPlus => "outline/mood-plus",
+    MoodSmile => "outline/mood-smile",
+    Movie => "outline/movie",
+    Music => "outline/music",
+    Palette => "outline/palette",
+    Paperclip => "outline/paperclip",
+    Pencil => "outline/pencil",
+    PhoneCall => "outline/phone-call",
+    PhoneEnd => "outline/phone-end",
+    Photo => "outline/photo",
+    PhotoOff => "outline/photo-off",
+    PhotoUp => "outline/photo-up",
+    PhotoX => "outline/photo-x",
+    Pin => "outline/pin",
+    PinnedOff => "outline/pinned-off",
+    PlayerStop => "outline/player-stop",
+    PlugConnectedX => "outline/plug-connected-x",
+    Plus => "outline/plus",
+    Refresh => "outline/refresh",
+    Scale => "outline/scale",
+    Server => "outline/server",
+    Spy => "outline/spy",
+    Square => "outline/square",
+    SquareX => "outline/square-x",
+    Trash => "outline/trash",
+    User => "outline/user",
+    UserCheck => "outline/user-check",
+    UserShield => "outline/user-shield",
+    UserX => "outline/user-x",
+    Users => "outline/users",
+    UsersGroup => "outline/users-group",
+    Volume4 => "outline/volume-4",
+    World => "outline/world",
+    ZoomIn => "outline/zoom-in",
+    ZoomReset => "outline/zoom-reset",
+
+    MicrophoneFilled => "filled/microphone",
+    VideoFilled => "filled/video",
+    LockFilled => "filled/lock",
+    PlayerPlayFilled => "filled/player-play",
+    PlayerPauseFilled => "filled/player-pause",
+    PhoneFilled => "filled/phone",
+    BreadFilled => "filled/bread",
+    DiamondsFilled => "filled/diamonds",
+    MessageCircleFilled => "filled/message-circle",
+    PinFilled => "filled/pin",
+    PointFilled => "filled/point",
+
+    /// A person's status as a dot 10 pixels wide at 16: filled for online and away.
+    StatusDot => "status-dot",
+    /// Do not disturb: the dot with a bar cut out of it.
+    StatusDnd => "status-dnd",
+    /// Invisible: a ring.
+    StatusInvisible => "status-invisible",
+
+    /// No signal arc lit.
+    Signal0 => "signal-0",
+    /// One of three signal arcs lit.
+    Signal1 => "signal-1",
+    /// Two of three signal arcs lit.
+    Signal2 => "signal-2",
+    /// All three signal arcs lit.
+    Signal3 => "signal-3",
 }
 
 impl Icon {
-    /// Returns every icon in catalog order.
-    pub const fn all() -> &'static [Icon] {
-        &[
-            Self::Microphone,
-            Self::MicrophoneOff,
-            Self::Headphones,
-            Self::HeadphonesOff,
-            Self::ScreenShare,
-            Self::ScreenShareOff,
-            Self::Video,
-            Self::VideoOff,
-            Self::Settings,
-            Self::DoorExit,
-            Self::ShieldExclamation,
-            Self::Volume,
-            Self::Volume2,
-            Self::VolumeOff,
-            Self::MoodSilence,
-            Self::Phone,
-            Self::PhoneOff,
-            Self::AlertTriangle,
-            Self::Eye,
-            Self::EyeOff,
-            Self::Maximize,
-            Self::Minimize,
-            Self::ChevronUp,
-            Self::ChevronDown,
-            Self::ChevronRight,
-            Self::X,
-            Self::Check,
-            Self::LayoutGrid,
-            Self::Focus2,
-            Self::AdjustmentsHorizontal,
-            Self::DeviceDesktop,
-            Self::AppWindow,
-            Self::Search,
-            Self::MicrophoneFilled,
-            Self::VideoFilled,
-            Self::LockFilled,
-            Self::PlayerPlayFilled,
-            Self::PlayerPauseFilled,
-            Self::PhoneFilled,
-            Self::Signal0,
-            Self::Signal1,
-            Self::Signal2,
-            Self::Signal3,
-        ]
-    }
-
     /// Selects the signal strength icon for a clamped 0..=3 level.
     pub const fn signal(level: u8) -> Self {
         match level {
@@ -110,108 +183,6 @@ impl Icon {
             1 => Self::Signal1,
             2 => Self::Signal2,
             _ => Self::Signal3,
-        }
-    }
-
-    /// Asset path used by GPUI's `svg().path(...)` and `PylonAssets`.
-    pub const fn path(self) -> &'static str {
-        match self {
-            Self::Microphone => "icons/outline/microphone.svg",
-            Self::MicrophoneOff => "icons/outline/microphone-off.svg",
-            Self::Headphones => "icons/outline/headphones.svg",
-            Self::HeadphonesOff => "icons/outline/headphones-off.svg",
-            Self::ScreenShare => "icons/outline/screen-share.svg",
-            Self::ScreenShareOff => "icons/outline/screen-share-off.svg",
-            Self::Video => "icons/outline/video.svg",
-            Self::VideoOff => "icons/outline/video-off.svg",
-            Self::Settings => "icons/outline/settings.svg",
-            Self::DoorExit => "icons/outline/door-exit.svg",
-            Self::ShieldExclamation => "icons/outline/shield-exclamation.svg",
-            Self::Volume => "icons/outline/volume.svg",
-            Self::Volume2 => "icons/outline/volume-2.svg",
-            Self::VolumeOff => "icons/outline/volume-off.svg",
-            Self::MoodSilence => "icons/outline/mood-silence.svg",
-            Self::Phone => "icons/outline/phone.svg",
-            Self::PhoneOff => "icons/outline/phone-off.svg",
-            Self::AlertTriangle => "icons/outline/alert-triangle.svg",
-            Self::Eye => "icons/outline/eye.svg",
-            Self::EyeOff => "icons/outline/eye-off.svg",
-            Self::Maximize => "icons/outline/maximize.svg",
-            Self::Minimize => "icons/outline/minimize.svg",
-            Self::ChevronUp => "icons/outline/chevron-up.svg",
-            Self::ChevronDown => "icons/outline/chevron-down.svg",
-            Self::ChevronRight => "icons/outline/chevron-right.svg",
-            Self::X => "icons/outline/x.svg",
-            Self::Check => "icons/outline/check.svg",
-            Self::LayoutGrid => "icons/outline/layout-grid.svg",
-            Self::Focus2 => "icons/outline/focus-2.svg",
-            Self::AdjustmentsHorizontal => "icons/outline/adjustments-horizontal.svg",
-            Self::DeviceDesktop => "icons/outline/device-desktop.svg",
-            Self::AppWindow => "icons/outline/app-window.svg",
-            Self::Search => "icons/outline/search.svg",
-            Self::MicrophoneFilled => "icons/filled/microphone.svg",
-            Self::VideoFilled => "icons/filled/video.svg",
-            Self::LockFilled => "icons/filled/lock.svg",
-            Self::PlayerPlayFilled => "icons/filled/player-play.svg",
-            Self::PlayerPauseFilled => "icons/filled/player-pause.svg",
-            Self::PhoneFilled => "icons/filled/phone.svg",
-            Self::Signal0 => "icons/signal-0.svg",
-            Self::Signal1 => "icons/signal-1.svg",
-            Self::Signal2 => "icons/signal-2.svg",
-            Self::Signal3 => "icons/signal-3.svg",
-        }
-    }
-
-    /// Raw embedded SVG bytes.
-    pub const fn bytes(self) -> &'static [u8] {
-        match self {
-            Self::Microphone => include_bytes!("../assets/icons/outline/microphone.svg"),
-            Self::MicrophoneOff => include_bytes!("../assets/icons/outline/microphone-off.svg"),
-            Self::Headphones => include_bytes!("../assets/icons/outline/headphones.svg"),
-            Self::HeadphonesOff => include_bytes!("../assets/icons/outline/headphones-off.svg"),
-            Self::ScreenShare => include_bytes!("../assets/icons/outline/screen-share.svg"),
-            Self::ScreenShareOff => include_bytes!("../assets/icons/outline/screen-share-off.svg"),
-            Self::Video => include_bytes!("../assets/icons/outline/video.svg"),
-            Self::VideoOff => include_bytes!("../assets/icons/outline/video-off.svg"),
-            Self::Settings => include_bytes!("../assets/icons/outline/settings.svg"),
-            Self::DoorExit => include_bytes!("../assets/icons/outline/door-exit.svg"),
-            Self::ShieldExclamation => {
-                include_bytes!("../assets/icons/outline/shield-exclamation.svg")
-            }
-            Self::Volume => include_bytes!("../assets/icons/outline/volume.svg"),
-            Self::Volume2 => include_bytes!("../assets/icons/outline/volume-2.svg"),
-            Self::VolumeOff => include_bytes!("../assets/icons/outline/volume-off.svg"),
-            Self::MoodSilence => include_bytes!("../assets/icons/outline/mood-silence.svg"),
-            Self::Phone => include_bytes!("../assets/icons/outline/phone.svg"),
-            Self::PhoneOff => include_bytes!("../assets/icons/outline/phone-off.svg"),
-            Self::AlertTriangle => include_bytes!("../assets/icons/outline/alert-triangle.svg"),
-            Self::Eye => include_bytes!("../assets/icons/outline/eye.svg"),
-            Self::EyeOff => include_bytes!("../assets/icons/outline/eye-off.svg"),
-            Self::Maximize => include_bytes!("../assets/icons/outline/maximize.svg"),
-            Self::Minimize => include_bytes!("../assets/icons/outline/minimize.svg"),
-            Self::ChevronUp => include_bytes!("../assets/icons/outline/chevron-up.svg"),
-            Self::ChevronDown => include_bytes!("../assets/icons/outline/chevron-down.svg"),
-            Self::ChevronRight => include_bytes!("../assets/icons/outline/chevron-right.svg"),
-            Self::X => include_bytes!("../assets/icons/outline/x.svg"),
-            Self::Check => include_bytes!("../assets/icons/outline/check.svg"),
-            Self::LayoutGrid => include_bytes!("../assets/icons/outline/layout-grid.svg"),
-            Self::Focus2 => include_bytes!("../assets/icons/outline/focus-2.svg"),
-            Self::AdjustmentsHorizontal => {
-                include_bytes!("../assets/icons/outline/adjustments-horizontal.svg")
-            }
-            Self::DeviceDesktop => include_bytes!("../assets/icons/outline/device-desktop.svg"),
-            Self::AppWindow => include_bytes!("../assets/icons/outline/app-window.svg"),
-            Self::Search => include_bytes!("../assets/icons/outline/search.svg"),
-            Self::MicrophoneFilled => include_bytes!("../assets/icons/filled/microphone.svg"),
-            Self::VideoFilled => include_bytes!("../assets/icons/filled/video.svg"),
-            Self::LockFilled => include_bytes!("../assets/icons/filled/lock.svg"),
-            Self::PlayerPlayFilled => include_bytes!("../assets/icons/filled/player-play.svg"),
-            Self::PlayerPauseFilled => include_bytes!("../assets/icons/filled/player-pause.svg"),
-            Self::PhoneFilled => include_bytes!("../assets/icons/filled/phone.svg"),
-            Self::Signal0 => include_bytes!("../assets/icons/signal-0.svg"),
-            Self::Signal1 => include_bytes!("../assets/icons/signal-1.svg"),
-            Self::Signal2 => include_bytes!("../assets/icons/signal-2.svg"),
-            Self::Signal3 => include_bytes!("../assets/icons/signal-3.svg"),
         }
     }
 
@@ -242,7 +213,7 @@ mod tests {
     #[test]
     fn all_icons_have_unique_paths_and_valid_svg_markup() {
         let mut seen = std::collections::BTreeSet::new();
-        assert_eq!(Icon::all().len(), 43);
+        assert_eq!(Icon::all().len(), 128);
         for &ic in Icon::all() {
             assert!(seen.insert(ic.path()), "duplicate path: {}", ic.path());
             assert_eq!(Icon::from_path(ic.path()), Some(ic));

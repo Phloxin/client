@@ -14,8 +14,8 @@ use pylon_call_api::{
 use pylon_voice_signal::{
     Snowflake,
     events::{
-        CallRingEnded, Channel, ChannelType, PresenceStatus, Ready, ReadyRing, ReadyStream,
-        VoiceState, find_callable_channel,
+        CallRingEnded, Channel, ChannelChat, ChannelType, PresenceStatus, Ready, ReadyRing,
+        ReadyStream, VoiceState, find_callable_channel,
     },
 };
 use serde_json::Value;
@@ -45,6 +45,8 @@ pub struct Directory {
     server_name: String,
     snapshot: BusSnapshot,
     rings: RingTracker,
+    /// The icon of each channel that has one.
+    icons: HashMap<Snowflake, String>,
 }
 
 impl Directory {
@@ -53,6 +55,7 @@ impl Directory {
             server_name: server_name.into(),
             snapshot: BusSnapshot::default(),
             rings: RingTracker::new(),
+            icons: HashMap::new(),
         }
     }
 
@@ -136,6 +139,13 @@ impl Directory {
         self_channel: Option<&Snowflake>,
     ) -> DirectoryChanges {
         let rings_before = self.build_rings();
+        self.icons = snapshot
+            .chat
+            .channels
+            .iter()
+            .filter(|channel| !channel.channel_icon.is_empty())
+            .map(|channel| (channel.id.clone(), channel.channel_icon.clone()))
+            .collect();
         self.snapshot = snapshot;
         let ring_notes = self.rings.apply_ready(&ready.rings, now_ms, self_channel);
         let rings_changed = self.build_rings() != rings_before;
@@ -155,9 +165,14 @@ impl Directory {
         self_channel: Option<&Snowflake>,
     ) -> DirectoryChanges {
         let rings_before = self.build_rings();
-        let directory_changed = self.snapshot.apply_dispatch_changed(event, data);
+        let mut directory_changed = self.snapshot.apply_dispatch_changed(event, data);
         let mut ring_notes = Vec::new();
         match event {
+            "ChannelCreated" | "ChannelUpdated" => {
+                if let Ok(channel) = serde_json::from_value::<ChannelChat>(data.clone()) {
+                    directory_changed |= self.set_icon(channel);
+                }
+            }
             "CallRinging" => {
                 if let Ok(raw) = serde_json::from_value::<ReadyRing>(data.clone())
                     && let Some(note) = self.rings.on_ringing(&raw, now_ms, self_channel)
@@ -174,6 +189,7 @@ impl Directory {
                 if let Some(id) = data["id"].as_str().or_else(|| data.as_str())
                     && let Some(sf) = Snowflake::parse(id)
                 {
+                    self.icons.remove(&sf);
                     ring_notes.extend(self.rings.on_ring_ended(&CallRingEnded {
                         channel_id: sf,
                         reason: "gone".into(),
@@ -188,6 +204,15 @@ impl Directory {
             rings_changed,
             ring_notes,
         }
+    }
+
+    /// Whether that changed it.
+    fn set_icon(&mut self, channel: ChannelChat) -> bool {
+        if channel.channel_icon.is_empty() {
+            return self.icons.remove(&channel.id).is_some();
+        }
+        let before = self.icons.insert(channel.id, channel.channel_icon.clone());
+        before != Some(channel.channel_icon)
     }
 
     /// Clears any incoming ring for `channel` (answered) and clears outgoing rings for any other
@@ -309,6 +334,7 @@ impl Directory {
                     ChannelType::Thread | ChannelType::PrivateThread => unreachable!(),
                 },
                 participants: ch.participant_ids.clone(),
+                icon: self.icons.get(&ch.id).cloned(),
             })
             .collect();
 
@@ -571,5 +597,54 @@ mod tests {
         let after_ban = dir.build();
         assert!(!after_ban.clients.contains_key(&sf("2")));
         assert!(!after_ban.voice.contains_key(&sf("2")));
+    }
+
+    #[test]
+    fn a_channels_icon_comes_with_ready_and_changes_with_the_channel() {
+        let data = json!({
+            "clients": [],
+            "voice_states": [],
+            "channels": [
+                { "id": "10", "name": "Lobby", "type": "voice", "position": 0, "channel_icon": "/files/icons/10/a.png" },
+                { "id": "20", "name": "Games", "type": "voice", "position": 1, "channel_icon": "" }
+            ]
+        });
+        let ready: Ready = serde_json::from_value(data.clone()).unwrap();
+        let mut snapshot = BusSnapshot::from_ready(&ready);
+        snapshot.chat = Arc::new(serde_json::from_value(data).unwrap());
+        let mut dir = Directory::new("Srv");
+        dir.apply_ready(&ready, snapshot, 1_000, None);
+        let icons = |dir: &Directory| -> Vec<Option<String>> {
+            dir.build()
+                .channels
+                .iter()
+                .map(|c| c.icon.clone())
+                .collect()
+        };
+        assert_eq!(icons(&dir), [Some("/files/icons/10/a.png".into()), None]);
+
+        let mut update = |event: &str, id: &str, position: u32, icon: &str| {
+            let name = if id == "10" { "Lobby" } else { "Games" };
+            let data = json!({ "id": id, "name": name, "type": "voice", "position": position, "channel_icon": icon });
+            let changed = dir
+                .apply_dispatch(event, &data, 2_000, None)
+                .directory_changed;
+            (changed, icons(&dir))
+        };
+        let (a, b) = ("/files/icons/10/b.png", "/files/icons/20/c.png");
+        // The icon alone is a change, and the same one again is none.
+        assert_eq!(
+            update("ChannelUpdated", "10", 0, a),
+            (true, vec![Some(a.into()), None])
+        );
+        assert!(!update("ChannelUpdated", "10", 0, a).0);
+        assert_eq!(
+            update("ChannelCreated", "20", 1, b),
+            (true, vec![Some(a.into()), Some(b.into())])
+        );
+        assert_eq!(
+            update("ChannelUpdated", "10", 0, ""),
+            (true, vec![None, Some(b.into())])
+        );
     }
 }

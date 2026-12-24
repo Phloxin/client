@@ -24,6 +24,7 @@
 #   native/voice (pylon-voice-audio, -capture, -playout) <- native/media-engine (pylon-media-host,
 #                                 feature voice)
 #   src/renderer/src/assets/soundpacks/tts is read by the voice playout tests.
+#   resources/tray is read by a test of native/client (the tray icons are made from its pictures).
 # so a change in a dependency also runs its dependents.
 #
 # Steps: fmt (native/voice only: the other two workspaces are formatted by hand), clippy and

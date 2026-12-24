@@ -14,8 +14,8 @@ use pylon_call_core::{
     CustomVideoOutput, DecodeAdapter, GpuDevice, VideoDevice, VideoOutputBuilder,
 };
 use pylon_video_layer::{
-    LogicalRect, ScaleFit, TileId, TilePlacement, VideoLayerConfig, VideoLayerHandle,
-    fit_logical_contain,
+    LogicalRect, Part, ScaleFit, TileId, TilePlacement, VideoLayerConfig, VideoLayerHandle,
+    fit_logical_contain, fit_logical_part,
 };
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
@@ -134,6 +134,18 @@ pub fn hole_element(
     layer: Option<VideoLayerHandle>,
     holes: Rc<RefCell<Holes>>,
 ) -> impl IntoElement {
+    hole_element_of_part(tile_id, z_order, fit, Part::WHOLE, layer, holes)
+}
+
+/// `hole_element` of a tile that shows `part` of itself, as large as the whole would be.
+pub fn hole_element_of_part(
+    tile_id: TileId,
+    z_order: i32,
+    fit: ScaleFit,
+    part: Part,
+    layer: Option<VideoLayerHandle>,
+    holes: Rc<RefCell<Holes>>,
+) -> impl IntoElement {
     canvas(
         move |bounds, _, _| {
             holes.borrow_mut().insert(tile_id, bounds);
@@ -156,12 +168,13 @@ pub fn hole_element(
                         visible: true,
                         z_order,
                         fit,
+                        part,
                     },
                 );
             }
             // Only a picture the layer shows leaves a part of the tile unpainted.
             let content = layer.as_ref().and_then(|l| l.tile_content_size(tile_id));
-            for band in tile_letterbox_bands_for_fit(bounds, content, scale, fit) {
+            for band in tile_bands(bounds, content, scale, fit, part) {
                 window.paint_quad(fill(band, rgba(0x000000ff)));
             }
         },
@@ -170,6 +183,32 @@ pub fn hole_element(
     .left(px(0.0))
     .top(px(0.0))
     .size_full()
+}
+
+/// What of a tile's `bounds` is to be painted black when it shows `part` of itself: where its
+/// picture is not, and all of it while there is none or it is outside the part.
+pub fn tile_bands(
+    bounds: Bounds<Pixels>,
+    content: Option<(u32, u32)>,
+    scale: f32,
+    fit: ScaleFit,
+    part: Part,
+) -> Vec<Bounds<Pixels>> {
+    let zoomed = content.filter(|&(w, h)| w > 0 && h > 0 && part != Part::WHOLE);
+    let Some(content) = zoomed else {
+        return tile_letterbox_bands_for_fit(bounds, content, scale, fit);
+    };
+    let rect = LogicalRect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    };
+    let picture = fit_logical_part(rect, content, scale, fit, part).map(|seen| Bounds {
+        origin: point(px(seen.x), px(seen.y)),
+        size: size(px(seen.width), px(seen.height)),
+    });
+    complement_rects(bounds, picture.as_slice())
 }
 
 /// Computes opaque black bands around a tile hole for either `Contain` or `Cover` scaling.
@@ -371,6 +410,40 @@ mod tests {
             tile_letterbox_bands_for_fit(thumb, Some((1080, 1920)), 1.5, ScaleFit::Cover)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_tile_shown_whole_has_the_bands_of_its_fit_and_a_part_of_it_those_the_picture_leaves() {
+        let tile = Bounds {
+            origin: point(px(10.0), px(54.0)),
+            size: size(px(1200.0), px(600.0)),
+        };
+        let content = Some((600, 600));
+        for fit in [ScaleFit::Contain, ScaleFit::Cover] {
+            for content in [None, content, Some((1920, 1080))] {
+                assert_eq!(
+                    tile_bands(tile, content, 1.25, fit, Part::WHOLE),
+                    tile_letterbox_bands_for_fit(tile, content, 1.25, fit)
+                );
+            }
+        }
+        let quarter = |x, y| Part {
+            x,
+            y,
+            w: 0.25,
+            h: 0.25,
+        };
+        let bands = |part| tile_bands(tile, content, 1.0, ScaleFit::Contain, part);
+        // The picture is 300 to 900 of the 1200: a quarter in its middle shows nothing else.
+        assert!(bands(quarter(0.375, 0.3)).is_empty());
+        // A quarter over its left edge, half of it beside the picture.
+        let left = Bounds {
+            origin: tile.origin,
+            size: size(px(600.0), px(600.0)),
+        };
+        assert_eq!(bands(quarter(0.125, 0.0)), vec![left]);
+        // And one wholly beside it.
+        assert_eq!(bands(quarter(0.0, 0.5)), vec![tile]);
     }
 
     /// An output of `layer`, told by its layout.

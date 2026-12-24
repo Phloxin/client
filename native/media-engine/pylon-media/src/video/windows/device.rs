@@ -2,7 +2,7 @@
 //
 // The encoder's: one device the pattern producer or the capture, the video processor and the
 // encoder share, on an adapter whose vendor has an encoder here: Intel's Quick Sync, NVIDIA's NVENC
-// or, when it is switched on, AMD's AMF. For a capture it is the adapter that drives the captured
+// or AMD's AMF. For a capture it is the adapter that drives the captured
 // monitor. A share in a call can be encoded on the CPU, so for it any adapter will do.
 //
 // The decoder's: one device on the system's default adapter, whatever its vendor. Electron's GPU
@@ -95,15 +95,15 @@ pub(crate) enum Amf {
     /// An AMD adapter counts as one without an encoder.
     Off,
     H264,
-    /// AV1 as well. RDNA 3 may code 1080 lines as 1082, which nobody has seen on a card yet.
+    /// AV1 as well. Kept opt-in: RDNA 3 codes 1080 lines as 1082 with render height 1082.
     Av1,
 }
 
 #[cfg(feature = "encode")]
 impl Amf {
-    /// Off until it has run on a card: no machine with one was there to try it on, and the encoder on
-    /// the CPU is known to work.
-    const DEFAULT: Amf = Amf::Off;
+    /// H264 is on by default on AMD cards; AV1 stays opt-in because RDNA 3 codes 1080 lines as
+    /// 1082 without a 1080-line crop.
+    const DEFAULT: Amf = Amf::H264;
 
     /// From the variable's text, `None` when it is none of `off`, `h264` and `av1`.
     fn from_text(text: Option<&str>) -> Option<Amf> {
@@ -274,7 +274,7 @@ fn choose(adapters: Vec<Adapter>, which: Option<&str>, monitor: Option<isize>, n
         (need == Need::AnyAdapter).then(any).flatten()
     });
     let found = at.and_then(|at| adapters.into_iter().nth(at));
-    with_vendor(found.ok_or_else(|| Error::Media("no hardware adapter with an encoder here (Intel or NVIDIA)".into()))?, "")
+    with_vendor(found.ok_or_else(|| Error::Media("no hardware adapter with an encoder here (Intel, NVIDIA or AMD)".into()))?, "")
 }
 
 /// The vendors whose encoders this machine's adapters have, of the adapter `PYLON_MEDIA_ADAPTER`
@@ -1129,7 +1129,7 @@ mod encoder_tests {
 
     #[test]
     fn amds_encoder_is_used_only_as_far_as_the_variable_says() {
-        assert_eq!(Amf::from_text(None), Some(Amf::Off));
+        assert_eq!(Amf::from_text(None), Some(Amf::H264));
         assert_eq!(Amf::from_text(Some("off")), Some(Amf::Off));
         assert_eq!(Amf::from_text(Some("h264")), Some(Amf::H264));
         assert_eq!(Amf::from_text(Some("av1")), Some(Amf::Av1));

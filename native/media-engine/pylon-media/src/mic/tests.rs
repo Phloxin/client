@@ -51,6 +51,7 @@ struct Got {
     ssrc: u32,
     pt: u8,
     payload: Vec<u8>,
+    /// When its datagram was read.
     at: Instant,
 }
 
@@ -67,7 +68,7 @@ impl Got {
             ssrc: *packet.header.ssrc,
             pt: *packet.header.payload_type,
             payload: packet.payload.to_vec(),
-            at: Instant::now(),
+            at: packet.timestamp,
         }
     }
 }
@@ -144,14 +145,28 @@ impl Side {
         json!({ "usernameFragment": creds.ufrag, "password": creds.pass, "iceLite": true })
     }
 
+    fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
+
+    /// The instant of the datagram just read, unless the path is cut. Open on both sides of that
+    /// instant, so it lies before `Loopback::cut_path`'s of a cut to come and after
+    /// `Loopback::mend_path`'s of the last mend, however long this thread was held up.
+    fn takes(&self) -> Option<Instant> {
+        if self.is_cut() {
+            return None;
+        }
+        let at = Instant::now();
+        (!self.is_cut()).then_some(at)
+    }
+
     /// Polls, sends, reads one datagram and hands its timers their due; the packets that came.
     fn step(&mut self, buffer: &mut [u8], got: &mut Vec<RtpPacket>, remote: &Mutex<Option<(f32, u64)>>) {
-        let cut = self.cut.load(Ordering::Relaxed);
         let timeout = loop {
             match self.rtc.poll_output().unwrap() {
                 Output::Timeout(at) => break at,
                 Output::Transmit(transmit) => {
-                    if !cut {
+                    if !self.is_cut() {
                         let _ = self.socket.send_to(&transmit.contents, transmit.destination);
                     }
                 }
@@ -164,7 +179,7 @@ impl Side {
         };
         let local = self.socket.local_addr().unwrap();
         if let Ok((len, source)) = self.socket.recv_from(buffer)
-            && !cut
+            && let Some(at) = self.takes()
         {
             // str0m answers only a peer whose ufrag it was told, which the node does not check:
             // it is taken from the session's first binding request.
@@ -173,7 +188,7 @@ impl Side {
                 self.told = true;
             }
             if let Ok(receive) = Receive::new(Protocol::Udp, source, local, &buffer[..len]) {
-                self.rtc.handle_input(Input::Receive(Instant::now(), receive)).unwrap();
+                self.rtc.handle_input(Input::Receive(at, receive)).unwrap();
             }
         }
         let now = Instant::now();
@@ -241,6 +256,20 @@ impl Loopback {
             std::thread::spawn(move || run_node(producer, consumer, pt, got, ingress, restarts, stop))
         };
         Loopback { mic, opened, events, got, ingress, recv, cut, restart, stop, node: Some(node) }
+    }
+
+    /// Cuts the path between the microphone and the producer's side. Every packet that still got
+    /// through was read before the instant returned.
+    fn cut_path(&self) -> Instant {
+        self.cut.store(true, Ordering::SeqCst);
+        Instant::now()
+    }
+
+    /// Mends the path. Every packet that gets through again is read after the instant returned.
+    fn mend_path(&self) -> Instant {
+        let at = Instant::now();
+        self.cut.store(false, Ordering::SeqCst);
+        at
     }
 
     /// Has the producer's side take new ICE credentials, as the node does for `RestartIce`: its
@@ -842,10 +871,9 @@ fn a_cut_path_carries_the_microphone_again_after_an_ice_restart_its_numbering_sr
     lo.event(|e| *e == MicEvent::Connected);
     lo.stats(|s| s.frames_sent > 10);
 
-    lo.cut.store(true, Ordering::Relaxed);
-    let cut_at = Instant::now();
+    let cut_at = lo.cut_path();
     lo.event(|e| *e == MicEvent::IceState(IceState::Disconnected));
-    lo.cut.store(false, Ordering::Relaxed);
+    let mended_at = lo.mend_path();
     let ice = lo.restart_node();
     let asked = Instant::now();
     lo.mic.restart_ice(&ice, crate::ICE_RESTART_LIMIT).unwrap();
@@ -857,17 +885,19 @@ fn a_cut_path_carries_the_microphone_again_after_an_ice_restart_its_numbering_sr
     let relayed: Vec<crate::ReceivedAudio> = lo.recv.as_ref().unwrap().2.try_iter().collect();
     let events = lo.close();
 
-    // Before the cut and after the restart, every packet opened in the same SRTP context of the
-    // producer's side; the numbering went straight on through the packets the cut lost.
-    // A packet already on its way when the path was cut may still land just after.
-    let before: Vec<&Got> = got.iter().filter(|p| p.at < cut_at + Duration::from_millis(50)).collect();
-    let after: Vec<&Got> = got.iter().filter(|p| p.at >= asked).collect();
+    // Before the cut and after it, every packet opened in the same SRTP context of the producer's
+    // side; the numbering went straight on through the packets the cut lost.
+    // The microphone sends all the while, so its next packet may get through once the path is
+    // mended, before the restart is asked for.
+    let before: Vec<&Got> = got.iter().filter(|p| p.at <= cut_at).collect();
+    let after: Vec<&Got> = got.iter().filter(|p| p.at >= mended_at).collect();
     assert_eq!(before.len() + after.len(), got.len(), "nothing came while the path was cut");
-    assert!(before.len() > 10 && after.len() > 10, "{} {}", before.len(), after.len());
+    let restarted = after.iter().filter(|p| p.at >= asked).count();
+    assert!(before.len() > 10 && restarted > 10, "{} {restarted}", before.len());
     assert!(got.windows(2).all(|w| w[1].seq > w[0].seq));
     let gap = after[0].seq - before.last().unwrap().seq;
     assert!(gap > 10, "{gap} packets lost to the cut");
-    // What the cut held up is not sent in a burst after it: the packets after the restart come at
+    // What the cut held up is not sent in a burst after it: the packets after the mend come at
     // the microphone's pace.
     let burst = after.windows(2).filter(|w| w[1].at - w[0].at < Duration::from_millis(5)).count();
     assert!(burst <= 3, "{burst} packets came within 5 ms of the one before");
@@ -885,7 +915,7 @@ fn a_cut_path_carries_the_microphone_again_after_an_ice_restart_its_numbering_sr
     for w in counters.windows(2) {
         assert_eq!(u64::from(w[1].1 - w[0].1), w[1].0 - w[0].0, "{:?} then {:?}", w[0], w[1]);
     }
-    // A listener behind the node opens what came after the restart, its replay window untouched.
+    // A listener behind the node opens what came after the cut, its replay window untouched.
     let after_seqs: Vec<u64> = after.iter().map(|p| p.seq).collect();
     assert!(relayed.iter().filter(|p| after_seqs.contains(&p.extended_seq)).count() > 10, "{}", relayed.len());
     // DTLS never began again, and nothing failed.
@@ -1007,8 +1037,7 @@ fn a_dead_send_path_is_found_dead_within_the_voice_timing_while_the_microphone_s
     lo.mic.start(Box::new(ToneAudioSource::new(Instant::now()).steady(440.0))).unwrap();
     lo.event(|e| *e == MicEvent::Connected);
     lo.stats(|s| s.frames_sent > 10);
-    lo.cut.store(true, Ordering::Relaxed);
-    let cut = Instant::now();
+    let cut = lo.cut_path();
     // Its own packets going out tell it nothing: only the checks' answers do.
     let deadline = cut + Duration::from_secs(8);
     loop {
@@ -1055,14 +1084,14 @@ fn prepare_opus_switches_speech_to_hifi_on_same_transport_with_fresh_ssrc_and_mi
 fn source_given_before_transport_connects_survives_pause() {
     for paused_before_connecting in [false, true] {
         let mut lo = Loopback::open(None, MicOpus::SPEECH, false);
-        lo.cut.store(true, Ordering::Relaxed);
+        lo.cut_path();
         lo.mic.start(Box::new(ToneAudioSource::new(Instant::now()).steady(440.0))).unwrap();
         wait(100);
         if paused_before_connecting {
             lo.mic.set_paused(true).unwrap();
             wait(100);
         }
-        lo.cut.store(false, Ordering::Relaxed);
+        lo.mend_path();
         lo.event(|e| *e == MicEvent::Connected);
         if paused_before_connecting {
             lo.mic.set_paused(false).unwrap();

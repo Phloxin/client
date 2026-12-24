@@ -91,11 +91,14 @@ fn changed_bits_are_minimal_and_new_layer_and_picture_size_always_set_stage() {
     }));
     assert_eq!(out.changed, Changed::METER);
 
-    // Speaking and LocalSound mark ONLY SIDEBAR | CALL_BAR.
+    // Speaking marks ONLY SIDEBAR | CALL_BAR; our own sound is on the tray's icon as well.
     let out = h.event(ClientEvent::Speaking(vec![id(2)]));
     assert_eq!(out.changed, Changed::SIDEBAR | Changed::CALL_BAR);
     let out = h.event(ClientEvent::LocalSound(true));
-    assert_eq!(out.changed, Changed::SIDEBAR | Changed::CALL_BAR);
+    assert_eq!(
+        out.changed,
+        Changed::SIDEBAR | Changed::CALL_BAR | Changed::DESKTOP
+    );
 
     // Heartbeat marks nothing.
     let out = h.event(ClientEvent::Heartbeat);
@@ -127,6 +130,9 @@ fn wake_at_tracks_loading_chrome_notices_channel_errors_and_rejoined_banner() {
     h.sign_in_online(id(1), "example.com");
     h.event(ClientEvent::Directory(sample_directory()));
     h.connect_call(id(100));
+    // The tabs are written half a second after the call's opened.
+    h.advance(Duration::from_millis(500));
+    h.tick();
 
     // 1. Rejoined banner wakes at 10 s and disappears on tick.
     let out = h.host(HostChange::Start(StartHost {
@@ -140,13 +146,13 @@ fn wake_at_tracks_loading_chrome_notices_channel_errors_and_rejoined_banner() {
         BannerKind::RejoinedAfterCrash
     );
 
-    // 2. Notice wakes at 5 s (earlier than 10 s banner).
+    // 2. Notice wakes at 6 s (earlier than 10 s banner).
     let out = h.event(ClientEvent::Notice(Notice::SettingsNotSaved(
         "disk full".into(),
     )));
-    assert_eq!(out.wake_at, Some(h.now + Duration::from_secs(5)));
+    assert_eq!(out.wake_at, Some(h.now + Duration::from_secs(6)));
 
-    // 3. Stage pointer move wakes at 4 s (earlier than 5 s notice).
+    // 3. Stage pointer move wakes at 4 s (earlier than 6 s notice).
     let out = h.act(Action::StagePointerMoved);
     assert!(h.model.ui.stage_chrome_visible);
     assert_eq!(out.wake_at, Some(h.now + Duration::from_secs(4)));
@@ -165,34 +171,39 @@ fn wake_at_tracks_loading_chrome_notices_channel_errors_and_rejoined_banner() {
     assert!(out.changed.contains(Changed::STAGE));
     assert_eq!(out.wake_at, Some(h.now + Duration::from_millis(3500)));
 
-    // Open a menu -> stage chrome stays open and wake skips chrome hide to the 5 s notice (4.5 s left).
+    // Open a menu -> stage chrome stays open and wake skips chrome hide to the 6 s notice (5.5 s left).
     let out = h.act(Action::OpenMenu(OpenMenu::ServerMenu));
-    assert_eq!(out.wake_at, Some(h.now + Duration::from_millis(4500)));
+    assert_eq!(out.wake_at, Some(h.now + Duration::from_millis(5500)));
 
-    // Close menu -> chrome hide re-arms for 4 s (earlier than 4.5 s notice).
+    // Close menu -> chrome hide re-arms for 4 s (earlier than 5.5 s notice).
     let out = h.act(Action::CloseMenu);
     assert_eq!(out.wake_at, Some(h.now + Duration::from_secs(4)));
 
-    // Advance 4 s -> chrome hides (STAGE), notice still has 500 ms left.
+    // Advance 4 s -> chrome hides (STAGE), notice still has 1.5 s left.
     h.advance(Duration::from_secs(4));
     let out = h.tick();
     assert!(!h.model.ui.stage_chrome_visible);
     assert!(out.changed.contains(Changed::STAGE));
-    assert_eq!(out.wake_at, Some(h.now + Duration::from_millis(500)));
+    assert_eq!(out.wake_at, Some(h.now + Duration::from_millis(1500)));
 
-    // Advance 500 ms -> notice expires (OVERLAY), banner still has 5 s left.
-    h.advance(Duration::from_millis(500));
+    // Advance 1.5 s -> notice expires (OVERLAY), banner still has 4 s left.
+    h.advance(Duration::from_millis(1500));
     let out = h.tick();
     assert!(h.model.ui.notices.is_empty());
     assert!(out.changed.contains(Changed::OVERLAY));
-    assert_eq!(out.wake_at, Some(h.now + Duration::from_secs(5)));
+    assert_eq!(out.wake_at, Some(h.now + Duration::from_secs(4)));
 
-    // Advance 5 s -> rejoined banner expires (BANNER), wake_at becomes None.
-    h.advance(Duration::from_secs(5));
+    // Advance 4 s -> rejoined banner expires (BANNER). All that is left is midnight, when the days in
+    // the call's chat are worded anew.
+    h.advance(Duration::from_secs(4));
     let out = h.tick();
     assert!(h.model.active_banner(h.now).is_none());
     assert!(out.changed.contains(Changed::BANNER));
-    assert_eq!(out.wake_at, None);
+    let midnight = 1_700_006_400_000;
+    assert_eq!(
+        out.wake_at,
+        Some(h.now + Duration::from_millis(midnight - h.unix_ms))
+    );
 }
 
 #[test]
@@ -684,6 +695,7 @@ fn escape_closes_layers_in_strict_order_and_never_leaves_call_or_quits() {
     h.sign_in_online(id(1), "example.com");
     h.event(ClientEvent::Directory(sample_directory()));
     h.connect_call(id(100));
+    h.act(Action::SelectStage);
     h.event(ClientEvent::Video(vec![
         remote_video(2, VideoSource::Screen, WatchState::Yes),
         remote_video(3, VideoSource::Screen, WatchState::Yes),
@@ -692,6 +704,7 @@ fn escape_closes_layers_in_strict_order_and_never_leaves_call_or_quits() {
     // Stack every layer at once!
     h.act(Action::FocusTile(screen(2)));
     h.act(Action::OpenSettings(SettingsTab::Keys));
+    h.act(Action::ToggleFullscreen);
     h.host(HostChange::Window(WindowHost {
         minimised: false,
         fullscreen: true,
@@ -746,8 +759,9 @@ fn escape_closes_layers_in_strict_order_and_never_leaves_call_or_quits() {
     assert!(h.model.ui.hide_incoming_overlay);
     assert!(h.model.wants_fullscreen());
 
-    // 6. Fullscreen
+    // 6. The stage alone, and the fullscreen it brought
     h.act(Action::Escape);
+    assert!(!h.model.ui.stage_only);
     assert!(!h.model.wants_fullscreen());
     // Host reports fullscreen left.
     h.host(HostChange::Window(WindowHost {

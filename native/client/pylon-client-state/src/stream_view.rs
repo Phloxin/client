@@ -14,6 +14,78 @@ const TILE_ASPECT_RATIO: f32 = 16.0 / 9.0;
 /// Delay before a watched tile without a picture yet displays "Loading…".
 pub const LOADING_DELAY: Duration = Duration::from_millis(500);
 
+/// How far the focused stream can be zoomed in, and by how much one step does.
+pub const ZOOM_MAX: f32 = 8.0;
+pub const ZOOM_STEP: f32 = 1.25;
+
+/// How much larger the focused stream is than its tile, and which part of it the tile shows. Places
+/// are 0 to 1 of the tile's width and height, the black edges beside the picture included.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Zoom {
+    factor: f32,
+    x: f32,
+    y: f32,
+}
+
+impl Zoom {
+    pub const NONE: Zoom = Zoom {
+        factor: 1.0,
+        x: 0.0,
+        y: 0.0,
+    };
+
+    pub fn is_none(self) -> bool {
+        self == Self::NONE
+    }
+
+    /// How many times as large the picture is.
+    pub fn factor(self) -> f32 {
+        self.factor
+    }
+
+    /// The upper left corner of what is shown, and its size, which is the same share of the width
+    /// and of the height.
+    pub fn shown(self) -> (f32, f32, f32) {
+        (self.x, self.y, 1.0 / self.factor)
+    }
+
+    /// One step closer, or back. What is under `at` of the tile stays there, unless that would show
+    /// something beyond an edge.
+    pub fn stepped(self, closer: bool, at: (f32, f32)) -> Zoom {
+        let by = if closer { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
+        let factor = (self.factor * by).clamp(1.0, ZOOM_MAX);
+        // As many steps back as it was steps closer end where they began.
+        if factor < 1.0 + 1e-3 {
+            return Self::NONE;
+        }
+        let kept = |corner: f32, at: f32| corner + at / self.factor - at / factor;
+        Self { factor, ..self }.moved_to(kept(self.x, at.0), kept(self.y, at.1))
+    }
+
+    /// With the upper left corner of what is shown there, or as close to it as the edges let it.
+    pub fn moved_to(self, x: f32, y: f32) -> Zoom {
+        let most = 1.0 - 1.0 / self.factor;
+        let kept = |corner: f32| {
+            if corner.is_finite() {
+                corner.clamp(0.0, most)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            factor: self.factor,
+            x: kept(x),
+            y: kept(y),
+        }
+    }
+
+    /// With the middle of what is shown there, or as close to it as the edges let it.
+    pub fn centered_on(self, x: f32, y: f32) -> Zoom {
+        let half = 0.5 / self.factor;
+        self.moved_to(x - half, y - half)
+    }
+}
+
 /// Result of resolving which tile, if any, is focused on the stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusResolution {

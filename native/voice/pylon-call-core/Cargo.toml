@@ -21,6 +21,9 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 webpki-roots = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+# The body of an upload, read as it is sent: `reqwest` takes it as an `http-body`.
+http-body = "1"
+bytes = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 pylon-voice-audio = { path = "../pylon-voice-audio" }
@@ -32,3 +35,5 @@ pylon-voice-capture = { path = "../pylon-voice-capture" }
 # The stand-in for the node that a share's engine sends to in the tests.
 pylon-media = { path = "../../media-engine/pylon-media", features = ["stand-in"] }
 opusic-sys = "=0.6.0"
+# Time that passes at once, for waits of minutes.
+tokio = { version = "1", features = ["test-util"] }

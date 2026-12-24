@@ -55,12 +55,16 @@ pub struct VideoLayerStats {
     pub frames_failed: u64,
     pub wl_buffer_imports: u64,
     pub wl_buffer_releases: u64,
+    /// Windows: commits that waited for the window's frame.
     pub deferred_shrink_commits: u64,
     /// Pictures shown because their tile became visible, not because they came (in
     /// `frames_presented` too).
     pub kept_frames_shown: u64,
     /// Linux: how often the compositor was found not to read its socket any more.
     pub socket_full: u64,
+    /// How often a tile's hide or new size was shown without the window's frame it belongs to, or
+    /// the last picture of a sink that is gone was taken off, as no such frame came in time.
+    pub placements_overdue: u64,
     /// Windows: views and textures made to show pictures.
     pub views_created: u64,
     /// Windows: composition surface handles that are open.
@@ -88,6 +92,7 @@ pub(crate) struct AtomicStats {
     pub deferred_shrink_commits: AtomicU64,
     pub kept_frames_shown: AtomicU64,
     pub socket_full: AtomicU64,
+    pub placements_overdue: AtomicU64,
     pub views_created: AtomicU64,
     pub surface_handles_open: AtomicU64,
     pub recovery_count: AtomicU64,
@@ -120,6 +125,7 @@ impl AtomicStats {
             deferred_shrink_commits: self.deferred_shrink_commits.load(Ordering::Relaxed),
             kept_frames_shown: self.kept_frames_shown.load(Ordering::Relaxed),
             socket_full: self.socket_full.load(Ordering::Relaxed),
+            placements_overdue: self.placements_overdue.load(Ordering::Relaxed),
             views_created: self.views_created.load(Ordering::Relaxed),
             surface_handles_open: self.surface_handles_open.load(Ordering::Relaxed),
             recovery_count: self.recovery_count.load(Ordering::Relaxed),

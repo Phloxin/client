@@ -8,6 +8,18 @@
 //
 // A tile that is not visible has no buffer attached and nothing is converted or imported for it;
 // its sink's newest picture is kept and attached as soon as the tile is seen again.
+//
+// A tile's hide and its new size are asked for before the window's frame that goes with them is
+// even painted. What a desynchronized subsurface is given shows at once, so for these the
+// subsurface is synchronized: the compositor then holds them and applies them together with the
+// next commit of the window, which is that frame (a position is held that way in either mode).
+// Once the compositor has shown the frame, which a frame callback of the window tells, the
+// subsurface is desynchronized again. So pictures wait for the window only from a change of their
+// tile's place to the frame that shows it, and never otherwise.
+//
+// A sink goes before the window has heard of it, and until it has, it leaves the hole open: so the
+// sink's last picture stays on its tile until the window hides the tile or takes it away, or the
+// tile's next sink has a picture, but only for a short time, as it is a surface of the decoder's.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -45,6 +57,7 @@ use wayland_client::{
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer::{self, WlBuffer},
+        wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
         wl_region::WlRegion,
         wl_registry::WlRegistry,
@@ -78,7 +91,10 @@ use crate::{
     Due, FaultInjection, NewestPictures, PlatformLayer, PresentTier, TileId, TilePlacement,
     TileView, Unshown, VideoLayerConfig, VideoLayerError, VideoLayerStats,
     color::{ColorMatrix, ColorRange, ResolvedColor, nv12_to_xrgb8888, resolve_color},
-    layout::{PhysicalRect, SourceCrop, clamp_source_crop, video_destination},
+    layout::{
+        Part, PhysicalRect, SourceCrop, clamp_source_crop, video_destination,
+        video_destination_of_part,
+    },
     stats::AtomicStats,
 };
 
@@ -106,6 +122,14 @@ fn dmabuf_modifiers_for(formats: &HashSet<(u32, u64)>, fourcc: u32) -> Vec<u64> 
 /// How long the layer's thread waits at a time for a compositor that has stopped reading.
 const SOCKET_FULL_WAIT: Duration = Duration::from_millis(100);
 
+/// How long a tile's change waits for the window's frame, and how long the last picture of a sink
+/// that is gone stays, both together when the one follows the other. A window that is not seen
+/// draws no frame, and is not told of any it drew.
+const WINDOW_FRAME_LIMIT: Duration = Duration::from_millis(250);
+
+/// How long the layer's thread sleeps when nothing happens.
+const MOST_SLEEP: Duration = Duration::from_millis(100);
+
 /// A picture held by the thread's `NewestPictures` and, while the compositor has its buffer, by
 /// its `BufferCache`. One thread has them all: the lock is what makes the handle one that may be
 /// moved to it, and is never waited for.
@@ -121,6 +145,41 @@ enum Msg {
     Shutdown,
 }
 
+/// The first frame the window commits after it was asked for, by its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowFrame(u64);
+
+/// Since when a tile is synchronized, and until which frame of the window.
+#[derive(Clone, Copy)]
+struct Held {
+    until: WindowFrame,
+    since: Instant,
+}
+
+/// Whether the window has had its time since `since`.
+fn overdue(since: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= WINDOW_FRAME_LIMIT
+}
+
+/// How long the layer's thread may sleep when something waits for the window since `oldest`.
+fn longest_sleep(oldest: Option<Instant>, now: Instant) -> Duration {
+    let left = oldest.map(|since| {
+        (since + WINDOW_FRAME_LIMIT).saturating_duration_since(now) + Duration::from_millis(1)
+    });
+    left.unwrap_or(MOST_SLEEP).min(MOST_SLEEP)
+}
+
+/// What of a picture its buffer has.
+#[derive(Clone, Copy)]
+struct Attached {
+    /// The picture's pixel that is the buffer's first.
+    origin: (f64, f64),
+    /// The buffer's.
+    size: (u32, u32),
+    /// What of it is shown when all of the tile is.
+    whole: SourceCrop,
+}
+
 struct TileSurface {
     surface: WlSurface,
     subsurface: WlSubsurface,
@@ -129,9 +188,17 @@ struct TileSurface {
     color_applied: Option<ResolvedColor>,
     placement: Option<TilePlacement>,
     applied_dst: Option<PhysicalRect>,
+    /// What of the attached buffer is shown.
+    applied_source: Option<SourceCrop>,
+    /// Of the buffer that is attached.
+    attached: Option<Attached>,
     last_visible: Option<Rect>,
     /// The sink whose picture is attached.
     showing: Option<SinkId>,
+    /// Since when that sink is gone.
+    ended: Option<Instant>,
+    /// While the subsurface is synchronized.
+    held: Option<Held>,
     shm_slots: Vec<ShmSlot>,
     vpp_slots: Vec<VppSlot>,
 }
@@ -144,10 +211,37 @@ impl TileSurface {
     }
 
     fn detach(&mut self) {
+        self.ended = None;
+        self.attached = None;
         if self.showing.take().is_some() {
             self.surface.attach(None, 0, 0);
             self.surface.commit();
         }
+    }
+
+    /// From here on what is committed to the surface shows with the window's next frame.
+    fn hold(&mut self, until: WindowFrame, since: Instant) {
+        if self.held.is_none() {
+            self.subsurface.set_sync();
+        }
+        self.held = Some(Held { until, since });
+    }
+
+    /// What is committed shows at once again.
+    fn let_go(&mut self) {
+        if self.held.take().is_some() {
+            self.subsurface.set_desync();
+        }
+    }
+
+    fn destroy(mut self) {
+        self.detach();
+        if let Some(cs) = self.color_surface.take() {
+            cs.destroy();
+        }
+        self.viewport.destroy();
+        self.subsurface.destroy();
+        self.surface.destroy();
     }
 
     /// Where a picture whose visible part is `visible` goes, and which part of it is shown.
@@ -158,8 +252,38 @@ impl TileSurface {
         underlap: i32,
     ) -> Option<(PhysicalRect, SourceCrop)> {
         let p = self.placement.filter(|_| self.seen())?;
-        let (dst, crop) = video_destination(p.rect, p.scale, inset, visible, p.fit, underlap);
+        let (dst, crop) =
+            video_destination_of_part(p.rect, p.scale, inset, visible, p.fit, underlap, p.part);
         (dst.width > 0 && dst.height > 0).then_some((dst, crop))
+    }
+
+    /// Which part of a picture whose visible part is `visible` is shown when all of the tile is:
+    /// what a buffer needs to have for any part of the tile to be shown of it later.
+    fn whole_crop(&self, visible: Rect, inset: (f32, f32), underlap: i32) -> Option<SourceCrop> {
+        let p = self.placement.filter(|_| self.seen())?;
+        let (dst, crop) = video_destination(p.rect, p.scale, inset, visible, p.fit, underlap);
+        (dst.width > 0 && dst.height > 0).then_some(crop)
+    }
+
+    /// The part `crop` of the picture in the pixels of the buffer attached, inside of it.
+    fn source_of(&self, crop: SourceCrop) -> Option<SourceCrop> {
+        let attached = self.attached?;
+        if self.placement.is_none_or(|p| p.part == Part::WHOLE) {
+            return Some(attached.whole);
+        }
+        let moved = SourceCrop {
+            x: crop.x - attached.origin.0,
+            y: crop.y - attached.origin.1,
+            ..crop
+        };
+        let (width, height) = attached.size;
+        Some(clamp_source_crop(moved, width, height).unwrap_or(attached.whole))
+    }
+
+    fn set_source(&mut self, source: SourceCrop) {
+        self.applied_source = Some(source);
+        self.viewport
+            .set_source(source.x, source.y, source.width, source.height);
     }
 
     /// Moves and scales the surface to `dst`; true when the surface is to be committed for it.
@@ -285,8 +409,12 @@ struct Shared {
     underlap_logical: i32,
     client_inset: (f32, f32),
     tiles: BTreeMap<TileId, TileSurface>,
+    /// Tiles that are gone and were on the screen: destroying a subsurface takes it off at once,
+    /// so each stays until the window's frame without it is shown.
+    leaving: Vec<TileSurface>,
     sink_to_tile: HashMap<SinkId, TileId>,
     tile_to_sink: HashMap<TileId, SinkId>,
+    window_frames: u64,
 }
 
 // SAFETY: Wayland proxies are thread-safe to marshal under our mutex; the event queue is driven
@@ -317,8 +445,12 @@ impl Shared {
                     color_applied: None,
                     placement: None,
                     applied_dst: None,
+                    applied_source: None,
+                    attached: None,
                     last_visible: None,
                     showing: None,
+                    ended: None,
+                    held: None,
                     shm_slots: Vec::new(),
                     vpp_slots: Vec::new(),
                 },
@@ -350,7 +482,74 @@ impl Shared {
         }
     }
 
+    /// Asks to be told when the compositor has shown the window's next frame.
+    fn next_window_frame(&mut self) -> WindowFrame {
+        self.window_frames += 1;
+        let frame = WindowFrame(self.window_frames);
+        self.parent.frame(&self.qh, frame);
+        frame
+    }
+
+    /// The compositor has shown the window's frame `frame`: what was held for it is on the screen.
+    /// A tile changed again since then waits for a later one.
+    fn window_frame_shown(&mut self, frame: WindowFrame) {
+        self.let_go_where(|held| held.until == frame);
+    }
+
+    /// Lets go of what has waited too long for the window; how many tiles that were.
+    fn let_go_overdue(&mut self, now: Instant) -> u64 {
+        let mut tiles = 0;
+        for t in self.tiles.values_mut() {
+            if t.ended.is_some_and(|since| overdue(since, now)) {
+                t.let_go();
+                t.detach();
+                tiles += 1;
+            }
+        }
+        if tiles > 0 {
+            let _ = self.conn.flush();
+        }
+        tiles + self.let_go_where(|held| overdue(held.since, now))
+    }
+
+    /// Since when the one that has waited longest for the window waits.
+    fn oldest_waiting(&self) -> Option<Instant> {
+        let tiles = self.tiles.values().chain(&self.leaving);
+        let waiting = tiles.flat_map(|t| [t.ended, t.held.map(|held| held.since)]);
+        waiting.flatten().min()
+    }
+
+    /// `sink` is gone. The picture of it on the screen stays until the window has the tile without
+    /// it, for which it has the usual time.
+    fn sink_gone(&mut self, sink: SinkId, now: Instant) {
+        for t in self.tiles.values_mut() {
+            if t.showing == Some(sink) {
+                t.ended = Some(now);
+            }
+        }
+    }
+
+    fn let_go_where(&mut self, over: impl Fn(&Held) -> bool) -> u64 {
+        let over = |t: &TileSurface| t.held.as_ref().is_some_and(&over);
+        let mut tiles = 0;
+        for t in self.tiles.values_mut().filter(|t| over(t)) {
+            t.let_go();
+            tiles += 1;
+        }
+        for t in self.leaving.extract_if(.., |t| over(t)) {
+            t.destroy();
+            tiles += 1;
+        }
+        if tiles > 0 {
+            let _ = self.conn.flush();
+        }
+        tiles
+    }
+
+    /// Has the surface follow the tile's placement: at the window's next frame where that changes
+    /// what is on the screen.
     fn apply_tile_geometry(&mut self, tile: TileId) {
+        let (inset, underlap) = (self.client_inset, self.underlap_logical);
         let Some(t) = self.tiles.get_mut(&tile) else {
             return;
         };
@@ -358,17 +557,52 @@ impl Shared {
             return;
         }
         if !t.seen() {
-            t.detach();
             t.applied_dst = None;
+            self.hide_with_window(tile);
             return;
         }
         // Before the first picture there is nothing to place.
-        if let Some(visible) = t.last_visible
-            && let Some((dst, _)) = t.destination(visible, self.client_inset, self.underlap_logical)
-            && t.apply_destination(dst)
-            && t.showing.is_some()
-        {
+        let Some(visible) = t.last_visible else {
+            return;
+        };
+        let Some((dst, crop)) = t.destination(visible, inset, underlap) else {
+            return;
+        };
+        let moved = t.applied_dst != Some(dst);
+        let resized = t.apply_destination(dst);
+        if t.showing.is_none() {
+            return;
+        }
+        let source = t
+            .source_of(crop)
+            .filter(|source| t.applied_source != Some(*source));
+        if let Some(source) = source {
+            t.set_source(source);
+        }
+        if !resized && source.is_none() {
+            return;
+        }
+        // Another part of the picture where it already is leaves the window's hole as it is, and
+        // waits for nothing.
+        let frame = moved.then(|| self.next_window_frame());
+        if let Some(t) = self.tiles.get_mut(&tile) {
+            if let Some(frame) = frame {
+                t.hold(frame, Instant::now());
+            }
             t.surface.commit();
+        }
+    }
+
+    /// Takes the picture off `tile`, if it has one, at the window's next frame.
+    fn hide_with_window(&mut self, tile: TileId) {
+        if self.tiles.get(&tile).is_none_or(|t| t.showing.is_none()) {
+            return;
+        }
+        let frame = self.next_window_frame();
+        if let Some(t) = self.tiles.get_mut(&tile) {
+            // The picture of a sink that is gone has no more time for being hidden.
+            t.hold(frame, t.ended.unwrap_or_else(Instant::now));
+            t.detach();
         }
     }
 
@@ -387,15 +621,13 @@ impl Shared {
         }
     }
 
-    /// Attaches `buffer`, `size` of whose pixels are new, with a picture of `sink` in the part
-    /// `source` of it, and moves and scales the tile to it. False when the tile is not seen any
-    /// more.
+    /// Attaches `buffer`, all of whose pixels are new, with a picture of `sink`, and moves and scales
+    /// the tile to it. False when the tile is not seen any more.
     fn show(
         &mut self,
         sink: SinkId,
         buffer: &WlBuffer,
-        size: (u32, u32),
-        source: SourceCrop,
+        attached: Attached,
         visible: Rect,
         feedback: Option<(&WpPresentation, FeedbackMeta)>,
     ) -> bool {
@@ -403,41 +635,51 @@ impl Shared {
         let Some(t) = self.tile_of(sink) else {
             return false;
         };
-        let Some((dst, _)) = t.destination(visible, inset, underlap) else {
+        let Some((dst, crop)) = t.destination(visible, inset, underlap) else {
             return false;
         };
         t.last_visible = Some(visible);
         t.apply_destination(dst);
         t.surface.attach(Some(buffer), 0, 0);
-        t.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
-        t.viewport
-            .set_source(source.x, source.y, source.width, source.height);
+        t.surface
+            .damage_buffer(0, 0, attached.size.0 as i32, attached.size.1 as i32);
+        t.attached = Some(attached);
+        t.set_source(t.source_of(crop).unwrap_or(attached.whole));
         if let Some((presentation, meta)) = feedback {
             presentation.feedback(&t.surface, &qh, meta);
         }
         t.surface.commit();
         t.showing = Some(sink);
+        t.ended = None;
         true
     }
 
-    fn destroy_tile(&mut self, tile: TileId) {
+    /// Forgets `tile`; what it shows goes with the window's next frame.
+    fn remove_tile(&mut self, tile: TileId) {
         if let Some(sink) = self.tile_to_sink.remove(&tile)
             && self.sink_to_tile.get(&sink) == Some(&tile)
         {
             self.sink_to_tile.remove(&sink);
         }
-        if let Some(mut t) = self.tiles.remove(&tile) {
-            t.surface.attach(None, 0, 0);
-            t.surface.commit();
-            if let Some(cs) = t.color_surface.take() {
-                cs.destroy();
+        self.hide_with_window(tile);
+        if let Some(t) = self.tiles.remove(&tile) {
+            if t.held.is_some() {
+                self.leaving.push(t);
+            } else {
+                t.destroy();
             }
-            t.viewport.destroy();
-            t.subsurface.destroy();
-            t.surface.destroy();
-            drop(t);
             let _ = self.conn.flush();
         }
+    }
+
+    fn destroy_all(&mut self) {
+        self.sink_to_tile.clear();
+        self.tile_to_sink.clear();
+        let tiles = std::mem::take(&mut self.tiles).into_values();
+        for t in tiles.chain(self.leaving.drain(..)) {
+            t.destroy();
+        }
+        let _ = self.conn.flush();
     }
 }
 
@@ -1043,8 +1285,10 @@ impl WaylandVideoLayer {
             underlap_logical,
             client_inset: (0.0, 0.0),
             tiles: BTreeMap::new(),
+            leaving: Vec::new(),
             sink_to_tile: HashMap::new(),
             tile_to_sink: HashMap::new(),
+            window_frames: 0,
         }));
         state.shared = Some(shared.clone());
 
@@ -1130,7 +1374,7 @@ impl PlatformLayer for WaylandVideoLayer {
 
     fn unbind_tile(&self, tile: TileId) {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        s.destroy_tile(tile);
+        s.remove_tile(tile);
     }
 
     fn place(&self, tile: TileId, placement: TilePlacement) {
@@ -1156,7 +1400,12 @@ impl PlatformLayer for WaylandVideoLayer {
     fn tile_content_size(&self, tile: TileId) -> Option<(u32, u32)> {
         let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = s.tiles.get(&tile)?;
-        t.showing?;
+        let shown = t.showing?;
+        // What is left of a sink that is gone may be taken off any time once the tile has another:
+        // the window is not to leave a hole for it.
+        if t.ended.is_some() && s.tile_to_sink.get(&tile) != Some(&shown) {
+            return None;
+        }
         let vis = t.last_visible?;
         if vis.width > 0 && vis.height > 0 {
             Some((vis.width, vis.height))
@@ -1179,7 +1428,8 @@ impl PlatformLayer for WaylandVideoLayer {
     }
 
     fn commit_deferred(&self) {
-        // Wayland commits subsurfaces directly during place(); nothing deferred.
+        // The compositor itself applies what place() asked for with the window's commit. This call
+        // says only that the window was drawn, not that its picture has reached the compositor.
     }
 
     fn set_feedback(&self, feedback: Arc<dyn PresentationFeedback>) {
@@ -1257,10 +1507,7 @@ impl PlatformLayer for WaylandVideoLayer {
             let _ = handle.join();
         }
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let ids: Vec<TileId> = s.tiles.keys().copied().collect();
-        for id in ids {
-            s.destroy_tile(id);
-        }
+        s.destroy_all();
     }
 }
 
@@ -1310,10 +1557,7 @@ fn run_wayland_loop(
                     pictures.remove_sink(sink);
                     state.imported.retire_sink(sink);
                     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(t) = s.tile_of(sink) {
-                        t.detach();
-                    }
-                    let _ = s.conn.flush();
+                    s.sink_gone(sink, Instant::now());
                 }
                 Ok(Msg::InjectFault(fault)) => match fault {
                     FaultInjection::FailDmaBufImport => {
@@ -1338,6 +1582,14 @@ fn run_wayland_loop(
         if shutdown {
             break;
         }
+
+        let overdue = {
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.let_go_overdue(Instant::now())
+        };
+        stats
+            .placements_overdue
+            .fetch_add(overdue, Ordering::Relaxed);
 
         // While the compositor takes no more, a picture shown would only be one more request in
         // line; the newest ones are shown once it reads again.
@@ -1404,6 +1656,10 @@ fn run_wayland_loop(
             break;
         }
 
+        let sleep = {
+            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            longest_sleep(s.oldest_waiting(), Instant::now())
+        };
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
@@ -1424,7 +1680,7 @@ fn run_wayland_loop(
             },
         ];
         // SAFETY: two valid pollfds.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 100) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, sleep.as_millis() as libc::c_int) };
         if rc > 0 && (fds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
             drop(guard);
             *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1562,10 +1818,10 @@ fn present_frame(
     let raw_crop = {
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
         let (inset, underlap) = (s.client_inset, s.underlap_logical);
-        let destination = s
+        let whole = s
             .tile_of(sink)
-            .and_then(|t| t.destination(visible, inset, underlap));
-        let Some((_, crop)) = destination else {
+            .and_then(|t| t.whole_crop(visible, inset, underlap));
+        let Some(crop) = whole else {
             return PresentOutcome::NotNow;
         };
         crop
@@ -1638,14 +1894,17 @@ fn present_frame(
             cs.destroy();
             t.color_applied = None;
         }
-        let source = SourceCrop {
-            x: 0.0,
-            y: 0.0,
-            width: crop_w as f64,
-            height: crop_h as f64,
+        let attached = Attached {
+            origin: (crop_x as f64, crop_y as f64),
+            size: (crop_w as u32, crop_h as u32),
+            whole: SourceCrop {
+                x: 0.0,
+                y: 0.0,
+                width: crop_w as f64,
+                height: crop_h as f64,
+            },
         };
-        let size = (crop_w as u32, crop_h as u32);
-        let shown = s.show(sink, &buffer, size, source, visible, feedback(false));
+        let shown = s.show(sink, &buffer, attached, visible, feedback(false));
         if let Some(slot) = s.tile_of(sink).and_then(|t| t.shm_slot(&buffer)) {
             slot.state = if shown {
                 SlotState::Shown
@@ -1802,8 +2061,12 @@ fn present_frame(
             cs.set_coefficients_and_range(coeffs, range);
             t.color_applied = Some(color);
         }
-        let size = (coded_w, coded_h);
-        if !s.show(sink, &buffer, size, crop, visible, feedback(true)) {
+        let attached = Attached {
+            origin: (0.0, 0.0),
+            size: (coded_w, coded_h),
+            whole: crop,
+        };
+        if !s.show(sink, &buffer, attached, visible, feedback(true)) {
             return PresentOutcome::NotNow;
         }
     }
@@ -2012,7 +2275,12 @@ fn present_vpp_rgb(
         cs.destroy();
         t.color_applied = None;
     }
-    let shown = s.show(sink, &buffer, (coded_w, coded_h), crop, visible, feedback);
+    let attached = Attached {
+        origin: (0.0, 0.0),
+        size: (coded_w, coded_h),
+        whole: crop,
+    };
+    let shown = s.show(sink, &buffer, attached, visible, feedback);
     if let Some(slot) = s.tile_of(sink).and_then(|t| t.vpp_slot(&buffer)) {
         slot.state = if shown {
             SlotState::Shown
@@ -2440,6 +2708,24 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
     }
 }
 
+impl Dispatch<WlCallback, WindowFrame> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        frame: &WindowFrame,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event
+            && let Some(shared) = &state.shared
+        {
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.window_frame_shown(*frame);
+        }
+    }
+}
+
 impl Dispatch<WpPresentation, ()> for WaylandState {
     fn event(
         state: &mut Self,
@@ -2732,6 +3018,8 @@ mod tests {
         unread: Vec<u8>,
         objects: HashMap<u32, &'static Interface>,
         requests: Vec<Request>,
+        /// How many of the window's frame callbacks were answered.
+        frames_told: usize,
     }
 
     /// One request: whose, which, and its arguments that are numbers (an object's or a new object's
@@ -2752,6 +3040,7 @@ mod tests {
                 unread: Vec::new(),
                 objects: HashMap::from([(1, WlDisplay::interface())]),
                 requests: Vec::new(),
+                frames_told: 0,
             }
         }
 
@@ -2851,6 +3140,102 @@ mod tests {
             self.read();
             self.requests.len()
         }
+
+        /// Tells that the window's frames committed so far were shown, each asked-for one once.
+        fn frames_shown(&mut self) {
+            self.read();
+            let window = self.window();
+            let mut asked = Vec::new();
+            let mut committed = 0;
+            for r in self.requests.iter().filter(|r| r.object == window) {
+                match r.name {
+                    "frame" => asked.push(r.numbers[0]),
+                    "commit" => committed = asked.len(),
+                    _ => {}
+                }
+            }
+            for &callback in &asked[self.frames_told.min(committed)..committed] {
+                let message = [callback as u32, 12 << 16, 0];
+                let bytes: Vec<u8> = message.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                self.socket.write_all(&bytes).unwrap();
+            }
+            self.frames_told = self.frames_told.max(committed);
+        }
+
+        /// The window's surface: the first one made.
+        fn window(&self) -> u32 {
+            let mut made = self.requests.iter().filter(|r| r.name == "create_surface");
+            made.next().unwrap().numbers[0] as u32
+        }
+
+        /// What the screen shows of the `n`th tile made, by the protocol's rules for a surface
+        /// under another: a synchronized one's commits, and in either mode its position, are
+        /// applied with the parent's next commit.
+        fn on_screen(&mut self, n: usize) -> OnScreen {
+            let made = self.asked(0, "wl_subcompositor", "get_subsurface");
+            let ids: Vec<u32> = made[n].numbers.iter().map(|&id| id as u32).collect();
+            let (subsurface, surface, parent) = (ids[0], ids[1], ids[2]);
+            let viewports = self.asked(0, "wp_viewporter", "get_viewport");
+            let of_surface = viewports.iter().find(|r| r.numbers[1] as u32 == surface);
+            let viewport = of_surface.unwrap().numbers[0] as u32;
+
+            let mut shown = OnScreen::default();
+            let (mut pending, mut committed, mut position) = (shown, shown, shown.at);
+            let mut synchronized = true;
+            for r in &self.requests {
+                let apply = match (r.object, r.name) {
+                    (o, "attach") if o == surface => {
+                        pending.buffer = r.numbers[0];
+                        false
+                    }
+                    (o, "set_destination") if o == viewport => {
+                        pending.size = (r.numbers[0], r.numbers[1]);
+                        false
+                    }
+                    (o, "commit") if o == surface => {
+                        committed = pending;
+                        !synchronized
+                    }
+                    (o, "set_position") if o == subsurface => {
+                        position = (r.numbers[0], r.numbers[1]);
+                        false
+                    }
+                    (o, "set_sync") if o == subsurface => {
+                        synchronized = true;
+                        false
+                    }
+                    (o, "set_desync") if o == subsurface => {
+                        synchronized = false;
+                        true
+                    }
+                    (o, "commit") if o == parent => {
+                        shown.at = position;
+                        true
+                    }
+                    (o, "destroy") if o == subsurface => return OnScreen::default(),
+                    _ => false,
+                };
+                if apply {
+                    (shown.buffer, shown.size) = (committed.buffer, committed.size);
+                }
+            }
+            shown
+        }
+    }
+
+    /// A tile as it is seen: `buffer` is 0 where there is no picture.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct OnScreen {
+        buffer: i32,
+        size: (i32, i32),
+        at: (i32, i32),
+    }
+
+    /// The window's own frame is committed, as the interface does once it has painted it.
+    fn window_draws(layer: &WaylandVideoLayer) {
+        let s = layer.shared.lock().unwrap();
+        s.parent.commit();
+        s.conn.flush().unwrap();
     }
 
     /// Waits until `happened` says so, at most five seconds.
@@ -2986,6 +3371,7 @@ mod tests {
             visible,
             z_order: 0,
             fit: ScaleFit::Contain,
+            part: Part::WHOLE,
         }
     }
 
@@ -3002,6 +3388,308 @@ mod tests {
             !compositor.attached(0).is_empty()
         });
         compositor.attached(0)[0]
+    }
+
+    /// `shown_tile` with the window drawn since and nothing held any more.
+    fn settled_tile(
+        layer: &WaylandVideoLayer,
+        compositor: &mut Compositor,
+        source: &mut Source,
+    ) -> OnScreen {
+        let buffer = shown_tile(layer, compositor, source);
+        window_draws(layer);
+        let shown = compositor.on_screen(0);
+        assert_eq!(shown.buffer, buffer);
+        assert_eq!(compositor.asked(0, "wl_subsurface", "set_sync"), []);
+        shown
+    }
+
+    /// Another place and another size.
+    fn placed_elsewhere(by: f32) -> TilePlacement {
+        let mut placement = placed(true);
+        placement.rect.x += by;
+        placement.rect.width -= by;
+        placement.rect.height -= by;
+        placement
+    }
+
+    #[test]
+    fn a_hidden_tiles_picture_stays_on_the_screen_until_the_window_draws_its_next_frame() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let shown = settled_tile(&layer, &mut compositor, &mut source);
+
+        layer.place(TILE, placed(false));
+        layer.commit_deferred();
+        assert_eq!(compositor.attached(0).last(), Some(&0), "it is asked for");
+        assert_eq!(compositor.on_screen(0), shown);
+        window_draws(&layer);
+        assert_eq!(compositor.on_screen(0).buffer, 0);
+    }
+
+    #[test]
+    fn a_tiles_new_size_and_place_show_with_the_windows_next_frame_and_so_does_a_picture_between() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let mut shown = settled_tile(&layer, &mut compositor, &mut source);
+        for by in [200.0, 40.0, 350.0] {
+            let from = compositor.seen();
+            layer.place(TILE, placed_elsewhere(by));
+            assert_eq!(compositor.on_screen(0), shown);
+            layer.send_frame(source.picture(SINK), Instant::now());
+            until("the picture is attached", || {
+                !compositor.attached(from).is_empty()
+            });
+            assert_eq!(compositor.on_screen(0), shown);
+
+            window_draws(&layer);
+            let now = compositor.on_screen(0);
+            assert_eq!(now.buffer, compositor.attached(from)[0]);
+            assert_ne!(now.size, shown.size);
+            assert_ne!(now.at, shown.at);
+            compositor.release(shown.buffer);
+            shown = now;
+        }
+        assert_eq!(layer.stats().placements_overdue, 0);
+    }
+
+    #[test]
+    fn pictures_show_without_the_window_while_their_tile_stays_where_it_is() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let mut shown = settled_tile(&layer, &mut compositor, &mut source);
+        for _ in 0..20 {
+            // Every frame of the window places its tiles anew.
+            layer.place(TILE, placed(true));
+            layer.send_frame(source.picture(SINK), Instant::now());
+            until("the picture is on the screen", || {
+                compositor.on_screen(0).buffer != shown.buffer
+            });
+            compositor.release(shown.buffer);
+            shown = compositor.on_screen(0);
+        }
+        assert_eq!(compositor.asked(0, "wl_subsurface", "set_sync"), []);
+    }
+
+    #[test]
+    fn a_tile_that_only_moves_does_not_make_its_pictures_wait() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let shown = settled_tile(&layer, &mut compositor, &mut source);
+        let mut placement = placed(true);
+        placement.rect.x += 100.0;
+        layer.place(TILE, placement);
+        assert_eq!(compositor.on_screen(0), shown);
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("the picture is on the screen", || {
+            compositor.on_screen(0).buffer != shown.buffer
+        });
+        assert_eq!(compositor.on_screen(0).at, shown.at);
+        window_draws(&layer);
+        assert_eq!(compositor.on_screen(0).at, (shown.at.0 + 100, shown.at.1));
+        assert_eq!(compositor.asked(0, "wl_subsurface", "set_sync"), []);
+    }
+
+    #[test]
+    fn once_the_windows_frame_is_shown_pictures_need_no_window_again() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        settled_tile(&layer, &mut compositor, &mut source);
+        layer.place(TILE, placed_elsewhere(100.0));
+        window_draws(&layer);
+        let shown = compositor.on_screen(0);
+        let from = compositor.seen();
+        compositor.frames_shown();
+        until("the tile is let go of", || {
+            compositor.asked(from, "wl_subsurface", "set_desync").len() == 1
+        });
+        assert_eq!(compositor.on_screen(0), shown);
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("the picture is on the screen", || {
+            compositor.on_screen(0).buffer != shown.buffer
+        });
+        assert_eq!(layer.stats().placements_overdue, 0);
+    }
+
+    #[test]
+    fn a_tile_changed_again_waits_for_the_frame_of_its_last_change() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        settled_tile(&layer, &mut compositor, &mut source);
+        layer.place(TILE, placed_elsewhere(100.0));
+        window_draws(&layer);
+        let first = compositor.on_screen(0);
+        // The word that the first frame was shown comes when the tile has changed once more.
+        layer.place(TILE, placed(false));
+        compositor.frames_shown();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(compositor.on_screen(0), first);
+        window_draws(&layer);
+        assert_eq!(compositor.on_screen(0).buffer, 0);
+        assert_eq!(layer.stats().placements_overdue, 0);
+    }
+
+    #[test]
+    fn a_window_that_draws_nothing_does_not_hold_up_its_tiles_for_ever() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let shown = settled_tile(&layer, &mut compositor, &mut source);
+        layer.place(TILE, placed_elsewhere(100.0));
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("the picture is on the screen", || {
+            compositor.on_screen(0).buffer != shown.buffer
+        });
+        assert_ne!(compositor.on_screen(0).size, shown.size);
+        until("it is counted", || layer.stats().placements_overdue == 1);
+    }
+
+    #[test]
+    fn a_tile_taken_away_is_destroyed_once_the_window_is_shown_without_it() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let shown = settled_tile(&layer, &mut compositor, &mut source);
+        layer.unbind_tile(TILE);
+        assert_eq!(compositor.on_screen(0), shown);
+        window_draws(&layer);
+        assert_eq!(compositor.on_screen(0).buffer, 0);
+        assert_eq!(compositor.asked(0, "wl_subsurface", "destroy"), []);
+        compositor.frames_shown();
+        until("the tile is destroyed", || {
+            compositor.asked(0, "wl_subsurface", "destroy").len() == 1
+        });
+
+        // One that shows nothing goes at once.
+        layer.bind_sink(TILE, SINK);
+        layer.unbind_tile(TILE);
+        assert_eq!(compositor.asked(0, "wl_subsurface", "destroy").len(), 2);
+        assert_eq!(layer.stats().placements_overdue, 0);
+    }
+
+    fn oldest_waiting(layer: &WaylandVideoLayer) -> Option<Instant> {
+        layer.shared.lock().unwrap().oldest_waiting()
+    }
+
+    /// `SINK` goes; since when its last picture waits for the window.
+    fn sink_ends(layer: &WaylandVideoLayer) -> Instant {
+        layer.sink_removed(SINK);
+        until("the layer has heard of it", || {
+            oldest_waiting(layer).is_some()
+        });
+        oldest_waiting(layer).unwrap()
+    }
+
+    #[test]
+    fn the_last_picture_of_a_sink_that_is_gone_stays_until_the_window_draws_without_its_tile() {
+        for taken_away in [false, true] {
+            let (layer, mut compositor) = software_layer(|_| {});
+            let mut source = Source::new(64, 48);
+            let shown = settled_tile(&layer, &mut compositor, &mut source);
+            sink_ends(&layer);
+            // A frame the window draws before it has heard of it still has the hole.
+            window_draws(&layer);
+            assert_eq!(compositor.on_screen(0), shown);
+            assert!(layer.tile_content_size(TILE).is_some());
+
+            if taken_away {
+                layer.unbind_tile(TILE);
+            } else {
+                layer.place(TILE, placed(false));
+            }
+            assert_eq!(compositor.on_screen(0), shown);
+            window_draws(&layer);
+            assert_eq!(compositor.on_screen(0).buffer, 0);
+            assert_eq!(layer.stats().placements_overdue, 0);
+        }
+    }
+
+    #[test]
+    fn the_last_picture_of_a_sink_that_is_gone_is_taken_off_when_the_window_leaves_it_there() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let shown = settled_tile(&layer, &mut compositor, &mut source);
+        let ended = sink_ends(&layer);
+        assert_eq!(compositor.on_screen(0), shown);
+        until("it is taken off", || compositor.on_screen(0).buffer == 0);
+        assert!(ended.elapsed() >= WINDOW_FRAME_LIMIT);
+        assert_eq!(layer.tile_content_size(TILE), None);
+        until("it is counted", || layer.stats().placements_overdue == 1);
+        assert_eq!(oldest_waiting(&layer), None);
+    }
+
+    #[test]
+    fn hiding_the_tile_of_a_sink_that_is_gone_gives_its_picture_no_more_time() {
+        for taken_away in [false, true] {
+            let (layer, mut compositor) = software_layer(|_| {});
+            let mut source = Source::new(64, 48);
+            settled_tile(&layer, &mut compositor, &mut source);
+            let ended = sink_ends(&layer);
+            std::thread::sleep(Duration::from_millis(20));
+            if taken_away {
+                layer.unbind_tile(TILE);
+            } else {
+                layer.place(TILE, placed(false));
+            }
+            assert_eq!(oldest_waiting(&layer), Some(ended));
+            until("it is taken off", || compositor.on_screen(0).buffer == 0);
+        }
+    }
+
+    #[test]
+    fn a_new_sinks_picture_shows_at_once_in_the_place_of_the_last_one_of_a_sink_that_is_gone() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let shown = settled_tile(&layer, &mut compositor, &mut source);
+        sink_ends(&layer);
+        let next = SinkId(8);
+        layer.bind_sink(TILE, next);
+        assert_eq!(compositor.on_screen(0), shown);
+        assert_eq!(
+            layer.tile_content_size(TILE),
+            None,
+            "the window leaves no hole for what may go any time"
+        );
+
+        layer.send_frame(source.picture(next), Instant::now());
+        until("the new picture is on the screen", || {
+            let now = compositor.on_screen(0).buffer;
+            now != shown.buffer && now != 0
+        });
+        assert_eq!(layer.tile_content_size(TILE), Some((64, 48)));
+        assert_eq!(oldest_waiting(&layer), None);
+        let now = compositor.on_screen(0);
+        std::thread::sleep(WINDOW_FRAME_LIMIT + MOST_SLEEP);
+        assert_eq!(compositor.on_screen(0), now);
+        assert_eq!(layer.stats().placements_overdue, 0);
+    }
+
+    #[test]
+    fn nothing_is_kept_of_a_sink_that_goes_while_its_tile_is_hidden() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        settled_tile(&layer, &mut compositor, &mut source);
+        layer.place(TILE, placed(false));
+        window_draws(&layer);
+        compositor.frames_shown();
+        until("the tile is let go of", || oldest_waiting(&layer).is_none());
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("the newest picture is kept", || source.pool.held() == 1);
+        let hidden = compositor.seen();
+        layer.sink_removed(SINK);
+        until("it is given back", || source.pool.held() == 0);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(oldest_waiting(&layer), None);
+        assert_eq!(compositor.seen(), hidden, "nothing is asked for");
+    }
+
+    #[test]
+    fn the_thread_wakes_when_the_windows_time_is_over() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(longest_sleep(None, now), MOST_SLEEP);
+        assert_eq!(longest_sleep(Some(now), now), MOST_SLEEP);
+        let since = now - (WINDOW_FRAME_LIMIT - ms(30));
+        assert_eq!(longest_sleep(Some(since), now), ms(31));
+        assert_eq!(longest_sleep(Some(now - ms(900)), now), ms(1));
     }
 
     #[test]
@@ -3747,5 +4435,155 @@ mod tests {
             },
         ];
         assert_eq!(plan(&three_shown, 1280, 720), SlotAction::Full);
+    }
+
+    /// The tile where it was, showing a part of itself that is `size` as wide and high.
+    fn zoomed(x: f32, y: f32, size: f32) -> TilePlacement {
+        TilePlacement {
+            part: Part {
+                x,
+                y,
+                w: size,
+                h: size,
+            },
+            ..placed(true)
+        }
+    }
+
+    impl Compositor {
+        /// The sources asked for from the `from`th request on, in 256ths of a pixel. Each must lie
+        /// inside the last buffer attached, or the connection would end with it.
+        fn sources(&mut self, from: usize) -> Vec<[i32; 4]> {
+            self.read();
+            let mut sizes = HashMap::new();
+            let (mut buffer, mut source) = ((0, 0), None);
+            let mut asked = Vec::new();
+            for (n, r) in self.requests.iter().enumerate() {
+                match (r.interface, r.name) {
+                    ("wl_shm_pool", "create_buffer") => {
+                        sizes.insert(r.numbers[0], (r.numbers[2], r.numbers[3]));
+                    }
+                    ("wl_surface", "attach") if r.numbers[0] != 0 => buffer = sizes[&r.numbers[0]],
+                    ("wp_viewport", "set_source") => {
+                        let crop: [i32; 4] = r.numbers[..4].try_into().unwrap();
+                        source = Some(crop);
+                        if n >= from {
+                            asked.push(crop);
+                        }
+                    }
+                    ("wl_surface", "commit") => {
+                        if let Some([x, y, width, height]) = source {
+                            assert!(x >= 0 && y >= 0 && width > 0 && height > 0, "{source:?}");
+                            assert!(x + width <= buffer.0 * 256, "{source:?} of {buffer:?}");
+                            assert!(y + height <= buffer.1 * 256, "{source:?} of {buffer:?}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            asked
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_tile_shows_at_once_and_without_a_new_picture() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        // As wide for its height as the tile: there is no black edge.
+        let mut source = Source::new(1260, 656);
+        let shown = settled_tile(&layer, &mut compositor, &mut source);
+        let from = compositor.seen();
+        layer.place(TILE, zoomed(0.5, 0.25, 0.5));
+        assert_eq!(
+            compositor.sources(from),
+            [[630 * 256, 164 * 256, 630 * 256, 328 * 256]]
+        );
+        assert_eq!(compositor.asked(from, "wl_surface", "commit").len(), 1);
+        assert_eq!(compositor.on_screen(0), shown, "in the same place");
+        for (interface, name) in [
+            ("wl_subsurface", "set_sync"),
+            ("wl_surface", "frame"),
+            ("wl_surface", "attach"),
+            ("wp_viewport", "set_destination"),
+        ] {
+            assert_eq!(compositor.asked(from, interface, name), [], "{name}");
+        }
+
+        // The next picture shows the same part, and the whole comes back without one.
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("the picture is attached", || {
+            !compositor.attached(from).is_empty()
+        });
+        let sources = compositor.sources(from);
+        assert_eq!(sources.last(), sources.first());
+        layer.place(TILE, placed(true));
+        assert_eq!(
+            compositor.sources(from).last(),
+            Some(&[0, 0, 1260 * 256, 656 * 256])
+        );
+        assert_eq!(layer.stats().placements_overdue, 0);
+    }
+
+    #[test]
+    fn a_part_that_moves_the_pictures_edge_shows_with_the_windows_next_frame() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 64);
+        let shown = settled_tile(&layer, &mut compositor, &mut source);
+        layer.place(TILE, zoomed(0.0, 0.0, 0.5));
+        assert_eq!(compositor.on_screen(0), shown);
+        window_draws(&layer);
+        let now = compositor.on_screen(0);
+        assert_ne!((now.at, now.size), (shown.at, shown.size));
+        compositor.sources(0);
+    }
+
+    #[test]
+    fn a_tile_shown_whole_asks_for_nothing_when_it_is_placed_again() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        settled_tile(&layer, &mut compositor, &mut source);
+        let from = compositor.seen();
+        for _ in 0..3 {
+            layer.place(TILE, placed(true));
+        }
+        assert_eq!(compositor.seen(), from);
+    }
+
+    #[test]
+    fn no_zoom_pan_size_or_picture_asks_for_a_source_outside_the_buffer() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut sources = [
+            Source::new(64, 48),
+            Source::new(126, 66),
+            Source::new(30, 90),
+        ];
+        settled_tile(&layer, &mut compositor, &mut sources[0]);
+        let from = compositor.seen();
+        let mut random = 0x2545_f491_u32;
+        let mut below = |n: u32| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 8) % n
+        };
+        for _ in 0..400 {
+            let size = 0.8_f32.powi(below(10) as i32);
+            let (x, y) = (below(100) as f32 / 99.0, below(100) as f32 / 99.0);
+            let mut placement = zoomed(x, y, size);
+            placement.fit = [ScaleFit::Contain, ScaleFit::Cover][below(2) as usize];
+            placement.rect.width -= below(300) as f32 * 1.3;
+            placement.visible = below(12) > 0;
+            layer.place(TILE, placement);
+            window_draws(&layer);
+            if below(4) == 0 {
+                let picture = sources[below(3) as usize].picture(SINK);
+                layer.send_frame(picture, Instant::now());
+                std::thread::sleep(Duration::from_millis(1));
+                for buffer in compositor.attached(from).iter().rev().skip(1).take(2) {
+                    if *buffer != 0 {
+                        compositor.release(*buffer);
+                    }
+                }
+            }
+            compositor.frames_shown();
+        }
+        assert!(compositor.sources(from).len() > 100);
     }
 }

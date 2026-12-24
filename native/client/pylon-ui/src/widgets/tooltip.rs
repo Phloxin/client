@@ -1,16 +1,24 @@
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Anchor, AnyElement, AnyView, App, Bounds, Context, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, MouseDownEvent, Pixels, Render, SharedString, StatefulInteractiveElement, Window,
-    anchored, deferred, div, point, prelude::*, px,
+    Anchor, AnyElement, AnyView, App, Bounds, Context, FocusHandle, Focusable, Global,
+    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Window, anchored, deferred, div, point, prelude::*, px,
 };
 
+use crate::emoji_text::emoji_text;
+use crate::fonts::ui_font;
+use crate::motion::{MENU, Moves, TOOLTIP, appears};
 use crate::theme;
 
 /// Standard delay before a hovered tooltip appears.
 pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+/// When the pointer was last pressed on something with a tooltip.
+struct Pressed(Instant);
+
+impl Global for Pressed {}
 
 /// Styled tooltip view for GPUI's `.tooltip(...)` attachment.
 pub struct TooltipView {
@@ -45,6 +53,9 @@ impl TooltipView {
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .debug_selector(|| "tooltip".into())
+            // A tooltip is drawn outside of the window's root and inherits no font from it.
+            .font(ui_font())
             .px(px(8.0))
             .py(px(5.0))
             .rounded(px(theme::RADIUS_SM))
@@ -59,22 +70,59 @@ impl Render for TooltipView {
                 div()
                     .text_size(px(theme::TEXT_SM))
                     .text_color(theme::text())
-                    .child(self.text.clone()),
+                    .child(emoji_text(self.text.clone())),
             )
             .children(self.detail.clone().map(|d| {
                 div()
                     .text_size(px(theme::TEXT_XS))
                     .text_color(theme::text_2())
-                    .child(d)
+                    .child(emoji_text(d))
             }))
     }
 }
 
-/// Extension helper applying Pylon's styled tooltip with a 500 ms show delay.
+/// What a tooltip shows, until a press on its element takes it away.
+struct UntilPressed {
+    content: AnyView,
+    built: Instant,
+}
+
+impl Render for UntilPressed {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Pressed while it was up, or while it was on its way: one that was asked for before a
+        // press comes within the delay after it.
+        let pressed = cx
+            .try_global::<Pressed>()
+            .is_some_and(|pressed| pressed.0 + TOOLTIP_DELAY > self.built);
+        let content = (!pressed).then(|| self.content.clone());
+        div().children(content.map(|it| appears(it, "tooltip", TOOLTIP, Moves::Overlays)))
+    }
+}
+
+/// Extension helper applying Pylon's tooltips with a 500 ms show delay. A press on the element
+/// takes the tooltip away, also one that had not appeared yet: it would otherwise come up over
+/// what the press opened.
 pub trait PylonTooltipExt: StatefulInteractiveElement + Sized {
+    /// The styled tooltip that says `text`.
     fn pylon_tooltip(self, text: impl Into<SharedString>) -> Self {
-        self.tooltip_show_delay(TOOLTIP_DELAY)
-            .tooltip(TooltipView::build(text))
+        self.pylon_tooltip_view(TooltipView::build(text))
+    }
+
+    /// A tooltip that draws what `build` makes.
+    fn pylon_tooltip_view(
+        self,
+        build: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+    ) -> Self {
+        self.capture_any_mouse_down(|_, _, cx| {
+            let now = cx.background_executor().now();
+            cx.set_global(Pressed(now));
+        })
+        .tooltip_show_delay(TOOLTIP_DELAY)
+        .tooltip(move |window, cx| {
+            let built = cx.background_executor().now();
+            let content = build(window, cx);
+            cx.new(|_| UntilPressed { content, built }).into()
+        })
     }
 }
 
@@ -89,9 +137,12 @@ pub struct Popover {
     pub focus_handle: FocusHandle,
     pub open: bool,
     pub width: Pixels,
+    flush: bool,
+    priority: usize,
     target: Option<Bounds<Pixels>>,
     corner: Anchor,
     anchor: Anchor,
+    gap: Option<Pixels>,
     return_focus: Option<FocusHandle>,
     content: Option<ContentBuilder>,
     on_dismiss: Option<DismissCallback>,
@@ -103,9 +154,12 @@ impl Popover {
             focus_handle: cx.focus_handle(),
             open: false,
             width: px(280.0),
+            flush: false,
+            priority: 25,
             target: None,
             corner: Anchor::TopLeft,
             anchor: Anchor::BottomLeft,
+            gap: None,
             return_focus: None,
             content: None,
             on_dismiss: None,
@@ -117,9 +171,28 @@ impl Popover {
         self
     }
 
+    /// Leaves out the padding, for content that reaches the frame.
+    pub fn flush(mut self) -> Self {
+        self.flush = true;
+        self
+    }
+
+    /// Stands over the dialogs, for a button in one of them. Else it is under them, over the panes.
+    pub fn over_dialogs(mut self) -> Self {
+        self.priority = 45;
+        self
+    }
+
     pub fn placement(mut self, target_corner: Anchor, popover_anchor: Anchor) -> Self {
         self.corner = target_corner;
         self.anchor = popover_anchor;
+        self
+    }
+
+    /// How far it stands from its target, on whichever side of it that is. Without this it is moved down
+    /// by 6 pixels, also from a target it stands above.
+    pub fn gap(mut self, gap: Pixels) -> Self {
+        self.gap = Some(gap);
         self
     }
 
@@ -172,6 +245,28 @@ impl Popover {
     }
 }
 
+/// `gap` in the direction in which something that has its `anchor` on a target's `corner` leaves the
+/// target: up or down where it stands above or below, else to the side it stands on.
+fn away(corner: Anchor, anchor: Anchor, gap: Pixels) -> Point<Pixels> {
+    use Anchor::*;
+    let top = |at| matches!(at, TopLeft | TopCenter | TopRight);
+    let bottom = |at| matches!(at, BottomLeft | BottomCenter | BottomRight);
+    let left = |at| matches!(at, TopLeft | LeftCenter | BottomLeft);
+    let right = |at| matches!(at, TopRight | RightCenter | BottomRight);
+    let none = px(0.0);
+    if bottom(corner) && top(anchor) {
+        point(none, gap)
+    } else if top(corner) && bottom(anchor) {
+        point(none, -gap)
+    } else if right(corner) && left(anchor) {
+        point(gap, none)
+    } else if left(corner) && right(anchor) {
+        point(-gap, none)
+    } else {
+        point(none, none)
+    }
+}
+
 impl Focusable for Popover {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -187,9 +282,10 @@ impl Render for Popover {
         let inner = self.content.as_ref().map(|b| b(window, cx));
         let panel = div()
             .id(("pylon-popover-panel", cx.entity_id().as_u64()))
+            .debug_selector(|| "popover-panel".into())
             .track_focus(&self.focus_handle)
             .w(self.width)
-            .p(px(theme::SPACE_3))
+            .when(!self.flush, |panel| panel.p(px(theme::SPACE_3)))
             .rounded(px(theme::MENU_RADIUS))
             .bg(theme::canvas())
             .border_1()
@@ -206,6 +302,7 @@ impl Render for Popover {
                 }
             }))
             .children(inner);
+        let panel = appears(panel, "popover-appears", MENU, Moves::Overlays);
 
         let mut anchor_el = anchored()
             .anchor(self.anchor)
@@ -213,7 +310,10 @@ impl Render for Popover {
         if let Some(target) = self.target {
             anchor_el = anchor_el
                 .attach(target, self.corner)
-                .offset(point(px(0.0), px(6.0)));
+                .offset(match self.gap {
+                    Some(gap) => away(self.corner, self.anchor, gap),
+                    None => point(px(0.0), px(6.0)),
+                });
         }
 
         let backdrop = div()
@@ -231,7 +331,9 @@ impl Render for Popover {
             )
             .child(anchor_el.child(panel));
 
-        deferred(backdrop).with_priority(25).into_any_element()
+        deferred(backdrop)
+            .with_priority(self.priority)
+            .into_any_element()
     }
 }
 
@@ -260,5 +362,137 @@ mod tests {
 
         cx.simulate_keystrokes("escape");
         assert!(!popover.read_with(cx, |p, _| p.open));
+    }
+
+    #[gpui::test]
+    fn the_gap_lies_between_the_popover_and_the_side_of_its_target_it_stands_on(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use Anchor::*;
+        let target = Bounds::new(point(px(400.0), px(300.0)), size(px(120.0), px(30.0)));
+        for (corner, anchor, gap) in [
+            (BottomLeft, TopLeft, Some(10.0)),
+            (TopLeft, BottomLeft, Some(10.0)),
+            (TopRight, TopLeft, Some(10.0)),
+            (TopLeft, TopRight, Some(10.0)),
+            (BottomLeft, TopLeft, None),
+            (TopLeft, BottomLeft, None),
+        ] {
+            let (popover, cx) = cx.add_window_view(|_, cx| {
+                let popover = Popover::new(cx)
+                    .width(px(200.0))
+                    .placement(corner, anchor)
+                    .content(|_, _| div().h(px(50.0)).into_any_element());
+                match gap {
+                    Some(gap) => popover.gap(px(gap)),
+                    None => popover,
+                }
+            });
+            cx.simulate_resize(size(px(1000.0), px(800.0)));
+            cx.update(|window, cx| {
+                popover.update(cx, |popover, cx| popover.open_for(target, None, window, cx));
+            });
+            cx.run_until_parked();
+            let panel = cx.debug_bounds("popover-panel").expect("it is drawn");
+            let below = panel.top() - target.bottom();
+            let above = target.top() - panel.bottom();
+            let (right, left) = (panel.left() - target.right(), target.left() - panel.right());
+            let (found, wanted) = match (corner, anchor, gap) {
+                (BottomLeft, _, Some(_)) => (below, 10.0),
+                (TopLeft, BottomLeft, Some(_)) => (above, 10.0),
+                (TopRight, _, _) => (right, 10.0),
+                (_, TopRight, _) => (left, 10.0),
+                (BottomLeft, _, None) => (below, 6.0),
+                // Moved down over the target, which whoever does not ask for a gap allows for.
+                _ => (above, -6.0),
+            };
+            assert_eq!(found, px(wanted), "{corner:?} {anchor:?} {gap:?}");
+        }
+    }
+
+    /// A button with a tooltip which, pressed, puts something over itself, as a viewer does, or
+    /// keeps the press to itself.
+    #[derive(Default)]
+    struct Opener {
+        open: bool,
+        gone: bool,
+    }
+
+    impl Render for Opener {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let button = div()
+                .id("opener")
+                .debug_selector(|| "opener".into())
+                .w(px(100.0))
+                .h(px(30.0))
+                .pylon_tooltip("Open")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open = true;
+                        cx.notify();
+                    }),
+                );
+            div()
+                .size_full()
+                .when(!self.gone, |el| el.child(button))
+                .when(self.open, |el| {
+                    el.child(div().absolute().inset_0().size_full().occlude())
+                })
+        }
+    }
+
+    fn wait(cx: &mut gpui::VisualTestContext, ms: u64) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    }
+
+    fn rest_on(cx: &mut gpui::VisualTestContext, x: f32) {
+        cx.simulate_mouse_move(point(px(x), px(15.0)), None, Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_tooltip_does_not_come_up_after_its_element_was_pressed(cx: &mut gpui::TestAppContext) {
+        // Pressed before it appeared, and pressed while it was up.
+        for before_press in [100, 600] {
+            let (opener, cx) = cx.add_window_view(|_, _| Opener::default());
+            wait(cx, 1000);
+            rest_on(cx, 10.0);
+            wait(cx, before_press);
+            assert_eq!(cx.debug_bounds("tooltip").is_some(), before_press > 500);
+            cx.simulate_click(point(px(10.0), px(15.0)), Default::default());
+            cx.run_until_parked();
+            assert!(opener.read_with(cx, |opener, _| opener.open));
+            assert!(cx.debug_bounds("tooltip").is_none(), "{before_press}");
+            wait(cx, 1000);
+            assert!(cx.debug_bounds("tooltip").is_none(), "{before_press}");
+
+            // Once the pointer has been elsewhere it says its name again.
+            opener.update(cx, |opener, cx| {
+                opener.open = false;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            rest_on(cx, 300.0);
+            rest_on(cx, 10.0);
+            wait(cx, 600);
+            assert!(cx.debug_bounds("tooltip").is_some(), "{before_press}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_tooltip_goes_with_its_element(cx: &mut gpui::TestAppContext) {
+        let (opener, cx) = cx.add_window_view(|_, _| Opener::default());
+        rest_on(cx, 10.0);
+        wait(cx, 600);
+        assert!(cx.debug_bounds("tooltip").is_some());
+        opener.update(cx, |opener, cx| {
+            opener.gone = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tooltip").is_none());
     }
 }

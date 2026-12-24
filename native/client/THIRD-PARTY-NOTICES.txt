@@ -1,35 +1,51 @@
 Pylon Native Client -- Third-Party Software Notices
 ===================================================
 
+Embedded assets, built into pylon-client. The copyright notices and the full licence texts are in
+THIRD-PARTY-NOTICES.txt at the top of the repository, in the sections named here.
+
+- Inter Variable 4.001 -- OFL-1.1 (https://github.com/rsms/inter), section 1
+    pylon-ui/assets/fonts/InterVariable.ttf
+    pylon-ui/assets/fonts/InterVariable-Italic.ttf
+- Pylon Emoji -- OFL-1.1, a modified version of Inter Variable (upright), section 1
+    pylon-ui/assets/fonts/PylonEmoji.ttf, made by make_emoji_font.py beside it
+- Tabler Icons 3.44.0 -- MIT (https://github.com/tabler/tabler-icons), section 2
+    pylon-ui/assets/icons/outline/*.svg, pylon-ui/assets/icons/filled/*.svg
+- unicode-emoji-json 0.9.0 -- MIT (https://github.com/muan/unicode-emoji-json), and Unicode-3.0 for
+  the Unicode data it is made from, section 3
+    pylon-emoji/src/table.rs, made by pylon-emoji/tools/generate.mjs
+
 Transitive third-party Rust crates used by native/client
-(pylon-video-layer and pylon-native-viewer), generated from cargo metadata.
+(pylon-client, pylon-native-viewer and the crates they are built from), generated from cargo metadata.
 
 License summary:
-   330  MIT OR Apache-2.0
-   146  MIT
-   104  Apache-2.0 OR MIT
-    51  Apache-2.0
-    24  MIT/Apache-2.0
+   360  MIT OR Apache-2.0
+   154  MIT
+   108  Apache-2.0 OR MIT
+    56  Apache-2.0
+    30  MIT/Apache-2.0
     22  Unicode-3.0
     20  BSD-3-Clause
     16  Zlib OR Apache-2.0 OR MIT
-    10  Unlicense OR MIT
+    11  Unlicense OR MIT
      7  MPL-2.0
+     6  Apache-2.0/MIT
      5  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
-     4  Apache-2.0/MIT
+     5  MIT OR Apache-2.0 OR Zlib
      4  ISC
      3  Apache-2.0 OR ISC OR MIT
      3  CDLA-Permissive-2.0
-     3  MIT OR Apache-2.0 OR Zlib
      3  Zlib
      2  (MIT OR Apache-2.0) AND Unicode-3.0
      2  Apache-2.0 OR MIT OR Zlib
      2  BSD-2-Clause OR Apache-2.0 OR MIT
+     2  BSD-3-Clause OR Apache-2.0
      2  MIT OR Apache-2.0 OR BSD-1-Clause
      2  MIT OR Apache-2.0 OR LGPL-2.1-or-later
      2  MIT OR Zlib OR Apache-2.0
      2  Unlicense/MIT
      1  0BSD OR MIT OR Apache-2.0
+     1  Apache-2.0 / MIT
      1  Apache-2.0 AND ISC
      1  Apache-2.0 OR GPL-2.0-only
      1  Apache-2.0 WITH LLVM-exception
@@ -57,10 +73,16 @@ Packages:
 - aes 0.9.4 -- MIT OR Apache-2.0 (https://github.com/RustCrypto/block-ciphers)
 - aes-gcm 0.10.3 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/AEADs)
 - aho-corasick 1.1.5 -- Unlicense OR MIT (https://github.com/BurntSushi/aho-corasick)
+- alloca 0.4.0 -- MIT (https://github.com/playXE/alloca-rs)
 - allocator-api2 0.2.22 -- MIT OR Apache-2.0 (https://github.com/zakarumych/allocator-api2)
 - android_system_properties 0.1.7 -- MIT OR Apache-2.0 (https://github.com/nical/android_system_properties)
+- anes 0.1.6 -- MIT OR Apache-2.0 (https://github.com/zrzka/anes-rs)
 - annotate-snippets 0.11.5 -- MIT OR Apache-2.0 (https://github.com/rust-lang/annotate-snippets-rs)
+- anstream 1.0.1 -- MIT OR Apache-2.0 (https://github.com/rust-cli/anstyle.git)
 - anstyle 1.0.15 -- MIT OR Apache-2.0 (https://github.com/rust-cli/anstyle.git)
+- anstyle-parse 1.0.1 -- MIT OR Apache-2.0 (https://github.com/rust-cli/anstyle.git)
+- anstyle-query 1.1.6 -- MIT OR Apache-2.0 (https://github.com/rust-cli/anstyle.git)
+- anstyle-wincon 3.0.12 -- MIT OR Apache-2.0 (https://github.com/rust-cli/anstyle.git)
 - anyhow 1.0.105 -- MIT OR Apache-2.0 (https://github.com/dtolnay/anyhow)
 - anymap3 1.1.0 -- BlueOak-1.0.0 OR MIT OR Apache-2.0 (https://github.com/reivilibre/anymap3)
 - array-init 2.1.0 -- MIT OR Apache-2.0 (https://github.com/Manishearth/array-init/)
@@ -82,6 +104,7 @@ Packages:
 - async-signal 0.2.15 -- Apache-2.0 OR MIT (https://github.com/smol-rs/async-signal)
 - async-task 4.8.0 -- Apache-2.0 OR MIT (https://github.com/smol-rs/async-task)
 - async-trait 0.1.92 -- MIT OR Apache-2.0 (https://github.com/dtolnay/async-trait)
+- atomic 0.5.3 -- Apache-2.0/MIT (https://github.com/Amanieu/atomic-rs)
 - atomic-waker 1.1.2 -- Apache-2.0 OR MIT (https://github.com/smol-rs/atomic-waker)
 - atspi 0.29.0 -- Apache-2.0 OR MIT (https://github.com/odilia-app/atspi)
 - atspi-common 0.13.0 -- Apache-2.0 OR MIT (https://github.com/odilia-app/atspi)
@@ -108,13 +131,18 @@ Packages:
 - block2 0.5.1 -- MIT (https://github.com/madsmtm/objc2)
 - block2 0.6.2 -- MIT (https://github.com/madsmtm/objc2)
 - blocking 1.7.0 -- Apache-2.0 OR MIT (https://github.com/smol-rs/blocking)
+- borsh 1.9.0 -- MIT OR Apache-2.0 (https://github.com/near/borsh-rs)
+- borsh-derive 1.9.0 -- Apache-2.0 (https://github.com/near/borsh-rs)
 - bumpalo 3.20.4 -- MIT OR Apache-2.0 (https://github.com/fitzgen/bumpalo)
 - bytemuck 1.25.2 -- Zlib OR Apache-2.0 OR MIT (https://github.com/Lokathor/bytemuck)
 - bytemuck_derive 1.12.1 -- Zlib OR Apache-2.0 OR MIT (https://github.com/Lokathor/bytemuck)
 - byteorder 1.5.1 -- Unlicense OR MIT (https://github.com/BurntSushi/byteorder)
+- byteorder-lite 0.1.0 -- Unlicense OR MIT (https://github.com/image-rs/byteorder-lite)
 - bytes 1.12.2 -- MIT (https://github.com/tokio-rs/bytes)
+- c-enum 0.2.3 -- MIT OR Apache-2.0 (https://github.com/Phantomical/c-enum.git)
 - calloop 0.14.5 -- MIT (https://github.com/Smithay/calloop)
 - calloop-wayland-source 0.4.2 -- MIT (https://github.com/smithay/calloop-wayland-source)
+- cast 0.3.0 -- MIT OR Apache-2.0 (https://github.com/japaric/cast.rs)
 - cbc 0.2.1 -- MIT OR Apache-2.0 (https://github.com/RustCrypto/block-modes)
 - cbindgen 0.29.4 -- MPL-2.0 (https://github.com/mozilla/cbindgen)
 - cc 1.15.0 -- MIT OR Apache-2.0 (https://github.com/rust-lang/cc-rs)
@@ -126,18 +154,27 @@ Packages:
 - chacha20 0.10.2 -- MIT OR Apache-2.0 (https://github.com/RustCrypto/stream-ciphers)
 - chacha20 0.9.1 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/stream-ciphers)
 - chacha20poly1305 0.10.1 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305)
+- ciborium 0.2.2 -- Apache-2.0 (https://github.com/enarx/ciborium)
+- ciborium-io 0.2.2 -- Apache-2.0 (https://github.com/enarx/ciborium)
+- ciborium-ll 0.2.2 -- Apache-2.0 (https://github.com/enarx/ciborium)
 - cipher 0.4.4 -- MIT OR Apache-2.0 (https://github.com/RustCrypto/traits)
 - cipher 0.5.2 -- MIT OR Apache-2.0 (https://github.com/RustCrypto/traits)
 - clang-sys 1.9.1 -- Apache-2.0 (https://github.com/KyleMayes/clang-sys)
+- clap 4.6.10 -- MIT OR Apache-2.0 (https://github.com/clap-rs/clap)
+- clap_builder 4.6.10 -- MIT OR Apache-2.0 (https://github.com/clap-rs/clap)
+- clap_lex 1.1.2 -- MIT OR Apache-2.0 (https://github.com/clap-rs/clap)
 - cmake 0.1.58 -- MIT OR Apache-2.0 (https://github.com/rust-lang/cmake-rs)
 - cmov 0.5.4 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/utils)
 - codespan-reporting 0.13.1 -- Apache-2.0 (https://github.com/brendanzab/codespan)
+- color_quant 1.1.0 -- MIT (https://github.com/image-rs/color_quant.git)
+- colorchoice 1.0.6 -- MIT OR Apache-2.0 (https://github.com/rust-cli/anstyle.git)
 - combine 4.6.10 -- MIT (https://github.com/Marwes/combine)
 - concurrent-queue 2.5.0 -- Apache-2.0 OR MIT (https://github.com/smol-rs/concurrent-queue)
 - console_error_panic_hook 0.1.7 -- Apache-2.0/MIT (https://github.com/rustwasm/console_error_panic_hook)
 - const-oid 0.10.3 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/formats)
 - const-oid 0.9.6 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/formats/tree/master/const-oid)
 - convert_case 0.10.0 -- MIT (https://github.com/rutrum/convert-case)
+- convert_case 0.11.0 -- MIT (https://github.com/rutrum/convert-case)
 - cookie-factory 0.3.3 -- MIT (https://github.com/rust-bakery/cookie-factory)
 - core-foundation 0.10.1 -- MIT OR Apache-2.0 (https://github.com/servo/core-foundation-rs)
 - core-foundation-sys 0.8.7 -- MIT OR Apache-2.0 (https://github.com/servo/core-foundation-rs)
@@ -145,6 +182,7 @@ Packages:
 - core-graphics-types 0.2.0 -- MIT OR Apache-2.0 (https://github.com/servo/core-foundation-rs)
 - core-models 0.0.7 -- Apache-2.0 (https://github.com/cryspen/libcrux)
 - core-text 21.0.0 -- MIT OR Apache-2.0 (https://github.com/servo/core-foundation-rs)
+- core_detect 1.0.0 -- MIT/Apache-2.0 (https://github.com/thomcc/core_detect)
 - core_maths 0.1.1 -- MIT (https://github.com/robertbastian/core_maths)
 - cosmic-text 0.19.0 -- MIT OR Apache-2.0 (https://github.com/pop-os/cosmic-text)
 - cpubits 0.1.1 -- MIT OR Apache-2.0 (https://github.com/RustCrypto/utils)
@@ -154,8 +192,11 @@ Packages:
 - crc 3.4.0 -- MIT OR Apache-2.0 (https://github.com/mrhooray/crc-rs.git)
 - crc-catalog 2.5.0 -- MIT OR Apache-2.0 (https://github.com/akhilles/crc-catalog.git)
 - crc32fast 1.5.6 -- MIT OR Apache-2.0 (https://github.com/srijs/rust-crc32fast)
+- criterion 0.8.2 -- Apache-2.0 OR MIT (https://github.com/criterion-rs/criterion.rs)
+- criterion-plot 0.8.2 -- Apache-2.0 OR MIT (https://github.com/criterion-rs/criterion.rs)
 - crossbeam-deque 0.8.8 -- MIT OR Apache-2.0 (https://github.com/crossbeam-rs/crossbeam)
 - crossbeam-epoch 0.9.21 -- MIT OR Apache-2.0 (https://github.com/crossbeam-rs/crossbeam)
+- crossbeam-queue 0.3.14 -- MIT OR Apache-2.0 (https://github.com/crossbeam-rs/crossbeam)
 - crossbeam-utils 0.8.23 -- MIT OR Apache-2.0 (https://github.com/crossbeam-rs/crossbeam)
 - crunchy 0.2.4 -- MIT (https://github.com/eira-fransham/crunchy)
 - crypto-bigint 0.5.5 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/crypto-bigint)
@@ -201,6 +242,8 @@ Packages:
 - enumflags2 0.7.12 -- MIT OR Apache-2.0 (https://github.com/meithecatte/enumflags2)
 - enumflags2_derive 0.7.12 -- MIT OR Apache-2.0 (https://github.com/meithecatte/enumflags2)
 - enumn 0.1.14 -- MIT OR Apache-2.0 (https://github.com/dtolnay/enumn)
+- env_filter 2.1.0 -- MIT OR Apache-2.0 (https://github.com/rust-cli/env_logger)
+- env_logger 0.11.13 -- MIT OR Apache-2.0 (https://github.com/rust-cli/env_logger)
 - equivalent 1.0.3 -- Apache-2.0 OR MIT (https://github.com/indexmap-rs/equivalent)
 - errno 0.3.15 -- MIT OR Apache-2.0 (https://github.com/lambda-fairy/rust-errno)
 - etagere 0.3.1 -- MIT OR Apache-2.0 (https://github.com/nical/etagere)
@@ -220,11 +263,13 @@ Packages:
 - filtra_kernels 0.1.1 -- Apache-2.0 OR MIT (https://github.com/LaurenzV/filtra)
 - filtra_types 0.1.1 -- Apache-2.0 OR MIT (https://github.com/LaurenzV/filtra)
 - find-msvc-tools 0.1.18 -- MIT OR Apache-2.0 (https://github.com/rust-lang/cc-rs)
+- fixedbitset 0.5.9 -- MIT OR Apache-2.0 (https://github.com/petgraph/fixedbitset)
 - flagset 0.4.7 -- Apache-2.0 (https://github.com/enarx/flagset)
 - flate2 1.1.11 -- MIT OR Apache-2.0 (https://github.com/rust-lang/flate2-rs)
 - float-cmp 0.9.0 -- MIT (https://github.com/mikedilger/float-cmp)
 - float-ord 0.3.2 -- MIT / Apache-2.0 (https://github.com/notriddle/rust-float-ord)
 - flume 0.12.0 -- Apache-2.0/MIT (https://github.com/zesterer/flume)
+- fnv 1.0.7 -- Apache-2.0 / MIT (https://github.com/servo/rust-fnv)
 - foldhash 0.2.0 -- Zlib (https://github.com/orlp/foldhash)
 - font-types 0.11.3 -- MIT OR Apache-2.0 (https://github.com/googlefonts/fontations)
 - font-types 0.12.7 -- MIT OR Apache-2.0 (https://github.com/googlefonts/fontations)
@@ -237,6 +282,7 @@ Packages:
 - freetype-sys 0.20.1 -- MIT (https://github.com/PistonDevelopers/freetype-sys.git)
 - futures 0.3.34 -- MIT OR Apache-2.0 (https://github.com/rust-lang/futures-rs)
 - futures-channel 0.3.34 -- MIT OR Apache-2.0 (https://github.com/rust-lang/futures-rs)
+- futures-concurrency 7.7.1 -- MIT OR Apache-2.0 (https://github.com/yoshuawuyts/futures-concurrency)
 - futures-core 0.3.34 -- MIT OR Apache-2.0 (https://github.com/rust-lang/futures-rs)
 - futures-executor 0.3.34 -- MIT OR Apache-2.0 (https://github.com/rust-lang/futures-rs)
 - futures-io 0.3.34 -- MIT OR Apache-2.0 (https://github.com/rust-lang/futures-rs)
@@ -251,6 +297,7 @@ Packages:
 - getrandom 0.3.4 -- MIT OR Apache-2.0 (https://github.com/rust-random/getrandom)
 - getrandom 0.4.4 -- MIT OR Apache-2.0 (https://github.com/rust-random/getrandom)
 - ghash 0.5.1 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/universal-hashes)
+- gif 0.14.2 -- MIT OR Apache-2.0 (https://github.com/image-rs/image-gif)
 - gimli 0.34.1 -- MIT OR Apache-2.0 (https://github.com/gimli-rs/gimli)
 - gl_generator 0.14.0 -- Apache-2.0 (https://github.com/brendanzab/gl-rs/)
 - glob 0.3.4 -- MIT OR Apache-2.0 (https://github.com/rust-lang/glob)
@@ -259,6 +306,7 @@ Packages:
 - gpu-allocator 0.28.0 -- MIT OR Apache-2.0 (https://github.com/Traverse-Research/gpu-allocator)
 - gpui 0.3.0 -- Apache-2.0 (https://github.com/zed-industries/gpui)
 - gpui-macros 0.3.0 -- Apache-2.0 (https://github.com/zed-industries/gpui)
+- gpui_bench_metrics 0.3.0 -- Apache-2.0 (https://github.com/zed-industries/gpui)
 - gpui_derive_refineable 0.3.0 -- Apache-2.0 (https://github.com/zed-industries/gpui)
 - gpui_http_client 0.3.0 -- Apache-2.0 (https://github.com/zed-industries/gpui)
 - gpui_platform 0.3.0 -- Apache-2.0 (https://github.com/zed-industries/gpui)
@@ -320,6 +368,8 @@ Packages:
 - icu_segmenter_data 2.4.0 -- Unicode-3.0 (https://github.com/unicode-org/icu4x)
 - idna 1.1.0 -- MIT OR Apache-2.0 (https://github.com/servo/rust-url/)
 - idna_adapter 1.2.2 -- Apache-2.0 OR MIT (https://github.com/hsivonen/idna_adapter)
+- image 0.25.10 -- MIT OR Apache-2.0 (https://github.com/image-rs/image)
+- image-webp 0.2.5 -- MIT OR Apache-2.0 (https://github.com/image-rs/image-webp)
 - imagesize 0.15.0 -- MIT (https://github.com/Roughsketch/imagesize)
 - indexmap 2.15.0 -- Apache-2.0 OR MIT (https://github.com/indexmap-rs/indexmap)
 - inout 0.1.4 -- MIT OR Apache-2.0 (https://github.com/RustCrypto/utils)
@@ -329,6 +379,7 @@ Packages:
 - is 0.12.0 -- MIT OR Apache-2.0 (https://github.com/algesten/str0m)
 - is-docker 0.2.0 -- MIT (https://github.com/TheLarkInn/is-docker)
 - is-wsl 0.4.0 -- MIT (https://github.com/TheLarkInn/is-wsl)
+- is_terminal_polyfill 1.70.2 -- MIT OR Apache-2.0 (https://github.com/polyfill-rs/is_terminal_polyfill)
 - itertools 0.13.0 -- MIT OR Apache-2.0 (https://github.com/rust-itertools/itertools)
 - itertools 0.14.0 -- MIT OR Apache-2.0 (https://github.com/rust-itertools/itertools)
 - itoa 1.0.19 -- MIT OR Apache-2.0 (https://github.com/dtolnay/itoa)
@@ -403,6 +454,7 @@ Packages:
 - ml-dsa 0.1.3 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/signatures)
 - ml-kem 0.3.8 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/KEMs)
 - module-lattice 0.2.7 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/KEMs)
+- moxcms 0.8.2 -- BSD-3-Clause OR Apache-2.0 (https://github.com/awxkee/moxcms.git)
 - naga 31.0.1 -- MIT OR Apache-2.0 (https://github.com/gfx-rs/wgpu)
 - naga-types 31.0.1 -- MIT OR Apache-2.0 (https://github.com/gfx-rs/wgpu)
 - ndk-sys 0.6.0+11769913 -- MIT OR Apache-2.0 (https://github.com/rust-mobile/ndk)
@@ -447,7 +499,9 @@ Packages:
 - object 0.40.0 -- Apache-2.0 OR MIT (https://github.com/gimli-rs/object)
 - oid-registry 0.8.1 -- MIT OR Apache-2.0 (https://github.com/rusticata/oid-registry.git)
 - once_cell 1.21.4 -- MIT OR Apache-2.0 (https://github.com/matklad/once_cell)
+- once_cell_polyfill 1.70.2 -- MIT OR Apache-2.0 (https://github.com/polyfill-rs/once_cell_polyfill)
 - oo7 0.7.3 -- MIT (https://github.com/linux-credentials/oo7)
+- oorandom 11.1.5 -- MIT (https://hg.sr.ht/~icefox/oorandom)
 - opaque-debug 0.3.1 -- MIT OR Apache-2.0 (https://github.com/RustCrypto/utils)
 - open 5.4.5 -- MIT (https://github.com/Byron/open-rs)
 - openmls 0.9.2 -- MIT (https://github.com/openmls/openmls/)
@@ -463,6 +517,7 @@ Packages:
 - ordered-stream 0.2.1 -- MIT OR Apache-2.0 (https://github.com/z-galaxy/ordered-stream)
 - p256 0.13.2 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/elliptic-curves/tree/master/p256)
 - p384 0.13.1 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/elliptic-curves/tree/master/p384)
+- page_size 0.6.0 -- MIT/Apache-2.0 (https://github.com/Elzair/page_size_rs)
 - parking 2.2.1 -- Apache-2.0 OR MIT (https://github.com/smol-rs/parking)
 - parking_lot 0.12.5 -- MIT OR Apache-2.0 (https://github.com/Amanieu/parking_lot)
 - parking_lot 0.13.0 -- MIT OR Apache-2.0 (https://github.com/Amanieu/parking_lot)
@@ -475,6 +530,9 @@ Packages:
 - pem-rfc7468 0.7.0 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/formats/tree/master/pem-rfc7468)
 - pem-rfc7468 1.0.0 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/formats)
 - percent-encoding 2.3.2 -- MIT OR Apache-2.0 (https://github.com/servo/rust-url/)
+- perf-event-data 0.1.8 -- MIT OR Apache-2.0 (https://github.com/Phantomical/perf-event-data.git)
+- perf-event-open-sys2 5.0.6 -- MIT OR Apache-2.0 (https://github.com/Phantomical/perf-event.git)
+- perf-event2 0.7.4 -- MIT OR Apache-2.0 (https://github.com/Phantomical/perf-event.git)
 - phf 0.14.0 -- MIT (https://github.com/rust-phf/rust-phf)
 - phf_generator 0.14.0 -- MIT (https://github.com/rust-phf/rust-phf)
 - phf_macros 0.14.0 -- MIT (https://github.com/rust-phf/rust-phf)
@@ -489,14 +547,19 @@ Packages:
 - pkcs8 0.10.2 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/formats/tree/master/pkcs8)
 - pkcs8 0.11.0 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/formats)
 - pkg-config 0.3.34 -- MIT OR Apache-2.0 (https://github.com/rust-lang/pkg-config-rs)
+- plotters 0.3.7 -- MIT (https://github.com/plotters-rs/plotters)
+- plotters-backend 0.3.7 -- MIT (https://github.com/plotters-rs/plotters)
+- plotters-svg 0.3.7 -- MIT (https://github.com/plotters-rs/plotters.git)
 - png 0.18.1 -- MIT OR Apache-2.0 (https://github.com/image-rs/image-png)
 - polling 3.12.0 -- Apache-2.0 OR MIT (https://github.com/smol-rs/polling)
+- pollster 0.2.5 -- Apache-2.0/MIT (https://github.com/zesterer/pollster)
 - pollster 1.0.3 -- MIT OR Apache-2.0 (https://github.com/zesterer/pollster)
 - poly1305 0.8.0 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/universal-hashes)
 - polycool 0.4.0 -- MIT OR Apache-2.0 (https://github.com/linebender/kurbo)
 - polyval 0.6.2 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/universal-hashes)
 - portable-atomic 1.15.0 -- Apache-2.0 OR MIT (https://github.com/taiki-e/portable-atomic)
 - portable-atomic-util 0.2.8 -- Apache-2.0 OR MIT (https://github.com/taiki-e/portable-atomic-util)
+- postage 0.5.0 -- MIT (https://github.com/austinjones/postage-rs)
 - potential_utf 0.1.6 -- Unicode-3.0 (https://github.com/unicode-org/icu4x)
 - powerfmt 0.2.1 -- MIT OR Apache-2.0 (https://github.com/jhpratt/powerfmt)
 - ppv-lite86 0.2.21 -- MIT OR Apache-2.0 (https://github.com/cryptocorrosion/cryptocorrosion)
@@ -510,6 +573,11 @@ Packages:
 - proc-macro2 1.0.107 -- MIT OR Apache-2.0 (https://github.com/dtolnay/proc-macro2)
 - profiling 1.0.18 -- MIT OR Apache-2.0 (https://github.com/aclysma/profiling)
 - profiling-procmacros 1.0.18 -- MIT OR Apache-2.0 (https://github.com/aclysma/profiling)
+- proptest 1.12.0 -- MIT OR Apache-2.0 (https://github.com/proptest-rs/proptest)
+- proptest-macro 0.6.0 -- MIT OR Apache-2.0 (https://github.com/proptest-rs/proptest)
+- pxfm 0.2.3 -- BSD-3-Clause OR Apache-2.0 (https://github.com/awxkee/pxfm)
+- quick-error 1.2.3 -- MIT/Apache-2.0 (http://github.com/tailhook/quick-error)
+- quick-error 2.0.1 -- MIT/Apache-2.0 (http://github.com/tailhook/quick-error)
 - quick-xml 0.41.0 -- MIT (https://github.com/tafia/quick-xml)
 - quote 1.0.47 -- MIT OR Apache-2.0 (https://github.com/dtolnay/quote)
 - r-efi 5.3.0 -- MIT OR Apache-2.0 OR LGPL-2.1-or-later (https://github.com/r-efi/r-efi)
@@ -522,6 +590,7 @@ Packages:
 - rand_core 0.10.1 -- MIT OR Apache-2.0 (https://github.com/rust-random/rand_core)
 - rand_core 0.6.4 -- MIT OR Apache-2.0 (https://github.com/rust-random/rand)
 - rand_core 0.9.5 -- MIT OR Apache-2.0 (https://github.com/rust-random/rand)
+- rand_xorshift 0.5.0 -- MIT OR Apache-2.0 (https://github.com/rust-random/rngs)
 - range-alloc 0.1.5 -- MIT OR Apache-2.0 (https://github.com/gfx-rs/range-alloc)
 - rangemap 1.10.0 -- MIT/Apache-2.0 (https://github.com/jeffparsons/rangemap)
 - raw-window-handle 0.6.2 -- MIT OR Apache-2.0 OR Zlib (https://github.com/rust-windowing/raw-window-handle)
@@ -562,6 +631,7 @@ Packages:
 - rustls-platform-verifier-android 0.2.0 -- MIT OR Apache-2.0 (https://github.com/rustls/rustls-platform-verifier)
 - rustls-webpki 0.103.17 -- ISC (https://github.com/rustls/webpki)
 - rustversion 1.0.23 -- MIT OR Apache-2.0 (https://github.com/dtolnay/rustversion)
+- rusty-fork 0.3.1 -- MIT/Apache-2.0 (https://github.com/altsysrq/rusty-fork)
 - same-file 1.0.6 -- Unlicense/MIT (https://github.com/BurntSushi/same-file)
 - schannel 0.1.31 -- MIT (https://github.com/steffengy/schannel-rs)
 - schemars 1.2.3 -- MIT (https://github.com/GREsau/schemars)
@@ -656,6 +726,7 @@ Packages:
 - tiny-skia 0.12.0 -- BSD-3-Clause (https://github.com/linebender/tiny-skia)
 - tiny-skia-path 0.12.0 -- BSD-3-Clause (https://github.com/linebender/tiny-skia/tree/master/path)
 - tinystr 0.8.5 -- Unicode-3.0 (https://github.com/unicode-org/icu4x)
+- tinytemplate 1.2.1 -- Apache-2.0 OR MIT (https://github.com/bheisler/TinyTemplate)
 - tinyvec 1.13.3 -- Zlib OR Apache-2.0 OR MIT (https://github.com/Lokathor/tinyvec)
 - tls_codec 0.5.0 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/formats)
 - tls_codec_derive 0.5.0 -- Apache-2.0 OR MIT (https://github.com/RustCrypto/formats)
@@ -684,6 +755,7 @@ Packages:
 - tungstenite 0.30.0 -- MIT OR Apache-2.0 (https://github.com/snapview/tungstenite-rs)
 - typenum 1.20.1 -- MIT OR Apache-2.0 (https://github.com/paholg/typenum)
 - uds_windows 1.2.1 -- MIT (https://github.com/haraldh/rust_uds_windows)
+- unarray 0.1.4 -- MIT OR Apache-2.0 (https://github.com/cameron1024/unarray)
 - unicode-bidi 0.3.18 -- MIT OR Apache-2.0 (https://github.com/servo/unicode-bidi)
 - unicode-ident 1.0.27 -- (MIT OR Apache-2.0) AND Unicode-3.0 (https://github.com/dtolnay/unicode-ident)
 - unicode-linebreak 0.1.5 -- Apache-2.0 (https://github.com/axelf4/unicode-linebreak)
@@ -699,6 +771,7 @@ Packages:
 - url 2.5.9 -- MIT OR Apache-2.0 (https://github.com/servo/rust-url)
 - usvg 0.51.0 -- Apache-2.0 OR MIT (https://github.com/linebender/resvg)
 - utf8_iter 1.1.0 -- Apache-2.0 OR MIT (https://github.com/hsivonen/utf8_iter)
+- utf8parse 0.2.2 -- Apache-2.0 OR MIT (https://github.com/alacritty/vte)
 - utf_types 1.0.0 -- Apache-2.0 OR MIT (https://github.com/hsivonen/utf_types)
 - uuid 1.29.3 -- Apache-2.0 OR MIT (https://github.com/uuid-rs/uuid)
 - vcpkg 0.2.15 -- MIT/Apache-2.0 (https://github.com/mcgoo/vcpkg-rs)
@@ -706,6 +779,7 @@ Packages:
 - version_check 0.9.5 -- MIT/Apache-2.0 (https://github.com/SergioBenitez/version_check)
 - vswhom 0.1.0 -- MIT (https://github.com/nabijaczleweli/vswhom.rs)
 - vswhom-sys 0.1.3 -- MIT (https://github.com/nabijaczleweli/vswhom-sys.rs)
+- wait-timeout 0.2.1 -- MIT/Apache-2.0 (https://github.com/alexcrichton/wait-timeout)
 - waker-fn 1.2.0 -- Apache-2.0 OR MIT (https://github.com/smol-rs/waker-fn)
 - walkdir 2.5.1 -- Unlicense/MIT (https://github.com/BurntSushi/walkdir)
 - want 0.3.2 -- MIT (https://github.com/seanmonstar/want)
@@ -729,6 +803,7 @@ Packages:
 - webpki-root-certs 1.0.12 -- CDLA-Permissive-2.0 (https://github.com/rustls/webpki-roots)
 - webpki-roots 0.26.11 -- CDLA-Permissive-2.0 (https://github.com/rustls/webpki-roots)
 - webpki-roots 1.0.12 -- CDLA-Permissive-2.0 (https://github.com/rustls/webpki-roots)
+- weezl 0.1.12 -- MIT OR Apache-2.0 (https://github.com/image-rs/weezl)
 - wgpu 31.0.1 -- MIT OR Apache-2.0 (https://github.com/gfx-rs/wgpu)
 - wgpu-core 31.0.1 -- MIT OR Apache-2.0 (https://github.com/gfx-rs/wgpu)
 - wgpu-core-deps-apple 31.0.1 -- MIT OR Apache-2.0 (https://github.com/gfx-rs/wgpu)
@@ -821,6 +896,8 @@ Packages:
 - zocket 0.2.1 -- MIT (https://github.com/z-galaxy/zocket)
 - zoter 0.3.0 -- MIT (https://github.com/z-galaxy/zoter)
 - zruntime 0.2.5 -- MIT (https://github.com/z-galaxy/zruntime)
+- zune-core 0.5.5 -- MIT OR Apache-2.0 OR Zlib (https://github.com/etemesi254/zune-image)
+- zune-jpeg 0.5.17 -- MIT OR Apache-2.0 OR Zlib (https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg)
 - zvariant 5.15.1 -- MIT (https://github.com/z-galaxy/zbus/)
 - zvariant_derive 5.15.1 -- MIT (https://github.com/z-galaxy/zbus/)
 - zvariant_utils 4.2.0 -- MIT (https://github.com/z-galaxy/zbus/)

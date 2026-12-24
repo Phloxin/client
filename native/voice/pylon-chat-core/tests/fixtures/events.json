@@ -1,0 +1,287 @@
+[
+  {
+    "event": "Ready",
+    "data": {
+      "channels": [
+        {
+          "archived": false,
+          "channel_icon": "",
+          "description": null,
+          "id": "390949465667665920",
+          "last_message_id": null,
+          "name": "harness-c1",
+          "overwrites": [],
+          "owner_id": null,
+          "parent_id": null,
+          "participant_ids": null,
+          "position": 8,
+          "root_message_id": null,
+          "type": "voice",
+          "user_limit": 0
+        }
+      ],
+      "clients": [
+        {
+          "about": null,
+          "avatar": "",
+          "id": "390935916929089536",
+          "name": "e2e-5",
+          "role_ids": [],
+          "vanity": []
+        },
+        {
+          "about": null,
+          "avatar": "",
+          "id": "390935935388221440",
+          "name": "e2e-6",
+          "role_ids": [],
+          "vanity": []
+        }
+      ],
+      "presences": [
+        {
+          "client_id": "390935916929089536",
+          "client_type": {
+            "device": "desktop",
+            "version": "chat-smoke"
+          },
+          "last_seen": null,
+          "status": "away",
+          "status_expires_at": null,
+          "status_message": null
+        },
+        {
+          "client_id": "390935935388221440",
+          "client_type": {
+            "device": "desktop",
+            "version": "unknown"
+          },
+          "last_seen": 1798056605451,
+          "status": "offline",
+          "status_expires_at": null,
+          "status_message": null
+        }
+      ],
+      "read_states": [
+        {
+          "channel_id": "390949465667665920",
+          "last_acknowledged_message_id": null
+        }
+      ],
+      "rings": [],
+      "streams": [],
+      "voice_states": []
+    }
+  },
+  {
+    "event": "MessageCreated",
+    "data": {
+      "attachments": [
+        {
+          "content_type": "text/plain",
+          "description": "made by the chat smoke run",
+          "filename": "smoke 1798056644 note #1 & 100% é.txt",
+          "id": "394220322825437184",
+          "public_url": null,
+          "size": 4812,
+          "url": "/files/attachments/channels/390949465667665920/6b9a51489b5088901ad8a6a5ef9cbd7a.txt"
+        },
+        {
+          "content_type": "image/png",
+          "description": "made by the chat smoke run",
+          "filename": "smoke 1798056644 ramp.png",
+          "id": "394220322825437185",
+          "public_url": null,
+          "size": 4908,
+          "url": "/files/attachments/channels/390949465667665920/a3e2533de7735ed040e80164fbfc324e.png"
+        }
+      ],
+      "author": "390935916929089536",
+      "channel_id": "390949465667665920",
+      "content": "chat smoke 1798056644: files",
+      "edited_timestamp": null,
+      "embeds": [],
+      "id": "394220322871574528",
+      "kind": "default",
+      "mention_everyone": false,
+      "mentions": [],
+      "message_reference": {
+        "channel_id": "390949465667665920",
+        "message_id": "394220322598944768"
+      },
+      "reactions": [],
+      "referenced_message": {
+        "attachments": [],
+        "author": "390935916929089536",
+        "channel_id": "390949465667665920",
+        "content": "chat smoke 1798056644: one, edited",
+        "edited_timestamp": 1798056649188,
+        "embeds": [],
+        "id": "394220322598944768",
+        "kind": "default",
+        "mention_everyone": false,
+        "mentions": [],
+        "message_reference": null,
+        "reactions": [],
+        "referenced_message": null,
+        "timestamp": 1798056649167
+      },
+      "timestamp": 1798056649232
+    }
+  },
+  {
+    "event": "MessageCreated",
+    "data": {
+      "attachments": [],
+      "author": "390935916929089536",
+      "channel_id": "394220114653741056",
+      "content": "chat smoke 1798056644: poke",
+      "edited_timestamp": null,
+      "embeds": [],
+      "id": "394220323068706816",
+      "kind": "poke",
+      "mention_everyone": false,
+      "mentions": [],
+      "message_reference": null,
+      "reactions": [],
+      "referenced_message": null,
+      "timestamp": 1798056649279
+    }
+  },
+  {
+    "event": "MessageUpdated",
+    "data": {
+      "attachments": [
+        {
+          "content_type": "text/plain",
+          "description": "made by the chat smoke run",
+          "filename": "smoke 1798056644 note #1 & 100% é.txt",
+          "id": "394220322825437184",
+          "public_url": null,
+          "size": 4812,
+          "url": "/files/attachments/channels/390949465667665920/6b9a51489b5088901ad8a6a5ef9cbd7a.txt"
+        },
+        {
+          "content_type": "image/png",
+          "description": "made by the chat smoke run",
+          "filename": "smoke 1798056644 ramp.png",
+          "id": "394220322825437185",
+          "public_url": "/shared/removed",
+          "size": 4908,
+          "url": "/files/attachments/channels/390949465667665920/a3e2533de7735ed040e80164fbfc324e.png"
+        }
+      ],
+      "author": "390935916929089536",
+      "channel_id": "390949465667665920",
+      "content": "chat smoke 1798056644: files",
+      "edited_timestamp": null,
+      "embeds": [],
+      "id": "394220322871574528",
+      "kind": "default",
+      "mention_everyone": false,
+      "mentions": [],
+      "message_reference": {
+        "channel_id": "390949465667665920",
+        "message_id": "394220322598944768"
+      },
+      "reactions": [],
+      "referenced_message": {
+        "attachments": [],
+        "author": "390935916929089536",
+        "channel_id": "390949465667665920",
+        "content": "chat smoke 1798056644: one, edited",
+        "edited_timestamp": 1798056649188,
+        "embeds": [],
+        "id": "394220322598944768",
+        "kind": "default",
+        "mention_everyone": false,
+        "mentions": [],
+        "message_reference": null,
+        "reactions": [],
+        "referenced_message": null,
+        "timestamp": 1798056649167
+      },
+      "timestamp": 1798056649232
+    }
+  },
+  {
+    "event": "ReactionAdded",
+    "data": {
+      "channel_id": "390949465667665920",
+      "emoji": {
+        "type": "basic",
+        "value": "👩‍💻"
+      },
+      "message_id": "394220322598944768",
+      "user_id": "390935916929089536"
+    }
+  },
+  {
+    "event": "ReactionRemoved",
+    "data": {
+      "channel_id": "390949465667665920",
+      "emoji": {
+        "type": "basic",
+        "value": "👩‍💻"
+      },
+      "message_id": "394220322598944768",
+      "user_id": "390935916929089536"
+    }
+  },
+  {
+    "event": "ReadStateUpdated",
+    "data": {
+      "channel_id": "390949465667665920",
+      "last_acknowledged_message_id": "394220322645082112"
+    }
+  },
+  {
+    "event": "TypingStarted",
+    "data": {
+      "channel_id": "390949465667665920",
+      "client_id": "390935916929089536",
+      "timestamp": 1798056649219
+    }
+  },
+  {
+    "event": "PresenceUpdate",
+    "data": {
+      "client_id": "390935916929089536",
+      "client_type": {
+        "device": "desktop",
+        "version": "chat-smoke"
+      },
+      "last_seen": null,
+      "status": "away",
+      "status_expires_at": 1798057249286,
+      "status_message": "chat smoke 1798056644: status"
+    }
+  },
+  {
+    "event": "ClientModified",
+    "data": {
+      "about": "chat smoke 1798056644: about",
+      "avatar": "",
+      "id": "390935916929089536",
+      "name": "e2e-5",
+      "role_ids": [],
+      "vanity": []
+    }
+  },
+  {
+    "event": "MessageDeleted",
+    "data": {
+      "channel_id": "390949465667665920",
+      "id": "394220322598944768",
+      "last_message_id": "394220322871574528"
+    }
+  },
+  {
+    "event": "MessageDeleted",
+    "data": {
+      "channel_id": "390949465667665920",
+      "id": "394220322871574528",
+      "last_message_id": null
+    }
+  }
+]

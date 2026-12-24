@@ -2,10 +2,30 @@
 //
 // Keeps user/test options separate from internal supervisor flags.
 
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
 
-pub const USAGE: &str = "\
-pylon-client [options]
+use pylon_client_host::instance::Invite;
+
+use crate::fixture::{PRESETS, is_fixture};
+
+/// Prints the options and the fixtures.
+pub struct Usage;
+
+pub const USAGE: Usage = Usage;
+
+impl fmt::Display for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(OPTIONS)?;
+        writeln!(f, "\nFixtures (--fixture help prints this too):")?;
+        for preset in PRESETS {
+            writeln!(f, "  {:<24} {}", preset.name, preset.shows)?;
+        }
+        Ok(())
+    }
+}
+
+const OPTIONS: &str = "\
+pylon-client [options] [pylon://join?host=<host>&code=<code>]
 
 Options:
   --data-dir <path>      Override the data directory (also isolates the instance lock)
@@ -21,6 +41,8 @@ Options:
   --user <username>      Pre-fill or override the user name
   --voice-via <url>      Override the voice WebSocket URL (for tests)
   --media-via <addr>     Override the media relay UDP address (for tests)
+  --api-via <url>        Override the server's HTTP address (with --test-hooks)
+  --events-via <url>     Override the event WebSocket URL (with --test-hooks)
   --no-supervisor        Run directly without the crash supervisor
   -h, --help             Show this help message
 ";
@@ -48,6 +70,10 @@ pub struct Cli {
     pub user: Option<String>,
     pub voice_via: Option<String>,
     pub media_via: Option<SocketAddr>,
+    pub api_via: Option<String>,
+    pub events_via: Option<String>,
+    /// From an invite link among the arguments. A link that is none is passed over.
+    pub invite: Option<Invite>,
 
     // Internal supervisor -> worker arguments.
     pub no_video: bool,
@@ -75,6 +101,9 @@ impl Default for Cli {
             user: None,
             voice_via: None,
             media_via: None,
+            api_via: None,
+            events_via: None,
+            invite: None,
             no_video: false,
             after_crashes: None,
             already_running: false,
@@ -107,7 +136,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, Str
             "--no-supervisor" => explicit_role = Some(ProcessRole::Direct),
             "--supervisor" => explicit_role = Some(ProcessRole::Supervisor),
             "--data-dir" => cli.data_dir = Some(PathBuf::from(need("--data-dir")?)),
-            "--fixture" => cli.fixture = Some(need("--fixture")?),
+            "--fixture" => {
+                let name = need("--fixture")?;
+                if name == "help" {
+                    return Ok(ParseOutcome::Help);
+                }
+                if !is_fixture(&name) {
+                    return Err(format!("unknown fixture: {name}"));
+                }
+                cli.fixture = Some(name);
+            }
             "--stats-file" => cli.stats_file = Some(PathBuf::from(need("--stats-file")?)),
             "--for" => {
                 let raw = need("--for")?;
@@ -143,6 +181,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, Str
                     .map_err(|_| format!("invalid --media-via address: {raw}"))?;
                 cli.media_via = Some(addr);
             }
+            "--api-via" => cli.api_via = Some(need("--api-via")?),
+            "--events-via" => cli.events_via = Some(need("--events-via")?),
             "--no-video" => cli.no_video = true,
             "--after-crashes" => cli.after_crashes = Some(need("--after-crashes")?),
             "--already-running" => cli.already_running = true,
@@ -151,8 +191,18 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, Str
             }
             "--state-file" => cli.state_file = Some(PathBuf::from(need("--state-file")?)),
             "--banner" => cli.banner = Some(need("--banner")?),
+            link if link
+                .get(..6)
+                .is_some_and(|start| start.eq_ignore_ascii_case("pylon:")) =>
+            {
+                cli.invite = cli.invite.or_else(|| Invite::from_link(link));
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    // A password would go there.
+    if !cli.test_hooks && (cli.api_via.is_some() || cli.events_via.is_some()) {
+        return Err("--api-via and --events-via need --test-hooks".into());
     }
 
     cli.role = match explicit_role {
@@ -237,5 +287,49 @@ mod tests {
 
         assert!(run_parse("--control-fd -1").is_err());
         assert!(run_parse("--control-fd nope").is_err());
+    }
+
+    #[test]
+    fn a_fixture_nobody_knows_is_refused_and_the_help_names_every_one() {
+        assert!(run_parse("--fixture no-such-state").is_err());
+        assert_eq!(run_parse("--fixture help"), Ok(ParseOutcome::Help));
+        let help = USAGE.to_string();
+        for preset in PRESETS {
+            assert!(run_parse(&format!("--fixture {}", preset.name)).is_ok());
+            assert!(
+                help.contains(&format!("  {} ", preset.name)),
+                "{}",
+                preset.name
+            );
+            assert!(help.contains(preset.shows), "{}", preset.name);
+        }
+    }
+
+    #[test]
+    fn an_invite_link_is_read_and_one_that_is_none_is_passed_over() {
+        let invite = |line: &str| match run_parse(line) {
+            Ok(ParseOutcome::Run(cli)) => cli.invite,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let found = invite("Pylon://join?host=chat.example:8443&code=ABCD-EFGH --data-dir /tmp/d");
+        assert_eq!(
+            found,
+            Some(Invite {
+                host: Some("chat.example:8443".into()),
+                code: "ABCDEFGH".into(),
+            })
+        );
+        assert_eq!(invite("pylon://elsewhere?code=ABCD"), None);
+    }
+
+    #[test]
+    fn a_password_goes_to_another_address_only_under_test_hooks() {
+        for flag in [
+            "--api-via http://127.0.0.1:1",
+            "--events-via ws://127.0.0.1:1",
+        ] {
+            assert!(run_parse(flag).is_err());
+            assert!(run_parse(&format!("{flag} --test-hooks")).is_ok());
+        }
     }
 }

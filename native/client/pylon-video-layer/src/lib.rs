@@ -34,8 +34,9 @@ pub use color::{
     ColorMatrix, ColorRange, ResolvedColor, nv12_to_xrgb8888, resolve_color, yuv_to_rgb_rows,
 };
 pub use layout::{
-    LogicalRect, PhysicalRect, ScaleFit, SourceCrop, TileId, TilePlacement, clamp_source_crop,
-    fit_logical_contain, fit_picture, is_shrink, snap_physical, video_destination,
+    LogicalRect, Part, PhysicalRect, ScaleFit, SourceCrop, TileId, TilePlacement,
+    clamp_source_crop, fit_logical_contain, fit_logical_part, fit_part, fit_picture, snap_physical,
+    uncovers, video_destination, video_destination_of_part,
 };
 pub use recovery::{
     GPU_OPEN_DEADLINE, MAX_ATTEMPTS_IN_WINDOW, RECOVERY_BACKOFFS, RECOVERY_WINDOW, RecoveryAction,
@@ -162,14 +163,18 @@ impl VideoLayerHandle {
         self.inner.bind_sink(tile, sink);
     }
 
-    /// Removes a UI tile and detaches its video surface so held buffers are released.
+    /// Removes a UI tile and, once the window has drawn its next frame without it, its picture.
     pub fn unbind_tile(&self, tile: TileId) {
         self.inner.unbind_tile(tile);
     }
 
-    /// Updates a tile's logical placement, scale, visibility, z-order, and fit mode.
-    /// Never blocks on GPU work. On Windows, growing tiles commit immediately while shrinking
-    /// tiles defer `dcomp.Commit()` until `commit_deferred()` runs after GPUI's `window.present()`.
+    /// Updates a tile's logical placement, scale, visibility, z-order, fit mode, and which part of
+    /// it is shown. Another part alone, the picture staying where it is, shows at once.
+    /// Never blocks on GPU work. On Windows, a tile that covers all it covered commits
+    /// immediately, while hiding it or uncovering a part of its place defers `dcomp.Commit()` until
+    /// `commit_deferred()` runs after GPUI's `window.present()`.
+    /// On Wayland the compositor applies a tile's new place, size or hide with the window's next
+    /// commit, whatever thread that comes from.
     pub fn place(&self, tile: TileId, placement: TilePlacement) {
         self.inner.place(tile, placement);
     }
@@ -185,7 +190,7 @@ impl VideoLayerHandle {
         self.inner.set_client_inset(x, y);
     }
 
-    /// Commits pending shrink visual updates right after GPUI's `window.present()`.
+    /// Commits the tile changes that waited for it, right after GPUI's `window.present()` (Windows).
     pub fn commit_deferred(&self) {
         self.inner.commit_deferred();
     }
@@ -444,12 +449,12 @@ impl<P> NewestPictures<P> {
     }
 }
 
-/// What the presentation thread has made for each tile. A tile taken away and one made later under
-/// the same id are two tiles, told apart by their `instance`: what was made for the first is never
-/// taken for the second's.
+/// What the presentation thread has made for the tiles, by the number of the content it is: a tile
+/// whose content is replaced, or that is made again under its id, never gets what was made before,
+/// which may still be on the screen.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) struct PerTile<T> {
-    made: HashMap<TileId, (u64, T)>,
+    made: HashMap<u64, T>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -464,30 +469,26 @@ impl<T> PerTile<T> {
         self.made.is_empty()
     }
 
-    pub(crate) fn get_mut(&mut self, tile: TileId, instance: u64) -> Option<&mut T> {
-        self.made
-            .get_mut(&tile)
-            .filter(|(of, _)| *of == instance)
-            .map(|(_, made)| made)
+    pub(crate) fn get_mut(&mut self, content: u64) -> Option<&mut T> {
+        self.made.get_mut(&content)
     }
 
     /// Gives back what it replaces.
-    pub(crate) fn insert(&mut self, tile: TileId, instance: u64, made: T) -> Option<T> {
-        self.made.insert(tile, (instance, made)).map(|(_, old)| old)
+    pub(crate) fn insert(&mut self, content: u64, made: T) -> Option<T> {
+        self.made.insert(content, made)
     }
 
-    pub(crate) fn remove(&mut self, tile: TileId) -> Option<T> {
-        self.made.remove(&tile).map(|(_, made)| made)
+    pub(crate) fn remove(&mut self, content: u64) -> Option<T> {
+        self.made.remove(&content)
     }
 
-    /// Drops what was made for tiles that are gone; `instance` tells the tile there is now.
-    pub(crate) fn drop_gone(&mut self, instance: impl Fn(TileId) -> Option<u64>) {
-        self.made
-            .retain(|&tile, (of, _)| instance(tile) == Some(*of));
+    /// Drops what no visual uses any more.
+    pub(crate) fn drop_gone(&mut self, in_use: impl Fn(u64) -> bool) {
+        self.made.retain(|&content, _| in_use(content));
     }
 
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
-        self.made.drain().map(|(_, (_, made))| made)
+        self.made.drain().map(|(_, made)| made)
     }
 }
 
@@ -751,26 +752,28 @@ mod tests {
     }
 
     #[test]
-    fn what_was_made_for_a_tile_goes_with_it_and_is_never_a_later_tiles_of_its_id() {
+    fn what_was_made_for_a_content_stays_until_no_visual_uses_it_and_is_never_anothers() {
         let mut per_tile = PerTile::new();
         let (first, second, kept) = (Lease::default(), Lease::default(), Lease::default());
-        let tile = TileId(1);
-        assert!(per_tile.insert(tile, 10, first.clone()).is_none());
-        assert!(per_tile.insert(TileId(2), 11, kept.clone()).is_none());
+        assert!(per_tile.insert(10, first.clone()).is_none());
+        assert!(per_tile.insert(11, kept.clone()).is_none());
 
-        // Taken away and made again under its id before the thread has looked.
-        assert!(per_tile.get_mut(tile, 12).is_none());
-        drop(per_tile.insert(tile, 12, second.clone()));
+        // Replaced by another before the thread has looked.
+        assert!(per_tile.get_mut(12).is_none());
+        assert!(per_tile.insert(12, second.clone()).is_none());
+        assert!(!given_back(&first), "it may still be on the screen");
+        assert!(per_tile.get_mut(12).is_some());
+        per_tile.drop_gone(|instance| instance != 10);
         assert!(given_back(&first));
-        assert!(per_tile.get_mut(tile, 12).is_some());
+        assert!(!given_back(&second));
 
-        per_tile.drop_gone(|tile| (tile == TileId(2)).then_some(11));
-        assert!(given_back(&second), "its tile is gone");
+        per_tile.drop_gone(|instance| instance == 11);
+        assert!(given_back(&second));
         assert!(!given_back(&kept));
-        drop(per_tile.remove(TileId(2)));
+        drop(per_tile.remove(11));
         assert!(given_back(&kept));
         assert!(per_tile.is_empty());
-        per_tile.insert(tile, 13, first.clone());
+        per_tile.insert(13, first.clone());
         assert_eq!(per_tile.drain().count(), 1);
         assert!(given_back(&first));
     }

@@ -9,6 +9,8 @@ gpui = { path = "../vendor/gpui/crates/gpui", default-features = false, features
 gpui_platform = { path = "../vendor/gpui/crates/gpui_platform", default-features = false, features = ["font-kit", "wayland"] }
 pylon-call-api = { path = "../../voice/pylon-call-api" }
 pylon-call-core = { path = "../../voice/pylon-call-core" }
+pylon-chat-api = { path = "../../voice/pylon-chat-api" }
+pylon-chat-core = { path = "../../voice/pylon-chat-core" }
 pylon-client-host = { path = "../pylon-client-host" }
 pylon-client-state = { path = "../pylon-client-state" }
 pylon-global-keys = { path = "../pylon-global-keys" }

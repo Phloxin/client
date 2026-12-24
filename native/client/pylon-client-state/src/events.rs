@@ -4,19 +4,21 @@ use std::time::Instant;
 
 use pylon_call_api::{
     AccountState, CallPhase, CallState, ChangedBy, ChannelId, ClientCommand, ClientId, Cue,
-    DeviceState, DeviceTrouble, Directory, Encryption, NativeSettings, Notice, RemoteVideo, Rings,
-    ShareState, TileKey, VideoSource, WatchState,
+    DeviceState, DeviceTrouble, Directory, Encryption, EventLink, NativeSettings, Notice,
+    RemoteVideo, Rings, ShareState, SignInError, TileKey, VideoSource, WatchState,
 };
 
+use crate::chat::desk::cue_for_own_removal;
 use crate::{
-    CHANNEL_ERROR_DURATION, Changed, ChannelError, ClientModel, DeviceKind, MissedCall, OpenMenu,
-    Page, cues, phase_active_channel, text,
+    CHANNEL_ERROR_DURATION, Changed, ChannelError, ClientModel, ConfirmDialog, DeviceKind,
+    MissedCall, OpenMenu, Page, cues, phase_active_channel, text,
 };
 
 impl ClientModel {
     pub(crate) fn on_account(
         &mut self,
         next: AccountState,
+        now: Instant,
         changed: &mut Changed,
         commands: &mut Vec<ClientCommand>,
     ) {
@@ -25,9 +27,23 @@ impl ClientModel {
         }
         let prev = std::mem::replace(&mut self.core.account, next);
 
-        if let Some(cue) =
-            cues::cue_for_account_transition(&prev, &self.core.account, &self.core.call.phase)
-        {
+        // Being removed has a sound of its own.
+        let removed = match (&prev, &self.core.account) {
+            (
+                AccountState::Online { .. },
+                AccountState::SignedOut(Some(
+                    error @ (SignInError::Kicked(_) | SignInError::Banned(_)),
+                )),
+            ) => Some(error.clone()),
+            _ => None,
+        };
+        let cue = match &removed {
+            Some(error) => Some(cue_for_own_removal(matches!(error, SignInError::Banned(_)))),
+            None => {
+                cues::cue_for_account_transition(&prev, &self.core.account, &self.core.call.phase)
+            }
+        };
+        if let Some(cue) = cue {
             self.emit_cue(cue, commands);
         }
 
@@ -37,12 +53,25 @@ impl ClientModel {
                 let was_online = matches!(prev, AccountState::Online { .. });
                 if was_online {
                     self.leave_settings_if_open(changed, commands);
+                    self.end_session(now);
                     self.clear_session_state();
                     self.ui.page = Page::SignIn;
-                    self.ui.return_page = Page::Stage;
                     changed.insert(Changed::ALL);
+                    let host = match &prev {
+                        AccountState::Online { server, .. } => server.as_str(),
+                        _ => "",
+                    };
+                    self.chat.bookmarks.set_connected(None);
+                    self.chat.signing_in = None;
+                    self.keep_account("", "", commands);
+                    if let Some(error) = &removed {
+                        self.tell_own_removal(error, host, now);
+                    }
                 } else {
                     changed.insert(Changed::SIGN_IN | Changed::BANNER);
+                    if let AccountState::SignedOut(Some(error)) = self.core.account.clone() {
+                        self.bookmark_refused(&error, now);
+                    }
                 }
             }
             (_, AccountState::SigningIn) => {
@@ -53,22 +82,33 @@ impl ClientModel {
                 if self.ui.page == Page::SignIn {
                     self.ui.page = Page::Stage;
                 }
-                self.ui.return_page = Page::Stage;
                 changed.insert(Changed::ALL);
+                self.begin_account(now);
+                if let (Some(host), Some(user)) = (self.server_host(), &self.chat.signing_in) {
+                    let (host, user) = (host.to_owned(), user.clone());
+                    self.keep_account(&host, &user, commands);
+                }
             }
-            (AccountState::Online { .. }, AccountState::Online { .. }) => {
+            (AccountState::Online { link: was, .. }, AccountState::Online { link: is, .. }) => {
                 // Only link status changed.
+                match (*was == EventLink::Connected, *is == EventLink::Connected) {
+                    (true, false) => self.link_lost(now),
+                    (false, true) => self.link_back(now),
+                    _ => {}
+                }
                 changed.insert(Changed::SIDEBAR | Changed::CALL_BAR | Changed::BANNER);
             }
         }
     }
 
+    /// Returns who came into the channel whose call we are in, if we are in one.
     pub(crate) fn on_directory(
         &mut self,
         directory: Arc<Directory>,
         changed: &mut Changed,
         commands: &mut Vec<ClientCommand>,
-    ) {
+    ) -> Option<(ChannelId, Vec<ClientId>)> {
+        let mut joined = None;
         if let Some(active_ch) = self.active_channel().cloned() {
             let me = self.self_id();
             let next_members: BTreeSet<ClientId> = directory
@@ -83,6 +123,10 @@ impl ClientModel {
                     for cue in cues::cues_for_channel_members(prev_set, &next_members) {
                         self.emit_cue(cue, commands);
                     }
+                    joined = Some((
+                        active_ch.clone(),
+                        next_members.difference(prev_set).cloned().collect(),
+                    ));
                 }
                 _ => {}
             }
@@ -100,7 +144,8 @@ impl ClientModel {
             ref channel,
         }) = self.ui.open_menu
         {
-            let still_in_dir = directory.clients.contains_key(client);
+            // The banned have a menu too, though the directory no longer names them.
+            let still_in_dir = directory.clients.contains_key(client) || self.is_banned(client);
             let still_in_channel = match channel {
                 Some(ch) => directory
                     .voice
@@ -116,6 +161,7 @@ impl ClientModel {
 
         self.core.directory = directory;
         changed.insert(Changed::SIDEBAR | Changed::CALL_BAR | Changed::STAGE | Changed::OVERLAY);
+        joined
     }
 
     pub(crate) fn on_call(
@@ -153,9 +199,7 @@ impl ClientModel {
 
         if prev_active != next_active {
             // Confirm dialogs are dropped when our channel changes meanwhile.
-            if self.ui.confirm.take().is_some() {
-                changed.insert(Changed::OVERLAY);
-            }
+            self.drop_call_confirm(changed);
             if let Some(ch) = next_active {
                 self.seed_channel_members(&ch);
                 self.ui.call_joined_at = Some(now);
@@ -211,6 +255,7 @@ impl ClientModel {
             self.loading_notified.clear();
             self.ui.self_preview_enabled.clear();
             self.last_view_roles.clear();
+            self.chat.land_on = None;
             self.close_share_picker_if_open(changed, commands);
             if matches!(
                 self.ui.open_menu,
@@ -250,6 +295,11 @@ impl ClientModel {
         if self.in_call() && !cues::in_stream_baseline(self.stream_baseline_until, now) {
             if next_tiles.iter().any(|t| !prev_tiles.contains(t)) {
                 self.emit_cue(Cue::StreamStarted, commands);
+                let starters = next_tiles
+                    .difference(&prev_tiles)
+                    .map(|tile| tile.client.clone())
+                    .collect();
+                self.tell_streaming(&starters);
             }
             if prev_tiles.iter().any(|t| !next_tiles.contains(t)) {
                 self.emit_cue(Cue::StreamStopped, commands);
@@ -315,9 +365,11 @@ impl ClientModel {
         });
         if cooldown_ready {
             self.last_muted_warning_at = Some(now);
-            self.push_notice("Your microphone is muted".into(), now);
+            if self.banner(Cue::TalkingWhileMuted) {
+                self.push_notice("Your microphone is muted".into(), now);
+                changed.insert(Changed::OVERLAY);
+            }
             self.emit_cue(Cue::TalkingWhileMuted, commands);
-            changed.insert(Changed::OVERLAY);
         }
     }
 
@@ -348,21 +400,32 @@ impl ClientModel {
 
         // Play IncomingCall once for newly added rings with > 5 s left.
         let now_unix_ms = self.estimated_unix_ms(now);
-        let mut should_chime = false;
+        let mut fresh = Vec::new();
         for ring in &rings.incoming {
             if !prev_incoming_keys.contains(&(ring.channel.clone(), ring.caller.clone()))
                 && cues::should_chime_incoming_ring(ring, now_unix_ms)
             {
-                should_chime = true;
+                fresh.push((ring.channel.clone(), ring.caller.clone()));
             }
         }
-        if should_chime {
+        if !fresh.is_empty() {
             self.emit_cue(Cue::IncomingCall, commands);
         }
 
         if self.core.rings != rings {
             self.core.rings = rings;
             changed.insert(Changed::OVERLAY | Changed::CALL_BAR | Changed::SIDEBAR);
+        }
+        for (channel, _) in &prev_incoming_keys {
+            if !next_incoming_keys
+                .iter()
+                .any(|(ringing, _)| ringing == channel)
+            {
+                self.ring_ended(channel);
+            }
+        }
+        for (channel, caller) in fresh {
+            self.tell_ring(&channel, &caller);
         }
     }
 
@@ -451,6 +514,7 @@ impl ClientModel {
         if prev.per_server != self.core.settings.per_server {
             changed.insert(Changed::SIDEBAR | Changed::STAGE);
         }
+        self.on_chat_settings(&prev, changed);
     }
 
     pub(crate) fn on_share(
@@ -524,9 +588,7 @@ impl ClientModel {
         }
 
         if from != to {
-            if self.ui.confirm.take().is_some() {
-                changed.insert(Changed::OVERLAY);
-            }
+            self.drop_call_confirm(changed);
             self.ui.selected_tile = None;
             self.ui.loading_since.clear();
             self.loading_notified.clear();
@@ -572,6 +634,7 @@ impl ClientModel {
 
         match notice {
             Notice::MissedCall { channel, caller } => {
+                self.note_missed_call(&channel, &caller, now);
                 self.ui
                     .missed_calls
                     .insert(channel.clone(), MissedCall { channel, caller });
@@ -608,6 +671,14 @@ impl ClientModel {
         }
     }
 
+    /// Drops a question that was about the call we were in.
+    fn drop_call_confirm(&mut self, changed: &mut Changed) {
+        let of_the_call = |dialog: &mut ConfirmDialog| dialog.action.is_of_the_call();
+        if self.ui.confirm.take_if(of_the_call).is_some() {
+            changed.insert(Changed::OVERLAY);
+        }
+    }
+
     pub(crate) fn seed_channel_members(&mut self, channel: &ChannelId) {
         let me = self.self_id();
         let members: BTreeSet<ClientId> = self
@@ -637,7 +708,6 @@ impl ClientModel {
         self.core.avatars.clear();
         self.host.video.sizes.clear();
 
-        self.ui.selected_dm = None;
         self.ui.selected_tile = None;
         self.ui.open_menu = None;
         self.ui.confirm = None;
@@ -650,6 +720,10 @@ impl ClientModel {
         self.ui.loading_since.clear();
         self.ui.self_preview_enabled.clear();
         self.ui.collapsed_channels.clear();
+        self.ui.stage_only = false;
+        self.ui.theatre = false;
+        self.ui.zoomed = None;
+        self.ui.tab_drag = None;
 
         self.key_tracker.reset_ptt();
         self.last_view_roles.clear();

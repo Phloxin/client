@@ -1,9 +1,13 @@
 // Root GPUI window view for `pylon-client`, plus the small `--already-running` dialog window.
 //
+// The header strip, the rail with the dock, and the canvas: the panes while connected, the settings
+// over them, the idle picture while not. The stage's own fullscreen puts the video stage alone in
+// the window. Over all of it lie the menus, viewers and dialogs, in the order of their priorities.
+//
 // Owns every top-level view entity (each subscribed to its own `Changed` bits), calls
-// `VideoLayerHandle::commit_deferred` via `cx.defer` on every frame, draws a 32 px client-side
-// title strip when the compositor declines server decorations, reconciles window fullscreen /
-// visibility / focus with `ClientModel`, and records per-frame render timings for `--stats-file`.
+// `VideoLayerHandle::commit_deferred` via `cx.defer` on every frame, reconciles window fullscreen /
+// visibility / focus with `ClientModel`, routes the keys no focused widget took, and records
+// per-frame timings for `--stats-file`.
 
 use std::{
     sync::{Arc, Mutex},
@@ -11,41 +15,58 @@ use std::{
 };
 
 use gpui::{
-    App, Context, Decorations, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, KeyUpEvent,
+    Keystroke, Window, canvas, deferred, div, prelude::*, px,
 };
-use pylon_call_api::{KeyCombo, KeyName};
-use pylon_client_state::{Action, Changed, OpenMenu, Page, WindowHost};
+use pylon_call_api::{KeyCombo, KeyName, SidebarSide};
+use pylon_client_state::{
+    Action, Changed, ChatAction, OpenMenu, Page, TabAction, WindowHost,
+    chat::layout::{Focus, StageOwner},
+};
 use pylon_global_keys::Modifiers as KeyModifiers;
 use pylon_ui::{
-    FONT_FAMILY, Icon, theme,
-    widgets::{Button, ButtonSize, ButtonVariant, IconButton},
+    theme::{self, Ground},
+    ui_font,
+    widgets::{Button, ButtonSize, ButtonVariant},
 };
 
 use crate::{
     app::{ClientApp, ControlCommand, ModelChanged},
     views::{
-        call_page::CallPageView,
+        add_channel::ChannelDialogView,
+        bell_inbox::{BellInboxView, HeaderButtons},
+        bookmarks::{BookmarksView, IdleCanvasView},
         confirm::ConfirmDialogView,
-        connection::ConnectionPopoverView,
+        connection::{ConnectionPopoverView, ViewApp},
+        crop_dialog::CropDialogView,
         dock::DockView,
+        emoji_popover::EmojiPopoverView,
+        header::HeaderView,
         incoming::IncomingCallView,
         member_menu::MemberMenuView,
+        menus::{
+            attach::AttachMenuView, avatar::AvatarMenuView, channel::ChannelMenuView,
+            file::FileMenuView, message::MessageMenuView, status::StatusMenuView, tab::TabMenuView,
+        },
         notices::{BannerView, NoticesView},
+        pane_layout::PaneLayoutView,
+        reconnecting::ReconnectingView,
+        reset_code::ResetCodeView,
+        roles_popup::RolesPopupView,
         settings::SettingsView,
         share_picker::SharePickerView,
         sidebar::SidebarView,
-        sign_in::SignInView,
+        sign_in::{PasswordQuestionView, ServerDialogView},
         stage::StageView,
+        stage_mount::StageMount,
         stream_settings::StreamSettingsView,
         tile_menu::TileMenuView,
+        viewers::ViewersView,
     },
 };
 
-/// Height in logical pixels of the fallback client-side title strip (GNOME).
-const CLIENT_TITLEBAR_HEIGHT: f32 = 32.0;
-
-/// Frame count and render timing metrics accumulated by `RootView` for `--stats-file`.
+/// Frame count and timing metrics accumulated by `RootView` for `--stats-file`. A frame's time is
+/// what building, laying out and painting the whole window took.
 #[derive(Debug)]
 pub struct FrameStats {
     pub started: Instant,
@@ -75,21 +96,128 @@ pub struct RootView {
     stats: Arc<Mutex<FrameStats>>,
 
     // Sub-views (each subscribes independently to its own `Changed` bits).
-    sign_in: Entity<SignInView>,
+    header: Entity<HeaderView>,
+    bookmarks: Entity<BookmarksView>,
     sidebar: Entity<SidebarView>,
     dock: Entity<DockView>,
-    stage: Entity<StageView>,
-    call_page: Entity<CallPageView>,
-    settings: Entity<SettingsView>,
     banner: Entity<BannerView>,
+    idle: Entity<IdleCanvasView>,
+    panes: Entity<PaneLayoutView>,
+    settings: Entity<SettingsView>,
+    /// Mounted by the panes where the model says, or here alone in the window.
+    stage: Entity<StageMount>,
+    overlays: Overlays,
+}
+
+/// What lies over the panes. Each draws nothing while it is closed.
+struct Overlays {
     notices: Entity<NoticesView>,
-    incoming: Entity<IncomingCallView>,
-    confirm: Entity<ConfirmDialogView>,
     member_menu: Entity<MemberMenuView>,
     connection: Entity<ConnectionPopoverView>,
     tile_menu: Entity<TileMenuView>,
+    tab_menu: Entity<TabMenuView>,
+    channel_menu: Entity<ChannelMenuView>,
+    message_menu: Entity<MessageMenuView>,
+    file_menu: Entity<FileMenuView>,
+    attach_menu: Entity<AttachMenuView>,
+    status_menu: Entity<StatusMenuView>,
+    avatar_menu: Entity<AvatarMenuView>,
+    emoji: Entity<EmojiPopoverView>,
+    bell_inbox: Entity<BellInboxView>,
+    viewers: Entity<ViewersView>,
     share_picker: Entity<SharePickerView>,
     stream_settings: Entity<StreamSettingsView>,
+    server_dialog: Entity<ServerDialogView>,
+    password: Entity<PasswordQuestionView>,
+    roles_popup: Entity<RolesPopupView>,
+    channel_dialog: Entity<ChannelDialogView>,
+    reset_code: Entity<ResetCodeView>,
+    crop: Entity<CropDialogView>,
+    incoming: Entity<IncomingCallView>,
+    confirm: Entity<ConfirmDialogView>,
+    reconnecting: Entity<ReconnectingView>,
+}
+
+impl Overlays {
+    fn new(
+        app: &Entity<ClientApp>,
+        buttons: HeaderButtons,
+        window: &mut Window,
+        cx: &mut Context<RootView>,
+    ) -> Self {
+        let view_app = ViewApp::live(app.clone());
+        let view = || view_app.clone();
+        Self {
+            notices: cx.new(|cx| NoticesView::new(app.clone(), cx)),
+            member_menu: cx.new(|cx| MemberMenuView::new(app.clone(), cx)),
+            connection: cx.new(|cx| ConnectionPopoverView::new(app.clone(), cx)),
+            tile_menu: cx.new(|cx| TileMenuView::new(app.clone(), cx)),
+            tab_menu: cx.new(|cx| TabMenuView::new(view(), cx)),
+            channel_menu: cx.new(|cx| ChannelMenuView::new(view(), cx)),
+            message_menu: cx.new(|cx| MessageMenuView::new(view(), cx)),
+            file_menu: cx.new(|cx| FileMenuView::new(view(), cx)),
+            attach_menu: cx.new(|cx| AttachMenuView::new(view(), cx)),
+            status_menu: cx.new(|cx| StatusMenuView::new(view(), cx)),
+            avatar_menu: cx.new(|cx| AvatarMenuView::new(view(), cx)),
+            emoji: cx.new(|cx| EmojiPopoverView::new(view(), cx)),
+            bell_inbox: cx.new(|cx| BellInboxView::new(view(), buttons, cx)),
+            viewers: cx.new(|cx| ViewersView::new(view(), cx)),
+            share_picker: cx.new(|cx| SharePickerView::new(app.clone(), cx)),
+            stream_settings: cx.new(|cx| StreamSettingsView::new(app.clone(), cx)),
+            server_dialog: cx.new(|cx| ServerDialogView::new(view(), window, cx)),
+            password: cx.new(|cx| PasswordQuestionView::new(view(), window, cx)),
+            roles_popup: cx.new(|cx| RolesPopupView::new(view(), cx)),
+            channel_dialog: cx.new(|cx| ChannelDialogView::new(view(), cx)),
+            reset_code: cx.new(|cx| ResetCodeView::new(view(), cx)),
+            crop: cx.new(|cx| CropDialogView::new(view(), cx)),
+            incoming: cx.new(|cx| IncomingCallView::new(app.clone(), cx)),
+            confirm: cx.new(|cx| ConfirmDialogView::new(app.clone(), cx)),
+            reconnecting: cx.new(|cx| ReconnectingView::new(view(), cx)),
+        }
+    }
+
+    /// All of them over the panes.
+    fn over_panes(&self) -> [AnyElement; 25] {
+        [
+            self.notices.clone().into_any_element(),
+            self.member_menu.clone().into_any_element(),
+            self.connection.clone().into_any_element(),
+            self.tile_menu.clone().into_any_element(),
+            self.tab_menu.clone().into_any_element(),
+            self.channel_menu.clone().into_any_element(),
+            self.message_menu.clone().into_any_element(),
+            self.file_menu.clone().into_any_element(),
+            self.attach_menu.clone().into_any_element(),
+            self.status_menu.clone().into_any_element(),
+            self.avatar_menu.clone().into_any_element(),
+            self.emoji.clone().into_any_element(),
+            self.bell_inbox.clone().into_any_element(),
+            self.viewers.clone().into_any_element(),
+            self.share_picker.clone().into_any_element(),
+            self.stream_settings.clone().into_any_element(),
+            self.server_dialog.clone().into_any_element(),
+            self.password.clone().into_any_element(),
+            self.roles_popup.clone().into_any_element(),
+            self.channel_dialog.clone().into_any_element(),
+            self.reset_code.clone().into_any_element(),
+            // Over the dialog that asks for the picture.
+            self.crop.clone().into_any_element(),
+            self.incoming.clone().into_any_element(),
+            self.confirm.clone().into_any_element(),
+            self.reconnecting.clone().into_any_element(),
+        ]
+    }
+
+    /// Those that belong to a call, over the stage alone.
+    fn over_stage(&self) -> [AnyElement; 5] {
+        [
+            self.notices.clone().into_any_element(),
+            self.tile_menu.clone().into_any_element(),
+            self.incoming.clone().into_any_element(),
+            self.confirm.clone().into_any_element(),
+            self.reconnecting.clone().into_any_element(),
+        ]
+    }
 }
 
 impl RootView {
@@ -101,12 +229,13 @@ impl RootView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
 
-        // Notify RootView on structural changes (page switches, stage visibility / hidden tile
-        // commits, banners, fullscreen, overlays, or quit) so `commit_deferred` always runs.
+        // Notify RootView on structural changes (page switches, tabs, stage visibility / hidden
+        // tile commits, banners, fullscreen, overlays, or quit) so `commit_deferred` always runs.
         cx.subscribe(&app, |_this, _app, ev: &ModelChanged, cx| {
             if ev.0.intersects(
                 Changed::SIGN_IN
                     | Changed::STAGE
+                    | Changed::TABS
                     | Changed::BANNER
                     | Changed::OVERLAY
                     | Changed::SIDEBAR
@@ -173,41 +302,32 @@ impl RootView {
         };
         app.update(cx, |app, cx| app.update_window_state(initial_host, cx));
 
-        let sign_in = cx.new(|cx| SignInView::new(app.clone(), window, cx));
-        let sidebar = cx.new(|cx| SidebarView::new(app.clone(), cx));
-        let dock = cx.new(|cx| DockView::new(app.clone(), cx));
+        let view_app = ViewApp::live(app.clone());
+        let buttons = HeaderButtons::default();
+        let app_close = app.clone();
+        let close = move |window: &mut Window, cx: &mut App| {
+            if app_close.update(cx, |app, cx| app.begin_quit(cx)) {
+                window.remove_window();
+            }
+        };
+        let header = cx.new(|cx| HeaderView::new(view_app.clone(), buttons.clone(), close, cx));
         let stage = cx.new(|cx| StageView::new(app.clone(), cx));
-        let call_page = cx.new(|cx| CallPageView::new(app.clone(), stage.clone(), cx));
-        let settings = cx.new(|cx| SettingsView::new(app.clone(), cx));
-        let banner = cx.new(|cx| BannerView::new(app.clone(), cx));
-        let notices = cx.new(|cx| NoticesView::new(app.clone(), cx));
-        let incoming = cx.new(|cx| IncomingCallView::new(app.clone(), cx));
-        let confirm = cx.new(|cx| ConfirmDialogView::new(app.clone(), cx));
-        let member_menu = cx.new(|cx| MemberMenuView::new(app.clone(), cx));
-        let connection = cx.new(|cx| ConnectionPopoverView::new(app.clone(), cx));
-        let tile_menu = cx.new(|cx| TileMenuView::new(app.clone(), cx));
-        let share_picker = cx.new(|cx| SharePickerView::new(app.clone(), cx));
-        let stream_settings = cx.new(|cx| StreamSettingsView::new(app.clone(), cx));
-
+        let stage = cx.new(|_| StageMount::new(app.clone(), stage));
+        let panes = cx.new(|cx| PaneLayoutView::new(app.clone(), stage.clone(), cx));
         Self {
+            header,
+            bookmarks: cx.new(|cx| BookmarksView::new(view_app.clone(), cx)),
+            sidebar: cx.new(|cx| SidebarView::new(app.clone(), cx)),
+            dock: cx.new(|cx| DockView::new(app.clone(), cx)),
+            banner: cx.new(|cx| BannerView::new(app.clone(), cx)),
+            idle: cx.new(|cx| IdleCanvasView::new(view_app, cx)),
+            panes,
+            settings: cx.new(|cx| SettingsView::new(app.clone(), cx)),
+            stage,
+            overlays: Overlays::new(&app, buttons, window, cx),
             app,
             focus_handle,
             stats,
-            sign_in,
-            sidebar,
-            dock,
-            stage,
-            call_page,
-            settings,
-            banner,
-            notices,
-            incoming,
-            confirm,
-            member_menu,
-            connection,
-            tile_menu,
-            share_picker,
-            stream_settings,
         }
     }
 
@@ -258,8 +378,7 @@ impl RootView {
 
         // When the model is actively capturing a key combination, route keys straight to capture
         // (bare Escape cancels via the standard Escape priority rule).
-        let capturing_key = self.app.read(cx).model().ui.capturing_key.is_some();
-        if capturing_key {
+        if self.is_capturing(cx) {
             if key_str == "escape" && no_mods {
                 self.app.update(cx, |app, cx| app.act(Action::Escape, cx));
             } else if !event.is_held
@@ -276,6 +395,30 @@ impl RootView {
             return;
         }
 
+        // The tabs' shortcuts: the model says which one a press is, given what is typed into.
+        let focus = keyboard_focus(window);
+        let combo = keystroke_to_combo(&event.keystroke);
+        let shortcut = self
+            .app
+            .read(cx)
+            .model()
+            .app_shortcut(combo.as_ref(), focus);
+        if let Some(shortcut) = shortcut {
+            cx.stop_propagation();
+            self.app.update(cx, |app, cx| {
+                app.act(Action::Tabs(TabAction::Shortcut(shortcut)), cx);
+            });
+            return;
+        }
+        let searches = key_str == "f" && mods.control;
+        if searches && !mods.alt && !mods.shift && !mods.platform && !self.is_covered(cx) {
+            cx.stop_propagation();
+            self.app.update(cx, |app, cx| {
+                app.act(Action::Chat(ChatAction::OpenSearch), cx)
+            });
+            return;
+        }
+
         // Window-level Tab / Shift+Tab cycling (modals trap Tab in capture_key_down and stop
         // propagation before reaching RootView).
         if key_str == "tab" && !mods.control && !mods.alt && !mods.platform {
@@ -288,33 +431,56 @@ impl RootView {
         }
 
         // Skip focused-window shortcut matching while typing in a text field or inside a modal.
-        let text_input_active = window
-            .context_stack()
-            .iter()
-            .any(|ctx| ctx.contains("TextInput"));
         let modal_active = {
-            let ui = &self.app.read(cx).model().ui;
-            ui.confirm.is_some()
-                || ui.share_picker.is_some()
-                || matches!(ui.open_menu, Some(OpenMenu::StreamSettings))
+            let m = self.app.read(cx).model();
+            m.ui.confirm.is_some()
+                || m.ui.share_picker.is_some()
+                || matches!(m.ui.open_menu, Some(OpenMenu::StreamSettings))
+                || m.chat.server_dialog.is_some()
+                || m.chat.ask_password.is_some()
+                || m.chat.file_edit.is_some()
+                || m.admin.roles_popup.is_some()
+                || m.admin.channel_dialog.is_some()
+                || m.admin.reset_code.is_some()
         };
-        if text_input_active || modal_active {
+        if focus.is_typing() || modal_active || self.overlays.crop.read(cx).is_open() {
             return;
         }
 
         if let Some((key_name, key_mods)) = keystroke_to_key_input(&event.keystroke) {
-            let matched = self.app.update(cx, |app, cx| {
-                app.handle_focused_key_down(key_name, key_mods, event.is_held, cx)
+            self.app.update(cx, |app, cx| {
+                app.handle_focused_key_down(key_name, key_mods, event.is_held, cx);
             });
-            if matched {
-                return;
+        }
+    }
+
+    /// F11 is the window's whatever has the focus, the stage and a dialog included.
+    fn on_key_capture(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.app.update(cx, |app, _| app.input_seen());
+        let key = &event.keystroke;
+        if key.key == "f11" && !key.modifiers.modified() && !self.is_capturing(cx) {
+            cx.stop_propagation();
+            if !event.is_held {
+                self.app
+                    .update(cx, |app, cx| app.act(Action::ToggleWindowFullscreen, cx));
             }
         }
+    }
 
-        if key_str == "f11" && no_mods {
-            self.app
-                .update(cx, |app, cx| app.act(Action::ToggleFullscreen, cx));
-        }
+    /// Whether a dialog or a menu lies over the panes.
+    fn is_covered(&self, cx: &App) -> bool {
+        self.app.read(cx).model().covers_panes()
+    }
+
+    /// Whether the next keys are being recorded for a setting.
+    fn is_capturing(&self, cx: &App) -> bool {
+        let ui = &self.app.read(cx).model().ui;
+        ui.capturing_key.is_some() || ui.capturing_shortcut.is_some()
     }
 
     fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -324,67 +490,170 @@ impl RootView {
         }
     }
 
-    fn render_client_titlebar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let app_close = self.app.clone();
-        div()
-            .id("client-titlebar")
-            .h(px(CLIENT_TITLEBAR_HEIGHT))
-            .w_full()
-            .flex_none()
+    /// The rail and the canvas under the header, and everything over them.
+    fn render_shell(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (page, online, holds_stage, sidebar_width, on_right) = {
+            let m = self.app.read(cx).model();
+            (
+                m.ui.page.clone(),
+                m.server_host().is_some(),
+                m.stage_owner().is_some(),
+                m.core
+                    .settings
+                    .interface
+                    .sidebar_width
+                    .clamp(theme::SIDEBAR_MIN_WIDTH, theme::SIDEBAR_MAX_WIDTH),
+                m.core.settings.chat.sidebar_side == SidebarSide::Right,
+            )
+        };
+        let settings = page == Page::Settings;
+        let main_page = if settings {
+            self.settings.clone().into_any_element()
+        } else if online {
+            self.panes.clone().into_any_element()
+        } else {
+            self.idle.clone().into_any_element()
+        };
+        // Where the stage is mounted the window is see-through: neither the canvas nor what holds
+        // it may have a fill or a shadow then, and everything beside the stage draws its own
+        // ground.
+        let has_stage = holds_stage && online && !settings;
+
+        let see_through = theme::see_through();
+        let main_card = div()
+            .id("main-canvas-card")
+            .debug_selector(|| "main-canvas-card".to_string())
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
-            .items_center()
-            .justify_between()
-            .px(px(theme::SPACE_3))
-            .bg(theme::background())
-            .border_b_1()
-            .border_color(theme::border())
-            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                if ev.click_count >= 2 {
-                    window.zoom_window();
-                } else {
-                    window.start_window_move();
-                }
+            .flex_col()
+            .overflow_hidden()
+            .when(!has_stage, |el| {
+                el.bg(theme::ground(Ground::Canvas))
+                    .when(see_through, |el| el.rounded(px(theme::RADIUS_2XL)))
             })
             .child(
                 div()
-                    .text_size(px(theme::TEXT_SM))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_2())
-                    .child("Pylon"),
+                    .flex_none()
+                    .w_full()
+                    .when(see_through && has_stage, |el| {
+                        el.bg(theme::ground(Ground::Canvas))
+                    })
+                    .child(self.banner.clone()),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::SPACE_1))
-                    .child(
-                        IconButton::new("titlebar-minimize", Icon::Minimize)
-                            .variant(ButtonVariant::Ghost)
-                            .size(px(24.0))
-                            .icon_size(px(14.0))
-                            .on_click(|window, _| window.minimize_window()),
-                    )
-                    .child(
-                        IconButton::new("titlebar-maximize", Icon::Maximize)
-                            .variant(ButtonVariant::Ghost)
-                            .size(px(24.0))
-                            .icon_size(px(14.0))
-                            .on_click(|window, _| window.zoom_window()),
-                    )
-                    .child(
-                        IconButton::new("titlebar-close", Icon::X)
-                            .variant(ButtonVariant::Ghost)
-                            .size(px(24.0))
-                            .icon_size(px(14.0))
-                            .on_click(move |window, cx| {
-                                let close_now = app_close.update(cx, |app, cx| app.begin_quit(cx));
-                                if close_now {
-                                    window.remove_window();
-                                }
-                            }),
-                    ),
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .child(main_page),
             )
+            // Outer radius 2R minus border width R yields an inner rounded cutout of R,
+            // masking only the four outer corners while leaving the interior untouched. A canvas
+            // that is see-through is round itself and leaves the corners bare: there this is all
+            // the ground they have, and lets as much through as the window beside them.
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-theme::RADIUS_2XL))
+                    .bottom(px(-theme::RADIUS_2XL))
+                    .left(px(-theme::RADIUS_2XL))
+                    .right(px(-theme::RADIUS_2XL))
+                    .border(px(theme::RADIUS_2XL))
+                    .border_color(if has_stage {
+                        theme::background().into()
+                    } else {
+                        theme::window_ground()
+                    })
+                    .rounded(px(theme::RADIUS_2XL * 2.0)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(theme::RADIUS_2XL))
+                    .border_1()
+                    .border_color(theme::hairline()),
+            );
+        let rail = div()
+            .debug_selector(|| "rail".to_string())
+            .w(px(sidebar_width))
+            .h_full()
+            .flex_none()
+            .bg(theme::ground(Ground::Window))
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().map(|el| {
+                if online {
+                    el.child(self.sidebar.clone())
+                } else {
+                    el.child(self.bookmarks.clone())
+                }
+            }))
+            .child(self.dock.clone());
+        let ground = |width: f32| {
+            div()
+                .flex_none()
+                .w(px(width))
+                .h_full()
+                .bg(theme::ground(Ground::Window))
+        };
+        let row = div().flex_1().min_h_0().w_full().flex().flex_row();
+        let row = if on_right {
+            row.child(ground(10.0))
+                .child(main_card)
+                .child(ground(6.0))
+                .child(rail)
+                .child(ground(4.0))
+        } else {
+            row.child(ground(4.0))
+                .child(rail)
+                .child(ground(6.0))
+                .child(main_card)
+                .child(ground(10.0))
+        };
+        // Keep overlays outside the horizontal flex row so flexbox never inserts gaps
+        // for them beside the main card.
+        let shell_frame = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.header.clone())
+            .child(row)
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(10.0))
+                    .bg(theme::ground(Ground::Window)),
+            );
+        div()
+            .relative()
+            .flex_1()
+            .size_full()
+            .overflow_hidden()
+            // Everything in it has its own, and one that lets something through must not lie on
+            // another.
+            .when(!has_stage && !see_through, |el| el.bg(theme::background()))
+            .child(shell_frame)
+            .children(self.overlays.over_panes())
             .into_any_element()
+    }
+}
+
+/// What a press of a key would be typed into.
+fn keyboard_focus(window: &Window) -> Focus {
+    let contexts = window.context_stack();
+    let within = |name: &str| contexts.iter().any(|context| context.contains(name));
+    if within("MultiLineInput") {
+        Focus::TextEditor
+    } else if within("TextInput") {
+        Focus::TextLine
+    } else {
+        Focus::Nothing
     }
 }
 
@@ -398,21 +667,20 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
 
-        let (layer, page, sidebar_width, wants_fullscreen, leaving) = {
+        let (layer, stage_alone, titled, wants_fullscreen, leaving) = {
             let app = self.app.read(cx);
             let m = app.model();
             (
                 app.layer(),
-                m.ui.page.clone(),
-                m.core
-                    .settings
-                    .interface
-                    .sidebar_width
-                    .clamp(theme::SIDEBAR_MIN_WIDTH, theme::SIDEBAR_MAX_WIDTH),
+                m.ui.page == Page::Stage && m.stage_owner() == Some(StageOwner::StageOnly),
+                // In theatre mode the window is still a window, held by its title.
+                !m.ui.stage_only,
                 m.wants_fullscreen(),
                 app.is_leaving_to_quit(),
             )
         };
+
+        self.app.update(cx, |app, cx| app.begin_frame(window, cx));
 
         // Reconcile model-requested fullscreen transitions with the OS window.
         if wants_fullscreen != window.is_fullscreen() {
@@ -426,14 +694,11 @@ impl Render for RootView {
             });
         }
 
-        let client_decorations = matches!(window.window_decorations(), Decorations::Client { .. });
-        let is_fullscreen = window.is_fullscreen();
-
         let body = if leaving {
             div()
                 .flex_1()
                 .size_full()
-                .bg(theme::background())
+                .bg(theme::ground(Ground::Window))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -445,181 +710,34 @@ impl Render for RootView {
                         .child("Leaving…"),
                 )
                 .into_any_element()
-        } else if page == Page::SignIn {
+        } else if stage_alone {
             div()
-                .flex_1()
-                .size_full()
-                .bg(theme::background())
-                .flex()
-                .flex_col()
-                .child(self.banner.clone())
-                .child(div().flex_1().size_full().child(self.sign_in.clone()))
-                .into_any_element()
-        } else if is_fullscreen {
-            div()
+                .debug_selector(|| "stage-alone".to_string())
                 .relative()
                 .flex_1()
                 .size_full()
-                .child(self.stage.clone())
-                .child(self.notices.clone())
-                .child(self.tile_menu.clone())
-                .child(self.incoming.clone())
-                .child(self.confirm.clone())
-                .into_any_element()
-        } else {
-            let has_stage = matches!(page, Page::Stage | Page::CallPage(_));
-            let main_page = match page {
-                Page::Stage => self.stage.clone().into_any_element(),
-                Page::CallPage(_) => self.call_page.clone().into_any_element(),
-                Page::Settings => self.settings.clone().into_any_element(),
-                Page::SignIn => self.sign_in.clone().into_any_element(),
-            };
-            let main_card = if has_stage {
-                // Keep the stage card container free of background fills and drop shadows so
-                // transparent video holes expose the compositor subsurface underneath.
-                div()
-                    .id("main-canvas-card")
-                    .debug_selector(|| "main-canvas-card".to_string())
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(self.banner.clone())
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .size_full()
-                            .child(main_page),
-                    )
-                    // Outer radius 2R minus border width R yields an inner rounded cutout of R,
-                    // masking only the four outer corners while leaving the interior untouched.
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(-theme::RADIUS_2XL))
-                            .bottom(px(-theme::RADIUS_2XL))
-                            .left(px(-theme::RADIUS_2XL))
-                            .right(px(-theme::RADIUS_2XL))
-                            .border(px(theme::RADIUS_2XL))
-                            .border_color(theme::background())
-                            .rounded(px(theme::RADIUS_2XL * 2.0)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(theme::RADIUS_2XL))
-                            .border_1()
-                            .border_color(theme::hairline()),
-                    )
-            } else {
-                div()
-                    .id("main-canvas-card")
-                    .debug_selector(|| "main-canvas-card".to_string())
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .rounded(px(theme::RADIUS_2XL))
-                    .bg(theme::gradient_surface())
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .shadow(theme::floating_shadows())
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(self.banner.clone())
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .size_full()
-                            .child(main_page),
-                    )
-            };
-            // Keep overlays outside the horizontal flex row so flexbox never inserts gaps
-            // for them beside the main card.
-            let shell_frame = div()
-                .size_full()
                 .flex()
                 .flex_col()
+                .when(titled, |el| el.child(self.header.clone()))
                 .child(
                     div()
-                        .flex_none()
-                        .w_full()
-                        .h(px(8.0))
-                        .bg(theme::background()),
-                )
-                .child(
-                    div()
+                        .debug_selector(|| "stage-alone-body".to_string())
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .flex()
-                        .flex_row()
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(4.0))
-                                .h_full()
-                                .bg(theme::background()),
-                        )
-                        .child(
-                            div()
-                                .w(px(sidebar_width))
-                                .h_full()
-                                .flex_none()
-                                .bg(theme::background())
-                                .flex()
-                                .flex_col()
-                                .child(div().flex_1().overflow_hidden().child(self.sidebar.clone()))
-                                .child(self.dock.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(6.0))
-                                .h_full()
-                                .bg(theme::background()),
-                        )
-                        .child(main_card)
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(10.0))
-                                .h_full()
-                                .bg(theme::background()),
-                        ),
+                        .child(self.stage.clone()),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .h(px(10.0))
-                        .bg(theme::background()),
-                );
-            div()
-                .relative()
-                .flex_1()
-                .size_full()
-                .overflow_hidden()
-                .when(!has_stage, |el| el.bg(theme::background()))
-                .child(shell_frame)
-                .child(self.notices.clone())
-                .child(self.member_menu.clone())
-                .child(self.connection.clone())
-                .child(self.tile_menu.clone())
-                .child(self.share_picker.clone())
-                .child(self.stream_settings.clone())
-                .child(self.incoming.clone())
-                .child(self.confirm.clone())
+                .map(|el| {
+                    if titled {
+                        el.children(self.overlays.over_panes())
+                    } else {
+                        el.children(self.overlays.over_stage())
+                    }
+                })
                 .into_any_element()
+        } else {
+            self.render_shell(cx)
         };
 
         // After the entire frame (including child modals and views) finishes painting, ensure
@@ -633,38 +751,72 @@ impl Render for RootView {
             });
         }
 
-        let root = div()
+        // Painted after everything else, so that the time up to then is the whole frame's.
+        let stats = Arc::clone(&self.stats);
+        let app = self.app.clone();
+        let frame_end = canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let elapsed_us = render_started.elapsed().as_micros() as u64;
+                if tracing::enabled!(target: "pylon_client::frame", tracing::Level::TRACE) {
+                    trace_frame(app.read(cx), elapsed_us);
+                }
+                if let Ok(mut st) = stats.lock() {
+                    st.frame_count = st.frame_count.saturating_add(1);
+                    if st.render_times_us.len() < 16_384 {
+                        st.render_times_us.push(elapsed_us);
+                    }
+                    let vp = window.viewport_size();
+                    st.window_width = f32::from(vp.width);
+                    st.window_height = f32::from(vp.height);
+                    st.scale_factor = window.scale_factor();
+                }
+            },
+        )
+        .absolute()
+        .size_0();
+
+        div()
             .id("pylon-client-root")
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::on_key_capture))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.app.update(cx, |app, _| app.input_seen());
+            }))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.app.update(cx, |app, _| app.input_seen());
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
-            .font_family(FONT_FAMILY)
+            .font(ui_font())
             .text_color(theme::text())
             .text_size(px(theme::TEXT_BASE))
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(client_decorations && !is_fullscreen, |el| {
-                el.child(self.render_client_titlebar(cx))
-            })
-            .child(body);
-
-        // Record frame count & render duration for telemetry / `--stats-file`.
-        let elapsed_us = render_started.elapsed().as_micros() as u64;
-        if let Ok(mut st) = self.stats.lock() {
-            st.frame_count = st.frame_count.saturating_add(1);
-            if st.render_times_us.len() < 16_384 {
-                st.render_times_us.push(elapsed_us);
-            }
-            let vp = window.viewport_size();
-            st.window_width = f32::from(vp.width);
-            st.window_height = f32::from(vp.height);
-            st.scale_factor = window.scale_factor();
-        }
-
-        root
+            .child(body)
+            .child(deferred(frame_end).with_priority(1000))
     }
+}
+
+/// One line for a frame: how long it took, how many tiles are laid out, and what the video layer
+/// has counted so far.
+fn trace_frame(app: &ClientApp, us: u64) {
+    let tiles = app.model().laid_out().len();
+    let counted = app.layer().map(|layer| layer.stats());
+    let of =
+        |read: fn(&pylon_video_layer::VideoLayerStats) -> u64| counted.as_ref().map_or(0, read);
+    tracing::trace!(
+        target: "pylon_client::frame",
+        us,
+        tiles,
+        presented = of(|s| s.frames_presented),
+        kept = of(|s| s.kept_frames_shown),
+        unplaced = of(|s| s.frames_dropped_unplaced),
+        failed = of(|s| s.frames_failed),
+        "painted"
+    );
 }
 
 /// Minimal dialog window displayed when a second instance is launched against an active lock.
@@ -695,7 +847,7 @@ impl Render for AlreadyRunningView {
                     cx.quit();
                 }
             })
-            .font_family(FONT_FAMILY)
+            .font(ui_font())
             .size_full()
             .bg(theme::background())
             .p(px(theme::SPACE_5))
@@ -816,8 +968,8 @@ mod tests {
         Rings, StoredInputMode, TileKey, VideoSource, WatchState,
     };
     use pylon_client_state::{
-        Action, ClientModel, ConfirmAction, ConfirmDialog, HostChange, OpenMenu, Page, SettingsTab,
-        WindowHost,
+        Action, ClientModel, ConfirmAction, ConfirmDialog, HostChange, OpenMenu, Page,
+        ServerAction, SettingsTab, WindowHost, servers::ServerForm,
     };
 
     use super::*;
@@ -1088,7 +1240,11 @@ mod tests {
 
     #[gpui::test]
     fn tab_and_shift_tab_cycle_focus_across_controls(cx: &mut gpui::TestAppContext) {
-        let model = ClientModel::new_at(Instant::now(), 1_700_000_000_000);
+        let mut model = ClientModel::new_at(Instant::now(), 1_700_000_000_000);
+        let _ = model.act(
+            Action::Servers(ServerAction::OpenDialog(ServerForm::Login)),
+            Instant::now(),
+        );
         let (root, cx) = cx.add_window_view(|window, cx| {
             let _ = pylon_ui::init(cx);
             let app = cx.new(|cx| ClientApp::new_for_test(model, cx));
@@ -1096,12 +1252,12 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // SignInView focuses the first field on mount; Tab advances to a different focusable
+        // The server dialog focuses its first field; Tab advances to a different focusable
         // control and Shift+Tab returns to the initial one.
         let initial_focus = cx.update(|window, _cx| window.focused(_cx));
         assert!(
             initial_focus.is_some(),
-            "sign-in page should have an initial focused control"
+            "the server dialog should have an initial focused control"
         );
 
         cx.simulate_keystrokes("tab");
@@ -1130,6 +1286,7 @@ mod tests {
         let dm = ChannelId::from(99u64);
 
         // Stack every Escape-closable layer at once.
+        let _ = model.act(Action::SelectStage, now);
         model.ui.selected_tile = Some(TileKey {
             client: peer_a.clone(),
             source: VideoSource::Screen,
@@ -1175,6 +1332,7 @@ mod tests {
         // Sync active fullscreen window host after RootView::new's initial window probe, and
         // focus RootView directly so bare Escape exercises RootView's full Escape priority stack.
         app.update(cx, |app, cx| {
+            app.act(Action::ToggleFullscreen, cx);
             app.update_window_state(
                 WindowHost {
                     minimised: false,
@@ -1228,8 +1386,9 @@ mod tests {
         assert!(app.read_with(cx, |a, _| a.model().ui.hide_incoming_overlay));
         assert!(app.read_with(cx, |a, _| a.model().wants_fullscreen()));
 
-        // 6. Fullscreen exited.
+        // 6. The stage is no longer alone, and the window no longer fullscreen for it.
         press_esc(cx);
+        assert!(app.read_with(cx, |a, _| !a.model().ui.stage_only));
         assert!(app.read_with(cx, |a, _| !a.model().wants_fullscreen()));
         // Simulate window reporting fullscreen=false back to host state.
         app.update(cx, |app, cx| {
@@ -1288,12 +1447,16 @@ mod tests {
             assert!(parsed.is_ok(), "failed to parse {line}: {parsed:?}");
         }
 
-        // Bind plain "M" to Mute on the SignIn page where a TextInput holds focus: typing "m"
-        // must go to the text input and must not toggle mute.
+        // Bind plain "M" to Mute and open the server dialog, where a TextInput holds focus: typing
+        // "m" must go to the text input and must not toggle mute.
         let mut model = ClientModel::new_at(Instant::now(), 1_700_000_000_000);
         let mut settings = NativeSettings::default();
         settings.keys.mute = KeyCombo::parse("M");
         let _ = model.event(ClientEvent::Settings(Arc::new(settings)), Instant::now());
+        let _ = model.act(
+            Action::Servers(ServerAction::OpenDialog(ServerForm::Login)),
+            Instant::now(),
+        );
 
         let (root, cx) = cx.add_window_view(|window, cx| {
             let _ = pylon_ui::init(cx);
@@ -1392,6 +1555,7 @@ mod tests {
     ) {
         let mut model = connected_in_call_model();
         let _ = model.event(ClientEvent::Video(Vec::new()), Instant::now());
+        let _ = model.act(Action::SelectStage, Instant::now());
         let (root, cx) = cx.add_window_view(|window, cx| {
             let _ = pylon_ui::init(cx);
             window.resize(gpui::size(px(1280.0), px(800.0)));
@@ -1412,5 +1576,364 @@ mod tests {
             app.read_with(cx, |a, _| a.model().ui.share_picker.is_some()),
             "clicking stage-empty-share must still open the share picker beneath the card border overlays"
         );
+    }
+
+    // ── The window around the panes ────────────────────────────────────────
+
+    use crate::views::test_window::{
+        GAMES, GENERAL, MIA, TestWindow, chat, connected, id_of, join, open, signed_out, watch,
+    };
+    use pylon_client_state::chat::layout::{Content, SplitDirection};
+
+    #[gpui::test]
+    fn the_tabs_shortcuts_act_on_the_tabs(cx: &mut gpui::TestAppContext) {
+        let mut w = open(connected(), cx);
+        for channel in [GENERAL, GAMES] {
+            w.tab(TabAction::OpenChat(id_of(channel)));
+            let tab = w.tab_of(&chat(channel));
+            w.tab(TabAction::Pin(tab));
+        }
+        w.unfocus();
+        assert_eq!(w.fronts(), [chat(GAMES)]);
+        w.keys("ctrl-tab");
+        assert_eq!(w.fronts(), [chat(GENERAL)]);
+        w.keys("ctrl-shift-tab");
+        assert_eq!(w.fronts(), [chat(GAMES)]);
+        w.keys("ctrl-1");
+        assert_eq!(w.fronts(), [chat(GENERAL)]);
+        w.keys("ctrl-9");
+        assert_eq!(w.fronts(), [chat(GAMES)]);
+        w.keys("ctrl-w");
+        assert_eq!(w.fronts(), [chat(GENERAL)]);
+        assert_eq!(w.layout().panes()[0].tabs.len(), 1);
+        w.keys("ctrl-shift-t");
+        assert_eq!(w.fronts(), [chat(GAMES)]);
+        w.keys("ctrl-2");
+        assert_eq!(w.fronts(), [chat(GAMES)]);
+    }
+
+    #[gpui::test]
+    fn while_typing_only_next_previous_close_and_reopen_reach_the_tabs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut w = open(connected(), cx);
+        for channel in [GENERAL, GAMES] {
+            w.tab(TabAction::OpenChat(id_of(channel)));
+            let tab = w.tab_of(&chat(channel));
+            w.tab(TabAction::Pin(tab));
+        }
+        w.click("tab-people");
+        w.click("people-search");
+        w.type_text("mi");
+        assert_eq!(w.model(|m| m.ui.people_search.clone()), "mi");
+
+        w.keys("ctrl-1");
+        assert_eq!(w.fronts(), [chat(GAMES)], "a numbered tab waits");
+        w.keys("ctrl-tab");
+        assert_eq!(w.fronts(), [chat(GENERAL)]);
+        w.keys("ctrl-shift-tab");
+        assert_eq!(w.fronts(), [chat(GAMES)]);
+        w.keys("ctrl-w");
+        assert_eq!(w.fronts(), [chat(GENERAL)]);
+        w.keys("ctrl-shift-t");
+        assert_eq!(w.fronts(), [chat(GAMES)]);
+        // The keyboard stayed where it was all the while.
+        w.type_text("a");
+        assert_eq!(w.model(|m| m.ui.people_search.clone()), "mia");
+    }
+
+    #[gpui::test]
+    fn no_shortcut_reaches_the_tabs_behind_the_settings(cx: &mut gpui::TestAppContext) {
+        let mut w = open(connected(), cx);
+        w.tab(TabAction::OpenChat(id_of(GENERAL)));
+        w.act(Action::OpenSettings(SettingsTab::General));
+        w.unfocus();
+        w.keys("ctrl-w");
+        assert_eq!(w.fronts(), [chat(GENERAL)]);
+    }
+
+    #[gpui::test]
+    fn no_shortcut_reaches_the_tabs_under_a_dialog_or_a_menu(cx: &mut gpui::TestAppContext) {
+        use pylon_client_state::chat::desk::NewFile;
+        let mut w = open(connected(), cx);
+        for channel in [GENERAL, GAMES] {
+            w.tab(TabAction::OpenChat(id_of(channel)));
+            let tab = w.tab_of(&chat(channel));
+            w.tab(TabAction::Pin(tab));
+        }
+        w.act(Action::Chat(ChatAction::Attach {
+            channel: id_of(GAMES),
+            files: vec![NewFile {
+                name: "notes.txt".into(),
+                content_type: "text/plain".into(),
+                size: 5,
+                source: pylon_chat_api::UploadSource::Bytes(b"hello".to_vec().into()),
+            }],
+        }));
+        let file = w.model(|m| m.chat.pending_files(&id_of(GAMES))[0].id);
+        w.act(Action::Chat(ChatAction::EditFile {
+            channel: id_of(GAMES),
+            file,
+        }));
+        let tabs = |w: &TestWindow<'_>| (w.fronts(), w.layout().panes()[0].tabs.len());
+        let before = tabs(&w);
+        for keys in ["ctrl-w", "ctrl-1", "ctrl-shift-t", "ctrl-tab", "ctrl-f"] {
+            w.keys(keys);
+            assert_eq!(tabs(&w), before, "{keys}");
+            assert!(w.shows("file-dialog"), "{keys}");
+            assert!(!w.shows("feed-search"), "{keys}");
+        }
+        w.keys("escape");
+        assert!(!w.shows("file-dialog"));
+
+        w.act(Action::OpenMenu(OpenMenu::Bell));
+        w.keys("ctrl-w");
+        assert_eq!(tabs(&w), before);
+        w.act(Action::CloseMenu);
+        w.keys("ctrl-w");
+        assert_eq!(w.fronts(), [chat(GENERAL)]);
+    }
+
+    #[gpui::test]
+    fn recorded_keys_go_to_the_tab_shortcut_that_asked_for_them(cx: &mut gpui::TestAppContext) {
+        use pylon_client_state::chat::layout::AppShortcut;
+        let mut w = open(connected(), cx);
+        w.act(Action::OpenSettings(SettingsTab::Keys));
+        w.act(Action::StartShortcutCapture(AppShortcut::CloseTab));
+        w.unfocus();
+        w.keys("f11");
+        assert!(w.model(|m| m.ui.capturing_shortcut.is_none()));
+        assert!(
+            w.model(|m| !m.wants_fullscreen()),
+            "the key was only recorded"
+        );
+    }
+
+    #[gpui::test]
+    fn f11_is_the_windows_and_keeps_the_panes(cx: &mut gpui::TestAppContext) {
+        let mut model = connected();
+        join(&mut model, GENERAL);
+        watch(&mut model, &[MIA]);
+        let _ = model.act(Action::SelectStage, Instant::now());
+        let mut w = open(model, cx);
+        // With the stage focused too, which has a fullscreen of its own on F.
+        w.click(&format!("stage-tile-{MIA}-screen"));
+        w.keys("f11");
+        assert!(w.model(|m| m.wants_fullscreen()));
+        assert!(w.model(|m| !m.ui.stage_only));
+        assert!(w.shows("stage-in-pane"));
+        assert!(w.shows("rail"));
+        w.keys("f11");
+        assert!(w.model(|m| !m.wants_fullscreen()));
+        w.keys("f");
+        assert!(w.model(|m| m.ui.stage_only));
+        assert!(w.shows("stage-alone"));
+    }
+
+    #[gpui::test]
+    fn ctrl_f_opens_the_search_of_the_chat_in_front(cx: &mut gpui::TestAppContext) {
+        let mut w = open(connected(), cx);
+        w.tab(TabAction::OpenChat(id_of(GENERAL)));
+        w.unfocus();
+        w.keys("ctrl-f");
+        assert!(w.model(|m| m.chat.messages.search(&id_of(GENERAL)).is_some()));
+        // Escape closes the search first, then the preview tab under it.
+        w.keys("escape");
+        assert!(w.model(|m| m.chat.messages.search(&id_of(GENERAL)).is_none()));
+        assert_eq!(w.fronts(), [chat(GENERAL)]);
+        w.keys("escape");
+        assert_eq!(w.fronts(), [Content::ServerTraffic]);
+    }
+
+    #[gpui::test]
+    fn the_rail_is_on_the_side_the_settings_say(cx: &mut gpui::TestAppContext) {
+        for (side, on_right) in [(SidebarSide::Left, false), (SidebarSide::Right, true)] {
+            let mut model = connected();
+            let mut settings = (*model.core.settings).clone();
+            settings.chat.sidebar_side = side;
+            let _ = model.event(ClientEvent::Settings(Arc::new(settings)), Instant::now());
+            let mut w = open(model, cx);
+            let rail = w.bounds("rail").expect("the rail");
+            let canvas = w.bounds("main-canvas-card").expect("the canvas");
+            assert_eq!(rail.left() > canvas.left(), on_right);
+            // Its inner edge drags it wider, whichever side that is.
+            let edge = if on_right { rail.left() } else { rail.right() };
+            let out = if on_right { px(-40.0) } else { px(40.0) };
+            let from = gpui::point(edge, rail.center().y);
+            w.press_and_drag(from, from + gpui::point(out, px(0.0)));
+            w.release(from + gpui::point(out, px(0.0)));
+        }
+    }
+
+    #[gpui::test]
+    fn the_header_opens_and_closes_the_bell_and_the_inbox(cx: &mut gpui::TestAppContext) {
+        let mut w = open(connected(), cx);
+        for (button, panel, menu) in [
+            ("header-bell", "bell-panel", OpenMenu::Bell),
+            ("header-inbox", "inbox-panel", OpenMenu::Inbox),
+        ] {
+            let at = w.at(button);
+            w.click(button);
+            assert_eq!(w.model(|m| m.ui.open_menu.clone()), Some(menu));
+            assert!(w.shows(panel));
+            w.click_at(at, gpui::MouseButton::Left, 1);
+            assert_eq!(w.model(|m| m.ui.open_menu.clone()), None);
+            assert!(!w.shows(panel));
+            w.click(button);
+            w.keys("escape");
+            assert_eq!(w.model(|m| m.ui.open_menu.clone()), None);
+        }
+    }
+
+    #[gpui::test]
+    fn each_new_menu_and_panel_is_mounted_and_closes_by_escape(cx: &mut gpui::TestAppContext) {
+        let mut w = open(connected(), cx);
+        w.tab(TabAction::OpenChat(id_of(GENERAL)));
+        for menu in [
+            OpenMenu::Channel(id_of(GENERAL)),
+            OpenMenu::Attach(id_of(GENERAL)),
+            OpenMenu::Status,
+            OpenMenu::Avatar,
+            OpenMenu::Emoji {
+                channel: id_of(GENERAL),
+                message: None,
+            },
+        ] {
+            w.unfocus();
+            let before = w.cx.update(|window, cx| window.focused(cx));
+            w.act(Action::OpenMenu(menu.clone()));
+            let during = w.cx.update(|window, cx| window.focused(cx));
+            assert_ne!(before, during, "{menu:?} takes the keyboard");
+            w.keys("escape");
+            assert_eq!(w.model(|m| m.ui.open_menu.clone()), None, "{menu:?}");
+        }
+        for tab in [
+            (SettingsTab::General, "settings-page-general"),
+            (SettingsTab::Account, "settings-page-account"),
+            (SettingsTab::Appearance, "settings-page-appearance"),
+            (SettingsTab::Notifications, "settings-page-notifications"),
+        ] {
+            w.act(Action::OpenSettings(tab.0));
+            w.act(Action::SelectSettingsTab(tab.0));
+            assert!(w.shows(tab.1), "{}", tab.1);
+        }
+    }
+
+    #[gpui::test]
+    fn a_message_and_its_file_have_their_menus_and_a_file_its_viewer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use pylon_chat_api::{
+            Attachment, AttachmentKind, ChatCommand, ChatEvent, Message, MessageKind,
+        };
+        use pylon_client_state::{FileAction, files::OpenedFrom};
+        let now = Instant::now();
+        let file = Attachment {
+            id: 7.into(),
+            filename: "ring.rs".into(),
+            content_type: "text/plain".into(),
+            size: 12,
+            url: "/files/ring.rs".into(),
+            share_url: None,
+            description: None,
+            public: false,
+            kind: AttachmentKind::File,
+        };
+        let message = Message {
+            id: 5.into(),
+            channel_id: id_of(GENERAL),
+            author_id: MIA.into(),
+            kind: MessageKind::Default,
+            content: "look".into(),
+            timestamp_ms: 1_700_000_000_000,
+            edited_timestamp_ms: None,
+            mentions: Vec::new(),
+            mention_everyone: false,
+            attachments: vec![file.clone()],
+            embeds: Vec::new(),
+            poll: None,
+            other_interactable: false,
+            reactions: Vec::new(),
+            reply: None,
+            call_duration_ms: None,
+            label: None,
+            missed_call: false,
+        };
+        let mut model = connected();
+        let out = model.act(Action::Tabs(TabAction::OpenChat(id_of(GENERAL))), now);
+        let asked = out.chat.iter().find_map(|(_, command)| match command {
+            ChatCommand::LoadLatest { req_id, .. } => Some(*req_id),
+            _ => None,
+        });
+        let page = ChatEvent::LatestPage {
+            req_id: asked.expect("the newest page is asked for"),
+            channel: id_of(GENERAL),
+            result: Ok((vec![message], true)),
+        };
+        let _ = model.chat_event(1, page, now);
+        let mut w = open(model, cx);
+        for menu in [
+            OpenMenu::Message {
+                channel: id_of(GENERAL),
+                message: 5.into(),
+            },
+            OpenMenu::File {
+                channel: id_of(GENERAL),
+                message: 5.into(),
+                file: 7.into(),
+            },
+        ] {
+            w.unfocus();
+            let before = w.cx.update(|window, cx| window.focused(cx));
+            w.act(Action::OpenMenu(menu));
+            assert_ne!(before, w.cx.update(|window, cx| window.focused(cx)));
+            w.keys("escape");
+            assert_eq!(w.model(|m| m.ui.open_menu.clone()), None);
+        }
+        w.act(Action::Files(FileAction::Open {
+            channel: id_of(GENERAL),
+            file,
+            from: OpenedFrom::Feed,
+        }));
+        assert!(w.shows("viewer"));
+        w.keys("escape");
+        assert!(!w.shows("viewer"));
+        assert!(w.model(|m| m.chat.viewer.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_lost_connection_covers_the_window_and_abort_leaves_even_a_call(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut model = connected();
+        join(&mut model, GENERAL);
+        let _ = model.event(
+            ClientEvent::Account(AccountState::Online {
+                me: 1.into(),
+                server: "test.local".into(),
+                link: EventLink::Reconnecting { attempt: 1 },
+            }),
+            Instant::now(),
+        );
+        let mut w = open(model, cx);
+        let window = w.cx.update(|window, _| window.viewport_size());
+        assert_eq!(w.bounds("reconnecting").expect("the cover").size, window);
+        w.click("reconnecting-abort");
+        // The question a call asks before signing out is answered with the button.
+        assert!(w.model(|m| m.ui.confirm.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_window_without_a_server_shows_the_bookmarks_and_no_panes(cx: &mut gpui::TestAppContext) {
+        let mut w = open(signed_out(), cx);
+        assert!(w.shows("bookmarks"));
+        assert!(w.shows("idle-canvas"));
+        assert!(!w.shows("pane-layout"));
+        assert!(!w.shows("header-bell"));
+        assert_eq!(w.layout().split_direction(), SplitDirection::Row);
+        // The settings are there without a server, all but the account's.
+        w.act(Action::OpenSettings(SettingsTab::Audio));
+        assert!(!w.shows("idle-canvas"));
+        assert!(w.shows("bookmarks"));
     }
 }

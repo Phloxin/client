@@ -1,168 +1,345 @@
+//! The look of everything: the colours of the chosen theme, its surfaces and shadows, and the sizes
+//! all themes share.
+//!
+//! The functions ask no context: they read the look of the thread they are called on, which
+//! [`set_look`] chooses for the window's. On any other thread they give the first theme's.
+
+use std::cell::Cell;
+
 use gpui::{
     Background, BoxShadow, FontFeatureTag, FontFeatures, Hsla, Pixels, Rgba, linear_color_stop,
     linear_gradient, point, px, rgb, rgba,
 };
 
-/// Studio palette colours, flat surfaces, and semantic tints.
-pub const BACKGROUND_HEX: u32 = 0x0f1317;
-pub const CANVAS_HEX: u32 = 0x171d23;
-pub const WELL_HEX: u32 = 0x0a0d10;
-pub const SURFACE_HEX: u32 = 0x242c35;
+mod palettes;
 
-pub const TEXT_HEX: u32 = 0xe9edf1;
-pub const TEXT_2_HEX: u32 = 0xa6b1bc;
-pub const TEXT_3_HEX: u32 = 0x78848f;
-pub const TEXT_MUTED_RGBA: u32 = 0xe9edf16b;
+use palettes::Palette;
+pub use palettes::Theme;
 
-pub const PRIMARY_HEX: u32 = 0xf0a63c;
-pub const PRIMARY_HOVER_HEX: u32 = 0xffbd62;
-pub const ON_PRIMARY_HEX: u32 = 0x1d1304;
+// ── The look ───────────────────────────────────────────────────────────────
 
-pub const SUCCESS_HEX: u32 = 0x5cc172;
-pub const SUCCESS_HOVER_HEX: u32 = 0x74d489;
-pub const DANGER_HEX: u32 = 0xe5545a;
-pub const WARNING_HEX: u32 = 0xe0803a;
-pub const INFO_HEX: u32 = 0x79aee6;
-pub const REACTION_HEX: u32 = 0x57b9a3;
+/// The typeface of the interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Typeface {
+    #[default]
+    Inter,
+    System,
+}
 
-pub const BORDER_HEX: u32 = 0x262e37;
-pub const BORDER_LIGHT_HEX: u32 = 0x37414d;
-pub const HAIRLINE_RGBA: u32 = 0x262e37b8;
+/// What the Appearance settings say about how everything is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub theme: Theme,
+    pub gradients: bool,
+    pub shadows: bool,
+    /// How solid the window's grounds are, in percent, while what is behind the window shows
+    /// through them. `None` while nothing does.
+    pub opacity: Option<u8>,
+    pub typeface: Typeface,
+}
 
-pub const ROW_HOVER_RGBA: u32 = 0x242c35a6;
-pub const ROW_JOINED_RGBA: u32 = 0x242c358c;
+impl Look {
+    pub const DEFAULT: Self = Self {
+        theme: Theme::Studio,
+        gradients: true,
+        shadows: true,
+        opacity: None,
+        typeface: Typeface::Inter,
+    };
+}
 
-pub const DANGER_TINT_RGBA: u32 = 0xe5545a29;
-pub const DANGER_TINT_HOVER_RGBA: u32 = 0xe5545a42;
-pub const SUCCESS_TINT_RGBA: u32 = 0x5cc17229;
-pub const SUCCESS_TINT_HOVER_RGBA: u32 = 0x5cc17242;
+impl Default for Look {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
-pub const SCRIM_RGBA: u32 = 0x04060a8c;
-pub const FOCUS_RING_HEX: u32 = 0xeeb869;
+thread_local! {
+    static LOOK: Cell<Look> = const { Cell::new(Look::DEFAULT) };
+    static VERSION: Cell<u32> = const { Cell::new(0) };
+}
 
-pub const AVATAR_RGBA: u32 = 0xf0a63c2e;
-pub const AVATAR_STACK_HEX: u32 = 0x382d1e;
+/// Chooses the look of this thread, and says whether it is another one than before. What is on
+/// screen changes with the next frame: `cx.refresh_windows()` asks for it.
+pub fn set_look(look: Look) -> bool {
+    if LOOK.replace(look) == look {
+        return false;
+    }
+    VERSION.set(VERSION.get().wrapping_add(1));
+    true
+}
 
-pub const TILE_TINT_HEX: u32 = 0x3d2f1a;
-pub const TILE_AVATAR_HEX: u32 = 0x483212;
-pub const PLATE_RGBA: u32 = 0x000000bf;
-pub const VIDEO_BUTTON_RGBA: u32 = 0x00000080;
-pub const CALL_BAR_HEX: u32 = 0x0c0f13;
+pub fn look() -> Look {
+    LOOK.get()
+}
+
+/// Another number after every change of the look. What keeps colours or shaped letters from frame to
+/// frame keeps this beside them and makes them anew when it is another one.
+pub fn version() -> u32 {
+    VERSION.get()
+}
+
+/// Whether what is behind the window shows through its grounds.
+pub fn see_through() -> bool {
+    look().opacity.is_some()
+}
+
+fn now() -> &'static Palette {
+    look().theme.palette()
+}
+
+/// A colour that lets the rest of what is under it through.
+pub fn faded(color: Rgba, share: f32) -> Rgba {
+    Rgba {
+        a: (share * 255.0 + 0.5).floor() / 255.0,
+        ..color
+    }
+}
+
+// ── Grounds ────────────────────────────────────────────────────────────────
+
+/// The grounds that let what is behind the window through when the settings ask for it. All others,
+/// those of menus, dialogs and viewers among them, are solid in every look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ground {
+    /// The window itself: the header, the rail, the edges around the canvas.
+    Window,
+    /// The canvas, as one ground for all that stands on it: what stands on it is a [`Self::Page`] or
+    /// a [`Self::Sheet`] and adds nothing.
+    Canvas,
+    /// Of a view on the canvas.
+    Page,
+    /// Of a view on the canvas that is shaded from its top to its bottom.
+    Sheet,
+    /// The bar the tabs stand in, over the canvas.
+    TabBar,
+    /// The tab in front, over the bar.
+    Tab,
+    /// The buttons under the sidebar.
+    Dock,
+    /// Something sunk into the canvas: the line over the composer, the picture a chat begins with, a
+    /// sound.
+    Well,
+    /// The bar of a choice between a few.
+    Choice,
+    /// What messages are written in.
+    Composer,
+    CallBar,
+    /// The server's name over the sidebar, and the same under the pointer.
+    Server,
+    ServerLit,
+    /// A button on the canvas, and the same under the pointer.
+    Raised,
+    RaisedLit,
+    /// A card in the chat.
+    Card,
+}
+
+/// [`Ground::Window`] as a colour, for a frame around something.
+pub fn window_ground() -> Hsla {
+    let share = look()
+        .opacity
+        .map_or(1.0, |opacity| f32::from(opacity) / 100.0);
+    Hsla::from(background()).opacity(share)
+}
+
+/// The shadow of a [`Ground`]. One that lets something through casts none: GPUI draws a shadow under
+/// its box as well as around it, and there it would darken what is to be seen.
+pub fn ground_shadow() -> Vec<BoxShadow> {
+    if see_through() {
+        Vec::new()
+    } else {
+        shadow_2()
+    }
+}
+
+/// What a ground is painted with.
+pub fn ground(ground: Ground) -> Background {
+    let p = now();
+    // Without an opacity these are what each ground is by itself.
+    let Some(opacity) = look().opacity else {
+        return match ground {
+            Ground::Window => background().into(),
+            Ground::Canvas | Ground::Sheet => gradient_surface(),
+            Ground::Page | Ground::Tab => canvas().into(),
+            Ground::TabBar => Hsla::from(well()).opacity(0.70).into(),
+            Ground::Dock => gradient_footer(),
+            Ground::Well => well().into(),
+            Ground::Choice => faded(well(), 0.80).into(),
+            Ground::Composer => solid_mix(well(), 0.85, canvas()).into(),
+            Ground::CallBar => faded(well(), 0.85).into(),
+            Ground::Server => faded(surface(), 0.45).into(),
+            Ground::ServerLit => faded(surface(), 0.75).into(),
+            Ground::Raised => surface().into(),
+            Ground::RaisedLit => border_light().into(),
+            Ground::Card => card().into(),
+        };
+    };
+    let share = f32::from(opacity.min(100)) / 100.0;
+    let (color, share) = match ground {
+        Ground::Window => (rgb(p.background), share),
+        // The canvas over the window's ground, both letting as much through, in one coat.
+        Ground::Canvas => {
+            let both = 1.0 - (1.0 - share) * (1.0 - share);
+            (solid_mix(canvas(), share / both, background()), both)
+        }
+        Ground::Page | Ground::Sheet => return gpui::transparent_black().into(),
+        Ground::Tab => (canvas(), share),
+        Ground::TabBar => (well(), 0.70 * share),
+        Ground::Dock | Ground::Well => (well(), share),
+        Ground::Choice => (well(), 0.80 * share),
+        Ground::Composer | Ground::CallBar => (well(), 0.85 * share),
+        Ground::Server => (surface(), 0.45 * share),
+        Ground::ServerLit => (surface(), 0.75 * share),
+        Ground::Raised => (surface(), share),
+        Ground::RaisedLit => (border_light(), share),
+        Ground::Card => (card(), share),
+    };
+    Rgba { a: share, ..color }.into()
+}
+
+/// The colour of a card in the chat.
+fn card() -> Rgba {
+    solid_mix(surface(), 0.5, canvas())
+}
+
+/// `share` of one colour laid over another.
+fn solid_mix(color: Rgba, share: f32, with: Rgba) -> Rgba {
+    let mix = |top: f32, under: f32| top * share + under * (1.0 - share);
+    Rgba {
+        r: mix(color.r, with.r),
+        g: mix(color.g, with.g),
+        b: mix(color.b, with.b),
+        a: 1.0,
+    }
+}
+
+// ── Colours ────────────────────────────────────────────────────────────────
 
 pub fn background() -> Rgba {
-    rgb(BACKGROUND_HEX)
+    rgb(now().background)
 }
 
 pub fn canvas() -> Rgba {
-    rgb(CANVAS_HEX)
+    rgb(now().canvas)
 }
 
 pub fn well() -> Rgba {
-    rgb(WELL_HEX)
+    rgb(now().well)
 }
 
 pub fn surface() -> Rgba {
-    rgb(SURFACE_HEX)
+    rgb(now().surface)
 }
 
 pub fn text() -> Rgba {
-    rgb(TEXT_HEX)
+    rgb(now().text)
 }
 
 pub fn text_2() -> Rgba {
-    rgb(TEXT_2_HEX)
+    rgb(now().text_2)
 }
 
 pub fn text_3() -> Rgba {
-    rgb(TEXT_3_HEX)
+    rgb(now().text_3)
 }
 
 pub fn text_muted() -> Rgba {
-    rgba(TEXT_MUTED_RGBA)
+    rgba(now().text_muted)
 }
 
 pub fn primary() -> Rgba {
-    rgb(PRIMARY_HEX)
+    rgb(now().primary)
 }
 
 pub fn primary_hover() -> Rgba {
-    rgb(PRIMARY_HOVER_HEX)
+    rgb(now().primary_hover)
 }
 
 pub fn on_primary() -> Rgba {
-    rgb(ON_PRIMARY_HEX)
+    rgb(now().on_primary)
 }
 
 pub fn success() -> Rgba {
-    rgb(SUCCESS_HEX)
+    rgb(now().success)
 }
 
 pub fn success_hover() -> Rgba {
-    rgb(SUCCESS_HOVER_HEX)
+    rgb(now().success_hover)
 }
 
 pub fn danger() -> Rgba {
-    rgb(DANGER_HEX)
+    rgb(now().danger)
 }
 
 pub fn warning() -> Rgba {
-    rgb(WARNING_HEX)
+    rgb(now().warning)
+}
+
+/// The name of somebody who is mentioned, in a message and where one is written.
+pub fn mention() -> Rgba {
+    info()
+}
+
+/// Behind it: its colour at 16 %.
+pub fn mention_tint() -> Rgba {
+    faded(info(), 0.16)
 }
 
 pub fn info() -> Rgba {
-    rgb(INFO_HEX)
+    rgb(now().mention)
 }
 
 pub fn reaction() -> Rgba {
-    rgb(REACTION_HEX)
+    rgb(now().reaction)
 }
 
 pub fn border() -> Rgba {
-    rgb(BORDER_HEX)
+    rgb(now().border)
 }
 
 pub fn border_light() -> Rgba {
-    rgb(BORDER_LIGHT_HEX)
+    rgb(now().border_light)
 }
 
 pub fn hairline() -> Rgba {
-    rgba(HAIRLINE_RGBA)
+    faded(border(), 0.72)
 }
 
 pub fn row_hover() -> Rgba {
-    rgba(ROW_HOVER_RGBA)
+    faded(surface(), 0.65)
 }
 
 pub fn row_joined() -> Rgba {
-    rgba(ROW_JOINED_RGBA)
+    faded(surface(), 0.55)
 }
 
 pub fn danger_tint() -> Rgba {
-    rgba(DANGER_TINT_RGBA)
+    faded(danger(), 0.16)
 }
 
 pub fn danger_tint_hover() -> Rgba {
-    rgba(DANGER_TINT_HOVER_RGBA)
+    faded(danger(), 0.26)
 }
 
 pub fn success_tint() -> Rgba {
-    rgba(SUCCESS_TINT_RGBA)
+    faded(success(), 0.16)
 }
 
 pub fn success_tint_hover() -> Rgba {
-    rgba(SUCCESS_TINT_HOVER_RGBA)
+    faded(success(), 0.26)
 }
 
 pub fn scrim() -> Rgba {
-    rgba(SCRIM_RGBA)
+    faded(rgb(now().shadow), 0.55)
 }
 
 pub fn focus_ring() -> Rgba {
-    rgb(FOCUS_RING_HEX)
+    rgb(now().focus_ring)
 }
 
 pub fn avatar() -> Rgba {
-    rgba(AVATAR_RGBA)
+    faded(primary(), 0.18)
 }
 
 pub fn avatar_text() -> Rgba {
@@ -170,27 +347,29 @@ pub fn avatar_text() -> Rgba {
 }
 
 pub fn avatar_stack() -> Rgba {
-    rgb(AVATAR_STACK_HEX)
+    rgb(now().avatar_stack)
 }
 
 pub fn tile_tint() -> Rgba {
-    rgb(TILE_TINT_HEX)
+    rgb(now().tile_tint)
 }
 
 pub fn tile_avatar() -> Rgba {
-    rgb(TILE_AVATAR_HEX)
+    rgb(now().tile_avatar)
 }
 
+/// Under words over a video, the same in every theme.
 pub fn plate() -> Rgba {
-    rgba(PLATE_RGBA)
+    rgba(0x000000bf)
 }
 
 pub fn video_button() -> Rgba {
-    rgba(VIDEO_BUTTON_RGBA)
+    rgba(0x00000080)
 }
 
-pub fn call_bar() -> Rgba {
-    rgb(CALL_BAR_HEX)
+/// Behind selected text.
+pub fn selection() -> Rgba {
+    faded(primary(), 0.30)
 }
 
 /// Text scale in logical pixels.
@@ -231,7 +410,9 @@ pub const FOCUS_RING_WIDTH: f32 = 2.0;
 
 /// Sidebar dimensions in logical pixels.
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
-pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
+// The narrowest sidebar still holds the dock's five buttons side by side: five of 32 px with four
+// gaps of 4 px (176) inside the dock's padding, border and margin (26).
+pub const SIDEBAR_MIN_WIDTH: f32 = 204.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 550.0;
 pub const CHANNEL_ROW_PAD_Y: f32 = 7.0;
 pub const CHANNEL_ROW_PAD_X: f32 = 8.0;
@@ -293,10 +474,18 @@ pub fn tabular_nums() -> FontFeatures {
     FontFeatures::new([(FontFeatureTag::expect_valid(*b"tnum"), 1)])
 }
 
+/// A shadow's colour.
+fn shadow_of(share: f32) -> Hsla {
+    faded(rgb(now().shadow), share).into()
+}
+
 /// Subtle single-layer elevation for active segmented pills and raised chips.
 pub fn shadow_1() -> Vec<BoxShadow> {
+    if !look().shadows {
+        return Vec::new();
+    }
     vec![BoxShadow {
-        color: Hsla::from(rgba(0x04060a40)),
+        color: shadow_of(0.25),
         offset: point(px(0.0), px(1.0)),
         blur_radius: px(2.0),
         spread_radius: px(0.0),
@@ -306,16 +495,19 @@ pub fn shadow_1() -> Vec<BoxShadow> {
 
 /// Medium two-layer elevation for docks, cards, and small popovers.
 pub fn shadow_2() -> Vec<BoxShadow> {
+    if !look().shadows {
+        return Vec::new();
+    }
     vec![
         BoxShadow {
-            color: Hsla::from(rgba(0x04060a47)),
+            color: shadow_of(0.28),
             offset: point(px(0.0), px(2.0)),
             blur_radius: px(8.0),
             spread_radius: px(0.0),
             inset: false,
         },
         BoxShadow {
-            color: Hsla::from(rgba(0x04060a33)),
+            color: shadow_of(0.20),
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),
@@ -326,16 +518,19 @@ pub fn shadow_2() -> Vec<BoxShadow> {
 
 /// Floating elevation shadows shared by menus, popovers, tooltips, and dialogs.
 pub fn floating_shadows() -> Vec<BoxShadow> {
+    if !look().shadows {
+        return Vec::new();
+    }
     vec![
         BoxShadow {
-            color: Hsla::from(rgba(0x04060a59)),
+            color: shadow_of(0.35),
             offset: point(px(0.0), px(15.0)),
             blur_radius: px(36.0),
             spread_radius: px(-5.0),
             inset: false,
         },
         BoxShadow {
-            color: Hsla::from(rgba(0x04060a38)),
+            color: shadow_of(0.22),
             offset: point(px(0.0), px(4.0)),
             blur_radius: px(10.0),
             spread_radius: px(-2.0),
@@ -347,24 +542,33 @@ pub fn floating_shadows() -> Vec<BoxShadow> {
 /// Vertical surface gradient lifted slightly toward `surface()` at the top and settled toward
 /// `background()` at the bottom.
 pub fn gradient_surface() -> Background {
+    if !look().gradients {
+        return canvas().into();
+    }
     linear_gradient(
         180.0,
-        linear_color_stop(rgb(0x191f25), 0.0),
-        linear_color_stop(rgb(0x161c22), 1.0),
+        linear_color_stop(rgb(now().surface_top), 0.0),
+        linear_color_stop(rgb(now().surface_bottom), 1.0),
     )
 }
 
 /// Recessed footer gradient anchored on `well()` with a subtle highlight lip at the bottom.
 pub fn gradient_footer() -> Background {
+    if !look().gradients {
+        return well().into();
+    }
     linear_gradient(
         180.0,
         linear_color_stop(well(), 0.90),
-        linear_color_stop(rgb(0x0d1014), 1.0),
+        linear_color_stop(rgb(now().footer_lip), 1.0),
     )
 }
 
 /// Vertical sheen for primary action buttons from `primary_hover()` down to `primary()`.
 pub fn gradient_primary() -> Background {
+    if !look().gradients {
+        return primary().into();
+    }
     linear_gradient(
         180.0,
         linear_color_stop(primary_hover(), 0.0),
@@ -374,9 +578,12 @@ pub fn gradient_primary() -> Background {
 
 /// Brightened vertical sheen for hovered primary action buttons.
 pub fn gradient_primary_hover() -> Background {
+    if !look().gradients {
+        return primary_hover().into();
+    }
     linear_gradient(
         180.0,
-        linear_color_stop(rgb(0xffc575), 0.0),
+        linear_color_stop(rgb(now().primary_lit), 0.0),
         linear_color_stop(primary_hover(), 1.0),
     )
 }
@@ -385,3 +592,6 @@ pub fn gradient_primary_hover() -> Background {
 pub fn line_height_for(text_px: f32, factor: f32) -> Pixels {
     px((text_px * factor).round())
 }
+
+#[cfg(test)]
+mod tests;

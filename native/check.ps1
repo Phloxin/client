@@ -13,7 +13,7 @@
 #                 target directory is <Root>\target for the tests and <Root>\target-clippy for
 #                 clippy, so the two do not invalidate each other's builds.
 #   -Archive      a tgz of native/media-engine, native/voice, native/audio-capture-core,
-#                 native/client, pylon-e2ee and src/renderer/src/assets/soundpacks/tts. Unpacked
+#                 native/client, pylon-e2ee, src/renderer/src/assets/soundpacks/tts and resources/tray. Unpacked
 #                 to a temp staging folder and synced incrementally by exact byte comparison so
 #                 unchanged files keep their mtimes (Cargo skips re-fingerprinting them),
 #                 changed files get a fresh UTC timestamp, and removed files are deleted. The
@@ -191,7 +191,8 @@ public static class PylonTreeSync {
     'native\audio-capture-core',
     'native\client',
     'pylon-e2ee',
-    'src\renderer\src\assets\soundpacks\tts'
+    'src\renderer\src\assets\soundpacks\tts',
+    'resources\tray'
   )
   $tSync = Get-Date
   try {

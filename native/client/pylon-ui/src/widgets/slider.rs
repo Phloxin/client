@@ -291,7 +291,6 @@ impl Render for Slider {
         let focused = !disabled && self.focus_handle.is_focused(window);
         let frac = self.model.fraction();
         let tick_frac = self.model.tick.map(|t| self.model.fraction_for(t));
-        let dragging = self.dragging;
         let entity = cx.entity();
 
         let (track_h, thumb_w, thumb_h, hit_h) = match self.style {
@@ -340,35 +339,33 @@ impl Render for Slider {
                 }
             },
             move |_bounds, _, window, _cx| {
-                if dragging {
-                    let move_entity = entity.clone();
-                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            move_entity.update(cx, |this, cx| {
-                                if this.dragging {
-                                    let f = this.fraction_from_x(e.position.x);
-                                    if this.model.set_from_fraction(f) {
-                                        this.emit_change_throttled(window, cx);
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    let up_entity = entity.clone();
-                    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
-                            up_entity.update(cx, |this, cx| {
-                                if this.dragging {
-                                    this.dragging = false;
-                                    this.emit_change_now(window, cx);
-                                    this.emit_commit(window, cx);
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    });
-                }
+                // Always there, not only while dragging: a move and the release may come before the
+                // frame after the press, and would find nobody.
+                let move_entity = entity.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && move_entity.read(cx).dragging {
+                        move_entity.update(cx, |this, cx| {
+                            let f = this.fraction_from_x(e.position.x);
+                            if this.model.set_from_fraction(f) {
+                                this.emit_change_throttled(window, cx);
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && e.button == MouseButton::Left
+                        && entity.read(cx).dragging
+                    {
+                        entity.update(cx, |this, cx| {
+                            this.dragging = false;
+                            this.emit_change_now(window, cx);
+                            this.emit_commit(window, cx);
+                            cx.notify();
+                        });
+                    }
+                });
             },
         )
         .absolute()
@@ -588,7 +585,7 @@ impl Render for Slider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::point;
+    use gpui::{InputEvent as _, point};
     use std::cell::RefCell;
 
     #[test]
@@ -685,6 +682,60 @@ mod tests {
         });
         assert_eq!(slider.read_with(cx, |s, _| s.value()), 100.0);
         assert_eq!(commits.borrow().last().copied(), Some(100.0));
+    }
+
+    #[gpui::test]
+    fn a_drag_that_is_over_before_the_next_frame_is_followed_to_its_end(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let changes = Rc::new(RefCell::new(Vec::<f32>::new()));
+        let commits = Rc::new(RefCell::new(Vec::<f32>::new()));
+        let (told, let_go) = (changes.clone(), commits.clone());
+        let (slider, cx) = cx.add_window_view(|_window, cx| {
+            let model = SliderModel::new(0.0, 200.0, 1.0, 53.0, 100.0);
+            Slider::new(model, cx)
+                .on_change(move |v, _, _| told.borrow_mut().push(v))
+                .on_commit(move |v, _, _| let_go.borrow_mut().push(v))
+        });
+        cx.run_until_parked();
+        let left = MouseButton::Left;
+        let moved = |x: f32, pressed_button| MouseMoveEvent {
+            position: point(px(x), px(10.0)),
+            pressed_button,
+            modifiers: Default::default(),
+        };
+
+        // All in one update: the window draws nothing in between.
+        cx.update(|window, cx| {
+            let frame = slider.read(cx).frame_seq;
+            let press = MouseDownEvent {
+                position: point(px(50.0), px(10.0)),
+                button: left,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(press.to_platform_input(), cx);
+            window.dispatch_event(moved(2000.0, Some(left)).to_platform_input(), cx);
+            assert_eq!(slider.read(cx).value(), 200.0, "the move was seen");
+            let release = MouseUpEvent {
+                position: point(px(2000.0), px(10.0)),
+                button: left,
+                modifiers: Default::default(),
+                click_count: 1,
+            };
+            window.dispatch_event(release.to_platform_input(), cx);
+            assert!(!slider.read(cx).dragging, "the release was seen");
+            assert_eq!(slider.read(cx).frame_seq, frame, "no frame in between");
+        });
+        assert_eq!(commits.borrow()[..], [200.0]);
+        assert_eq!(changes.borrow().last().copied(), Some(200.0));
+
+        // The pointer passing by afterwards moves nothing.
+        cx.run_until_parked();
+        cx.simulate_event(moved(20.0, None));
+        assert_eq!(slider.read_with(cx, |s, _| s.value()), 200.0);
+        assert_eq!(commits.borrow().len(), 1);
     }
 
     #[gpui::test]

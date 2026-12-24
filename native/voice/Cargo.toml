@@ -10,7 +10,7 @@
 #   nix develop ~/dev/pylon/client -c cargo build --release
 [workspace]
 resolver = "3"
-members = ["pylon-call-api", "pylon-voice-signal", "pylon-voice-e2ee", "pylon-voice-playout", "pylon-voice-capture", "pylon-voice-audio", "pylon-call-core", "pylon-voice-cli"]
+members = ["pylon-call-api", "pylon-chat-api", "pylon-chat-core", "pylon-voice-signal", "pylon-voice-e2ee", "pylon-voice-playout", "pylon-voice-capture", "pylon-voice-audio", "pylon-call-core", "pylon-voice-cli"]
 
 # The media engine's fork of str0m, as its own workspace patches it: a patch belongs to the
 # workspace being built, so it is repeated here.

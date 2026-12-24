@@ -7,8 +7,8 @@
 use pylon_voice_signal::{
     Snowflake,
     events::{
-        Channel, CreateDmRequest, RingCallRequest, RingCallResponse, ServerInfo, VoiceState,
-        VoiceStatePatch,
+        Channel, CreateDmRequest, PresenceUpdate, RingCallRequest, RingCallResponse, ServerInfo,
+        VoiceState, VoiceStatePatch,
     },
 };
 use reqwest::Method;
@@ -25,6 +25,14 @@ impl AccountSession {
             .request_json(Method::GET, "/server", None, |_| {})
             .await?;
         parse_json_response("GET /server", response).await
+    }
+
+    /// The presence of every member of the server (`GET /presences`).
+    pub async fn presences(&self) -> Result<Vec<PresenceUpdate>, AuthError> {
+        let response = self
+            .request_json(Method::GET, "/presences", None, |_| {})
+            .await?;
+        parse_json_response("GET /presences", response).await
     }
 
     /// Fetches an avatar payload from a server-relative `/files/...` path (using Bearer

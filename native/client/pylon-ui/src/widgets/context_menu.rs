@@ -2,14 +2,16 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, App, Bounds, Context, CursorStyle, DispatchPhase, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba,
     ScrollDelta, ScrollEvent, SharedString, Window, anchored, canvas, deferred, div, point,
     prelude::*, px,
 };
 
+use crate::emoji_text::emoji_text;
 use crate::icons::Icon;
+use crate::motion::{MENU, MENU_ABOVE, Moves, SUBMENU, appears};
 use crate::theme;
-use crate::widgets::slider::SliderModel;
+use crate::widgets::{slider::SliderModel, tooltip::PylonTooltipExt};
 
 /// One row inside a `ContextMenu`.
 #[derive(Clone, Debug)]
@@ -37,6 +39,16 @@ pub enum MenuEntry {
         model: SliderModel,
         unit: String,
     },
+    /// An item whose icon has a colour of its own: see [`MenuEntry::icon_color`].
+    Colored {
+        color: Rgba,
+        item: Box<MenuEntry>,
+    },
+    /// An item that is off, with the reason: see [`MenuEntry::off_because`].
+    Off {
+        why: String,
+        item: Box<MenuEntry>,
+    },
 }
 
 impl MenuEntry {
@@ -52,10 +64,77 @@ impl MenuEntry {
         }
     }
 
-    pub fn is_focusable(&self) -> bool {
+    /// Gives the icon of an item a colour of its own, which it keeps under the pointer. A disabled item's
+    /// is as faint as its words. Entries that are no items stay as they are.
+    ///
+    /// Call it last: what it returns is not a [`MenuEntry::Item`] but holds one.
+    pub fn icon_color(self, color: Rgba) -> Self {
         match self {
+            Self::Off { why, item } => Self::Off {
+                why,
+                item: Box::new(item.icon_color(color)),
+            },
+            Self::Item { .. } => Self::Colored {
+                color,
+                item: Box::new(self),
+            },
+            Self::Colored { item, .. } => Self::Colored { color, item },
+            other => other,
+        }
+    }
+
+    /// Turns an item off for a reason, which it says as a tooltip. Without a reason, and for what is
+    /// no item, nothing changes.
+    ///
+    /// Call it last: what it returns is not a [`MenuEntry::Item`] but holds one.
+    pub fn off_because(mut self, why: Option<impl Into<String>>) -> Self {
+        let Some(why) = why else {
+            return self;
+        };
+        let mut inner = &mut self;
+        while let Self::Colored { item, .. } | Self::Off { item, .. } = inner {
+            inner = item;
+        }
+        let Self::Item { disabled, .. } = inner else {
+            return self;
+        };
+        *disabled = true;
+        Self::Off {
+            why: why.into(),
+            item: Box::new(self),
+        }
+    }
+
+    /// Why the item is off, where it says so.
+    pub fn why_off(&self) -> Option<&str> {
+        match self {
+            Self::Off { why, .. } => Some(why),
+            _ => None,
+        }
+    }
+
+    /// The entry itself, without the colour of its icon and the reason it is off.
+    fn plain(&self) -> &Self {
+        match self {
+            Self::Colored { item, .. } | Self::Off { item, .. } => item.plain(),
+            other => other,
+        }
+    }
+
+    fn own_color(&self) -> Option<Rgba> {
+        match self {
+            Self::Colored { color, .. } => Some(*color),
+            Self::Off { item, .. } => item.own_color(),
+            _ => None,
+        }
+    }
+
+    pub fn is_focusable(&self) -> bool {
+        match self.plain() {
             Self::Item { disabled, .. } | Self::Submenu { disabled, .. } => !disabled,
-            Self::Separator | Self::Slider { .. } => false,
+            Self::Separator | Self::Slider { .. } | Self::Colored { .. } | Self::Off { .. } => {
+                false
+            }
         }
     }
 }
@@ -207,7 +286,7 @@ impl ContextMenuModel {
                 id,
                 disabled: false,
                 ..
-            }) = sub_items.get(sub_idx)
+            }) = sub_items.get(sub_idx).map(MenuEntry::plain)
         {
             let chosen = id.clone();
             self.dismiss();
@@ -215,7 +294,7 @@ impl ContextMenuModel {
         }
 
         let idx = self.highlighted?;
-        match self.entries.get(idx)? {
+        match self.entries.get(idx)?.plain() {
             MenuEntry::Item {
                 id,
                 disabled: false,
@@ -281,14 +360,30 @@ fn prev_focusable(entries: &[MenuEntry], current: Option<usize>) -> Option<usize
     None
 }
 
+// The row of a slider: a button, the track and the value, side by side inside the menu.
+const SLIDER_ROW_PADDING: f32 = 6.0;
+const SLIDER_GAP: f32 = 6.0;
+const SLIDER_MUTE_SIZE: f32 = 28.0;
+const SLIDER_READOUT_WIDTH: f32 = 38.0;
+/// What the menu has inside its frame of one pixel and its padding, less the rest of the row.
+const SLIDER_TRACK_WIDTH: f32 = theme::MENU_WIDTH
+    - 2.0
+    - 2.0 * theme::MENU_PADDING
+    - 2.0 * SLIDER_ROW_PADDING
+    - SLIDER_MUTE_SIZE
+    - 2.0 * SLIDER_GAP
+    - SLIDER_READOUT_WIDTH;
+
 struct ItemRowSpec<'a> {
     ix: usize,
     id: &'a str,
     label: &'a str,
     icon: Option<Icon>,
+    icon_color: Option<Rgba>,
     checked: Option<bool>,
     danger: bool,
     disabled: bool,
+    why_off: Option<&'a str>,
     shortcut: Option<&'a str>,
     highlighted: bool,
     is_submenu_item: bool,
@@ -311,9 +406,13 @@ pub struct ContextMenu {
     pub focus_handle: FocusHandle,
     pub model: ContextMenuModel,
     anchor: MenuAnchor,
+    /// It opens above its target and not below.
+    above: bool,
     return_focus: Option<FocusHandle>,
     submenu_row_bounds: Option<Bounds<Pixels>>,
     dragging_slider: Option<(String, Bounds<Pixels>)>,
+    /// How often it was opened: it may be opened anew without a frame between.
+    runs: u64,
     on_action: Option<ActionCallback>,
     on_slider: Option<SliderCallback>,
     on_dismiss: Option<DismissCallback>,
@@ -325,9 +424,11 @@ impl ContextMenu {
             focus_handle: cx.focus_handle(),
             model: ContextMenuModel::default(),
             anchor: MenuAnchor::Point(point(px(0.0), px(0.0))),
+            above: false,
             return_focus: None,
             submenu_row_bounds: None,
             dragging_slider: None,
+            runs: 0,
             on_action: None,
             on_slider: None,
             on_dismiss: None,
@@ -367,12 +468,30 @@ impl ContextMenu {
         cx: &mut Context<Self>,
     ) {
         self.anchor = anchor;
+        self.above = false;
         self.return_focus = return_focus;
         self.submenu_row_bounds = None;
         self.dragging_slider = None;
+        self.runs += 1;
         self.model.open(subject_id, entries);
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    /// Opens above `target`, with their left edges in line and as much between them as below one, however
+    /// high the menu is. Without room there it opens below.
+    pub fn open_above(
+        &mut self,
+        target: Bounds<Pixels>,
+        subject_id: Option<String>,
+        entries: Vec<MenuEntry>,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = MenuAnchor::Target(target);
+        self.open_at(anchor, subject_id, entries, return_focus, window, cx);
+        self.above = true;
     }
 
     pub fn dismiss(
@@ -442,9 +561,11 @@ impl ContextMenu {
             id,
             label,
             icon: ic,
+            icon_color,
             checked,
             danger,
             disabled,
+            why_off,
             shortcut,
             highlighted,
             is_submenu_item,
@@ -468,7 +589,10 @@ impl ContextMenu {
             gpui::rgba(0x00000000)
         };
 
+        let icon_fg = icon_color.filter(|_| !disabled).unwrap_or(fg);
+
         let id_owned = id.to_string();
+        let (drawn, ticked) = (id_owned.clone(), id_owned.clone());
         let mut row = div()
             .id((
                 if is_submenu_item {
@@ -478,6 +602,7 @@ impl ContextMenu {
                 },
                 ix,
             ))
+            .debug_selector(move || drawn)
             .w_full()
             .px(px(8.0))
             .py(px(6.0))
@@ -497,13 +622,13 @@ impl ContextMenu {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .children(ic.map(|icon| icon.render(px(theme::MENU_ICON_SIZE), fg)))
+                    .children(ic.map(|icon| icon.render(px(theme::MENU_ICON_SIZE), icon_fg)))
                     .child(
                         div()
                             .text_size(px(theme::MENU_TEXT_SIZE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(fg)
-                            .child(SharedString::from(label.to_string())),
+                            .child(emoji_text(label.to_string())),
                     ),
             )
             .child(
@@ -517,12 +642,15 @@ impl ContextMenu {
                             .text_color(theme::text_3())
                             .child(SharedString::from(sc.to_string()))
                     }))
-                    .children(
-                        checked
-                            .filter(|c| *c)
-                            .map(|_| Icon::Check.render(px(14.0), theme::primary())),
-                    ),
-            );
+                    .children(checked.filter(|c| *c).map(|_| {
+                        div()
+                            .debug_selector(move || format!("{ticked}-ticked"))
+                            .child(Icon::Check.render(px(14.0), theme::primary()))
+                    })),
+            )
+            .when_some(why_off.filter(|_| disabled), |el, why| {
+                el.pylon_tooltip(why.to_owned())
+            });
 
         if !disabled {
             row = row
@@ -568,7 +696,6 @@ impl Render for ContextMenu {
         }
 
         let entity = cx.entity();
-        let dragging_slider = self.dragging_slider.clone();
 
         let entries = self.model.entries.clone();
         let highlighted = self.model.highlighted;
@@ -577,7 +704,9 @@ impl Render for ContextMenu {
 
         let mut rows = Vec::with_capacity(entries.len());
         for (ix, entry) in entries.iter().enumerate() {
-            match entry {
+            match entry.plain() {
+                // An item holds no other.
+                MenuEntry::Colored { .. } | MenuEntry::Off { .. } => {}
                 MenuEntry::Separator => {
                     rows.push(
                         div()
@@ -604,9 +733,11 @@ impl Render for ContextMenu {
                                 id,
                                 label,
                                 icon: *icon,
+                                icon_color: entry.own_color(),
                                 checked: *checked,
                                 danger: *danger,
                                 disabled: *disabled,
+                                why_off: entry.why_off(),
                                 shortcut: shortcut.as_deref(),
                                 highlighted: highlighted == Some(ix),
                                 is_submenu_item: false,
@@ -677,7 +808,7 @@ impl Render for ContextMenu {
                                         .text_size(px(theme::MENU_TEXT_SIZE))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(fg)
-                                        .child(SharedString::from(label.clone())),
+                                        .child(emoji_text(label.clone())),
                                 ),
                         )
                         .child(Icon::ChevronRight.render(px(14.0), theme::text_2()))
@@ -716,7 +847,7 @@ impl Render for ContextMenu {
                     let frac = model.fraction();
                     let tick_frac = model.tick.map(|t| model.fraction_for(t));
                     let muted = model.is_at_min();
-                    let track_w = 132.0_f32;
+                    let track_w = SLIDER_TRACK_WIDTH;
                     let fill_w = (track_w * frac).clamp(0.0, track_w);
                     let thumb_x = (fill_w - 6.0).clamp(0.0, track_w - 12.0);
                     let readout = format!("{}{}", model.value.round() as i32, unit);
@@ -728,7 +859,8 @@ impl Render for ContextMenu {
                         .id(("pylon-menu-slider-track", ix))
                         .relative()
                         .flex_1()
-                        .min_w(px(track_w))
+                        .min_w_0()
+                        .debug_selector(|| "context-menu-slider-track".into())
                         .h(px(20.0))
                         .cursor(CursorStyle::PointingHand)
                         .child(
@@ -833,15 +965,15 @@ impl Render for ContextMenu {
 
                     let row = div()
                         .w_full()
-                        .px(px(6.0))
+                        .px(px(SLIDER_ROW_PADDING))
                         .py(px(4.0))
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SLIDER_GAP))
                         .child(
                             div()
                                 .id(("pylon-menu-slider-mute", ix))
-                                .size(px(28.0))
+                                .size(px(SLIDER_MUTE_SIZE))
                                 .flex_none()
                                 .rounded(px(theme::RADIUS_SM))
                                 .flex()
@@ -882,7 +1014,8 @@ impl Render for ContextMenu {
                         .child(track)
                         .child(
                             div()
-                                .w(px(38.0))
+                                .debug_selector(|| "context-menu-slider-readout".into())
+                                .w(px(SLIDER_READOUT_WIDTH))
                                 .flex_none()
                                 .text_right()
                                 .text_size(px(theme::TEXT_XS))
@@ -900,41 +1033,47 @@ impl Render for ContextMenu {
         let drag_capture = canvas(
             |_, _, _| {},
             move |_, _, window, _| {
-                if let Some((sid, bounds)) = dragging_slider.clone() {
-                    let move_entity = entity.clone();
-                    let sid_move = sid.clone();
-                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            move_entity.update(cx, |this, cx| {
-                                let w = f32::from(bounds.size.width).max(1.0);
-                                let f = ((f32::from(e.position.x) - f32::from(bounds.origin.x))
-                                    / w)
-                                    .clamp(0.0, 1.0);
-                                if let Some(sm) = this.model.slider_mut(&sid_move)
-                                    && sm.set_from_fraction(f)
-                                {
-                                    let v = sm.value;
-                                    this.fire_slider(&sid_move, v, false, window, cx);
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    });
-                    let up_entity = entity.clone();
-                    let sid_up = sid;
-                    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
-                            up_entity.update(cx, |this, cx| {
-                                this.dragging_slider = None;
-                                if let Some(sm) = this.model.slider_mut(&sid_up) {
-                                    let v = sm.value;
-                                    this.fire_slider(&sid_up, v, true, window, cx);
-                                }
+                // Always there, not only while dragging: a move and the release may come before
+                // the frame after the press, and would find nobody.
+                let move_entity = entity.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && move_entity.read(cx).dragging_slider.is_some()
+                    {
+                        move_entity.update(cx, |this, cx| {
+                            let Some((sid, bounds)) = this.dragging_slider.clone() else {
+                                return;
+                            };
+                            let w = f32::from(bounds.size.width).max(1.0);
+                            let f = ((f32::from(e.position.x) - f32::from(bounds.origin.x)) / w)
+                                .clamp(0.0, 1.0);
+                            if let Some(sm) = this.model.slider_mut(&sid)
+                                && sm.set_from_fraction(f)
+                            {
+                                let v = sm.value;
+                                this.fire_slider(&sid, v, false, window, cx);
                                 cx.notify();
-                            });
-                        }
-                    });
-                }
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && e.button == MouseButton::Left
+                        && entity.read(cx).dragging_slider.is_some()
+                    {
+                        entity.update(cx, |this, cx| {
+                            let Some((sid, _)) = this.dragging_slider.take() else {
+                                return;
+                            };
+                            if let Some(sm) = this.model.slider_mut(&sid) {
+                                let v = sm.value;
+                                this.fire_slider(&sid, v, true, window, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
             },
         )
         .absolute()
@@ -942,6 +1081,7 @@ impl Render for ContextMenu {
 
         let menu_box = div()
             .id(("pylon-context-menu", cx.entity_id().as_u64()))
+            .debug_selector(|| "context-menu".into())
             .track_focus(&self.focus_handle)
             .w(px(theme::MENU_WIDTH))
             .p(px(theme::MENU_PADDING))
@@ -1014,11 +1154,20 @@ impl Render for ContextMenu {
             }))
             .children(rows)
             .child(drag_capture);
+        let enters = if self.above { MENU_ABOVE } else { MENU };
+        let menu_box = appears(menu_box, "menu-appears", enters, Moves::Overlays);
+        let menu_box = menu_box.run(self.runs);
 
         let anchored_menu = match self.anchor {
             MenuAnchor::Point(pt) => anchored()
                 .anchor(Anchor::TopLeft)
                 .position(pt)
+                .snap_to_window_with_margin(px(8.0))
+                .child(menu_box),
+            MenuAnchor::Target(bounds) if self.above => anchored()
+                .anchor(Anchor::BottomLeft)
+                .attach(bounds, Anchor::TopLeft)
+                .offset(point(px(0.0), px(-4.0)))
                 .snap_to_window_with_margin(px(8.0))
                 .child(menu_box),
             MenuAnchor::Target(bounds) => anchored()
@@ -1038,7 +1187,7 @@ impl Render for ContextMenu {
             let sub_rows: Vec<_> = items
                 .iter()
                 .enumerate()
-                .map(|(ix, entry)| match entry {
+                .map(|(ix, entry)| match entry.plain() {
                     MenuEntry::Separator => div()
                         .w_full()
                         .h(px(1.0))
@@ -1060,9 +1209,11 @@ impl Render for ContextMenu {
                                 id,
                                 label,
                                 icon: *icon,
+                                icon_color: entry.own_color(),
                                 checked: *checked,
                                 danger: *danger,
                                 disabled: *disabled,
+                                why_off: entry.why_off(),
                                 shortcut: shortcut.as_deref(),
                                 highlighted: submenu_highlighted == Some(ix),
                                 is_submenu_item: true,
@@ -1091,6 +1242,8 @@ impl Render for ContextMenu {
                     cx.stop_propagation();
                 })
                 .children(sub_rows);
+            let panel = appears(panel, "submenu-appears", SUBMENU, Moves::Overlays);
+            let panel = panel.run(sub_ix as u64);
 
             Some(
                 anchored()
@@ -1245,5 +1398,247 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert!(!menu.read_with(cx, |m, _| m.is_open()));
         assert_eq!(actions.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_menu_opened_above_ends_over_its_target_however_many_items_it_has(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::size;
+        let (menu, cx) = cx.add_window_view(|_, cx| ContextMenu::new(cx));
+        cx.simulate_resize(size(px(1000.0), px(800.0)));
+        let target = |top: f32| Bounds::new(point(px(300.0), px(top)), size(px(40.0), px(30.0)));
+        let mut open = |target: Bounds<Pixels>, count: usize, above: bool| {
+            let entries: Vec<_> = (0..count)
+                .map(|i| MenuEntry::item(i.to_string(), "An item"))
+                .collect();
+            cx.update(|window, cx| {
+                menu.update(cx, |menu, cx| {
+                    if above {
+                        menu.open_above(target, None, entries, None, window, cx);
+                    } else {
+                        menu.open_at(MenuAnchor::Target(target), None, entries, None, window, cx);
+                    }
+                });
+            });
+            cx.run_until_parked();
+            cx.debug_bounds("context-menu").expect("it is drawn")
+        };
+        let low = target(740.0);
+        for count in [1, 9] {
+            let menu = open(low, count, true);
+            // The menu itself stands on a whole pixel.
+            let between = low.top() - menu.bottom();
+            assert!((between - px(4.0)).abs() <= px(0.5), "{between:?}");
+            assert_eq!(menu.left(), low.left());
+        }
+        // Without room above it opens below, and the next menu is not above for this one.
+        let high = target(20.0);
+        assert_eq!(open(high, 9, true).top(), high.bottom() + px(4.0));
+        let middle = target(300.0);
+        assert_eq!(open(middle, 9, false).top(), middle.bottom() + px(4.0));
+    }
+
+    #[test]
+    fn an_item_that_is_off_for_a_reason_keeps_it_and_cannot_be_chosen() {
+        let red = theme::danger();
+        let off = MenuEntry::item("one", "One").off_because(Some("Not now"));
+        assert_eq!(off.why_off(), Some("Not now"));
+        assert!(matches!(
+            off.plain(),
+            MenuEntry::Item { disabled: true, .. }
+        ));
+        for both in [
+            off.clone().icon_color(red),
+            (MenuEntry::item("one", "One").icon_color(red)).off_because(Some("Not now")),
+        ] {
+            assert_eq!(both.why_off(), Some("Not now"));
+            assert_eq!(both.own_color(), Some(red));
+            assert!(matches!(
+                both.plain(),
+                MenuEntry::Item { disabled: true, .. }
+            ));
+        }
+        let mut menu = ContextMenuModel::default();
+        menu.open(None, vec![off, MenuEntry::item("two", "Two")]);
+        assert_eq!(menu.activate().as_deref(), Some("two"));
+
+        let on = MenuEntry::item("one", "One").off_because(None::<String>);
+        assert!(on.is_focusable() && on.why_off().is_none());
+        let line = MenuEntry::Separator.off_because(Some("Not now"));
+        assert!(line.why_off().is_none());
+    }
+
+    #[gpui::test]
+    fn an_item_that_is_off_says_why_under_the_pointer_and_one_that_is_on_says_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (menu, cx) = cx.add_window_view(|_, cx| ContextMenu::new(cx));
+        cx.update(|window, cx| {
+            menu.update(cx, |menu, cx| {
+                let entries = vec![
+                    MenuEntry::item("off", "Off").off_because(Some("Not now")),
+                    MenuEntry::item("on", "On"),
+                ];
+                let at = MenuAnchor::Point(point(px(40.0), px(40.0)));
+                menu.open_at(at, None, entries, None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        for (item, says) in [("off", true), ("on", false)] {
+            let at = cx.debug_bounds(item).expect("the item").center();
+            cx.simulate_mouse_move(at, None, Default::default());
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("tooltip").is_some(), says, "{item}");
+        }
+    }
+
+    #[test]
+    fn an_item_whose_icon_has_a_colour_is_chosen_as_any_other() {
+        let red = theme::danger();
+        let colored = |id: &str| MenuEntry::item(id, id).icon_color(red);
+        let mut disabled = MenuEntry::item("no", "No");
+        if let MenuEntry::Item { disabled, .. } = &mut disabled {
+            *disabled = true;
+        }
+        let mut menu = ContextMenuModel::default();
+        let submenu = MenuEntry::Submenu {
+            id: "more".into(),
+            label: "More".into(),
+            icon: None,
+            disabled: false,
+            items: vec![colored("inner")],
+        };
+        let entries = vec![disabled.icon_color(red), colored("one"), submenu];
+        menu.open(None, entries.clone());
+        assert_eq!(menu.highlighted, Some(1));
+        assert_eq!(menu.activate().as_deref(), Some("one"));
+        menu.open(None, entries);
+        assert!(menu.move_next() && menu.open_current_submenu());
+        assert_eq!(menu.activate().as_deref(), Some("inner"));
+
+        assert_eq!(colored("one").own_color(), Some(red));
+        let again = colored("one").icon_color(theme::success());
+        assert_eq!(again.own_color(), Some(theme::success()));
+        assert!(matches!(again.plain(), MenuEntry::Item { id, .. } if id == "one"));
+        assert_eq!(MenuEntry::Separator.icon_color(red).own_color(), None);
+    }
+
+    #[gpui::test]
+    fn an_item_with_a_coloured_icon_is_drawn_in_a_menu(cx: &mut gpui::TestAppContext) {
+        let (menu, cx) = cx.add_window_view(|_, cx| ContextMenu::new(cx));
+        let mut height = |entry: MenuEntry| {
+            cx.update(|window, cx| {
+                menu.update(cx, |menu, cx| {
+                    let at = MenuAnchor::Point(point(px(20.0), px(20.0)));
+                    menu.open_at(at, None, vec![entry], None, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            let menu = cx.debug_bounds("context-menu").expect("it is drawn");
+            menu.size.height
+        };
+        let plain = height(MenuEntry::item("one", "One"));
+        let colored = height(MenuEntry::item("one", "One").icon_color(theme::danger()));
+        assert_eq!(plain, colored);
+        assert!(plain > px(20.0));
+    }
+
+    #[gpui::test]
+    fn a_slider_row_stays_inside_the_menu_with_its_widest_value(cx: &mut gpui::TestAppContext) {
+        let (menu, cx) = cx.add_window_view(|_, cx| ContextMenu::new(cx));
+        cx.update(|window, cx| {
+            menu.update(cx, |menu, cx| {
+                let at = MenuAnchor::Point(point(px(20.0), px(20.0)));
+                let volume = MenuEntry::Slider {
+                    id: "vol".into(),
+                    label: "User volume".into(),
+                    model: SliderModel::new(0.0, 200.0, 1.0, 200.0, 100.0),
+                    unit: "%".into(),
+                };
+                menu.open_at(at, None, vec![volume], None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let menu = cx.debug_bounds("context-menu").expect("it is drawn");
+        let track = cx.debug_bounds("context-menu-slider-track").unwrap();
+        let readout = cx.debug_bounds("context-menu-slider-readout").unwrap();
+        // Inside the frame of one pixel, the padding of the menu and that of the row.
+        let edge = menu.right() - px(1.0 + theme::MENU_PADDING + SLIDER_ROW_PADDING);
+        assert!(readout.right() <= edge, "{readout:?} past {edge:?}");
+        assert!(
+            track.right() <= readout.left(),
+            "{track:?} under {readout:?}"
+        );
+        // The thumb is placed by this width, so that at the end it is at the end of the track.
+        assert_eq!(track.size.width, px(SLIDER_TRACK_WIDTH));
+    }
+
+    #[gpui::test]
+    fn a_drag_on_a_slider_row_over_before_the_next_frame_is_followed_to_its_end(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{InputEvent as _, Modifiers};
+        let told = Rc::new(RefCell::new(Vec::<(f32, bool)>::new()));
+        let heard = told.clone();
+        let (menu, cx) = cx.add_window_view(|_, cx| {
+            ContextMenu::new(cx).on_slider(move |_, value, committed, _, _| {
+                heard.borrow_mut().push((value, committed))
+            })
+        });
+        cx.update(|window, cx| {
+            menu.update(cx, |menu, cx| {
+                let at = MenuAnchor::Point(point(px(20.0), px(20.0)));
+                let volume = MenuEntry::Slider {
+                    id: "vol".into(),
+                    label: "User volume".into(),
+                    model: SliderModel::new(0.0, 200.0, 1.0, 50.0, 100.0),
+                    unit: "%".into(),
+                };
+                menu.open_at(at, None, vec![volume], None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let track = cx.debug_bounds("context-menu-slider-track").unwrap();
+        let left = MouseButton::Left;
+        let moved = |x: Pixels, pressed_button| MouseMoveEvent {
+            position: point(x, track.center().y),
+            pressed_button,
+            modifiers: Modifiers::default(),
+        };
+        let past = track.right() + px(40.0);
+
+        // All in one update: the window draws nothing in between.
+        cx.update(|window, cx| {
+            let press = MouseDownEvent {
+                position: track.center(),
+                button: left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(press.to_platform_input(), cx);
+            window.dispatch_event(moved(past, Some(left)).to_platform_input(), cx);
+            let release = MouseUpEvent {
+                position: point(past, track.center().y),
+                button: left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            };
+            window.dispatch_event(release.to_platform_input(), cx);
+        });
+        assert_eq!(
+            told.borrow().last().copied(),
+            Some((200.0, true)),
+            "{told:?}"
+        );
+
+        // The pointer passing by afterwards moves nothing.
+        let count = told.borrow().len();
+        cx.run_until_parked();
+        cx.simulate_event(moved(track.left(), None));
+        assert_eq!(told.borrow().len(), count);
     }
 }

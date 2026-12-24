@@ -9,7 +9,7 @@ use pylon_call_api::{
     ClientCore, ClientEvent, ClientId, ClientInfo, Cue, Directory, EventLink, Presence,
     RemoteVideo, ShareState, SinkId, Snowflake, TileKey, VideoSource, VoiceInfo, WatchState,
 };
-use pylon_client_state::{Action, ClientModel, HostChange, Outcome};
+use pylon_client_state::{Action, ClientModel, HostChange, Outcome, StoredFiles};
 
 /// Test double implementing `ClientCore` that records every command sent to it.
 #[derive(Default)]
@@ -61,8 +61,11 @@ impl Harness {
     pub fn new() -> Self {
         let now = Instant::now();
         let unix_ms = 1_700_000_000_000;
+        let mut model = ClientModel::new_at(now, unix_ms);
+        // As the program does before the first event; the first title and tray go out with it.
+        model.load(StoredFiles::default(), now);
         Self {
-            model: ClientModel::new_at(now, unix_ms),
+            model,
             core: RecordingCore::new(),
             now,
             unix_ms,
@@ -207,6 +210,7 @@ pub fn voice_channel(ch: u64, name: &str) -> ChannelInfo {
         name: name.into(),
         kind: ChannelKind::Voice,
         participants: Vec::new(),
+        icon: None,
     }
 }
 
@@ -216,6 +220,7 @@ pub fn dm_channel(ch: u64, participants: &[u64]) -> ChannelInfo {
         name: String::new(),
         kind: ChannelKind::Direct,
         participants: participants.iter().copied().map(id).collect(),
+        icon: None,
     }
 }
 

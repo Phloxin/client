@@ -9,14 +9,17 @@ use gpui::{
     MouseButton, MouseDownEvent, Pixels, RenderImage, Subscription, Window, anchored, deferred,
     div, point, prelude::*, px,
 };
-use pylon_call_api::{CallQuality, ClientId};
-use pylon_client_state::{Action, Changed, ClientModel, ConnectionQuality, OpenMenu};
+use pylon_call_api::{CallQuality, ChannelId, ClientId};
+use pylon_client_state::{Action, Changed, ClientModel, ConnectionQuality, DebugAction, OpenMenu};
 use pylon_ui::{
-    Avatar, AvatarSize, Icon, icon, theme,
-    widgets::{ButtonVariant, IconButton},
+    Avatar, AvatarSize, Icon, emoji_text, icon,
+    motion::{MENU, Moves, appears},
+    theme,
+    widgets::{Button, ButtonSize, ButtonVariant, IconButton},
 };
 
 use crate::app::{ClientApp, ModelChanged};
+use crate::views::pane_layout::channel_picture;
 
 /// Shared handle allowing views to run against the live `ClientApp` in production and an isolated
 /// in-memory `ClientModel` + command recorder in simulated-input tests.
@@ -65,6 +68,24 @@ impl ViewApp {
             Self::Live(app) => app.read(cx).avatar_for_client(client),
             #[cfg(test)]
             Self::Test(store) => store.read(cx).avatars.get(client).cloned(),
+        }
+    }
+
+    /// A server channel's own icon, or the picture of the one other person in a direct chat.
+    pub(crate) fn channel_icon(&self, channel: &ChannelId, cx: &App) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Live(app) => channel_picture(app.read(cx), channel),
+            #[cfg(test)]
+            Self::Test(_) => None,
+        }
+    }
+
+    /// Asks for a picture and makes it our profile picture.
+    pub(crate) fn pick_avatar(&self, cx: &mut App) {
+        match self {
+            Self::Live(app) => app.update(cx, |app, cx| app.pick_avatar(cx)),
+            #[cfg(test)]
+            Self::Test(store) => store.update(cx, |store, _| store.asked_for_avatar = true),
         }
     }
 
@@ -179,6 +200,7 @@ impl Render for ConnectionPopoverView {
         let app_close_key = self.app.clone();
         let app_close_bg = self.app.clone();
         let app_close_bg_r = self.app.clone();
+        let app_info = self.app.clone();
 
         let listener_rows: Vec<_> = bar
             .e2ee
@@ -227,7 +249,7 @@ impl Render for ConnectionPopoverView {
                             div()
                                 .text_size(px(theme::TEXT_SM))
                                 .text_color(theme::text())
-                                .child(display),
+                                .child(emoji_text(display)),
                         )
                         .into_any_element()
                 }
@@ -236,6 +258,7 @@ impl Render for ConnectionPopoverView {
 
         let panel = div()
             .id("connection-popover-panel")
+            .debug_selector(|| "connection-popover".into())
             .track_focus(&self.focus_handle)
             .w(px(292.0))
             .p(px(theme::SPACE_3))
@@ -287,7 +310,10 @@ impl Render for ConnectionPopoverView {
                                         div()
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_3())
-                                            .child(format!("{} · {}", bar.label, bar.channel_name)),
+                                            .child(emoji_text(format!(
+                                                "{} · {}",
+                                                bar.label, bar.channel_name
+                                            ))),
                                     ),
                             ),
                     )
@@ -413,8 +439,24 @@ impl Render for ConnectionPopoverView {
                             .children(listener_rows)
                             .into_any_element()
                     }),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "connection-popover-info".into())
+                    .child(
+                        Button::new("connection-popover-info", "Connection Info")
+                            .icon(Icon::Activity)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Sm)
+                            .on_click(move |_, cx| {
+                                app_info.act(Action::CloseMenu, cx);
+                                let open = Action::Debug(DebugAction::OpenConnectionInfo);
+                                app_info.act(open, cx);
+                            }),
+                    ),
             );
 
+        let panel = appears(panel, "connection-appears", MENU, Moves::Overlays);
         let anchored_panel = match get_anchor(cx) {
             Some(bounds) => anchored()
                 .anchor(Anchor::BottomLeft)
@@ -495,7 +537,7 @@ pub(crate) mod test_store {
         ClientCommand, ClientEvent, ClientId, ClientInfo, Directory, Encryption, EventLink,
         NativeSettings, Presence, VoiceInfo,
     };
-    use pylon_client_state::{Action, ClientModel, HostChange};
+    use pylon_client_state::{Action, ClientModel, Outcome};
 
     use crate::app::ModelChanged;
 
@@ -505,6 +547,9 @@ pub(crate) mod test_store {
         pub(crate) commands: Vec<ClientCommand>,
         pub(crate) avatars: HashMap<ClientId, Arc<RenderImage>>,
         pub(crate) log_dir: PathBuf,
+        /// Everything the model handed back, whole and in order.
+        pub(crate) outcomes: Vec<Outcome>,
+        pub(crate) asked_for_avatar: bool,
     }
 
     impl EventEmitter<ModelChanged> for TestAppStore {}
@@ -517,35 +562,29 @@ pub(crate) mod test_store {
                 commands: Vec::new(),
                 avatars: HashMap::new(),
                 log_dir: PathBuf::from("/tmp/pylon-test-logs"),
+                outcomes: Vec::new(),
+                asked_for_avatar: false,
             }
+        }
+
+        fn take(&mut self, outcome: Outcome, cx: &mut Context<Self>) {
+            self.commands.extend(outcome.commands.clone());
+            if !outcome.changed.is_empty() {
+                cx.emit(ModelChanged(outcome.changed));
+            }
+            self.outcomes.push(outcome);
+            cx.notify();
         }
 
         pub(crate) fn act(&mut self, action: Action, cx: &mut Context<Self>) {
             self.actions.push(action.clone());
             let outcome = self.model.act(action, Instant::now());
-            self.commands.extend(outcome.commands);
-            if !outcome.changed.is_empty() {
-                cx.emit(ModelChanged(outcome.changed));
-            }
-            cx.notify();
+            self.take(outcome, cx);
         }
 
         pub(crate) fn event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
             let outcome = self.model.event(event, Instant::now());
-            self.commands.extend(outcome.commands);
-            if !outcome.changed.is_empty() {
-                cx.emit(ModelChanged(outcome.changed));
-            }
-            cx.notify();
-        }
-
-        pub(crate) fn host(&mut self, change: HostChange, cx: &mut Context<Self>) {
-            let outcome = self.model.host(change, Instant::now());
-            self.commands.extend(outcome.commands);
-            if !outcome.changed.is_empty() {
-                cx.emit(ModelChanged(outcome.changed));
-            }
-            cx.notify();
+            self.take(outcome, cx);
         }
 
         pub(crate) fn seed_in_call(&mut self, cx: &mut Context<Self>) {
@@ -627,18 +666,21 @@ pub(crate) mod test_store {
                         name: "General".into(),
                         kind: ChannelKind::Voice,
                         participants: Vec::new(),
+                        icon: None,
                     },
                     ChannelInfo {
                         id: games,
                         name: "Games".into(),
                         kind: ChannelKind::Voice,
                         participants: Vec::new(),
+                        icon: None,
                     },
                     ChannelInfo {
                         id: dm,
                         name: String::new(),
                         kind: ChannelKind::Direct,
                         participants: vec![me.clone(), mia.clone()],
+                        icon: None,
                     },
                 ],
                 clients,
@@ -739,5 +781,29 @@ mod tests {
         );
         cx.run_until_parked();
         assert!(store.read_with(cx, |s, _| s.model.ui.open_menu.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_popover_leads_to_the_connection_info_tab(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TestAppStore::new());
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.seed_in_call(cx);
+                s.act(Action::OpenMenu(OpenMenu::ConnectionPopover), cx);
+            });
+        });
+        let (_view, cx) = cx.add_window_view(|_window, cx| {
+            ConnectionPopoverView::with_view_app(ViewApp::Test(store.clone()), cx)
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("connection-popover-info").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        store.read_with(cx, |s, _| {
+            assert!(s.model.ui.open_menu.is_none());
+            let front = s.model.chat.layout.active_tab();
+            let info = pylon_client_state::chat::layout::Content::ConnectionInfo;
+            assert_eq!(front.map(|tab| &tab.content), Some(&info));
+        });
     }
 }

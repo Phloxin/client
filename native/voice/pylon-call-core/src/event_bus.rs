@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,12 +15,15 @@ use pylon_voice_signal::{
     CloseAction, CloseCode, Snowflake, Socket, StreamKey, classify_close,
     events::{
         self, CallRingEnded, Channel, Client, ClientBanned, ClientKicked, EventFrame, Identified,
-        PresenceStatus, PresenceUpdate, Ready, ReadyRing, ReadyStream, StreamEnded, StreamStarted,
-        StreamViewersUpdated, VoiceState, op,
+        PresenceStatus, PresenceUpdate, Ready, ReadyChat, ReadyRing, ReadyStream, StreamEnded,
+        StreamStarted, StreamViewersUpdated, VoiceState, op,
     },
 };
 use tokio::sync::{
-    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    mpsc::{
+        UnboundedReceiver, UnboundedSender, WeakUnboundedSender, error::SendError,
+        unbounded_channel,
+    },
     oneshot,
 };
 use tracing::{debug, info, warn};
@@ -79,6 +83,8 @@ pub struct BusSnapshot {
     pub voice_states: HashMap<Snowflake, VoiceState>,
     pub streams: HashMap<StreamKey, ReadyStream>,
     pub rings: HashMap<Snowflake, ReadyRing>,
+    /// What the last `Ready` held for chat, as it was then: no dispatch changes it.
+    pub chat: Arc<ReadyChat>,
 }
 
 impl BusSnapshot {
@@ -119,6 +125,7 @@ impl BusSnapshot {
                 .cloned()
                 .map(|r| (r.channel_id.clone(), r))
                 .collect(),
+            chat: Arc::default(),
         }
     }
 
@@ -294,20 +301,52 @@ pub struct EventBus {
 impl EventBus {
     /// Starts the persistent event bus task on the current Tokio runtime.
     pub fn start(tls: rustls::ClientConfig, session: AccountSession, config: BusConfig) -> Self {
+        Self::start_tapped(tls, session, config, None)
+    }
+
+    /// `start`, sending every event to `tap` too, in the same order and as it happens, whether
+    /// `recv` is called or not. A tap nobody listens to any more changes nothing.
+    pub fn start_tapped(
+        tls: rustls::ClientConfig,
+        session: AccountSession,
+        config: BusConfig,
+        tap: Option<UnboundedSender<BusEvent>>,
+    ) -> Self {
+        Self::start_watched(tls, session, config, tap, |_| Box::new(|_| {}))
+    }
+
+    /// `start_tapped` with a watch, made with the way back in, that sees each event before the tap
+    /// and before `recv`.
+    pub(crate) fn start_watched(
+        tls: rustls::ClientConfig,
+        session: AccountSession,
+        config: BusConfig,
+        tap: Option<UnboundedSender<BusEvent>>,
+        watch: impl FnOnce(BusIntake) -> BusWatch,
+    ) -> Self {
         let (orders, orders_rx) = unbounded_channel();
-        let (events_tx, events) = unbounded_channel();
+        let (events, events_rx) = unbounded_channel();
+        let watch = watch(BusIntake {
+            events: events.downgrade(),
+        });
+        let events_tx = EventsOut { events, tap, watch };
         tokio::spawn(run_bus(tls, session, config, orders_rx, events_tx));
-        Self { orders, events }
+        Self {
+            orders,
+            events: events_rx,
+        }
+    }
+
+    /// A handle that sends on the same socket and does not keep it open.
+    pub fn sender(&self) -> EventBusSender {
+        EventBusSender {
+            orders: self.orders.downgrade(),
+        }
     }
 
     /// Sends a JSON frame on the currently open event socket.
     pub async fn send(&mut self, text: String) -> Result<(), String> {
-        let (done, rx) = oneshot::channel();
-        if self.orders.send(BusOrder::Send(text, done)).is_err() {
-            return Err("event bus: stopped".into());
-        }
-        rx.await
-            .unwrap_or_else(|_| Err("event bus: stopped".into()))
+        send_order(&self.orders, text).await
     }
 
     /// Receives the next `BusEvent`. Cancel-safe.
@@ -338,6 +377,74 @@ impl EventBus {
         if self.orders.send(BusOrder::Close(wait, done)).is_ok() {
             let _ = rx.await;
         }
+    }
+}
+
+/// Sends frames on an `EventBus`'s socket from beside it, during a call too. Once the bus is closed
+/// or dropped every send fails.
+#[derive(Clone)]
+pub struct EventBusSender {
+    orders: WeakUnboundedSender<BusOrder>,
+}
+
+impl EventBusSender {
+    /// Sends a JSON frame on the currently open event socket. An error when it is not open: the
+    /// frame is not kept for the next one.
+    pub async fn send(&self, text: String) -> Result<(), String> {
+        match self.orders.upgrade() {
+            Some(orders) => send_order(&orders, text).await,
+            None => Err("event bus: stopped".into()),
+        }
+    }
+}
+
+async fn send_order(orders: &UnboundedSender<BusOrder>, text: String) -> Result<(), String> {
+    let (done, rx) = oneshot::channel();
+    if orders.send(BusOrder::Send(text, done)).is_err() {
+        return Err("event bus: stopped".into());
+    }
+    rx.await
+        .unwrap_or_else(|_| Err("event bus: stopped".into()))
+}
+
+/// Called with each event on the bus's own task; must return at once.
+pub(crate) type BusWatch = Box<dyn Fn(&BusEvent) + Send + Sync>;
+
+/// Puts dispatches the server did not send among those `EventBus::recv` gives. The tap does not get
+/// them.
+pub(crate) struct BusIntake {
+    events: WeakUnboundedSender<BusEvent>,
+}
+
+impl BusIntake {
+    pub fn dispatch(&self, event: &str, data: serde_json::Value) {
+        if let Some(events) = self.events.upgrade() {
+            let _ = events.send(BusEvent::Frame(EventFrame {
+                op: op::DISPATCH,
+                data,
+                nonce: None,
+                seq: None,
+                event: Some(event.into()),
+            }));
+        }
+    }
+}
+
+/// Where the bus tells its events.
+struct EventsOut {
+    events: UnboundedSender<BusEvent>,
+    tap: Option<UnboundedSender<BusEvent>>,
+    watch: BusWatch,
+}
+
+impl EventsOut {
+    /// An error once nobody holds the `EventBus`. The tap's end is not looked at.
+    fn send(&self, event: BusEvent) -> Result<(), SendError<BusEvent>> {
+        (self.watch)(&event);
+        if let Some(tap) = &self.tap {
+            let _ = tap.send(event.clone());
+        }
+        self.events.send(event)
     }
 }
 
@@ -415,7 +522,7 @@ async fn run_bus(
     session: AccountSession,
     config: BusConfig,
     mut orders: UnboundedReceiver<BusOrder>,
-    events_tx: UnboundedSender<BusEvent>,
+    events_tx: EventsOut,
 ) {
     let mut state = BusState::new();
 
@@ -575,7 +682,7 @@ async fn drive_connected(
     state: &mut BusState,
     config: &BusConfig,
     orders: &mut UnboundedReceiver<BusOrder>,
-    events_tx: &UnboundedSender<BusEvent>,
+    events_tx: &EventsOut,
 ) -> LoopAction {
     let mut identified = false;
     let mut awaiting_ready = false;
@@ -675,6 +782,13 @@ async fn drive_connected(
                                 Ok(ready) => {
                                     awaiting_ready = false;
                                     state.snapshot = BusSnapshot::from_ready(&ready);
+                                    match serde_json::from_value::<ReadyChat>(frame.data) {
+                                        Ok(chat) => state.snapshot.chat = Arc::new(chat),
+                                        // Calls need none of it.
+                                        Err(err) => {
+                                            warn!("the chat's part of Ready does not read: {err}");
+                                        }
+                                    }
                                     if events_tx.send(BusEvent::Ready {
                                         ready: Box::new(ready),
                                         was_resync,
@@ -715,7 +829,7 @@ fn handle_close(
     close: Option<(u16, String)>,
     state: &mut BusState,
     config: &BusConfig,
-    events_tx: &UnboundedSender<BusEvent>,
+    events_tx: &EventsOut,
 ) -> LoopAction {
     let code = close.as_ref().map(|(c, _)| *c);
     let class = classify_close(Socket::Events, code);
@@ -1413,5 +1527,205 @@ mod tests {
         );
         assert!(!snap.clients.contains_key(&bob));
         assert!(!snap.voice_states.contains_key(&bob));
+    }
+
+    /// A bus on a server that does with its sockets, one after another, what `serve` says.
+    async fn tapped_bus<F, Fut>(serve: F) -> (EventBus, UnboundedReceiver<BusEvent>)
+    where
+        F: FnOnce(tokio::net::TcpListener) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener));
+        let tls = net::tls_config();
+        let session = AccountSession::seeded_for_test(
+            &tls,
+            "http://127.0.0.1:1".into(),
+            "at-1".into(),
+            Some(wall_now_ms() + 900_000),
+            Some("rt-1".into()),
+            Some(wall_now_ms()),
+            AuthTiming::default(),
+        );
+        let (tap, tapped) = unbounded_channel();
+        let config = fast_config(format!("ws://{addr}/ws?v=1"));
+        (
+            EventBus::start_tapped(tls, session, config, Some(tap)),
+            tapped,
+        )
+    }
+
+    async fn identified(listener: &tokio::net::TcpListener, resumed: bool) -> net::Ws {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(MaybeTlsStream::Plain(stream)).await.unwrap();
+        let _ = ws.next().await;
+        say(
+            &mut ws,
+            json!({ "op": op::IDENTIFIED, "data": { "session_id": "5001", "resumed": resumed, "heartbeat_interval_ms": 10_000 } }),
+        )
+        .await;
+        ws
+    }
+
+    async fn say(ws: &mut net::Ws, frame: serde_json::Value) {
+        ws.send(Message::text(frame.to_string())).await.unwrap();
+    }
+
+    fn ready_with_chat() -> serde_json::Value {
+        json!({
+            "op": op::DISPATCH, "seq": 1, "event": "Ready",
+            "data": {
+                "clients": [{ "id": "1", "name": "alice", "about": "hi" }],
+                "voice_states": [],
+                "channels": [{ "id": "10", "name": "Lobby", "type": "voice", "last_message_id": "900" }],
+                "read_states": [{ "channel_id": "10", "last_acknowledged_message_id": "899" }]
+            }
+        })
+    }
+
+    async fn next_tapped(tapped: &mut UnboundedReceiver<BusEvent>) -> Option<BusEvent> {
+        tokio::time::timeout(Duration::from_secs(10), tapped.recv())
+            .await
+            .expect("the tap got nothing for 10 s")
+    }
+
+    #[tokio::test]
+    async fn the_tap_gets_every_event_in_order_while_nothing_reads_the_bus() {
+        let (mut bus, mut tapped) = tapped_bus(|listener| async move {
+            let mut first = identified(&listener, false).await;
+            say(&mut first, ready_with_chat()).await;
+            drop(first);
+            let mut second = identified(&listener, true).await;
+            say(
+                &mut second,
+                json!({ "op": op::ERROR, "nonce": "p-1", "data": { "op": 6, "code": "invalid_request", "message": "no" } }),
+            )
+            .await;
+            say(
+                &mut second,
+                json!({ "op": op::DISPATCH, "seq": 2, "event": "MessageCreated", "data": { "id": "901", "channel_id": "10" } }),
+            )
+            .await;
+            let _ = second.next().await;
+        })
+        .await;
+
+        fn name(event: &BusEvent) -> String {
+            match event {
+                BusEvent::Connected { resumed, .. } => format!("connected, resumed {resumed}"),
+                BusEvent::Ready { was_resync, .. } => format!("ready, resync {was_resync}"),
+                BusEvent::Reconnecting { attempt, .. } => format!("reconnecting {attempt}"),
+                BusEvent::Frame(frame) => format!("op {} {:?}", frame.op, frame.event),
+                other => format!("{other:?}"),
+            }
+        }
+        let expected = [
+            "connected, resumed false",
+            "ready, resync false",
+            "reconnecting 1",
+            "connected, resumed true",
+            "op 0 None",
+            "op 3 Some(\"MessageCreated\")",
+        ];
+        let mut got = Vec::new();
+        while got.len() < expected.len() {
+            let event = next_tapped(&mut tapped).await.unwrap();
+            if let BusEvent::Ready { snapshot, .. } = &event {
+                let lobby = Snowflake::from(10u64);
+                assert_eq!(snapshot.chat.channels[0].id, lobby);
+                assert_eq!(
+                    snapshot.chat.channels[0].last_message_id,
+                    Some(Snowflake::from(900u64))
+                );
+                assert_eq!(snapshot.chat.read_states[0].channel_id, lobby);
+                assert_eq!(snapshot.chat.clients[0].about.as_deref(), Some("hi"));
+            }
+            got.push(name(&event));
+        }
+        assert_eq!(got, expected);
+
+        // The bus kept all of them for whoever reads it later.
+        let mut kept = Vec::new();
+        while kept.len() < expected.len() {
+            kept.push(name(&next(&mut bus).await.unwrap()));
+        }
+        assert_eq!(kept, expected);
+
+        bus.close(Duration::from_millis(100)).await;
+        assert!(next_tapped(&mut tapped).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_tap_nobody_listens_to_leaves_the_bus_running() {
+        let (mut bus, tapped) = tapped_bus(|listener| async move {
+            let mut ws = identified(&listener, false).await;
+            say(&mut ws, ready_with_chat()).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        drop(tapped);
+        assert!(matches!(
+            next(&mut bus).await,
+            Some(BusEvent::Connected { .. })
+        ));
+        assert!(matches!(next(&mut bus).await, Some(BusEvent::Ready { .. })));
+        bus.close(Duration::from_millis(100)).await;
+    }
+
+    /// Read states that do not read are the chat's loss: the bus connects as it did without them.
+    #[tokio::test]
+    async fn a_ready_whose_chat_part_does_not_read_still_connects() {
+        let (mut bus, _tapped) = tapped_bus(|listener| async move {
+            let mut ws = identified(&listener, false).await;
+            let mut ready = ready_with_chat();
+            ready["data"]["read_states"] = json!("none");
+            say(&mut ws, ready).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        assert!(matches!(
+            next(&mut bus).await,
+            Some(BusEvent::Connected { .. })
+        ));
+        let Some(BusEvent::Ready { snapshot, .. }) = next(&mut bus).await else {
+            panic!("no Ready");
+        };
+        assert_eq!(snapshot.channels.len(), 1);
+        assert_eq!(*snapshot.chat, ReadyChat::default());
+        bus.close(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn a_sender_sends_from_beside_the_bus_and_does_not_keep_it_alive() {
+        let (heard, mut hears) = unbounded_channel();
+        let (mut bus, mut tapped) = tapped_bus(|listener| async move {
+            let mut ws = identified(&listener, false).await;
+            say(&mut ws, ready_with_chat()).await;
+            while let Some(Ok(message)) = ws.next().await {
+                let _ = heard.send(message);
+            }
+        })
+        .await;
+        let sender = bus.sender();
+        assert!(matches!(
+            next(&mut bus).await,
+            Some(BusEvent::Connected { .. })
+        ));
+        let frame = events::update_presence(Some(PresenceStatus::Away), None, None, "p-1");
+        sender.clone().send(frame.clone()).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(10), hears.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.into_text().unwrap().as_str(), frame);
+
+        // Dropped without a close, the bus ends although a sender is left.
+        drop(bus);
+        while next_tapped(&mut tapped).await.is_some() {}
+        assert_eq!(
+            sender.send(frame).await,
+            Err("event bus: stopped".to_string())
+        );
     }
 }

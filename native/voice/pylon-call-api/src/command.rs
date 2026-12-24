@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AudioLevel, AudioSettings, ChannelId, ClientId, InterfaceSettings, KeySettings, Secret,
-    ShareOptions, ShareRequest, SoundSettings, TileKey, VideoSettings, ViewRole,
+    AppShortcutSettings, AppearanceSettings, AudioLevel, AudioSettings, ChannelId, ChatSettings,
+    ClientId, GeneralSettings, InterfaceSettings, KeySettings, MotionSettings,
+    NotificationSettings, PlayerSettings, Secret, ShareOptions, ShareRequest, SoundSettings,
+    TileKey, VideoSettings, ViewRole, WindowBounds,
 };
 
 #[derive(Debug, Clone)]
@@ -75,8 +77,26 @@ pub enum ClientCommand {
     SetSounds(SoundSettings),
     /// A whole section; the core applies what differs.
     SetInterface(InterfaceSettings),
+    /// A whole section.
+    SetChat(ChatSettings),
+    /// A whole section.
+    SetMotion(MotionSettings),
+    /// A whole section.
+    SetAppearance(AppearanceSettings),
+    /// A whole section.
+    SetPlayer(PlayerSettings),
+    /// A whole section.
+    SetGeneral(GeneralSettings),
+    /// A whole section. Another sound pack is what the next cue plays from, in a call too.
+    SetNotifications(NotificationSettings),
+    /// A whole section.
+    SetShortcuts(Box<AppShortcutSettings>),
+    /// `None` forgets where the window was.
+    SetWindowBounds(Option<WindowBounds>),
     /// `MicLevel` events while on: from the call, or from a microphone opened for it.
     SetLevelMeter(bool),
+    /// `DebugStats` events while on: what each stream of the call is doing.
+    SetDebugStats(bool),
     SetMicTest(bool),
     PlayCue(Cue),
 
@@ -105,8 +125,9 @@ pub struct ResumeCall {
     pub watched: Vec<TileKey>,
 }
 
-/// The sounds the client plays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The sounds the client plays, and the rows its notification settings are kept by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Cue {
     ChannelSwitched,
     TakenOut,
@@ -126,4 +147,24 @@ pub enum Cue {
     Connected,
     Disconnected,
     ConnectionLost,
+    /// Somebody else's message in a chat that is on screen.
+    MessageReceived,
+    MessageSent,
+    Poked,
+    AwayOn,
+    AwayOff,
+    ChannelCreated,
+    ChannelEdited,
+    ChannelDeleted,
+    /// The voice channel we are in was edited by somebody else.
+    YourChannelEdited,
+    YouKickedServer,
+    YouWereBanned,
+    /// Somebody was taken out of the voice channel we are in.
+    SomeoneKickedChannel,
+    SomeoneKickedServer,
+    SomeoneBanned,
+    Error,
+    InsufficientPermissions,
+    ChannelMoved,
 }

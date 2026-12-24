@@ -1,11 +1,32 @@
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
     App, CursorStyle, ElementId, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, RenderOnce, SharedString, Styled, Window, div, prelude::*, px,
+    MouseDownEvent, ParentElement, RenderOnce, Rgba, SharedString, Styled, Window, div, prelude::*,
+    px,
 };
 
+use crate::motion::{Curve, EASE, Lit, Moves, Pace, swung};
 use crate::theme;
+
+/// How the knob goes to the other side, a little beyond it at first, and how the colours follow.
+const KNOB: Pace = Pace::Curve(Duration::from_millis(180), Curve(0.2, 0.9, 0.3, 1.2));
+const COLORS: Pace = Pace::Curve(Duration::from_millis(180), EASE);
+
+/// The colour `t` of the way from one to another. Each is weighed by its opacity, as CSS does it.
+fn mixed(from: Rgba, to: Rgba, t: f32) -> Rgba {
+    let a = from.a + (to.a - from.a) * t;
+    let part = |from_part: f32, to_part: f32| {
+        let weighed = from_part * from.a + (to_part * to.a - from_part * from.a) * t;
+        if a > 0.0 { weighed / a } else { 0.0 }
+    };
+    Rgba {
+        r: part(from.r, to.r),
+        g: part(from.g, to.g),
+        b: part(from.b, to.b),
+        a,
+    }
+}
 
 /// Plain-Rust model for a binary switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,33 +128,37 @@ impl RenderOnce for Toggle {
             .unwrap_or_else(|| state.read(cx).focus_handle.clone());
         let focused = !self.disabled && focus_handle.is_focused(window);
 
+        let on = if self.checked { 1.0 } else { 0.0 };
+        let mut follows = |what: &'static str, pace| {
+            let id = (self.id.clone(), what);
+            swung(id, on, pace, Moves::Always, window, cx)
+        };
+        let (knob, lit) = (follows("knob", KNOB), follows("colors", COLORS));
+
         let track_bg = if self.disabled {
             theme::surface()
-        } else if self.checked {
-            theme::primary()
         } else {
-            theme::surface()
+            mixed(theme::surface(), theme::primary(), lit)
         };
 
         let track_border = if focused {
             theme::focus_ring()
-        } else if self.checked && !self.disabled {
-            theme::primary()
-        } else {
+        } else if self.disabled {
             theme::border_light()
+        } else {
+            mixed(theme::border_light(), theme::primary(), lit)
         };
 
         let knob_bg = if self.disabled {
             theme::text_muted()
-        } else if self.checked {
-            theme::on_primary()
         } else {
-            theme::text_2()
+            mixed(theme::text_2(), theme::on_primary(), lit)
         };
 
-        let knob_left = if self.checked { px(20.0) } else { px(2.0) };
+        let knob_left = px(2.0 + 18.0 * knob);
 
         let track = div()
+            .debug_selector(|| "toggle-switch".into())
             .relative()
             .flex_none()
             .w(px(theme::TOGGLE_WIDTH))
@@ -144,6 +169,7 @@ impl RenderOnce for Toggle {
             .border_color(track_border)
             .child(
                 div()
+                    .debug_selector(|| "toggle-knob".into())
                     .absolute()
                     .top(px(2.0))
                     .left(knob_left)
@@ -165,7 +191,8 @@ impl RenderOnce for Toggle {
             });
 
         if self.label.is_some() || self.description.is_some() {
-            let mut text_col = div().flex().flex_col().gap(px(2.0));
+            // As wide as the switch leaves room for, so that long words wrap instead of pushing it out.
+            let mut text_col = div().flex_auto().min_w_0().flex().flex_col().gap(px(2.0));
             if let Some(lbl) = self.label {
                 text_col = text_col.child(
                     div()
@@ -406,11 +433,29 @@ impl RenderOnce for SegmentedChoice {
             .unwrap_or_else(|| state.read(cx).focus_handle.clone());
         let focused = !self.disabled && focus_handle.is_focused(window);
 
+        let lit = Lit::new(
+            (self.id.clone(), "lit"),
+            self.options.len(),
+            Some(self.selected),
+            window,
+            cx,
+        );
+
         let mut bar = div()
             .id(self.id)
+            .relative()
+            .child(lit.bar())
+            .children(lit.field().map(|field| {
+                field
+                    .top(px(3.0))
+                    .h(px(26.0))
+                    .rounded(px(7.0))
+                    .bg(theme::surface())
+                    .shadow(theme::shadow_1())
+            }))
             .p(px(3.0))
             .rounded(px(theme::RADIUS_LG))
-            .bg(gpui::rgba(0x0a0d10cc))
+            .bg(theme::ground(theme::Ground::Choice))
             .border_1()
             .border_color(if focused {
                 theme::focus_ring()
@@ -442,7 +487,8 @@ impl RenderOnce for SegmentedChoice {
         for (ix, opt) in self.options.iter().enumerate() {
             let is_selected = ix == self.selected;
             let item_disabled = self.disabled || opt.disabled;
-            let bg = if is_selected {
+            let is_lit = lit.is_on(ix);
+            let bg = if is_lit {
                 theme::surface()
             } else {
                 gpui::rgba(0x00000000)
@@ -461,9 +507,8 @@ impl RenderOnce for SegmentedChoice {
                 .h(px(26.0))
                 .rounded(px(7.0))
                 .bg(bg)
-                .when(is_selected && !item_disabled, |el| {
-                    el.shadow(theme::shadow_1())
-                })
+                .relative()
+                .when(is_lit && !item_disabled, |el| el.shadow(theme::shadow_1()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -479,6 +524,7 @@ impl RenderOnce for SegmentedChoice {
                 } else {
                     CursorStyle::PointingHand
                 })
+                .child(lit.segment(ix))
                 .child(opt.label.clone());
 
             if !item_disabled {
@@ -616,5 +662,46 @@ mod tests {
         assert_eq!(view.read_with(cx, |v, _| v.selected), 2);
         cx.simulate_keystrokes("left");
         assert_eq!(view.read_with(cx, |v, _| v.selected), 1);
+    }
+
+    struct Described(bool);
+
+    impl Render for Described {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let this = cx.entity();
+            let toggle = Toggle::new("described", self.0)
+                .label("A label")
+                .description("words ".repeat(40))
+                .on_change(move |on, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.0 = on;
+                        cx.notify();
+                    });
+                });
+            let room = div()
+                .debug_selector(|| "room".into())
+                .w(px(300.0))
+                .child(toggle);
+            div().size_full().flex().flex_col().child(room)
+        }
+    }
+
+    #[gpui::test]
+    fn a_long_description_wraps_beside_the_switch_and_all_its_rows_are_clickable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| Described(false));
+        cx.run_until_parked();
+        let bounds = |cx: &mut gpui::VisualTestContext, of: &'static str| {
+            cx.debug_bounds(of).expect("it is drawn")
+        };
+        let (room, switch) = (bounds(cx, "room"), bounds(cx, "toggle-switch"));
+        assert_eq!(switch.right(), room.right());
+        assert_eq!(switch.size.width, px(theme::TOGGLE_WIDTH));
+        // 240 letters, of which no 40 fit beside the switch.
+        assert!(room.size.height > px(6.0 * theme::TEXT_SM));
+        let last_row = point(room.left() + px(5.0), room.bottom() - px(5.0));
+        cx.simulate_click(last_row, Default::default());
+        assert!(view.read_with(cx, |view, _| view.0));
     }
 }

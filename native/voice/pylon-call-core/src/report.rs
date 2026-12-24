@@ -27,7 +27,11 @@ use tracing::{info, warn};
 use pylon_voice_audio::{CallbackCounts, Feeder, FeederCounts, Report};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::emit;
+use crate::{
+    debug_stats::DebugNews,
+    emit,
+    session::{SessionEvent, SessionEventSink},
+};
 
 /// How often each sink's line is printed.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -359,6 +363,7 @@ impl Dumps {
 /// The reporter's thread and what feeds it besides the packets.
 pub struct Reporter {
     control: Sender<Control>,
+    debug: Sender<Option<SessionEventSink>>,
     talking: Option<UnboundedReceiver<(u64, bool)>>,
     thread: Option<JoinHandle<Option<Feeder>>>,
 }
@@ -378,6 +383,7 @@ impl Reporter {
         stream_overrides: HashMap<u64, (f32, bool)>,
     ) -> Result<Self, String> {
         let (control, controls) = mpsc::channel();
+        let (debug, debug_asks) = mpsc::channel();
         let (talking_tx, talking_rx) = unbounded_channel();
         let dumps = dump.map(|dir| Dumps {
             dir,
@@ -394,11 +400,13 @@ impl Reporter {
                     peer_overrides,
                     stream_overrides,
                     talking_tx,
+                    debug_asks,
                 )
             })
             .map_err(|error| format!("report thread: {error}"))?;
         Ok(Self {
             control,
+            debug,
             talking: Some(talking_rx),
             thread: Some(thread),
         })
@@ -448,6 +456,12 @@ impl Reporter {
 
     pub fn set_stream_bus(&self, gain: f32, ramp: Duration) {
         let _ = self.control.send(Control::StreamBus { gain, ramp });
+    }
+
+    /// Where each stream's playout figures go besides the lines, from the next second on. `None`:
+    /// nowhere.
+    pub fn set_debug(&self, sink: Option<SessionEventSink>) {
+        let _ = self.debug.send(sink);
     }
 
     /// Waits for the thread, which ends once the receiving session is closed, and hands back the
@@ -519,6 +533,7 @@ fn collect_feeder(
     feeder: &mut Option<Feeder>,
     tallies: &[Tally],
     talking_tx: &UnboundedSender<(u64, bool)>,
+    debug: Option<&SessionEventSink>,
 ) {
     let Some(feeder) = feeder else {
         return;
@@ -526,6 +541,10 @@ fn collect_feeder(
     for report in feeder.collect() {
         match report {
             Report::Stream { sink, stats } => {
+                if let Some(tell) = debug {
+                    let played = DebugNews::Played(SinkId(sink), Box::new(stats));
+                    tell(SessionEvent::Debug(played));
+                }
                 let info = tallies.iter().find(|t| t.info.sink.0 == sink);
                 emit(playout_line(info.map(|t| &t.info), sink, &stats));
             }
@@ -537,6 +556,7 @@ fn collect_feeder(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     packets: Receiver<ReceivedAudio>,
     controls: Receiver<Control>,
@@ -545,7 +565,9 @@ fn run(
     mut peer_overrides: HashMap<u64, (f32, bool)>,
     mut stream_overrides: HashMap<u64, (f32, bool)>,
     talking_tx: UnboundedSender<(u64, bool)>,
+    debug_asks: Receiver<Option<SessionEventSink>>,
 ) -> Option<Feeder> {
+    let mut debug: Option<SessionEventSink> = None;
     let mut tallies: Vec<Tally> = Vec::new();
     let now = Instant::now();
     let mut next_report = now + REPORT_INTERVAL;
@@ -560,7 +582,7 @@ fn run(
         );
         let now = Instant::now();
         if now >= next_talk_poll {
-            collect_feeder(&mut feeder, &tallies, &talking_tx);
+            collect_feeder(&mut feeder, &tallies, &talking_tx, debug.as_ref());
             next_talk_poll = crate::timers::next_report(next_talk_poll, now, TALK_POLL_INTERVAL);
         }
         if now >= next_report {
@@ -570,7 +592,11 @@ fn run(
             if let Some(dumps) = &mut dumps {
                 dumps.flush();
             }
-            collect_feeder(&mut feeder, &tallies, &talking_tx);
+            collect_feeder(&mut feeder, &tallies, &talking_tx, debug.as_ref());
+            // Asked once a second, not with every packet.
+            if let Some(asked) = debug_asks.try_iter().last() {
+                debug = asked;
+            }
             next_report = crate::timers::next_report(next_report, now, REPORT_INTERVAL);
         }
         let next_wake = next_report.min(next_talk_poll);
@@ -963,5 +989,45 @@ mod tests {
         reporter.remove(SinkId(3));
         drop(packets_tx);
         reporter.finish();
+    }
+
+    #[test]
+    fn playout_figures_go_to_the_debug_views_only_while_asked_for() {
+        let (feeder, mut side) = pylon_voice_audio::playback(
+            pylon_voice_audio::PlayoutConfig::default(),
+            1.0,
+            HashMap::new(),
+        );
+        side.output_state()
+            .note(&pylon_voice_audio::StreamEvent::Opened {
+                device_id: "test".into(),
+            });
+        let mut feeder = Some(feeder);
+        feeder.as_mut().unwrap().add(3, 7).unwrap();
+        let (talking, _talking_rx) = unbounded_channel();
+        let (told, heard) = mpsc::channel();
+        let sink: SessionEventSink = std::sync::Arc::new(move |event| {
+            let _ = told.send(event);
+        });
+        // The stream is made now that the output runs.
+        collect_feeder(&mut feeder, &[], &talking, None);
+        let start = Instant::now();
+        let mut out = vec![0f32; 2 * 480];
+        let mut pulls = 0u32;
+        // Three seconds of playback, of which it is asked for in the middle one.
+        for (second, asked) in [None, Some(&sink), None].into_iter().enumerate() {
+            for _ in 0..100 {
+                let now = start + Duration::from_millis(10) * pulls;
+                side.pull(&mut out, now + Duration::from_millis(20), now);
+                pulls += 1;
+            }
+            collect_feeder(&mut feeder, &[], &talking, asked);
+            let played: Vec<SessionEvent> = heard.try_iter().collect();
+            assert_eq!(played.len(), usize::from(second == 1), "second {second}");
+            assert!(played.iter().all(|event| matches!(
+                event,
+                SessionEvent::Debug(DebugNews::Played(SinkId(3), _))
+            )));
+        }
     }
 }

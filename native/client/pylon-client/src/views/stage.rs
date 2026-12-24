@@ -21,23 +21,35 @@ use gpui::{
 use pylon_call_api::{AudioLevel, CallPhase, ClientId, ShareState, TileKey, VideoSource};
 use pylon_client_state::{
     Action, Changed, ClientModel, FocusResolution, OpenMenu, StageTile, StreamPartition,
-    TileVisualState,
-    stream_view::{GRID_GAP, layout_uniform_tiles},
+    TileVisualState, stream_view::Zoom,
 };
 use pylon_ui::{
-    Avatar, AvatarSize, Icon, icon, theme,
+    Avatar, AvatarSize, Icon, emoji_text, icon,
+    motion::Glide,
+    theme,
     widgets::{
         Button, ButtonSize, ButtonVariant, IconButton, PylonTooltipExt, Slider, SliderModel,
         SliderStyle,
     },
 };
-use pylon_video_layer::{ScaleFit, TileId, VideoLayerHandle};
+use pylon_video_layer::{ScaleFit, TileId};
 
 use crate::{
     app::{ClientApp, ModelChanged},
-    stage_hole::StageHoles,
-    views::tile::{ActionSink, TileRenderSpec, render_tile},
+    stage_hole::{Pictures, StageHoles},
+    views::{
+        connection::ViewApp,
+        tile::{ActionSink, TileRenderSpec, fade, render_tile},
+    },
 };
+
+mod glide;
+mod theatre;
+mod zoom;
+
+use glide::{Arrangement, TileGlide};
+use theatre::TheatreView;
+use zoom::{ZoomInput, ZoomTile, part_of};
 
 /// Minimum interval between redundant `StagePointerMoved` actions while chrome is already visible.
 const POINTER_MOVE_THROTTLE: Duration = Duration::from_millis(250);
@@ -60,6 +72,9 @@ struct StageSnapshot {
     share_starting: bool,
     camera_starting: bool,
     is_fullscreen: bool,
+    theatre: bool,
+    /// How far the focused stream is zoomed in; none where it cannot be.
+    zoom: Option<Zoom>,
     tiles: Vec<StageTile>,
     focus: FocusResolution,
     partition: StreamPartition,
@@ -72,7 +87,7 @@ struct StageSnapshot {
     viewers_for_popover: Option<(TileKey, Vec<ViewerEntry>)>,
     tile_ids: BTreeMap<TileKey, TileId>,
     avatars: BTreeMap<ClientId, ArcImage>,
-    layer: Option<VideoLayerHandle>,
+    layer: Option<Rc<dyn Pictures>>,
 }
 
 fn resolve_viewers(
@@ -127,7 +142,7 @@ fn snapshot_from_model(
     now: Instant,
     tile_id_lookup: impl Fn(&TileKey) -> Option<TileId>,
     avatar_lookup: impl Fn(&ClientId) -> Option<ArcImage>,
-    layer: Option<VideoLayerHandle>,
+    layer: Option<Rc<dyn Pictures>>,
 ) -> StageSnapshot {
     let tiles = model.stage_tiles(now);
     let focus = model.focus_resolution();
@@ -178,6 +193,8 @@ fn snapshot_from_model(
         share_starting: matches!(model.core.share, ShareState::Starting),
         camera_starting: matches!(model.core.camera, ShareState::Starting),
         is_fullscreen,
+        theatre: model.ui.theatre,
+        zoom: model.can_zoom().then(|| model.stage_zoom()),
         tiles,
         focus,
         partition,
@@ -202,7 +219,9 @@ struct StageInner {
     mute_focus: FocusHandle,
     chevron_focus: FocusHandle,
     fullscreen_focus: FocusHandle,
+    theatre_focus: FocusHandle,
     viewer_badge_focus: FocusHandle,
+    zoom_input: ZoomInput,
     volume_slider: Entity<Slider>,
     volume_client: Rc<RefCell<Option<ClientId>>>,
     last_model_audio: Option<(ClientId, AudioLevel)>,
@@ -210,6 +229,9 @@ struct StageInner {
     last_pointer_move_at: Option<Instant>,
     viewer_badge_bounds: Rc<Cell<Bounds<Pixels>>>,
     controls_focused: bool,
+    /// The controls on their way in or out, and the button of the strip, which stays longer.
+    chrome: Glide,
+    chevron: Glide,
     on_action: ActionSink,
 }
 
@@ -277,7 +299,9 @@ impl StageInner {
             mute_focus: cx.focus_handle(),
             chevron_focus: cx.focus_handle(),
             fullscreen_focus: cx.focus_handle(),
+            theatre_focus: cx.focus_handle(),
             viewer_badge_focus: cx.focus_handle(),
+            zoom_input: ZoomInput::default(),
             volume_slider,
             volume_client,
             last_model_audio: None,
@@ -285,6 +309,8 @@ impl StageInner {
             last_pointer_move_at: None,
             viewer_badge_bounds: Rc::new(Cell::new(Bounds::default())),
             controls_focused: false,
+            chrome: Glide::resting(0.0),
+            chevron: Glide::resting(0.0),
             on_action,
         }
     }
@@ -322,6 +348,7 @@ impl StageInner {
             || self.mute_focus.is_focused(window)
             || self.chevron_focus.is_focused(window)
             || self.fullscreen_focus.is_focused(window)
+            || self.theatre_focus.is_focused(window)
             || self.viewer_badge_focus.is_focused(window);
         if any_focused != self.controls_focused {
             self.controls_focused = any_focused;
@@ -369,6 +396,10 @@ impl StageInner {
             }
         }
         self.holes.retain_laid_out(&active_hole_ids);
+        let zoomed = snap.zoom.filter(|zoom| !zoom.is_none());
+        let focused_id = snap.focus.focused.as_ref();
+        let focused_id = focused_id.and_then(|key| snap.tile_ids.get(key)).copied();
+        self.holes.zoom(focused_id.zip(zoomed.map(part_of)));
 
         if !snap.in_call {
             return div()
@@ -467,17 +498,33 @@ impl StageInner {
                 Some(OpenMenu::TileMenu(_) | OpenMenu::ViewerList(_))
             );
 
+        // Without the controls the button stays where the strip is folded away, so that its tiles are
+        // found again; not in fullscreen.
+        let chevron_visible = chrome_visible || (snap.strip_collapsed && !snap.is_fullscreen);
+        let (chrome, chrome_fades) = fade(&mut self.chrome, chrome_visible, cx);
+        let (chevron, chevron_fades) = fade(&mut self.chevron, chevron_visible, cx);
+        if chrome_fades || chevron_fades {
+            window.request_animation_frame();
+        }
+        // What comes is there from its first frame on, and what goes until its last.
+        let chrome = (chrome_visible || chrome_fades).then_some(chrome);
+        let chevron = (chevron_visible || chevron_fades).then_some(chevron);
+
+        let arrangement = Arrangement {
+            focused: snap.focus.focused.clone(),
+            main: snap.partition.main.clone(),
+            strip: snap.partition.strip.clone(),
+            collapsed: snap.strip_collapsed,
+        };
+        let glide = TileGlide::new(arrangement, &self.holes, window, cx);
+
         let tile_by_key = |k: &TileKey| snap.tiles.iter().find(|t| &t.key == k);
-        let area = self.holes.area();
         let has_strip_tiles = !snap.partition.strip.is_empty();
         let show_strip = has_strip_tiles && !snap.strip_collapsed;
-        let strip_h = if show_strip {
-            theme::STRIP_TILE_HEIGHT + theme::SPACE_3
-        } else {
-            0.0
-        };
         let stage_pad = if snap.is_fullscreen {
             0.0
+        } else if snap.theatre {
+            theme::SPACE_3
         } else {
             theme::STAGE_PADDING
         };
@@ -495,71 +542,65 @@ impl StageInner {
                 div()
                     .flex_1()
                     .size_full()
-                    .child(render_tile(
-                        TileRenderSpec {
-                            tile,
-                            tile_id: tid,
-                            z_order: z,
-                            fit: ScaleFit::Contain,
-                            is_strip: false,
-                            is_focused,
-                            is_fullscreen: snap.is_fullscreen,
-                            chrome_visible,
-                            focus_handle: fh,
-                            layer: snap.layer.clone(),
-                            avatar,
-                            holes: &self.holes,
-                            on_action: Rc::clone(&self.on_action),
-                        },
-                        window,
+                    .child(glide.tile(
+                        key,
+                        render_tile(
+                            TileRenderSpec {
+                                tile,
+                                tile_id: tid,
+                                z_order: z,
+                                fit: ScaleFit::Contain,
+                                is_strip: false,
+                                is_focused,
+                                is_fullscreen: snap.is_fullscreen,
+                                chrome,
+                                focus_handle: fh,
+                                layer: snap.layer.clone(),
+                                avatar,
+                                holes: &self.holes,
+                                on_action: Rc::clone(&self.on_action),
+                            },
+                            window,
+                            cx,
+                        ),
                     ))
                     .into_any_element()
             } else {
                 div().flex_1().into_any_element()
             }
         } else {
-            let (avail_w, avail_h) = match area {
-                Some(b) => (
-                    (f32::from(b.size.width) - 2.0 * stage_pad).max(64.0),
-                    (f32::from(b.size.height) - 2.0 * stage_pad - strip_h).max(64.0),
-                ),
-                None => (960.0, 540.0),
-            };
-            let grid = layout_uniform_tiles(avail_w, avail_h, snap.partition.main.len(), GRID_GAP);
+            let count = snap.partition.main.len();
             let mut grid_children = Vec::new();
             for (idx, key) in snap.partition.main.iter().enumerate() {
-                if let (Some(tile), Some(pos)) = (tile_by_key(key), grid.positions.get(idx)) {
+                if let Some(tile) = tile_by_key(key) {
                     let tid = snap.tile_ids.get(key).copied();
                     let avatar = snap.avatars.get(&tile.key.client).cloned();
                     let fh = self.focus_handle_for(key, cx);
                     let z = z_order;
                     z_order += 1;
-                    grid_children.push(
-                        div()
-                            .absolute()
-                            .left(px(pos.left))
-                            .top(px(pos.top))
-                            .w(px(grid.tile_width))
-                            .h(px(grid.tile_height))
-                            .child(render_tile(
-                                TileRenderSpec {
-                                    tile,
-                                    tile_id: tid,
-                                    z_order: z,
-                                    fit: ScaleFit::Contain,
-                                    is_strip: false,
-                                    is_focused: false,
-                                    is_fullscreen: snap.is_fullscreen,
-                                    chrome_visible,
-                                    focus_handle: fh,
-                                    layer: snap.layer.clone(),
-                                    avatar,
-                                    holes: &self.holes,
-                                    on_action: Rc::clone(&self.on_action),
-                                },
-                                window,
-                            )),
-                    );
+                    grid_children.push(glide.tile_in_grid(
+                        key,
+                        (idx, count),
+                        render_tile(
+                            TileRenderSpec {
+                                tile,
+                                tile_id: tid,
+                                z_order: z,
+                                fit: ScaleFit::Contain,
+                                is_strip: false,
+                                is_focused: false,
+                                is_fullscreen: snap.is_fullscreen,
+                                chrome,
+                                focus_handle: fh,
+                                layer: snap.layer.clone(),
+                                avatar,
+                                holes: &self.holes,
+                                on_action: Rc::clone(&self.on_action),
+                            },
+                            window,
+                            cx,
+                        ),
+                    ));
                 }
             }
             div()
@@ -584,23 +625,27 @@ impl StageInner {
                             .flex_none()
                             .w(px(theme::STRIP_TILE_WIDTH))
                             .h(px(theme::STRIP_TILE_HEIGHT))
-                            .child(render_tile(
-                                TileRenderSpec {
-                                    tile,
-                                    tile_id: tid,
-                                    z_order: z,
-                                    fit: ScaleFit::Cover,
-                                    is_strip: true,
-                                    is_focused: false,
-                                    is_fullscreen: snap.is_fullscreen,
-                                    chrome_visible,
-                                    focus_handle: fh,
-                                    layer: snap.layer.clone(),
-                                    avatar,
-                                    holes: &self.holes,
-                                    on_action: Rc::clone(&self.on_action),
-                                },
-                                window,
+                            .child(glide.tile(
+                                key,
+                                render_tile(
+                                    TileRenderSpec {
+                                        tile,
+                                        tile_id: tid,
+                                        z_order: z,
+                                        fit: ScaleFit::Cover,
+                                        is_strip: true,
+                                        is_focused: false,
+                                        is_fullscreen: snap.is_fullscreen,
+                                        chrome,
+                                        focus_handle: fh,
+                                        layer: snap.layer.clone(),
+                                        avatar,
+                                        holes: &self.holes,
+                                        on_action: Rc::clone(&self.on_action),
+                                    },
+                                    window,
+                                    cx,
+                                ),
                             )),
                     );
                 }
@@ -618,11 +663,13 @@ impl StageInner {
                 .children(thumbs)
         });
 
+        let zoom_els = self.render_zoom(snap, chrome, cx);
+
         // Overlay: viewer count badge (top-right of main area).
-        let viewer_badge_el = self.render_viewer_badge(snap, chrome_visible);
+        let viewer_badge_el = self.render_viewer_badge(snap, chrome);
 
         // Overlay: bottom bar over main area (strip chevron centered; volume + fullscreen right).
-        let bottom_controls_el = self.render_bottom_controls(snap, chrome_visible, window, cx);
+        let bottom_controls_el = self.render_bottom_controls(snap, chrome, chevron, cx);
 
         // Overlay: reconnecting plate when pictures have stopped during voice reconnection.
         let pictures_stopped = !snap
@@ -647,6 +694,7 @@ impl StageInner {
             .flex_1()
             .size_full()
             .child(main_area)
+            .children(zoom_els)
             .children(viewer_badge_el)
             .children(bottom_controls_el)
             .children(reconnecting_overlay);
@@ -658,6 +706,12 @@ impl StageInner {
         let last_move_write = Rc::clone(&last_move_cell);
 
         let act_key = Rc::clone(&self.on_action);
+        // The room of a theatre is black in every theme.
+        let ground = if snap.theatre {
+            gpui::rgb(0x000000)
+        } else {
+            theme::canvas()
+        };
 
         let root = div()
             .id("stage-root")
@@ -687,7 +741,7 @@ impl StageInner {
             })
             .child(
                 self.holes
-                    .background_canvas_on_resize(theme::canvas(), on_stage_resize),
+                    .background_canvas_on_resize(ground, on_stage_resize),
             )
             .child(
                 div()
@@ -706,11 +760,44 @@ impl StageInner {
         root
     }
 
-    fn render_viewer_badge(
-        &self,
+    /// What takes the wheel and the drags over the focused stream, and the small map.
+    fn render_zoom(
+        &mut self,
         snap: &StageSnapshot,
-        chrome_visible: bool,
-    ) -> Option<AnyElement> {
+        chrome: Option<f32>,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        let (Some(zoom), Some(key)) = (snap.zoom, snap.focus.focused.clone()) else {
+            return Vec::new();
+        };
+        let Some(&id) = snap.tile_ids.get(&key) else {
+            return Vec::new();
+        };
+        let holes = self.holes.clone();
+        let tile = ZoomTile {
+            zoom,
+            place: Rc::new(move || holes.holes.borrow().get(&id).copied()),
+            focus: self.focus_handle_for(&key, cx),
+            key,
+        };
+        let mut out = vec![
+            self.zoom_input
+                .surface(tile, &self.on_action)
+                .into_any_element(),
+        ];
+        let map = if self.zoom_input.map_held() {
+            Some(1.0)
+        } else {
+            chrome
+        };
+        if let Some(opacity) = map.filter(|_| !zoom.is_none()) {
+            let map = self.zoom_input.map(zoom, &self.on_action);
+            out.push(map.opacity(opacity).into_any_element());
+        }
+        out
+    }
+
+    fn render_viewer_badge(&self, snap: &StageSnapshot, chrome: Option<f32>) -> Option<AnyElement> {
         let focused_key = snap.focus.focused.as_ref()?;
         let focused_tile = snap.tiles.iter().find(|t| &t.key == focused_key)?;
         let count = snap
@@ -724,9 +811,7 @@ impl StageInner {
         if count == 0 && !popover_open {
             return None;
         }
-        if !chrome_visible && !popover_open {
-            return None;
-        }
+        let opacity = if popover_open { 1.0 } else { chrome? };
 
         let bounds_write = Rc::clone(&self.viewer_badge_bounds);
         let key_click = focused_key.clone();
@@ -741,6 +826,7 @@ impl StageInner {
                 .id("stage-viewer-badge")
                 .debug_selector(|| "stage-viewer-badge".to_string())
                 .absolute()
+                .opacity(opacity)
                 .right(px(theme::SPACE_3))
                 .top(px(theme::SPACE_3))
                 .h(px(theme::STAGE_BUTTON_SIZE))
@@ -844,7 +930,7 @@ impl StageInner {
                             div()
                                 .text_size(px(theme::TEXT_SM))
                                 .text_color(theme::text())
-                                .child(v.name.clone()),
+                                .child(emoji_text(v.name.clone())),
                         )
                         .into_any_element()
                 })
@@ -924,22 +1010,17 @@ impl StageInner {
     fn render_bottom_controls(
         &self,
         snap: &StageSnapshot,
-        chrome_visible: bool,
-        _window: &Window,
+        chrome: Option<f32>,
+        chevron: Option<f32>,
         cx: &App,
     ) -> Option<AnyElement> {
-        let has_strip = !snap.partition.strip.is_empty();
-        // Keep the collapsed-strip chevron accessible when not in fullscreen so hidden tiles
-        // remain discoverable; hide all overlay controls when idle in fullscreen or no controls
-        // apply.
-        let show_chevron =
-            has_strip && (chrome_visible || (snap.strip_collapsed && !snap.is_fullscreen));
-        let show_right_controls = chrome_visible;
-        if !show_chevron && !show_right_controls {
+        let chevron = chevron.filter(|_| !snap.partition.strip.is_empty());
+        let show_right_controls = chrome.is_some();
+        if chevron.is_none() && !show_right_controls {
             return None;
         }
 
-        let chevron_el = show_chevron.then(|| {
+        let chevron_el = chevron.map(|opacity| {
             let act_toggle = Rc::clone(&self.on_action);
             let icon_kind = if snap.strip_collapsed {
                 Icon::ChevronUp
@@ -954,6 +1035,7 @@ impl StageInner {
             div()
                 .id("stage-strip-chevron-wrap")
                 .debug_selector(|| "stage-strip-chevron".to_string())
+                .opacity(opacity)
                 .rounded(px(theme::RADIUS_MD))
                 .bg(theme::plate())
                 .border_1()
@@ -1077,6 +1159,36 @@ impl StageInner {
                 )
         });
 
+        let theatre_el = show_right_controls.then(|| {
+            let act_theatre = Rc::clone(&self.on_action);
+            div()
+                .id("stage-theatre-wrap")
+                .debug_selector(|| "stage-theatre-btn".to_string())
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::plate())
+                .border_1()
+                .border_color(theme::hairline())
+                .pylon_tooltip(if snap.theatre {
+                    "Exit theatre mode"
+                } else {
+                    "Theatre mode"
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    IconButton::new("stage-theatre-btn", Icon::Movie)
+                        .variant(ButtonVariant::Ghost)
+                        .active(snap.theatre)
+                        .size(px(theme::STAGE_BUTTON_SIZE))
+                        .icon_size(px(16.0))
+                        .focus_handle(self.theatre_focus.clone())
+                        .on_click(move |_, cx| {
+                            act_theatre(Action::ToggleTheatre, cx);
+                        }),
+                )
+        });
+
         let fullscreen_el = show_right_controls.then(|| {
             let act_fs = Rc::clone(&self.on_action);
             let fs_icon = if snap.is_fullscreen {
@@ -1122,6 +1234,7 @@ impl StageInner {
                 .h(px(theme::STAGE_BUTTON_SIZE))
                 .flex()
                 .items_center()
+                .gap(px(theme::SPACE_2))
                 .child(div().flex_1())
                 .child(
                     div()
@@ -1138,7 +1251,9 @@ impl StageInner {
                         .items_center()
                         .justify_end()
                         .gap(px(theme::SPACE_2))
+                        .opacity(chrome.unwrap_or_default())
                         .children(volume_el)
+                        .children(theatre_el)
                         .children(fullscreen_el),
                 )
                 .into_any_element(),
@@ -1172,6 +1287,7 @@ fn render_reconnecting_plate() -> impl IntoElement {
 pub struct StageView {
     app: Entity<ClientApp>,
     inner: StageInner,
+    theatre: Entity<TheatreView>,
     last_open_menu: Option<OpenMenu>,
 }
 
@@ -1195,9 +1311,11 @@ impl StageView {
             app_act.update(cx, |app, cx| app.act(action, cx));
         });
         let inner = StageInner::new(on_action, cx);
+        let theatre = cx.new(|cx| TheatreView::new(ViewApp::live(app.clone()), cx));
         Self {
             app,
             inner,
+            theatre,
             last_open_menu: initial_menu,
         }
     }
@@ -1215,20 +1333,32 @@ impl Render for StageView {
         let snap = {
             let app = self.app.read(cx);
             let m = app.model();
-            let is_fullscreen = window.is_fullscreen() || m.host.window.fullscreen;
+            // Among panes a fullscreen window still shows the panes; only alone does the stage fill it.
+            let is_fullscreen = m.ui.stage_only;
             snapshot_from_model(
                 m,
                 is_fullscreen,
                 now,
                 |k| app.tile_id_for(k),
                 |c| app.avatar_for_client(c),
-                app.layer(),
+                app.layer().map(|layer| Rc::new(layer) as Rc<dyn Pictures>),
             )
         };
 
         let is_grid = snap.partition.main.len() > 1;
         let weak = cx.weak_entity();
-        self.inner.render(
+        let theatre = (snap.theatre && !snap.tiles.is_empty()).then(|| {
+            let strip = !snap.partition.strip.is_empty() && !snap.strip_collapsed;
+            let above = if strip {
+                theme::STRIP_TILE_HEIGHT + theme::SPACE_3
+            } else {
+                0.0
+            };
+            self.theatre
+                .update(cx, |view, cx| view.stay_above(above, cx));
+            self.theatre.clone()
+        });
+        let stage = self.inner.render(
             &snap,
             move |_bounds, cx| {
                 if is_grid {
@@ -1237,7 +1367,8 @@ impl Render for StageView {
             },
             window,
             cx,
-        )
+        );
+        div().relative().size_full().child(stage).children(theatre)
     }
 }
 
@@ -1300,6 +1431,7 @@ mod tests {
                     name: "General".into(),
                     kind: ChannelKind::Voice,
                     participants: Vec::new(),
+                    icon: None,
                 }],
                 clients,
                 voice: BTreeMap::new(),
@@ -1506,7 +1638,8 @@ mod tests {
             client: ClientId::from(3),
             source: VideoSource::Camera,
         };
-        let model = seed_multi_tile_model(now);
+        let mut model = seed_multi_tile_model(now);
+        let _ = model.act(Action::SelectStage, now);
 
         let (view, cx) = cx.add_window_view(|window, cx| {
             window.resize(size(px(1200.0), px(800.0)));

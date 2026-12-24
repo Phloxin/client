@@ -121,15 +121,13 @@ fn settings_round_trip() {
         deafen: None,
         talk: combo("AltGr+num0"),
     };
-    let sounds = SoundSettings {
-        on: false,
-        volume: 0.25,
-    };
+    let sounds = SoundSettings { volume: 0.25 };
     let interface = InterfaceSettings {
         server: "pylon.example".into(),
         user: "ana".into(),
         sidebar_width: 300.0,
         call_bar_expanded: true,
+        away_for_idle: true,
     };
     let level = AudioLevel {
         gain: 1.75,
@@ -171,11 +169,29 @@ fn clamp_bounds_sound_volume_and_sidebar_width() {
     settings.interface.sidebar_width = 50.0;
     settings.clamp();
     assert_eq!(settings.sounds.volume, 1.0);
-    assert_eq!(settings.interface.sidebar_width, 180.0);
+    assert_eq!(settings.interface.sidebar_width, 204.0);
+
+    // A width stored before this was the least.
+    settings.interface.sidebar_width = 180.0;
+    settings.clamp();
+    assert_eq!(settings.interface.sidebar_width, 204.0);
 
     settings.sounds.volume = -1.0;
     settings.interface.sidebar_width = 999.0;
     settings.clamp();
     assert_eq!(settings.sounds.volume, 0.0);
     assert_eq!(settings.interface.sidebar_width, 550.0);
+}
+
+#[test]
+fn a_file_that_does_not_say_whose_away_it_is_leaves_it_to_the_user() {
+    let text = r#"{ "interface": { "user": "ana", "call_bar_expanded": true } }"#;
+    let read: NativeSettings = serde_json::from_str(text).unwrap();
+    let interface = InterfaceSettings {
+        user: "ana".into(),
+        call_bar_expanded: true,
+        ..InterfaceSettings::default()
+    };
+    assert_eq!(read.interface, interface);
+    assert!(!read.interface.away_for_idle);
 }

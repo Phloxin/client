@@ -1,17 +1,21 @@
 use std::{sync::Arc, time::Instant};
 
 use gpui::{
-    AppContext, Context, EventEmitter, Focusable, TestAppContext, div, prelude::*, px, size,
+    AppContext, Context, EventEmitter, Focusable, Modifiers, MouseButton, TestAppContext,
+    VisualTestContext, div, point, prelude::*, px, size,
 };
 use pylon_call_api::{
     ClientCommand, ClientEvent, Cue, DeviceEntry, DeviceState, DeviceTrouble, KeyAction, KeyCombo,
     KeyStatus, MicLevel, NativeSettings, PreferredCodec, StoredEchoReference, StoredInputMode,
     StoredNoiseSuppression, StoredProfile,
 };
+use pylon_chat_api::{ChatCommand, ChatEvent};
 use pylon_client_state::{Action, ClientModel, HostChange, SettingsTab};
 
 use super::{SettingsBackend, SettingsView, audio::scale_to_dbfs};
 use crate::app::ModelChanged;
+
+mod pages;
 
 /// Minimal test host wrapping a real `ClientModel` and recording every emitted `Action` and
 /// `ClientCommand`.
@@ -19,7 +23,11 @@ pub(crate) struct TestSettingsHost {
     pub(crate) model: ClientModel,
     pub(crate) actions: Vec<Action>,
     pub(crate) commands: Vec<ClientCommand>,
+    /// What the chat core was asked for.
+    pub(crate) chat: Vec<ChatCommand>,
     pub(crate) now: Instant,
+    /// `Some`: the settings come back only when a test hands them on.
+    held: Option<Vec<NativeSettings>>,
 }
 
 impl EventEmitter<ModelChanged> for TestSettingsHost {}
@@ -78,7 +86,9 @@ impl TestSettingsHost {
             model,
             actions: Vec::new(),
             commands: Vec::new(),
+            chat: Vec::new(),
             now,
+            held: None,
         }
     }
 
@@ -109,12 +119,47 @@ impl TestSettingsHost {
                     s.sounds = sounds.clone();
                     echo_settings = Some(s);
                 }
+                ClientCommand::SetChat(chat) => {
+                    let mut s = (*self.model.core.settings).clone();
+                    s.chat = chat.clone();
+                    echo_settings = Some(s);
+                }
+                ClientCommand::SetMotion(motion) => {
+                    let mut s = (*self.model.core.settings).clone();
+                    s.motion = *motion;
+                    echo_settings = Some(s);
+                }
+                ClientCommand::SetAppearance(appearance) => {
+                    let mut s = (*self.model.core.settings).clone();
+                    s.appearance = *appearance;
+                    echo_settings = Some(s);
+                }
+                ClientCommand::SetGeneral(general) => {
+                    let mut s = (*self.model.core.settings).clone();
+                    s.general = general.clone();
+                    echo_settings = Some(s);
+                }
+                ClientCommand::SetNotifications(notifications) => {
+                    let mut s = (*self.model.core.settings).clone();
+                    s.notifications = notifications.clone();
+                    echo_settings = Some(s);
+                }
+                ClientCommand::SetShortcuts(shortcuts) => {
+                    let mut s = (*self.model.core.settings).clone();
+                    s.shortcuts = (**shortcuts).clone();
+                    echo_settings = Some(s);
+                }
                 _ => {}
             }
         }
         self.commands.extend(outcome.commands);
+        self.chat
+            .extend(outcome.chat.into_iter().map(|(_, command)| command));
 
         let mut changed = outcome.changed;
+        if let Some(held) = &mut self.held {
+            held.extend(echo_settings.take());
+        }
         if let Some(next) = echo_settings {
             let echo = self
                 .model
@@ -130,6 +175,13 @@ impl TestSettingsHost {
     fn push_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
         let outcome = self.model.event(event, self.now);
         self.commands.extend(outcome.commands);
+        if !outcome.changed.is_empty() {
+            cx.emit(ModelChanged(outcome.changed));
+        }
+    }
+
+    fn push_chat(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+        let outcome = self.model.chat_event(1, event, self.now);
         if !outcome.changed.is_empty() {
             cx.emit(ModelChanged(outcome.changed));
         }
@@ -227,14 +279,13 @@ fn meter_updates_notify_only_mic_meter_not_settings_page(cx: &mut TestAppContext
 #[gpui::test]
 fn audio_controls_emit_expected_commands_and_hifi_disables_processing(cx: &mut TestAppContext) {
     let (host, view, cx) = open_settings(false, cx);
-    let (out_sel, in_sel, out_vol, snd_vol, ns_sel, ec_ref_sel, attn_sl, gate_sl) =
+    let (out_sel, in_sel, out_vol, ns_sel, ec_ref_sel, attn_sl, gate_sl) =
         view.read_with(cx, |v, cx| {
             let a = v.audio_tab.read(cx);
             (
                 a.output_select(),
                 a.input_select(),
                 a.output_volume(),
-                a.sounds_volume(),
                 a.noise_suppression_select(),
                 a.echo_reference_select(),
                 a.attenuation_amount(),
@@ -267,12 +318,6 @@ fn audio_controls_emit_expected_commands_and_hifi_disables_processing(cx: &mut T
     assert!(
         (host.read_with(cx, |h, _| h.model.core.settings.audio.master_volume) - 0.99).abs() < 1e-4
     );
-
-    // Call sounds volume slider: step up 1% from 50%.
-    cx.update(|window, cx| window.focus(&snd_vol.read(cx).focus_handle(cx), cx));
-    cx.simulate_keystrokes("right");
-    cx.run_until_parked();
-    assert!((host.read_with(cx, |h, _| h.model.core.settings.sounds.volume) - 0.51).abs() < 1e-4);
 
     // Noise suppression select -> switch to Standard.
     cx.update(|window, cx| window.focus(&ns_sel.read(cx).focus_handle(cx), cx));
@@ -371,6 +416,66 @@ fn audio_controls_emit_expected_commands_and_hifi_disables_processing(cx: &mut T
     });
     cx.run_until_parked();
     assert!(out_sel.read_with(cx, |s, _| s.model.is_selected_unavailable()));
+}
+
+#[gpui::test]
+fn older_settings_do_not_move_a_slider_back_that_is_being_dragged(cx: &mut TestAppContext) {
+    let (host, view, cx) = open_settings(false, cx);
+    cx.simulate_resize(size(px(900.0), px(4000.0)));
+    host.update(cx, |h, cx| {
+        let mut audio = h.model.core.settings.audio.clone();
+        audio.attenuation.enabled = true;
+        h.act(Action::SetAudio(audio), cx);
+    });
+    cx.run_until_parked();
+    let sliders = view.read_with(cx, |view, cx| {
+        let audio = view.audio_tab.read(cx);
+        [
+            ("settings-output-volume", audio.output_volume()),
+            ("settings-gate", audio.mic_meter().read(cx).gate_slider()),
+            ("settings-attn-amount", audio.attenuation_amount()),
+        ]
+    });
+    let come_back = |settings: NativeSettings, cx: &mut VisualTestContext| {
+        host.update(cx, |h, cx| {
+            h.push_event(ClientEvent::Settings(Arc::new(settings)), cx);
+        });
+        cx.run_until_parked();
+    };
+    for (name, slider) in sliders {
+        let value = |cx: &VisualTestContext| slider.read_with(cx, |slider, _| slider.value());
+        let track = cx.debug_bounds(name).expect(name);
+        let at = |part: f32| point(track.left() + track.size.width * part, track.center().y);
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+
+        host.update(cx, |h, _| h.held = Some(Vec::new()));
+        cx.simulate_mouse_down(at(0.1), left, none);
+        cx.run_until_parked();
+        for part in [0.3, 0.6] {
+            cx.simulate_mouse_move(at(part), Some(left), none);
+            cx.run_until_parked();
+        }
+        let dragged_to = value(cx);
+        let mut sent = host.update(cx, |h, _| h.held.take()).unwrap();
+        assert!(sent.len() >= 2, "{name} tells while it is dragged");
+        let last = sent.pop().unwrap();
+        for older in sent {
+            come_back(older, cx);
+            assert_eq!(value(cx), dragged_to, "{name} went back");
+        }
+        come_back(last.clone(), cx);
+        assert_eq!(value(cx), dragged_to, "{name}");
+        cx.simulate_mouse_up(at(0.6), left, none);
+        cx.run_until_parked();
+
+        // Changed elsewhere, the setting is taken over again.
+        let mut elsewhere = last;
+        elsewhere.audio.master_volume = 0.2;
+        elsewhere.audio.gate_threshold = 20.0;
+        elsewhere.audio.attenuation.amount = 20.0;
+        come_back(elsewhere, cx);
+        assert_eq!(value(cx), 20.0, "{name}");
+    }
 }
 
 #[gpui::test]
@@ -504,4 +609,37 @@ fn keys_tab_captures_clears_and_surfaces_warnings(cx: &mut TestAppContext) {
         host.read_with(cx, |h, _| h.model.host.keys.get(&KeyAction::Talk).cloned()),
         Some(KeyStatus::Refused)
     );
+}
+
+#[gpui::test]
+fn a_sound_volume_changed_elsewhere_after_a_drag_shows_on_the_page(cx: &mut TestAppContext) {
+    let (host, view, cx) = open_settings(false, cx);
+    cx.simulate_resize(size(px(900.0), px(4000.0)));
+    host.update(cx, |h, cx| {
+        h.act(Action::OpenSettings(SettingsTab::Notifications), cx);
+    });
+    cx.run_until_parked();
+    let slider = view.read_with(cx, |view, cx| {
+        view.notifications_tab.read(cx).volume_slider()
+    });
+    let value = |cx: &VisualTestContext| slider.read_with(cx, |slider, _| slider.value());
+    let row = cx.debug_bounds("settings-notification-volume").unwrap();
+    let at = |part: f32| point(row.left() + row.size.width * part, row.center().y);
+    let (left, none) = (MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_down(at(0.1), left, none);
+    cx.run_until_parked();
+    cx.simulate_mouse_move(at(0.5), Some(left), none);
+    cx.run_until_parked();
+    cx.simulate_mouse_up(at(0.5), left, none);
+    cx.run_until_parked();
+    let dragged_to = value(cx);
+    assert!(dragged_to > 20.0, "{dragged_to}");
+
+    host.update(cx, |h, cx| {
+        let mut elsewhere = (*h.model.core.settings).clone();
+        elsewhere.sounds.volume = 0.1;
+        h.push_event(ClientEvent::Settings(Arc::new(elsewhere)), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(value(cx), 10.0);
 }

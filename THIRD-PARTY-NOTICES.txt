@@ -2,13 +2,19 @@ THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
 ============================================
 
 The Pylon native client incorporates and links against third-party fonts,
-icons, UI frameworks, media libraries, and Rust crates listed below.
+icons, emoji data, UI frameworks, media libraries, and Rust crates listed below.
 
 ================================================================================
 1. INTER VARIABLE FONT (SIL Open Font License 1.1)
 ================================================================================
-Embedded asset: native/client/pylon-ui/assets/fonts/InterVariable.ttf
-Project: https://github.com/rsms/inter
+Embedded assets: native/client/pylon-ui/assets/fonts/InterVariable.ttf
+                 native/client/pylon-ui/assets/fonts/InterVariable-Italic.ttf
+                 native/client/pylon-ui/assets/fonts/PylonEmoji.ttf
+Project: https://github.com/rsms/inter (version 4.001)
+
+PylonEmoji.ttf is a Modified Version of InterVariable.ttf: every glyph but one is
+removed and the font is renamed "Pylon Emoji" (make_emoji_font.py beside it). It
+is distributed under the same license.
 
 Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter) Inter-Italic[opsz,wght].ttf: Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
 
@@ -107,8 +113,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 ================================================================================
 2. TABLER ICONS (MIT License)
 ================================================================================
-Embedded assets: native/client/pylon-ui/assets/icons/*.svg
-Project: https://github.com/tabler/tabler-icons
+Embedded assets: native/client/pylon-ui/assets/icons/outline/*.svg
+                 native/client/pylon-ui/assets/icons/filled/*.svg
+Project: https://github.com/tabler/tabler-icons (version 3.44.0)
 
 MIT License
 
@@ -133,7 +140,80 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-3. GPUI 0.3 (Apache License 2.0)
+3. UNICODE-EMOJI-JSON (MIT License) AND UNICODE DATA (Unicode License v3)
+================================================================================
+Embedded asset: native/client/pylon-emoji/src/table.rs, generated from version 0.9.0
+Project: https://github.com/muan/unicode-emoji-json
+
+The MIT License (MIT)
+
+Copyright (c) 2019 Mu-An Chiou
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The package is made from the emoji data files of Unicode (https://www.unicode.org/),
+which are under the following license:
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 2020-2024 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+SPDX-License-Identifier: Unicode-3.0
+
+================================================================================
+4. GPUI 0.3 (Apache License 2.0)
 ================================================================================
 Vendored submodule: native/client/vendor/gpui
 Project: https://github.com/zed-industries/gpui
@@ -362,7 +442,7 @@ Apache License
    END OF TERMS AND CONDITIONS
 
 ================================================================================
-4. NATIVE MEDIA AND CODEC LIBRARIES
+5. NATIVE MEDIA AND CODEC LIBRARIES
 ================================================================================
 
 - FFmpeg (9.0.2, LGPL-2.1-or-later)
@@ -392,7 +472,7 @@ Apache License
   Copyright (c) 2016-2023 NVIDIA Corporation / FFmpeg contributors.
 
 ================================================================================
-5. TRANSITIVE RUST CRATES (901 packages)
+6. TRANSITIVE RUST CRATES (901 packages)
 ================================================================================
 Gathered via `cargo metadata --locked` across native/client, native/voice,
 native/media-engine, and native/audio-capture-core.

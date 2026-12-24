@@ -16,7 +16,7 @@
     # native/media-engine/vendor/str0m submodule (flakes don't carry git submodules,
     # as above). Bump the rev whenever the submodule moves.
     str0m = {
-      url = "github:Phloxin/str0m/20c7af5ed7fb53d682cd81698e11668528e956c2";
+      url = "github:Phloxin/str0m/ee2d300570589b4fe79083e5d8aa43f370ec4cfa";
       flake = false;
     };
 
