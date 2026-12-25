@@ -10,6 +10,7 @@ mod call_file;
 mod cli;
 mod fixture;
 mod place;
+mod pop_out;
 mod root;
 mod stage_hole;
 mod views;

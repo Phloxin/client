@@ -77,6 +77,8 @@ struct Open {
 /// As a `FrameEncoder` it takes packed pictures and converts them. A picture that is planar already
 /// goes in through `encode_planar`, at the size `size_for` says.
 pub struct SoftwareEncoder {
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "encode"))]
+    preview: Option<crate::video::preview::PreviewWorker<Arc<I420>>>,
     config: EncoderConfig,
     codec: VideoCodec,
     resizes: Resizes,
@@ -118,6 +120,8 @@ impl SoftwareEncoder {
             return Err(Error::Media("av_packet_alloc failed".into()));
         }
         Ok(SoftwareEncoder {
+            #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "encode"))]
+            preview: None,
             config,
             codec,
             resizes: Resizes::default(),
@@ -166,6 +170,7 @@ impl SoftwareEncoder {
             }
             Err(error) => {
                 tracing::warn!(%error, from = ?running, to = ?size, "the encoder did not open at the new size, it stays at the running one");
+                self.resizes.rearm(size, Instant::now());
                 running
             }
         }
@@ -345,12 +350,33 @@ impl FrameEncoder for SoftwareEncoder {
         self.open.as_ref().and(self.resizes.due())
     }
 
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "encode"))]
+    fn offer_preview(&mut self, preview: &Arc<crate::video::preview::Preview>) -> bool {
+        let Some(kept) = &self.kept else {
+            return false;
+        };
+        if self.preview.is_none() {
+            match crate::video::preview::PreviewWorker::start(preview.clone(), || Ok(I420Preview::default())) {
+                Ok(worker) => self.preview = Some(worker),
+                Err(error) => {
+                    preview.fail(preview.current().0, format!("preview: {error}"));
+                    return false;
+                }
+            }
+        }
+        self.preview.as_ref().is_some_and(|worker| worker.offer(kept.clone()))
+    }
+
     fn set_size_cap(&mut self, cap: Option<(u32, u32)>) {
         self.cap = cap;
         // Asked for now, so a still screen takes it up too (through `resize_due`).
-        if let (Some(input), Some(open)) = (self.input, &self.open) {
+        if let Some(input) = self.input {
             let wanted = self.wanted_under(cap, input);
-            self.resizes.want(Instant::now(), wanted, open.size);
+            if let Some(open) = &self.open {
+                self.resizes.want(Instant::now(), wanted, open.size);
+            } else if self.kept.as_ref().is_some_and(|kept| (kept.width(), kept.height()) != wanted) {
+                self.kept = None;
+            }
         }
     }
 
@@ -369,9 +395,14 @@ impl FrameEncoder for SoftwareEncoder {
     fn set_codec(&mut self, codec: VideoCodec) -> Result<(), Error> {
         profile(codec)?;
         // The next picture opens the encoder, the kept one too: on a still screen that is the new
-        // codec's first.
+        // codec's first, unless a pending size cap already made the kept picture's size stale.
         self.open = None;
         self.codec = codec;
+        if let (Some(input), Some(kept)) = (self.input, &self.kept)
+            && (kept.width(), kept.height()) != self.wanted_under(self.cap, input)
+        {
+            self.kept = None;
+        }
         tracing::info!(codec = codec.name(), "the encoder opens in another codec at the next frame");
         Ok(())
     }
@@ -382,6 +413,67 @@ impl FrameEncoder for SoftwareEncoder {
 
     fn info(&self) -> Option<EncoderInfo> {
         Some(EncoderInfo { name: "libopenh264", hardware: false })
+    }
+}
+
+/// Preview maker for CPU I420 frames (BT.709 limited range -> shrunk BT.601 full range JPEG).
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "encode"))]
+#[derive(Default)]
+struct I420Preview {
+    pool: PicturePool,
+    shrinker: super::scale::Shrinker,
+    jpeg: Option<crate::video::jpeg::Jpeg>,
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "encode"))]
+impl crate::video::preview::PreviewMaker for I420Preview {
+    type Frame = Arc<I420>;
+
+    fn make(
+        &mut self,
+        frame: &Arc<I420>,
+        max: (u32, u32),
+        times: &mut crate::video::preview::StageTimes,
+    ) -> Result<Option<crate::video::preview::PreviewPicture>, Error> {
+        use crate::video::{
+            jpeg::jpeg_for,
+            preview::{PreviewPicture, Stage, fit},
+            preview_cpu::bt709_limited_to_jpeg,
+        };
+        let input_size = (frame.width(), frame.height());
+        let output = fit(input_size.0, input_size.1, max.0, max.1);
+        let shrink_start = times.start();
+        let shrunk = if output == input_size {
+            None
+        } else {
+            let mut small = I420::new(&self.pool, output.0, output.1)?;
+            self.shrinker.shrink(frame, &mut small)?;
+            Some(small)
+        };
+        times.done(Stage::Shrink, shrink_start);
+
+        let src = shrunk.as_ref().unwrap_or(frame.as_ref());
+        let [src_y, src_u, src_v] = src.planes();
+        let jpeg = jpeg_for(&mut self.jpeg, output)?;
+        {
+            let mut planes = jpeg.planes()?;
+            let colour_start = times.start();
+            for y in 0..planes.height {
+                planes.y[y * planes.y_stride..][..planes.width].copy_from_slice(src_y.line(y));
+            }
+            let chroma_h = planes.height.div_ceil(2);
+            let chroma_w = planes.width.div_ceil(2);
+            for y in 0..chroma_h {
+                planes.u[y * planes.u_stride..][..chroma_w].copy_from_slice(src_u.line(y));
+                planes.v[y * planes.v_stride..][..chroma_w].copy_from_slice(src_v.line(y));
+            }
+            bt709_limited_to_jpeg(&mut planes);
+            times.done(Stage::Colour, colour_start);
+        }
+        let jpeg_start = times.start();
+        let data = jpeg.encode()?;
+        times.done(Stage::Jpeg, jpeg_start);
+        Ok(Some(PreviewPicture { width: output.0, height: output.1, jpeg: data }))
     }
 }
 
@@ -451,13 +543,26 @@ fn frame_of(picture: &Arc<I420>) -> Result<Frame, Error> {
 /// Writes `from` into the larger `to`, each sample repeated: for the second at most in which a
 /// smaller window's size settles.
 fn enlarge(from: &I420, to: &mut I420) {
-    for (from, mut to) in from.planes().into_iter().zip(to.planes_mut()) {
-        for y in 0..to.height {
-            let line = from.line(y * from.height / to.height);
-            let width = to.width;
-            for (x, sample) in to.line(y).iter_mut().enumerate() {
-                *sample = line[x * from.width / width];
+    let mut xs = Vec::new();
+    for (from, to) in from.planes().into_iter().zip(to.planes_mut()) {
+        let (from_w, from_h, to_w, to_h, to_stride) = (from.width, from.height, to.width, to.height, to.stride);
+        xs.clear();
+        xs.extend((0..to_w).map(|x| x * from_w / to_w));
+        let mut prev_src_y: Option<usize> = None;
+        for y in 0..to_h {
+            let src_y = y * from_h / to_h;
+            let dst_off = y * to_stride;
+            if prev_src_y == Some(src_y) {
+                let prev_off = (y - 1) * to_stride;
+                to.bytes.copy_within(prev_off..prev_off + to_w, dst_off);
+                continue;
             }
+            let src_line = from.line(src_y);
+            let dst_line = &mut to.bytes[dst_off..dst_off + to_w];
+            for (sample, &src_x) in dst_line.iter_mut().zip(&xs) {
+                *sample = src_line[src_x];
+            }
+            prev_src_y = Some(src_y);
         }
     }
 }
@@ -792,5 +897,86 @@ pub(super) mod tests {
         assert_eq!((threads((320, 180), 32), threads((180, 320), 32), threads((640, 360), 32)), (1, 1, 4));
         // As many as it has four rows of macroblocks for.
         assert_eq!([18, 64, 113, 180, 270].map(|height| threads((1920, height), 32)), [1, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn stale_kept_picture_is_cleared_when_size_cap_or_codec_invalidates_its_size() {
+        let mut encoder = SoftwareEncoder::new(config(640, 360, 30, 1_000_000), VideoCodec::H264High).unwrap();
+        let _ = encoder.encode(&blank(640, 360), 1_000_000, 1, true).unwrap();
+        assert_eq!(encoder.running_size(), Some((640, 360)));
+        assert!(encoder.kept.is_some());
+        // Change cap while open, then switch codec before resize settles: the old 640x360 kept
+        // picture must not be used to reopen the new codec at the uncapped size.
+        encoder.set_size_cap(Some((320, 180)));
+        encoder.set_codec(VideoCodec::H264).unwrap();
+        assert!(encoder.kept.is_none(), "kept picture with stale uncapped size survived set_codec");
+    }
+
+    #[test]
+    fn failed_reopen_keeps_resize_due_armed_for_retry() {
+        let mut encoder = SoftwareEncoder::new(config(640, 360, 30, 1_000_000), VideoCodec::H264).unwrap();
+        let _ = encoder.encode(&blank(640, 360), 1_000_000, 1, true).unwrap();
+        assert_eq!(encoder.running_size(), Some((640, 360)));
+        encoder.set_size_cap(Some((320, 180)));
+        settled(&mut encoder);
+        encoder.fail_open = true;
+        let _ = encoder.encode(&blank(640, 360), 1_000_000, 1, false).unwrap();
+        assert_eq!(encoder.running_size(), Some((640, 360)));
+        assert!(encoder.resize_due().is_some(), "reopen failure dropped the pending resize");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn software_encoder_delivers_preview_picture_from_kept_frame() {
+        use crate::video::preview::{Preview, PreviewEvent, PreviewRequest};
+        use std::sync::mpsc;
+
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let preview = Preview::new(move |event| {
+            let _ = tx.lock().unwrap().send(event);
+        });
+        preview.request(PreviewRequest { fps: 5, max_width: 320, max_height: 180 }).unwrap();
+        let mut encoder = SoftwareEncoder::new(config(640, 360, 30, 1_000_000), VideoCodec::H264).unwrap();
+        assert!(!encoder.offer_preview(&preview), "no frame encoded yet");
+        let _ = encoder.encode(&blank(640, 360), 1_000_000, 1, true).unwrap();
+        assert!(encoder.offer_preview(&preview), "software encoder must offer its kept frame");
+        match rx.recv_timeout(Duration::from_secs(2)).expect("preview event") {
+            PreviewEvent::Picture(pic) => {
+                assert_eq!((pic.width, pic.height), (320, 180));
+                assert!(pic.jpeg.starts_with(&[0xff, 0xd8]));
+            }
+            PreviewEvent::Failed(msg) => panic!("preview failed: {msg}"),
+        }
+    }
+
+    #[test]
+    fn enlarge_matches_pixel_by_pixel_reference_across_sizes() {
+        let pool = PicturePool::new();
+        for (src_size, dst_size) in [((32, 18), (64, 36)), ((46, 28), (100, 62)), ((128, 72), (192, 108)), ((16, 16), (16, 16)), ((18, 14), (54, 42))] {
+            let mut src = I420::new(&pool, src_size.0, src_size.1).unwrap();
+            for (i, mut p) in src.planes_mut().into_iter().enumerate() {
+                for y in 0..p.height {
+                    p.line(y).iter_mut().enumerate().for_each(|(x, v)| *v = ((x * 7 + y * 13 + i * 53) & 0xff) as u8);
+                }
+            }
+            let mut got = I420::new(&pool, dst_size.0, dst_size.1).unwrap();
+            let mut want = I420::new(&pool, dst_size.0, dst_size.1).unwrap();
+            enlarge(&src, &mut got);
+            for (from, mut to) in src.planes().into_iter().zip(want.planes_mut()) {
+                for y in 0..to.height {
+                    let line = from.line(y * from.height / to.height);
+                    let width = to.width;
+                    for (x, sample) in to.line(y).iter_mut().enumerate() {
+                        *sample = line[x * from.width / width];
+                    }
+                }
+            }
+            for (g, w) in got.planes().iter().zip(want.planes()) {
+                for y in 0..g.height {
+                    assert_eq!(g.line(y), w.line(y), "{src_size:?} -> {dst_size:?} row {y}");
+                }
+            }
+        }
     }
 }

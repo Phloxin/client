@@ -51,8 +51,16 @@ pub(super) const CH_LINKS: u64 = 126;
 /// A page with twenty open polls, and the same page without them.
 pub(super) const CH_SURVEY: u64 = 127;
 pub(super) const CH_SURVEY_TALK: u64 = 128;
+/// Playable fixture sound and film clips.
+pub(super) const CH_MEDIA: u64 = 129;
 pub(super) const CH_DM_BEN: u64 = 201;
 pub(super) const CH_DM_ANA: u64 = 202;
+
+pub(super) const MEDIA_MP3_URL: &str = "/files/attachments/fixture/field-tone.mp3";
+pub(super) const MEDIA_WAV_URL: &str = "/files/attachments/fixture/chime.wav";
+pub(super) const MEDIA_MP4_URL: &str = "/files/attachments/fixture/mast.mp4";
+pub(super) const MEDIA_OGG_URL: &str = "/files/attachments/fixture/signal.ogg";
+const MEDIA_FIRST: u64 = 39_000;
 
 pub(super) const ARCHIVE_MESSAGES: u64 = 500;
 pub(super) const PHOTOS: u64 = 200;
@@ -128,6 +136,7 @@ pub(super) fn room(id: u64) -> ChannelInfo {
         CH_LINKS => ("Links", None),
         CH_SURVEY => ("Survey", None),
         CH_SURVEY_TALK => ("Survey talk", None),
+        CH_MEDIA => ("Media", None),
         CH_BACKSTAGE => ("Backstage", None),
         CH_DM_BEN => ("", Some(CLIENT_BEN)),
         CH_DM_ANA => ("", Some(CLIENT_ANA)),
@@ -190,6 +199,7 @@ pub(super) fn rooms(now_ms: u64) -> Vec<(u64, Vec<Message>, u64)> {
         (CH_LINKS, polls::links(now_ms)),
         (CH_SURVEY, polls::survey(now_ms, true)),
         (CH_SURVEY_TALK, polls::survey(now_ms, false)),
+        (CH_MEDIA, media(now_ms)),
     ];
     rooms.extend(of_polls.into_iter().map(|(channel, messages)| {
         let last = messages.last().and_then(|message| message.id.as_u64());
@@ -607,6 +617,40 @@ fn recordings(now_ms: u64) -> Vec<Message> {
         ),
     ];
     vec![pictures, ours, theirs]
+}
+
+fn media(now_ms: u64) -> Vec<Message> {
+    let mut sound = text(
+        CH_MEDIA,
+        MEDIA_FIRST,
+        CLIENT_MIA,
+        ago(now_ms, 20),
+        "Sound clips from the field:",
+    );
+    sound.attachments = vec![
+        file(5401, "field-tone.mp3", "audio/mpeg", 4_406, MEDIA_MP3_URL),
+        file(5402, "chime.wav", "audio/wav", 16_078, MEDIA_WAV_URL),
+    ];
+
+    let mut broken = text(
+        CH_MEDIA,
+        MEDIA_FIRST + 1,
+        CLIENT_BEN,
+        ago(now_ms, 12),
+        "Corrupted recording:",
+    );
+    broken.attachments = vec![file(5403, "broken-take.mp3", "audio/mpeg", 24_576, GONE)];
+
+    let mut film = text(
+        CH_MEDIA,
+        MEDIA_FIRST + 2,
+        CLIENT_ANA,
+        ago(now_ms, 5),
+        "Test clip from the mast:",
+    );
+    film.attachments = vec![file(5404, "mast.mp4", "video/mp4", 7_585, MEDIA_MP4_URL)];
+
+    vec![sound, broken, film]
 }
 
 /// What becomes of asking for a file.

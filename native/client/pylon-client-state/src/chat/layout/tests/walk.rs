@@ -208,6 +208,7 @@ fn check_stage(layout: &Layout) {
                 }),
                 call_bar_expanded: expanded,
                 stage_only: false,
+                popped_out: false,
             });
             let front = |id: PaneId| {
                 let pane = layout.pane(id).expect("the owner is a pane");
@@ -229,6 +230,7 @@ fn check_stage(layout: &Layout) {
                     assert_eq!(front(pane), Content::Chat(channel.clone()));
                 }
                 None => assert_eq!(watching, 0),
+                Some(StageOwner::PoppedOut) => panic!("not popped out"),
             }
         }
     }

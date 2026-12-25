@@ -204,7 +204,9 @@ impl ClientModel {
                 if self.all_tiles().contains(&tile) {
                     self.ensure_tile_watched(&tile, now, changed, commands);
                     self.ui.selected_tile = Some(tile);
-                    self.toggle_stage_only(changed);
+                    if !self.ui.popped_out {
+                        self.toggle_stage_only(changed);
+                    }
                     changed.insert(Changed::STAGE);
                 }
             }
@@ -266,10 +268,31 @@ impl ClientModel {
                 }
             }
             Action::ToggleFullscreen => {
-                self.toggle_stage_only(changed);
-                changed.insert(Changed::STAGE);
+                if !self.ui.popped_out {
+                    self.toggle_stage_only(changed);
+                    changed.insert(Changed::STAGE);
+                }
             }
-            Action::ToggleTheatre => self.toggle_theatre(changed),
+            Action::ToggleTheatre => {
+                if !self.ui.popped_out {
+                    self.toggle_theatre(changed);
+                }
+            }
+            Action::PopOutStage => {
+                if self.in_call() && !self.ui.popped_out {
+                    self.ui.popped_out = true;
+                    self.leave_stage_only(changed);
+                    self.leave_theatre(changed);
+                    changed.insert(Changed::STAGE | Changed::TABS | Changed::CALL_BAR);
+                }
+            }
+            Action::DockStage => {
+                if self.ui.popped_out {
+                    self.ui.popped_out = false;
+                    changed.insert(Changed::STAGE | Changed::TABS | Changed::CALL_BAR);
+                }
+            }
+            Action::FocusPopOut => {}
             Action::ZoomStream { closer, at } => {
                 self.zoom_stream(|zoom| zoom.stepped(closer, at), changed);
             }

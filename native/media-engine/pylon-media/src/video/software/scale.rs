@@ -54,6 +54,8 @@ struct PlaneShrinker {
     /// Input and output width.
     widths: (usize, usize),
     columns: Vec<(usize, usize)>,
+    /// Reusable per-column accumulator for `average` / `average_wide`.
+    sums: Vec<u32>,
     /// For the vector code, when no column box is wider than two samples and the lines are long
     /// enough to be loaded.
     #[cfg(target_arch = "x86_64")]
@@ -79,13 +81,13 @@ impl PlaneShrinker {
                 match &self.pairs {
                     _ if quarter => avx2::mean_4x4(from, to),
                     Some(pairs) if from.height <= 2 * to.height => avx2::average_pairs(from, to, pairs),
-                    _ => avx2::average_wide(from, to, &self.columns),
+                    _ => avx2::average_wide(from, to, &self.columns, &mut self.sums),
                 }
             }
             return;
         }
         let _ = scalar;
-        average(from, to, &self.columns);
+        average(from, to, &self.columns, &mut self.sums);
     }
 }
 
@@ -102,9 +104,9 @@ fn box_of(i: usize, from: usize, to: usize) -> (usize, usize) {
 /// The area average: what runs without AVX2, and the reference that the vector code must equal.
 /// Always inlined, so that the compiler makes a version of it for AVX2 as well (`average_wide`).
 #[inline(always)]
-fn average(from: &Plane, to: &mut PlaneMut, columns: &[(usize, usize)]) {
-    // Each input column's sum over the lines of the box.
-    let mut sums = vec![0u32; from.width];
+fn average(from: &Plane, to: &mut PlaneMut, columns: &[(usize, usize)], sums: &mut Vec<u32>) {
+    // Each input column's sum over the lines of the box, reusing the caller's scratch buffer.
+    sums.resize(from.width, 0);
     for out_y in 0..to.height {
         let (top, bottom) = box_of(out_y, from.height, to.height);
         sums.fill(0);
@@ -168,8 +170,8 @@ pub(super) mod avx2 {
     /// an output is so small that the additions, which it does several at a time, are most of the
     /// work.
     #[target_feature(enable = "avx2")]
-    pub(super) fn average_wide(from: &Plane, to: &mut PlaneMut, columns: &[(usize, usize)]) {
-        super::average(from, to, columns);
+    pub(super) fn average_wide(from: &Plane, to: &mut PlaneMut, columns: &[(usize, usize)], sums: &mut Vec<u32>) {
+        super::average(from, to, columns, sums);
     }
 
     /// The area average with boxes of at most two samples each way. Same output bytes as `average`.
@@ -330,7 +332,8 @@ mod tests {
         let from = Plane { width: 3, height: 3, stride: 3, bytes: &[0, 10, 21, 30, 40, 50, 60, 70, 81] };
         let mut out = [0xee; 2 * 3];
         let mut to = PlaneMut { width: 2, height: 2, stride: 3, bytes: &mut out };
-        average(&from, &mut to, &boxes(3, 2));
+        let mut sums = Vec::new();
+        average(&from, &mut to, &boxes(3, 2), &mut sums);
         // 0; (10 + 21) / 2 = 15.5; (30 + 60) / 2; (40 + 50 + 70 + 81) / 4 = 60.25.
         assert_eq!(out, [0, 16, 0xee, 45, 60, 0xee]);
     }

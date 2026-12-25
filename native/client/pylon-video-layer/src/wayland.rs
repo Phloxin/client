@@ -89,11 +89,10 @@ use wayland_protocols::wp::{
 
 use crate::{
     Due, FaultInjection, NewestPictures, PlatformLayer, PresentTier, TileId, TilePlacement,
-    TileView, Unshown, VideoLayerConfig, VideoLayerError, VideoLayerStats,
-    color::{ColorMatrix, ColorRange, ResolvedColor, nv12_to_xrgb8888, resolve_color},
+    TileView, Unshown, VideoLayerConfig, VideoLayerError, VideoLayerStats, bind_bijection,
+    color::{ColorMatrix, ColorRange, ResolvedColor, nv12_to_xrgb8888_strided, resolve_color},
     layout::{
-        Part, PhysicalRect, SourceCrop, clamp_source_crop, video_destination,
-        video_destination_of_part,
+        PhysicalRect, SourceCrop, clamp_source_crop, video_destination, video_destination_of_part,
     },
     stats::AtomicStats,
 };
@@ -121,6 +120,10 @@ fn dmabuf_modifiers_for(formats: &HashSet<(u32, u64)>, fourcc: u32) -> Vec<u64> 
 
 /// How long the layer's thread waits at a time for a compositor that has stopped reading.
 const SOCKET_FULL_WAIT: Duration = Duration::from_millis(100);
+
+/// Maximum duration waited for a single synchronous Wayland import round-trip before giving up
+/// so a stalled compositor can never deadlock shutdown.
+const DISPATCH_DEADLINE: Duration = Duration::from_millis(500);
 
 /// How long a tile's change waits for the window's frame, and how long the last picture of a sink
 /// that is gone stays, both together when the one follows the other. A window that is not seen
@@ -180,6 +183,18 @@ struct Attached {
     whole: SourceCrop,
 }
 
+impl Attached {
+    /// Whether this buffer covers the requested `crop` in picture coordinates.
+    fn covers(&self, crop: SourceCrop) -> bool {
+        const EPS: f64 = 0.5;
+        let x0 = crop.x - self.origin.0;
+        let y0 = crop.y - self.origin.1;
+        let x1 = x0 + crop.width;
+        let y1 = y0 + crop.height;
+        x0 >= -EPS && y0 >= -EPS && x1 <= self.size.0 as f64 + EPS && y1 <= self.size.1 as f64 + EPS
+    }
+}
+
 struct TileSurface {
     surface: WlSurface,
     subsurface: WlSubsurface,
@@ -192,6 +207,9 @@ struct TileSurface {
     applied_source: Option<SourceCrop>,
     /// Of the buffer that is attached.
     attached: Option<Attached>,
+    /// True when the requested crop fell outside the attached pre-cropped buffer and the video
+    /// thread should re-convert the retained picture.
+    crop_dirty: bool,
     last_visible: Option<Rect>,
     /// The sink whose picture is attached.
     showing: Option<SinkId>,
@@ -213,6 +231,7 @@ impl TileSurface {
     fn detach(&mut self) {
         self.ended = None;
         self.attached = None;
+        self.crop_dirty = false;
         if self.showing.take().is_some() {
             self.surface.attach(None, 0, 0);
             self.surface.commit();
@@ -268,9 +287,6 @@ impl TileSurface {
     /// The part `crop` of the picture in the pixels of the buffer attached, inside of it.
     fn source_of(&self, crop: SourceCrop) -> Option<SourceCrop> {
         let attached = self.attached?;
-        if self.placement.is_none_or(|p| p.part == Part::WHOLE) {
-            return Some(attached.whole);
-        }
         let moved = SourceCrop {
             x: crop.x - attached.origin.0,
             y: crop.y - attached.origin.1,
@@ -305,6 +321,12 @@ impl TileSurface {
 
     fn vpp_slot(&mut self, buffer: &WlBuffer) -> Option<&mut VppSlot> {
         self.vpp_slots.iter_mut().find(|s| s.buffer == *buffer)
+    }
+
+    /// Drops free SHM and VPP buffer slots while the tile is hidden to reclaim memory.
+    fn reclaim_hidden_slots(&mut self) {
+        self.shm_slots.retain(|s| s.state != SlotState::Free);
+        self.vpp_slots.retain(|s| s.state != SlotState::Free);
     }
 }
 
@@ -355,11 +377,36 @@ fn plan_slot_action<T>(
     SlotAction::Full
 }
 
+fn plan_shm_slot_action(slots: &[ShmSlot], width: u32, height: u32) -> SlotAction {
+    let fits = |s: &ShmSlot| s.state == SlotState::Free && s.cap_w >= width && s.cap_h >= height;
+    if let Some((idx, _)) = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| fits(s))
+        .min_by_key(|(_, s)| u64::from(s.cap_w) * u64::from(s.cap_h))
+    {
+        return SlotAction::Reuse(idx);
+    }
+    if slots.len() >= 2
+        && let Some(idx) = slots.iter().position(|s| s.state == SlotState::Free)
+    {
+        return SlotAction::Replace(idx);
+    }
+    if slots.len() < 3 {
+        return SlotAction::Grow;
+    }
+    SlotAction::Full
+}
+
 struct ShmSlot {
     buffer: WlBuffer,
     memory: Arc<ShmMemory>,
+    /// Active written sub-rectangle dimensions.
     width: u32,
     height: u32,
+    /// High-water backing capacity of the `wl_buffer` and `mmap` region.
+    cap_w: u32,
+    cap_h: u32,
     state: SlotState,
 }
 
@@ -400,8 +447,8 @@ impl Drop for ShmMemory {
 
 struct Shared {
     compositor: WlCompositor,
-    subcompositor: WlSubcompositor,
-    viewporter: WpViewporter,
+    subcompositor: Option<WlSubcompositor>,
+    viewporter: Option<WpViewporter>,
     color_mgr: Option<WpColorRepresentationManagerV1>,
     parent: WlSurface,
     qh: QueueHandle<WaylandState>,
@@ -423,18 +470,21 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
-    fn ensure_tile(&mut self, tile: TileId) -> &mut TileSurface {
+    fn ensure_tile(&mut self, tile: TileId) -> Option<&mut TileSurface> {
         if !self.tiles.contains_key(&tile) {
+            let (Some(subcompositor), Some(viewporter)) =
+                (self.subcompositor.as_ref(), self.viewporter.as_ref())
+            else {
+                return None;
+            };
             let surface = self.compositor.create_surface(&self.qh, ());
-            let subsurface =
-                self.subcompositor
-                    .get_subsurface(&surface, &self.parent, &self.qh, ());
+            let subsurface = subcompositor.get_subsurface(&surface, &self.parent, &self.qh, ());
             subsurface.place_below(&self.parent);
             subsurface.set_desync();
             let empty: WlRegion = self.compositor.create_region(&self.qh, ());
             surface.set_input_region(Some(&empty));
             empty.destroy();
-            let viewport = self.viewporter.get_viewport(&surface, &self.qh, ());
+            let viewport = viewporter.get_viewport(&surface, &self.qh, ());
             self.tiles.insert(
                 tile,
                 TileSurface {
@@ -447,6 +497,7 @@ impl Shared {
                     applied_dst: None,
                     applied_source: None,
                     attached: None,
+                    crop_dirty: false,
                     last_visible: None,
                     showing: None,
                     ended: None,
@@ -457,7 +508,21 @@ impl Shared {
             );
             let _ = self.conn.flush();
         }
-        self.tiles.get_mut(&tile).expect("tile just inserted")
+        self.tiles.get_mut(&tile)
+    }
+
+    /// Destroys bound extension globals owned by `Shared` so GPUI's shared `wl_display` does not
+    /// accumulate zombie compositor objects across recoveries.
+    fn destroy_globals(&mut self) {
+        if let Some(sub) = self.subcompositor.take() {
+            sub.destroy();
+        }
+        if let Some(vp) = self.viewporter.take() {
+            vp.destroy();
+        }
+        if let Some(cm) = self.color_mgr.take() {
+            cm.destroy();
+        }
     }
 
     fn restack_tiles(&self) {
@@ -546,32 +611,65 @@ impl Shared {
         tiles
     }
 
+    /// Binds `tile` and `sink` with a strict 1-to-1 bijection. If `sink` moved from another tile
+    /// while live, hides that old tile with the window and clears its live content association so
+    /// stale geometry or content sizes never linger.
+    fn bind_sink(&mut self, tile: TileId, sink: SinkId) {
+        if self.ensure_tile(tile).is_none() {
+            return;
+        }
+        if let Some(old_tile) =
+            bind_bijection(&mut self.tile_to_sink, &mut self.sink_to_tile, tile, sink)
+        {
+            let clear_live = self
+                .tiles
+                .get(&old_tile)
+                .is_some_and(|t| t.showing == Some(sink) && t.ended.is_none());
+            if clear_live {
+                self.hide_with_window(old_tile);
+                if let Some(t) = self.tiles.get_mut(&old_tile) {
+                    t.last_visible = None;
+                }
+            }
+        }
+    }
+
     /// Has the surface follow the tile's placement: at the window's next frame where that changes
-    /// what is on the screen.
-    fn apply_tile_geometry(&mut self, tile: TileId) {
+    /// what is on the screen. Returns true when a pre-cropped buffer no longer covers the new crop
+    /// and the video thread should be woken to re-convert the retained picture.
+    fn apply_tile_geometry(&mut self, tile: TileId) -> bool {
         let (inset, underlap) = (self.client_inset, self.underlap_logical);
         let Some(t) = self.tiles.get_mut(&tile) else {
-            return;
+            return false;
         };
         if t.placement.is_none() {
-            return;
+            return false;
         }
         if !t.seen() {
             t.applied_dst = None;
+            t.reclaim_hidden_slots();
             self.hide_with_window(tile);
-            return;
+            return false;
         }
-        // Before the first picture there is nothing to place.
+        // Before the first picture there is nothing to scale, but pre-position the subsurface so
+        // its initial commit lands at the tile origin rather than (0, 0).
         let Some(visible) = t.last_visible else {
-            return;
+            if let Some(p) = t.placement {
+                t.subsurface.set_position(p.rect.x as i32, p.rect.y as i32);
+            }
+            return false;
         };
         let Some((dst, crop)) = t.destination(visible, inset, underlap) else {
-            return;
+            return false;
         };
         let moved = t.applied_dst != Some(dst);
         let resized = t.apply_destination(dst);
         if t.showing.is_none() {
-            return;
+            return false;
+        }
+        let crop_dirty = t.attached.is_some_and(|a| !a.covers(crop));
+        if crop_dirty {
+            t.crop_dirty = true;
         }
         let source = t
             .source_of(crop)
@@ -580,7 +678,7 @@ impl Shared {
             t.set_source(source);
         }
         if !resized && source.is_none() {
-            return;
+            return crop_dirty;
         }
         // Another part of the picture where it already is leaves the window's hole as it is, and
         // waits for nothing.
@@ -591,6 +689,7 @@ impl Shared {
             }
             t.surface.commit();
         }
+        crop_dirty
     }
 
     /// Takes the picture off `tile`, if it has one, at the window's next frame.
@@ -615,7 +714,7 @@ impl Shared {
         let tile = self.sink_to_tile.get(&sink);
         match tile.and_then(|tile| self.tiles.get(tile)) {
             Some(t) if t.seen() => TileView::Seen {
-                empty: t.showing != Some(sink),
+                empty: t.showing != Some(sink) || t.crop_dirty,
             },
             _ => TileView::Unseen,
         }
@@ -631,26 +730,42 @@ impl Shared {
         visible: Rect,
         feedback: Option<(&WpPresentation, FeedbackMeta)>,
     ) -> bool {
+        let Some(tile_id) = self.sink_to_tile.get(&sink).copied() else {
+            return false;
+        };
         let (inset, underlap, qh) = (self.client_inset, self.underlap_logical, self.qh.clone());
-        let Some(t) = self.tile_of(sink) else {
-            return false;
+        let hold = {
+            let Some(t) = self.tiles.get_mut(&tile_id) else {
+                return false;
+            };
+            let Some((dst, crop)) = t.destination(visible, inset, underlap) else {
+                return false;
+            };
+            let was_showing = t.showing.is_some();
+            let resized = t.apply_destination(dst);
+            t.last_visible = Some(visible);
+            t.surface.attach(Some(buffer), 0, 0);
+            t.surface
+                .damage_buffer(0, 0, attached.size.0 as i32, attached.size.1 as i32);
+            t.attached = Some(attached);
+            t.crop_dirty = false;
+            t.set_source(t.source_of(crop).unwrap_or(attached.whole));
+            if let Some((presentation, meta)) = feedback {
+                presentation.feedback(&t.surface, &qh, meta);
+            }
+            t.showing = Some(sink);
+            t.ended = None;
+            was_showing && resized
         };
-        let Some((dst, crop)) = t.destination(visible, inset, underlap) else {
-            return false;
-        };
-        t.last_visible = Some(visible);
-        t.apply_destination(dst);
-        t.surface.attach(Some(buffer), 0, 0);
-        t.surface
-            .damage_buffer(0, 0, attached.size.0 as i32, attached.size.1 as i32);
-        t.attached = Some(attached);
-        t.set_source(t.source_of(crop).unwrap_or(attached.whole));
-        if let Some((presentation, meta)) = feedback {
-            presentation.feedback(&t.surface, &qh, meta);
+        // Hold mid-stream destination resizes until the window's next commit so letterbox or
+        // pillarbox bands repaint before the shrunk subsurface becomes visible.
+        let frame = hold.then(|| self.next_window_frame());
+        if let Some(t) = self.tiles.get_mut(&tile_id) {
+            if let Some(frame) = frame {
+                t.hold(frame, Instant::now());
+            }
+            t.surface.commit();
         }
-        t.surface.commit();
-        t.showing = Some(sink);
-        t.ended = None;
         true
     }
 
@@ -716,6 +831,8 @@ impl ImportedBuffer for WlBuffer {
 /// shown again before that (a VP9 or AV1 frame can show an existing picture) gets a second buffer:
 /// a release says which buffer is free, not which showing of it, so one on its way for the first
 /// showing would free the surface while the second is on the screen.
+const MAX_INFLIGHT_BUFFERS_PER_SINK: usize = 3;
+
 struct BufferCache<B, P> {
     /// By the buffers' protocol ids.
     buffers: HashMap<u32, CachedBuffer<B, P>>,
@@ -725,6 +842,7 @@ struct BufferCache<B, P> {
 
 struct CachedBuffer<B, P> {
     buffer: B,
+    sink: SinkId,
     key: BufferKey,
     /// The picture the compositor shows or may still read.
     shown: Option<P>,
@@ -738,6 +856,33 @@ impl<B: ImportedBuffer, P> BufferCache<B, P> {
             buffers: HashMap::new(),
             sink_generation: HashMap::new(),
         }
+    }
+
+    fn inflight_for_sink(&self, sink: SinkId) -> usize {
+        self.buffers
+            .values()
+            .filter(|cached| cached.sink == sink && cached.shown.is_some())
+            .count()
+    }
+
+    fn can_hold(&self, sink: SinkId) -> bool {
+        self.inflight_for_sink(sink) < MAX_INFLIGHT_BUFFERS_PER_SINK
+    }
+
+    fn prune_duplicate_idle(&mut self, key: BufferKey, keep_max: usize) {
+        let mut kept = 0usize;
+        self.buffers.retain(|_, cached| {
+            if cached.key != key || cached.shown.is_some() || cached.retired {
+                return true;
+            }
+            if kept < keep_max {
+                kept += 1;
+                true
+            } else {
+                cached.buffer.destroy();
+                false
+            }
+        });
     }
 
     /// `sink`'s next picture is of `generation`: the buffers of the one before are retired.
@@ -778,11 +923,13 @@ impl<B: ImportedBuffer, P> BufferCache<B, P> {
             .map(|cached| cached.buffer.clone())
     }
 
-    fn insert(&mut self, key: BufferKey, buffer: B) {
+    fn insert(&mut self, sink: SinkId, key: BufferKey, buffer: B) {
+        self.prune_duplicate_idle(key, 0);
         self.buffers.insert(
             buffer.protocol_id(),
             CachedBuffer {
                 buffer,
+                sink,
                 key,
                 shown: None,
                 retired: false,
@@ -802,10 +949,14 @@ impl<B: ImportedBuffer, P> BufferCache<B, P> {
         let Some(cached) = self.buffers.get_mut(&id) else {
             return false;
         };
+        let key = cached.key;
+        let retired = cached.retired;
         cached.shown = None;
-        if cached.retired {
+        if retired {
             cached.buffer.destroy();
             self.buffers.remove(&id);
+        } else {
+            self.prune_duplicate_idle(key, 1);
         }
         true
     }
@@ -829,12 +980,62 @@ struct Globals {
     color_mgr: Option<WpColorRepresentationManagerV1>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct DmabufTranche {
+    target_device: Option<u64>,
+    formats: Vec<(u32, u64)>,
+}
+
+/// Selects advertised DMA-BUF `(fourcc, modifier)` pairs for `active_dev`, falling back to
+/// `main_device` when no tranche matches `active_dev`, and to legacy v3 formats when no v4
+/// tranches are present.
+fn filter_tranche_formats(
+    tranches: &[DmabufTranche],
+    active_dev: Option<u64>,
+    main_device: Option<u64>,
+    legacy_formats: &HashSet<(u32, u64)>,
+) -> HashSet<(u32, u64)> {
+    if tranches.is_empty() {
+        return legacy_formats.clone();
+    }
+    let collect_for = |dev: u64| -> HashSet<(u32, u64)> {
+        tranches
+            .iter()
+            .filter(|t| t.target_device == Some(dev))
+            .flat_map(|t| t.formats.iter().copied())
+            .collect()
+    };
+    if let Some(dev) = active_dev {
+        let matched = collect_for(dev);
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    if let Some(dev) = main_device {
+        let matched = collect_for(dev);
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    if active_dev.is_none() && main_device.is_none() {
+        return tranches
+            .iter()
+            .flat_map(|t| t.formats.iter().copied())
+            .collect();
+    }
+    HashSet::new()
+}
+
 struct WaylandState {
     stats: Arc<AtomicStats>,
     feedback: Arc<Mutex<Option<Arc<dyn PresentationFeedback>>>>,
     formats: HashSet<(u32, u64)>,
+    legacy_formats: HashSet<(u32, u64)>,
     format_table: Vec<(u32, u64)>,
+    current_tranche: DmabufTranche,
+    tranches: Vec<DmabufTranche>,
     main_device: Option<u64>,
+    active_dev_t: Option<u64>,
     supported_color_repr: HashSet<(u32, u32)>,
     clock_id: Option<u32>,
     imported: BufferCache<WlBuffer, SharedPicture>,
@@ -855,8 +1056,12 @@ impl WaylandState {
             stats,
             feedback,
             formats: HashSet::new(),
+            legacy_formats: HashSet::new(),
             format_table: Vec::new(),
+            current_tranche: DmabufTranche::default(),
+            tranches: Vec::new(),
             main_device: None,
+            active_dev_t: None,
             supported_color_repr: HashSet::new(),
             clock_id: None,
             imported: BufferCache::new(),
@@ -868,10 +1073,20 @@ impl WaylandState {
         }
     }
 
+    fn finalize_dmabuf_formats(&mut self) {
+        self.formats = filter_tranche_formats(
+            &self.tranches,
+            self.active_dev_t,
+            self.main_device,
+            &self.legacy_formats,
+        );
+    }
+
     fn supports_color_repr(&self, color: ResolvedColor) -> Option<(WpCoefficients, WpRange)> {
         let coeffs = match color.matrix {
             ColorMatrix::Bt709 => WpCoefficients::Bt709,
             ColorMatrix::Bt601 => WpCoefficients::Bt601,
+            ColorMatrix::Bt2020 => WpCoefficients::Bt2020,
         };
         let range = match color.range {
             ColorRange::Limited => WpRange::Limited,
@@ -893,6 +1108,40 @@ enum DmaBufMode {
     DirectNv12,
     VppRgb(VaRgbFormat),
     ShmOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepDownOutcome {
+    /// Switch presentation mode in place on the live layer without recovery backoff.
+    SwitchTo(DmaBufMode),
+    /// No further hardware DMA-BUF path remains; trigger immediate fallback to software decode.
+    FallbackToSoftware,
+}
+
+fn step_down_on_import_refusal(
+    current: DmaBufMode,
+    vpp_candidate: Option<VaRgbFormat>,
+    frame_has_cpu_nv12: bool,
+) -> StepDownOutcome {
+    match current {
+        DmaBufMode::DirectNv12 => {
+            if let Some(fmt) = vpp_candidate {
+                StepDownOutcome::SwitchTo(DmaBufMode::VppRgb(fmt))
+            } else if frame_has_cpu_nv12 {
+                StepDownOutcome::SwitchTo(DmaBufMode::ShmOnly)
+            } else {
+                StepDownOutcome::FallbackToSoftware
+            }
+        }
+        DmaBufMode::VppRgb(_) => {
+            if frame_has_cpu_nv12 {
+                StepDownOutcome::SwitchTo(DmaBufMode::ShmOnly)
+            } else {
+                StepDownOutcome::FallbackToSoftware
+            }
+        }
+        DmaBufMode::ShmOnly => StepDownOutcome::FallbackToSoftware,
+    }
 }
 
 trait DecodeDevice {
@@ -1062,6 +1311,7 @@ pub(crate) struct WaylandVideoLayer {
     tx: Sender<Msg>,
     wake: Arc<OwnedFd>,
     shutdown_called: AtomicBool,
+    shutdown_requested: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1106,6 +1356,13 @@ impl WaylandVideoLayer {
             .bind(&qh, 1..=1, ())
             .map_err(|e| VideoLayerError::InitFailed(format!("wl_shm: {e}")))?;
 
+        // SAFETY: `wl_surface_ptr` is GPUI's live wl_surface on this display.
+        let parent_id =
+            unsafe { ObjectId::from_ptr(WlSurface::interface(), wl_surface_ptr.cast()) }
+                .map_err(|e| VideoLayerError::InitFailed(format!("parent wl_surface id: {e}")))?;
+        let parent = WlSurface::from_id(&conn, parent_id)
+            .map_err(|e| VideoLayerError::InitFailed(format!("parent wl_surface proxy: {e}")))?;
+
         let dmabuf: Option<ZwpLinuxDmabufV1> = globals
             .bind(&qh, 4..=4, ())
             .or_else(|_| globals.bind(&qh, 3..=3, ()))
@@ -1113,7 +1370,7 @@ impl WaylandVideoLayer {
         let dmabuf_feedback: Option<ZwpLinuxDmabufFeedbackV1> = dmabuf
             .as_ref()
             .filter(|d| d.version() >= 4)
-            .map(|d| d.get_default_feedback(&qh, ()));
+            .map(|d| d.get_surface_feedback(&parent, &qh, ()));
         let presentation: Option<WpPresentation> = globals.bind(&qh, 1..=1, ()).ok();
         let color_mgr: Option<WpColorRepresentationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
 
@@ -1136,6 +1393,14 @@ impl WaylandVideoLayer {
                 .map(DecodeAdapter::Named)
                 .unwrap_or(DecodeAdapter::System),
         };
+        state.active_dev_t = match &adapter {
+            DecodeAdapter::Named(path) => {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(path).ok().map(|m| m.rdev())
+            }
+            _ => None,
+        };
+        state.finalize_dmabuf_formats();
 
         let mut has_nv12_dmabuf =
             dmabuf.is_some() && state.formats.iter().any(|&(fmt, _)| fmt == DRM_FORMAT_NV12);
@@ -1210,18 +1475,15 @@ impl WaylandVideoLayer {
                 "selected wl_shm presentation"
             );
         }
-        let (gpu_device, layout, initial_tier) =
-            (Some(selection.device), selection.layout, selection.tier);
+        let (gpu_device, layout, initial_tier, initial_mode) = (
+            Some(selection.device),
+            selection.layout,
+            selection.tier,
+            selection.mode,
+        );
 
         stats.set_tier(initial_tier);
         stats.set_adapter(format!("{adapter}"));
-
-        // SAFETY: `wl_surface_ptr` is GPUI's live wl_surface on this display.
-        let parent_id =
-            unsafe { ObjectId::from_ptr(WlSurface::interface(), wl_surface_ptr.cast()) }
-                .map_err(|e| VideoLayerError::InitFailed(format!("parent wl_surface id: {e}")))?;
-        let parent = WlSurface::from_id(&conn, parent_id)
-            .map_err(|e| VideoLayerError::InitFailed(format!("parent wl_surface proxy: {e}")))?;
 
         let globals = Globals {
             compositor,
@@ -1242,6 +1504,7 @@ impl WaylandVideoLayer {
             gpu_device,
             adapter,
             layout,
+            initial_mode,
             vpp,
         )
         .map(Arc::new)
@@ -1259,6 +1522,7 @@ impl WaylandVideoLayer {
         gpu_device: Option<GpuDevice>,
         adapter: DecodeAdapter,
         layout: SurfaceLayout,
+        initial_mode: DmaBufMode,
         vpp: Option<VaVppRgb>,
     ) -> Result<Self, VideoLayerError> {
         let Globals {
@@ -1274,10 +1538,11 @@ impl WaylandVideoLayer {
         let stats = state.stats.clone();
         let feedback = state.feedback.clone();
         let recovery_reason = Arc::new(Mutex::new(None));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(Shared {
             compositor,
-            subcompositor,
-            viewporter,
+            subcompositor: Some(subcompositor),
+            viewporter: Some(viewporter),
             color_mgr,
             parent,
             qh: qh.clone(),
@@ -1300,6 +1565,7 @@ impl WaylandVideoLayer {
         let thread_recovery = recovery_reason.clone();
         let thread_wake = wake.clone();
         let thread_dev = gpu_device.clone();
+        let thread_shutdown = shutdown_requested.clone();
 
         let thread = std::thread::Builder::new()
             .name("pylon-video-wayland".into())
@@ -1321,7 +1587,9 @@ impl WaylandVideoLayer {
                         loop_stats,
                         loop_recovery,
                         thread_dev,
+                        initial_mode,
                         vpp,
+                        thread_shutdown,
                     );
                 }));
                 if res.is_err() {
@@ -1346,6 +1614,7 @@ impl WaylandVideoLayer {
             tx,
             wake,
             shutdown_called: AtomicBool::new(false),
+            shutdown_requested,
             thread: Mutex::new(Some(thread)),
         })
     }
@@ -1363,11 +1632,7 @@ fn stats_on_panic(stats: &AtomicStats, recovery: &Mutex<Option<String>>, reason:
 impl PlatformLayer for WaylandVideoLayer {
     fn bind_sink(&self, tile: TileId, sink: SinkId) {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        s.ensure_tile(tile);
-        if let Some(old_sink) = s.tile_to_sink.insert(tile, sink) {
-            s.sink_to_tile.remove(&old_sink);
-        }
-        s.sink_to_tile.insert(sink, tile);
+        s.bind_sink(tile, sink);
         // Its newest picture may have come before its tile.
         wake_eventfd(&self.wake);
     }
@@ -1380,7 +1645,9 @@ impl PlatformLayer for WaylandVideoLayer {
     fn place(&self, tile: TileId, placement: TilePlacement) {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let (z_changed, unhidden) = {
-            let t = s.ensure_tile(tile);
+            let Some(t) = s.ensure_tile(tile) else {
+                return;
+            };
             let z_changed = t.placement.is_none_or(|p| p.z_order != placement.z_order);
             let was_seen = t.seen();
             t.placement = Some(placement);
@@ -1389,10 +1656,10 @@ impl PlatformLayer for WaylandVideoLayer {
         if z_changed {
             s.restack_tiles();
         }
-        s.apply_tile_geometry(tile);
+        let crop_dirty = s.apply_tile_geometry(tile);
         let _ = s.conn.flush();
-        if unhidden {
-            // The video thread has the picture to show in it.
+        if unhidden || crop_dirty {
+            // The video thread has the picture to show or re-convert for it.
             wake_eventfd(&self.wake);
         }
     }
@@ -1401,9 +1668,7 @@ impl PlatformLayer for WaylandVideoLayer {
         let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = s.tiles.get(&tile)?;
         let shown = t.showing?;
-        // What is left of a sink that is gone may be taken off any time once the tile has another:
-        // the window is not to leave a hole for it.
-        if t.ended.is_some() && s.tile_to_sink.get(&tile) != Some(&shown) {
+        if s.tile_to_sink.get(&tile) != Some(&shown) {
             return None;
         }
         let vis = t.last_visible?;
@@ -1421,10 +1686,14 @@ impl PlatformLayer for WaylandVideoLayer {
         }
         s.client_inset = (x, y);
         let ids: Vec<TileId> = s.tiles.keys().copied().collect();
+        let mut wake = false;
         for id in ids {
-            s.apply_tile_geometry(id);
+            wake |= s.apply_tile_geometry(id);
         }
         let _ = s.conn.flush();
+        if wake {
+            wake_eventfd(&self.wake);
+        }
     }
 
     fn commit_deferred(&self) {
@@ -1493,6 +1762,10 @@ impl PlatformLayer for WaylandVideoLayer {
         self.layout
     }
 
+    fn record_recovered(&self) {
+        self.stats.record_recovered();
+    }
+
     fn stats(&self) -> VideoLayerStats {
         self.stats.snapshot()
     }
@@ -1501,6 +1774,7 @@ impl PlatformLayer for WaylandVideoLayer {
         if self.shutdown_called.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.shutdown_requested.store(true, Ordering::Release);
         let _ = self.tx.send(Msg::Shutdown);
         wake_eventfd(&self.wake);
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -1508,6 +1782,8 @@ impl PlatformLayer for WaylandVideoLayer {
         }
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         s.destroy_all();
+        s.destroy_globals();
+        let _ = s.conn.flush();
     }
 }
 
@@ -1532,7 +1808,9 @@ fn run_wayland_loop(
     stats: Arc<AtomicStats>,
     recovery_reason: Arc<Mutex<Option<String>>>,
     gpu_device: Option<GpuDevice>,
-    vpp: Option<VaVppRgb>,
+    mut mode: DmaBufMode,
+    mut vpp: Option<VaVppRgb>,
+    shutdown_requested: Arc<AtomicBool>,
 ) {
     let display_fd = conn.backend().poll_fd().as_raw_fd();
     let mut fail_next_dmabuf = false;
@@ -1616,13 +1894,21 @@ fn run_wayland_loop(
                     &stats,
                     &recovery_reason,
                     &mut fail_next_dmabuf,
-                    vpp.as_ref(),
+                    gpu_device.as_ref(),
+                    &mut mode,
+                    &mut vpp,
+                    &wake,
+                    &shutdown_requested,
                 );
                 match outcome {
                     PresentOutcome::Shown => pictures.shown(due.sink),
                     // Tried again at the event that makes it possible: a buffer's release or the
                     // tile's next placement.
                     PresentOutcome::NotNow => pictures.postpone(due.sink, None),
+                    // Mode stepped down in place: keep this frame due for immediate retry.
+                    PresentOutcome::RetryInPlace => {
+                        pictures.postpone(due.sink, Some(Instant::now()))
+                    }
                     PresentOutcome::Failed => pictures.finish(due.sink),
                 }
             }
@@ -1703,9 +1989,24 @@ fn run_wayland_loop(
         }
     }
 
-    // Release cached buffers and VPP context cleanly on shutdown.
+    // Unmap subsurfaces BEFORE returning VA surface leases via `state.imported.clear()`, then
+    // destroy all bound extension globals before the final flush.
+    {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.destroy_all();
+    }
     state.imported.clear();
     drop(vpp);
+    {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.destroy_globals();
+    }
+    if let Some(d) = dmabuf {
+        d.destroy();
+    }
+    if let Some(p) = presentation {
+        p.destroy();
+    }
     let _ = conn.flush();
     tracing::info!(stats = ?stats.snapshot(), "the video layer's thread ends");
 }
@@ -1715,6 +2016,8 @@ enum PresentOutcome {
     Shown,
     /// There is no buffer or no visible tile for it at the moment.
     NotNow,
+    /// Presentation stepped down in place (for example DirectNv12 -> VaVppRgb); retry now.
+    RetryInPlace,
     Failed,
 }
 
@@ -1762,19 +2065,227 @@ fn wait_writable(display_fd: RawFd, most: Duration) -> Duration {
     began.elapsed()
 }
 
-/// `blocking_dispatch`, going on when it finds the socket full.
+/// Dispatches Wayland events with a bounded poll deadline watching both `display_fd` and `wake`
+/// so a stalled compositor can never deadlock `shutdown()`'s thread join.
 fn dispatch_waiting(
     conn: &Connection,
     queue: &mut EventQueue<WaylandState>,
     state: &mut WaylandState,
+    wake: &OwnedFd,
+    shutdown_requested: &AtomicBool,
+    deadline: Instant,
 ) -> Result<(), DispatchError> {
+    let display_fd = conn.backend().poll_fd().as_raw_fd();
     loop {
-        match queue.blocking_dispatch(state) {
-            Err(DispatchError::Backend(err)) if would_block(&err) => {
-                wait_writable(conn.backend().poll_fd().as_raw_fd(), SOCKET_FULL_WAIT);
-            }
-            done => return done.map(drop),
+        if shutdown_requested.load(Ordering::Acquire) {
+            return Err(DispatchError::Backend(WaylandError::Io(
+                std::io::Error::new(ErrorKind::Interrupted, "shutdown requested"),
+            )));
         }
+        let mut need_pollout = false;
+        if let Err(err) = conn.flush() {
+            if would_block(&err) {
+                need_pollout = true;
+            } else {
+                return Err(DispatchError::Backend(err));
+            }
+        }
+        let dispatched = queue.dispatch_pending(state)?;
+        if dispatched > 0 {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(DispatchError::Backend(WaylandError::Io(
+                std::io::Error::new(ErrorKind::TimedOut, "wayland dispatch deadline exceeded"),
+            )));
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut fds = [
+            libc::pollfd {
+                fd: display_fd,
+                events: if need_pollout {
+                    libc::POLLIN | libc::POLLOUT
+                } else {
+                    libc::POLLIN
+                },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: two valid pollfds.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, remaining_ms) };
+        if rc < 0 {
+            drop(guard);
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(DispatchError::Backend(WaylandError::Io(err)));
+        }
+        if rc == 0 {
+            drop(guard);
+            return Err(DispatchError::Backend(WaylandError::Io(
+                std::io::Error::new(ErrorKind::TimedOut, "wayland dispatch deadline exceeded"),
+            )));
+        }
+        if (fds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            drop(guard);
+            return Err(DispatchError::Backend(WaylandError::Io(
+                std::io::Error::new(ErrorKind::BrokenPipe, "wayland display hung up"),
+            )));
+        }
+        if (fds[0].revents & libc::POLLIN) != 0 {
+            guard.read().map_err(DispatchError::Backend)?;
+            queue.dispatch_pending(state)?;
+            return Ok(());
+        }
+        drop(guard);
+        if (fds[1].revents & libc::POLLIN) != 0 {
+            let mut val = 0u64;
+            // SAFETY: reads 8 bytes from our eventfd.
+            unsafe {
+                libc::read(wake.as_raw_fd(), (&raw mut val).cast(), 8);
+            }
+            if shutdown_requested.load(Ordering::Acquire) {
+                return Err(DispatchError::Backend(WaylandError::Io(
+                    std::io::Error::new(ErrorKind::Interrupted, "shutdown requested"),
+                )));
+            }
+        }
+    }
+}
+
+/// Attempts to step down in place when a compositor refuses a DMA-BUF import (or a modifier is
+/// unsupported). Returns `PresentOutcome::RetryInPlace` if `VaVppRgb` or CPU `wl_shm` can handle
+/// the frame immediately, or `PresentOutcome::Failed` after setting `recovery_reason` to trigger
+/// immediate software fallback.
+#[allow(clippy::too_many_arguments)]
+fn handle_import_refusal(
+    state: &mut WaylandState,
+    shared: &Arc<Mutex<Shared>>,
+    gpu_device: Option<&GpuDevice>,
+    mode: &mut DmaBufMode,
+    vpp: &mut Option<VaVppRgb>,
+    frame_has_cpu_nv12: bool,
+    stats: &AtomicStats,
+    recovery_reason: &Mutex<Option<String>>,
+    msg: String,
+) -> PresentOutcome {
+    let vpp_candidate = gpu_device.and_then(|dev| {
+        if dev.outputs_cpu_frames() {
+            return None;
+        }
+        let has_xr24 = state
+            .formats
+            .iter()
+            .any(|&(fmt, _)| fmt == DRM_FORMAT_XRGB8888);
+        let has_ar24 = state
+            .formats
+            .iter()
+            .any(|&(fmt, _)| fmt == DRM_FORMAT_ARGB8888);
+        [
+            has_xr24.then_some(VaRgbFormat::Xr24),
+            has_ar24.then_some(VaRgbFormat::Ar24),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|&fmt| dev.supports_va_vpp_rgb(fmt))
+    });
+
+    match step_down_on_import_refusal(*mode, vpp_candidate, frame_has_cpu_nv12) {
+        StepDownOutcome::SwitchTo(DmaBufMode::VppRgb(fmt)) => {
+            if let Some(dev) = gpu_device {
+                match VaVppRgb::new(dev, fmt) {
+                    Ok(ctx) => {
+                        tracing::warn!(
+                            ?fmt,
+                            reason = %msg,
+                            "DMA-BUF NV12 import refused; stepping down to VA-API VPP RGB in place"
+                        );
+                        state.imported.clear();
+                        *vpp = Some(ctx);
+                        *mode = DmaBufMode::VppRgb(fmt);
+                        stats.set_last_error(msg);
+                        return PresentOutcome::RetryInPlace;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, ?fmt, "VA-API VPP RGB step-down init failed");
+                    }
+                }
+            }
+            // Fall through to software / SHM fallback when VPP initialization fails.
+            state.imported.clear();
+            *vpp = None;
+            *mode = DmaBufMode::ShmOnly;
+            stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+            stats.set_last_error(msg.clone());
+            if frame_has_cpu_nv12 {
+                return PresentOutcome::RetryInPlace;
+            }
+            *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            PresentOutcome::Failed
+        }
+        StepDownOutcome::SwitchTo(DmaBufMode::ShmOnly) => {
+            tracing::warn!(
+                reason = %msg,
+                "DMA-BUF import refused; stepping down to wl_shm in place"
+            );
+            state.imported.clear();
+            *vpp = None;
+            {
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                for t in s.tiles.values_mut() {
+                    t.vpp_slots.clear();
+                }
+            }
+            *mode = DmaBufMode::ShmOnly;
+            stats.set_last_error(msg);
+            PresentOutcome::RetryInPlace
+        }
+        StepDownOutcome::SwitchTo(DmaBufMode::DirectNv12) | StepDownOutcome::FallbackToSoftware => {
+            tracing::warn!(reason = %msg, "DMA-BUF import refused with no hardware fallback");
+            state.imported.clear();
+            *vpp = None;
+            *mode = DmaBufMode::ShmOnly;
+            stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+            stats.set_last_error(msg.clone());
+            *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            PresentOutcome::Failed
+        }
+    }
+}
+
+/// Applies or clears `wp_color_representation_surface_v1` metadata on `t` so unsupported
+/// `(matrix, range)` pairs never leave stale color metadata attached to a surface.
+fn apply_or_clear_color_surface(
+    t: &mut TileSurface,
+    color_mgr: Option<&WpColorRepresentationManagerV1>,
+    color: ResolvedColor,
+    color_repr: Option<(WpCoefficients, WpRange)>,
+    qh: &QueueHandle<WaylandState>,
+) {
+    if let (Some(mgr), Some((coeffs, range))) = (color_mgr, color_repr) {
+        if t.color_applied != Some(color) {
+            let cs = t
+                .color_surface
+                .get_or_insert_with(|| mgr.get_surface(&t.surface, qh, ()));
+            cs.set_coefficients_and_range(coeffs, range);
+            t.color_applied = Some(color);
+        }
+    } else if let Some(cs) = t.color_surface.take() {
+        cs.destroy();
+        t.color_applied = None;
     }
 }
 
@@ -1793,7 +2304,11 @@ fn present_frame(
     stats: &AtomicStats,
     recovery_reason: &Mutex<Option<String>>,
     fail_next_dmabuf: &mut bool,
-    vpp: Option<&VaVppRgb>,
+    gpu_device: Option<&GpuDevice>,
+    mode: &mut DmaBufMode,
+    vpp: &mut Option<VaVppRgb>,
+    wake: &OwnedFd,
+    shutdown_requested: &AtomicBool,
 ) -> PresentOutcome {
     let Due { sink, handout } = due;
     let frame = shared_picture.lock().unwrap_or_else(|e| e.into_inner());
@@ -1804,7 +2319,7 @@ fn present_frame(
         stats.frames_failed.fetch_add(1, Ordering::Relaxed);
         return PresentOutcome::Failed;
     }
-    let color = resolve_color(picture.color, coded_h);
+    let color = resolve_color(picture.color, coded_w, coded_h);
     let feedback = |zero_copy| {
         let meta = FeedbackMeta {
             sink,
@@ -1840,7 +2355,7 @@ fn present_frame(
         let crop_h =
             (crop.height.round() as usize).clamp(1, (coded_h as usize).saturating_sub(crop_y));
 
-        let (buffer, memory) = {
+        let (buffer, memory, cap_w) = {
             let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
             let Some(t) = s.tile_of(sink) else {
                 return PresentOutcome::NotNow;
@@ -1848,7 +2363,7 @@ fn present_frame(
             match acquire_shm_slot(t, crop_w as u32, crop_h as u32, shm, qh) {
                 Ok(Some(slot)) => {
                     slot.state = SlotState::Filling;
-                    (slot.buffer.clone(), slot.memory.clone())
+                    (slot.buffer.clone(), slot.memory.clone(), slot.cap_w)
                 }
                 Ok(None) => return PresentOutcome::NotNow,
                 Err(err) => {
@@ -1864,10 +2379,10 @@ fn present_frame(
         }
         // Without the lock, which the interface's thread takes at every paint: a large picture
         // takes longer than a paint has.
-        // SAFETY: the memory is `crop_w * crop_h * 4` writable bytes, mapped while `memory` is
+        // SAFETY: the memory is `cap_w * cap_h * 4` writable bytes, mapped while `memory` is
         // held; only this thread writes into it, and the compositor does not have its buffer.
         let pixels = unsafe { std::slice::from_raw_parts_mut(memory.ptr, memory.len) };
-        nv12_to_xrgb8888(
+        nv12_to_xrgb8888_strided(
             planes.y,
             planes.y_stride,
             planes.uv,
@@ -1878,6 +2393,7 @@ fn present_frame(
             crop_h,
             color,
             pixels,
+            (cap_w as usize) * 4,
         );
 
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1916,15 +2432,14 @@ fn present_frame(
         if !shown {
             return PresentOutcome::NotNow;
         }
-        let _ = conn.flush();
         stats.set_tier(PresentTier::WaylandShm);
         stats.count_shown(handout.is_none());
         return PresentOutcome::Shown;
     }
 
     // Path B1: VA-API VPP NV12 -> XR24/AR24 DMA-BUF zero-copy presentation into a per-tile ring.
-    if let Some(vpp) = vpp {
-        return present_vpp_rgb(
+    if let Some(vpp_ctx) = vpp.as_ref() {
+        let outcome = present_vpp_rgb(
             conn,
             queue,
             state,
@@ -1943,8 +2458,35 @@ fn present_frame(
             stats,
             recovery_reason,
             fail_next_dmabuf,
-            vpp,
+            vpp_ctx,
+            wake,
+            shutdown_requested,
         );
+        if matches!(outcome, PresentOutcome::Failed)
+            && recovery_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                .is_some_and(|r| r.contains("refused") || r.contains("does not advertise"))
+        {
+            let msg = recovery_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_default();
+            return handle_import_refusal(
+                state,
+                shared,
+                gpu_device,
+                mode,
+                vpp,
+                false,
+                stats,
+                recovery_reason,
+                msg,
+            );
+        }
+        return outcome;
     }
 
     // Path B2: VA-API NV12 DMA-BUF zero-copy import cached by BufferKey.
@@ -1952,6 +2494,10 @@ fn present_frame(
     state
         .imported
         .note_sink_generation(sink, key.pool_generation);
+
+    if !state.imported.can_hold(sink) {
+        return PresentOutcome::NotNow;
+    }
 
     let mut unused = state.imported.unused(key);
     if *fail_next_dmabuf || unused.is_none() {
@@ -1987,11 +2533,17 @@ fn present_frame(
             let msg = format!(
                 "compositor does not advertise fourcc {fourcc:#x} with modifier {modifier:#x}"
             );
-            tracing::warn!("{msg}");
-            stats.frames_failed.fetch_add(1, Ordering::Relaxed);
-            stats.set_last_error(msg.clone());
-            *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
-            return PresentOutcome::Failed;
+            return handle_import_refusal(
+                state,
+                shared,
+                gpu_device,
+                mode,
+                vpp,
+                false,
+                stats,
+                recovery_reason,
+                msg,
+            );
         }
 
         let params = dmabuf.create_params(qh, ());
@@ -2014,8 +2566,11 @@ fn present_frame(
             zwp_linux_buffer_params_v1::Flags::empty(),
         );
         state.created_buffer = None;
+        let deadline = Instant::now() + DISPATCH_DEADLINE;
         while state.created_buffer.is_none() {
-            if let Err(err) = dispatch_waiting(conn, queue, state) {
+            if let Err(err) =
+                dispatch_waiting(conn, queue, state, wake, shutdown_requested, deadline)
+            {
                 params.destroy();
                 stats.frames_failed.fetch_add(1, Ordering::Relaxed);
                 stats.set_last_error(format!("wayland dispatch during import: {err}"));
@@ -2028,16 +2583,22 @@ fn present_frame(
         match state.created_buffer.take() {
             Some(Ok(buffer)) => {
                 stats.wl_buffer_imports.fetch_add(1, Ordering::Relaxed);
-                state.imported.insert(key, buffer.clone());
+                state.imported.insert(sink, key, buffer.clone());
                 unused = Some(buffer);
             }
             _ => {
                 let msg = format!("compositor refused DMA-BUF import (modifier {modifier:#x})");
-                tracing::warn!("{msg}");
-                stats.frames_failed.fetch_add(1, Ordering::Relaxed);
-                stats.set_last_error(msg.clone());
-                *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
-                return PresentOutcome::Failed;
+                return handle_import_refusal(
+                    state,
+                    shared,
+                    gpu_device,
+                    mode,
+                    vpp,
+                    false,
+                    stats,
+                    recovery_reason,
+                    msg,
+                );
             }
         }
     }
@@ -2052,25 +2613,22 @@ fn present_frame(
         let Some(t) = s.tile_of(sink).filter(|t| t.seen()) else {
             return PresentOutcome::NotNow;
         };
-        if let (Some(mgr), Some((coeffs, range))) = (color_mgr, color_repr)
-            && t.color_applied != Some(color)
-        {
-            let cs = t
-                .color_surface
-                .get_or_insert_with(|| mgr.get_surface(&t.surface, qh, ()));
-            cs.set_coefficients_and_range(coeffs, range);
-            t.color_applied = Some(color);
-        }
+        apply_or_clear_color_surface(t, color_mgr.as_ref(), color, color_repr, qh);
+        let full_visible = SourceCrop {
+            x: visible.x as f64,
+            y: visible.y as f64,
+            width: visible.width as f64,
+            height: visible.height as f64,
+        };
         let attached = Attached {
             origin: (0.0, 0.0),
             size: (coded_w, coded_h),
-            whole: crop,
+            whole: clamp_source_crop(full_visible, coded_w, coded_h).unwrap_or(crop),
         };
         if !s.show(sink, &buffer, attached, visible, feedback(true)) {
             return PresentOutcome::NotNow;
         }
     }
-    let _ = conn.flush();
     state.imported.hold(&buffer, shared_picture.clone());
     stats.set_tier(PresentTier::WaylandDmaBuf);
     stats.count_shown(handout.is_none());
@@ -2101,7 +2659,22 @@ fn present_vpp_rgb(
     recovery_reason: &Mutex<Option<String>>,
     fail_next_dmabuf: &mut bool,
     vpp: &VaVppRgb,
+    wake: &OwnedFd,
+    shutdown_requested: &AtomicBool,
 ) -> PresentOutcome {
+    let vis_w = visible.width.min(coded_w.saturating_sub(visible.x));
+    let vis_h = visible.height.min(coded_h.saturating_sub(visible.y));
+    if vis_w == 0 || vis_h == 0 {
+        stats.frames_failed.fetch_add(1, Ordering::Relaxed);
+        return PresentOutcome::Failed;
+    }
+    let clipped_visible = Rect {
+        x: visible.x,
+        y: visible.y,
+        width: vis_w,
+        height: vis_h,
+    };
+
     let action = {
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
         let Some(t) = s.tile_of(sink).filter(|t| t.seen()) else {
@@ -2109,8 +2682,8 @@ fn present_vpp_rgb(
         };
         let planned = plan_slot_action(
             &t.vpp_slots,
-            coded_w,
-            coded_h,
+            vis_w,
+            vis_h,
             |slot| (slot.width, slot.height),
             |slot| slot.state,
         );
@@ -2145,7 +2718,7 @@ fn present_vpp_rgb(
             };
             let drm_fourcc = vpp.format().drm_fourcc();
             let modifiers = dmabuf_modifiers_for(&state.formats, drm_fourcc);
-            let surface = match vpp.alloc_surface(coded_w, coded_h, &modifiers) {
+            let surface = match vpp.alloc_surface(vis_w, vis_h, &modifiers) {
                 Ok(s) => Arc::new(s),
                 Err(err) => {
                     stats.frames_failed.fetch_add(1, Ordering::Relaxed);
@@ -2192,14 +2765,17 @@ fn present_vpp_rgb(
                 );
             }
             params.create(
-                coded_w as i32,
-                coded_h as i32,
+                vis_w as i32,
+                vis_h as i32,
                 fourcc,
                 zwp_linux_buffer_params_v1::Flags::empty(),
             );
             state.created_buffer = None;
+            let deadline = Instant::now() + DISPATCH_DEADLINE;
             while state.created_buffer.is_none() {
-                if let Err(err) = dispatch_waiting(conn, queue, state) {
+                if let Err(err) =
+                    dispatch_waiting(conn, queue, state, wake, shutdown_requested, deadline)
+                {
                     params.destroy();
                     stats.frames_failed.fetch_add(1, Ordering::Relaxed);
                     let msg = format!("wayland dispatch during VPP import: {err}");
@@ -2233,8 +2809,8 @@ fn present_vpp_rgb(
             let slot = VppSlot {
                 buffer: buffer.clone(),
                 surface: surface.clone(),
-                width: coded_w,
-                height: coded_h,
+                width: vis_w,
+                height: vis_h,
                 state: SlotState::Filling,
             };
             if let Some(idx) = replace_idx
@@ -2252,15 +2828,17 @@ fn present_vpp_rgb(
         }
     };
 
-    let bt709 = color.matrix == ColorMatrix::Bt709;
+    let bt709 = color.matrix != ColorMatrix::Bt601;
     let full_range = color.range == ColorRange::Full;
-    if let Err(err) = vpp.blit(src_surface, &surface, bt709, full_range) {
+    if let Err(err) = vpp.blit_rect(src_surface, clipped_visible, &surface, bt709, full_range) {
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = s.tile_of(sink).and_then(|t| t.vpp_slot(&buffer)) {
             slot.state = SlotState::Free;
         }
         stats.frames_failed.fetch_add(1, Ordering::Relaxed);
-        stats.set_last_error(format!("VPP RGB blit failed: {err}"));
+        let msg = format!("VPP RGB blit failed: {err}");
+        stats.set_last_error(msg.clone());
+        *recovery_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
         return PresentOutcome::Failed;
     }
 
@@ -2275,12 +2853,18 @@ fn present_vpp_rgb(
         cs.destroy();
         t.color_applied = None;
     }
-    let attached = Attached {
-        origin: (0.0, 0.0),
-        size: (coded_w, coded_h),
-        whole: crop,
+    let attached_whole = SourceCrop {
+        x: 0.0,
+        y: 0.0,
+        width: vis_w as f64,
+        height: vis_h as f64,
     };
-    let shown = s.show(sink, &buffer, attached, visible, feedback);
+    let attached = Attached {
+        origin: (clipped_visible.x as f64, clipped_visible.y as f64),
+        size: (vis_w, vis_h),
+        whole: clamp_source_crop(attached_whole, vis_w, vis_h).unwrap_or(crop),
+    };
+    let shown = s.show(sink, &buffer, attached, clipped_visible, feedback);
     if let Some(slot) = s.tile_of(sink).and_then(|t| t.vpp_slot(&buffer)) {
         slot.state = if shown {
             SlotState::Shown
@@ -2292,13 +2876,13 @@ fn present_vpp_rgb(
     if !shown {
         return PresentOutcome::NotNow;
     }
-    let _ = conn.flush();
     stats.set_tier(PresentTier::WaylandDmaBuf);
     stats.count_shown(handout.is_none());
     PresentOutcome::Shown
 }
 
-/// A slot of `width` by `height` that the compositor does not have; none while it has them all.
+/// A slot able to hold `width` by `height` that the compositor does not have; none while it has
+/// them all. Smaller resizes reuse existing high-water backing memory without reallocating.
 fn acquire_shm_slot<'a>(
     tile: &'a mut TileSurface,
     width: u32,
@@ -2306,16 +2890,14 @@ fn acquire_shm_slot<'a>(
     shm: &WlShm,
     qh: &QueueHandle<WaylandState>,
 ) -> Result<Option<&'a mut ShmSlot>, String> {
-    let action = plan_slot_action(
-        &tile.shm_slots,
-        width,
-        height,
-        |s| (s.width, s.height),
-        |s| s.state,
-    );
+    let action = plan_shm_slot_action(&tile.shm_slots, width, height);
     let slots = &mut tile.shm_slots;
     let idx = match action {
-        SlotAction::Reuse(idx) => idx,
+        SlotAction::Reuse(idx) => {
+            slots[idx].width = width;
+            slots[idx].height = height;
+            idx
+        }
         SlotAction::Replace(idx) => {
             slots[idx] = create_shm_slot(width, height, shm, qh)?;
             idx
@@ -2329,18 +2911,36 @@ fn acquire_shm_slot<'a>(
     Ok(Some(&mut slots[idx]))
 }
 
+/// Validates dimensions and computes `(width, height, stride, pool_size, len_bytes)` for a
+/// `wl_shm` `XRGB8888` buffer before allocating a memfd or calling `wl_shm.create_pool`.
+fn shm_buffer_layout(width: u32, height: u32) -> Result<(i32, i32, i32, i32, usize), String> {
+    if width == 0 || height == 0 {
+        return Err("wl_shm dimensions must be positive".to_string());
+    }
+    let width_i32 =
+        i32::try_from(width).map_err(|_| "wl_shm width exceeds i32::MAX".to_string())?;
+    let height_i32 =
+        i32::try_from(height).map_err(|_| "wl_shm height exceeds i32::MAX".to_string())?;
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| "wl_shm stride overflow".to_string())?;
+    let stride_i32 =
+        i32::try_from(stride).map_err(|_| "wl_shm stride exceeds i32::MAX".to_string())?;
+    let len = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "wl_shm size overflow".to_string())?;
+    let pool_len_i32 =
+        i32::try_from(len).map_err(|_| "wl_shm size exceeds i32::MAX".to_string())?;
+    Ok((width_i32, height_i32, stride_i32, pool_len_i32, len))
+}
+
 fn create_shm_slot(
     width: u32,
     height: u32,
     shm: &WlShm,
     qh: &QueueHandle<WaylandState>,
 ) -> Result<ShmSlot, String> {
-    let stride = width
-        .checked_mul(4)
-        .ok_or_else(|| "wl_shm stride overflow".to_string())?;
-    let len = (stride as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| "wl_shm size overflow".to_string())?;
+    let (width_i32, height_i32, stride_i32, pool_len_i32, len) = shm_buffer_layout(width, height)?;
     let name = CString::new("pylon-video-shm").expect("valid cstr");
     // SAFETY: memfd_create + ftruncate + mmap on our freshly created fd.
     let (fd, ptr) = unsafe {
@@ -2365,12 +2965,12 @@ fn create_shm_slot(
         }
         (fd, ptr.cast::<u8>())
     };
-    let pool = shm.create_pool(fd.as_fd(), len as i32, qh, ());
+    let pool = shm.create_pool(fd.as_fd(), pool_len_i32, qh, ());
     let buffer = pool.create_buffer(
         0,
-        width as i32,
-        height as i32,
-        stride as i32,
+        width_i32,
+        height_i32,
+        stride_i32,
         wl_shm::Format::Xrgb8888,
         qh,
         (),
@@ -2383,6 +2983,8 @@ fn create_shm_slot(
         memory: Arc::new(ShmMemory { ptr, len }),
         width,
         height,
+        cap_w: width,
+        cap_h: height,
         state: SlotState::Free,
     })
 }
@@ -2465,14 +3067,14 @@ pub(crate) fn find_render_node_in_dir(dir: &Path) -> Option<String> {
     entries.into_iter().next().map(|n| format!("/dev/dri/{n}"))
 }
 
-fn instant_from_mono_ns(tv_sec: u64, tv_nsec: u32) -> Instant {
+fn instant_from_clock_ns(clk_id: u32, tv_sec: u64, tv_nsec: u32) -> Instant {
     let now = Instant::now();
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: writes to local timespec.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) } != 0 {
+    if unsafe { libc::clock_gettime(clk_id as libc::clockid_t, &raw mut ts) } != 0 {
         return now;
     }
     let now_ns = (ts.tv_sec as i128) * 1_000_000_000 + (ts.tv_nsec as i128);
@@ -2568,12 +3170,14 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for WaylandState {
                 modifier_hi,
                 modifier_lo,
             } => {
-                state
-                    .formats
-                    .insert((format, ((modifier_hi as u64) << 32) | (modifier_lo as u64)));
+                let entry = (format, ((modifier_hi as u64) << 32) | (modifier_lo as u64));
+                state.legacy_formats.insert(entry);
+                state.formats.insert(entry);
             }
             zwp_linux_dmabuf_v1::Event::Format { format } => {
-                state.formats.insert((format, DRM_FORMAT_MOD_INVALID));
+                let entry = (format, DRM_FORMAT_MOD_INVALID);
+                state.legacy_formats.insert(entry);
+                state.formats.insert(entry);
             }
             _ => {}
         }
@@ -2623,13 +3227,29 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for WaylandState {
                     }
                 }
             }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
+                if device.len() >= 8 {
+                    state.current_tranche.target_device =
+                        Some(u64::from_ne_bytes(device[..8].try_into().unwrap()));
+                } else if device.len() == 4 {
+                    state.current_tranche.target_device =
+                        Some(u32::from_ne_bytes(device[..4].try_into().unwrap()) as u64);
+                }
+            }
             zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
                 for &chunk in indices.as_chunks::<2>().0 {
                     let idx = u16::from_ne_bytes(chunk) as usize;
                     if let Some(&pair) = state.format_table.get(idx) {
-                        state.formats.insert(pair);
+                        state.current_tranche.formats.push(pair);
                     }
                 }
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
+                let tranche = std::mem::take(&mut state.current_tranche);
+                state.tranches.push(tranche);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::Done => {
+                state.finalize_dmabuf_formats();
             }
             _ => {}
         }
@@ -2678,6 +3298,9 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
             .wl_buffer_releases
             .fetch_add(1, Ordering::Relaxed);
         if state.imported.released(buffer.id().protocol_id()) {
+            if let Some(wake) = &state.wake {
+                wake_eventfd(wake);
+            }
             return;
         }
         if let Some(shared) = &state.shared {
@@ -2690,12 +3313,18 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
                             slot.state = SlotState::Free;
                             freed = true;
                         }
+                        if !t.seen() {
+                            t.reclaim_hidden_slots();
+                        }
                         break;
                     }
                     if let Some(slot) = t.vpp_slot(buffer) {
                         if slot.state == SlotState::Shown {
                             slot.state = SlotState::Free;
                             freed = true;
+                        }
+                        if !t.seen() {
+                            t.reclaim_hidden_slots();
                         }
                         break;
                     }
@@ -2768,10 +3397,9 @@ impl Dispatch<WpPresentationFeedback, FeedbackMeta> for WaylandState {
                 ..
             } => {
                 let tv_sec = ((tv_sec_hi as u64) << 32) | (tv_sec_lo as u64);
-                let presented = if state.clock_id == Some(libc::CLOCK_MONOTONIC as u32) {
-                    instant_from_mono_ns(tv_sec, tv_nsec)
-                } else {
-                    Instant::now()
+                let presented = match state.clock_id {
+                    Some(clk_id) => instant_from_clock_ns(clk_id, tv_sec, tv_nsec),
+                    None => Instant::now(),
                 };
                 let kind_bits = match flags {
                     WEnum::Value(k) => k.bits(),
@@ -2823,7 +3451,7 @@ mod tests {
     use wayland_client::protocol::wl_display::WlDisplay;
 
     use super::*;
-    use crate::{LogicalRect, ScaleFit};
+    use crate::{LogicalRect, Part, ScaleFit};
 
     #[test]
     fn dmabuf_format_table_parser_decodes_sixteen_byte_entries() {
@@ -2892,7 +3520,7 @@ mod tests {
                     id: self.imports,
                     destroyed: self.destroyed.clone(),
                 };
-                self.cache.insert(key, buffer.clone());
+                self.cache.insert(sink, key, buffer.clone());
                 buffer
             });
             let picture = Rc::new(());
@@ -3295,6 +3923,7 @@ mod tests {
             Some(GpuDevice::software_only()),
             DecodeAdapter::System,
             SurfaceLayout::Linear,
+            DmaBufMode::ShmOnly,
             None,
         )
         .unwrap();
@@ -4585,5 +5214,562 @@ mod tests {
             compositor.frames_shown();
         }
         assert!(compositor.sources(from).len() > 100);
+    }
+
+    #[test]
+    fn shm_buffer_layout_rejects_zero_and_i32_overflowing_dimensions() {
+        assert!(shm_buffer_layout(0, 100).is_err());
+        assert!(shm_buffer_layout(100, 0).is_err());
+        // stride fits i32, total byte length exceeds i32::MAX.
+        assert!(shm_buffer_layout(24_000, 24_000).is_err());
+        // width itself exceeds i32::MAX.
+        assert!(shm_buffer_layout((i32::MAX as u32) + 1, 1).is_err());
+        // height itself exceeds i32::MAX.
+        assert!(shm_buffer_layout(1, (i32::MAX as u32) + 1).is_err());
+        // stride overflows i32 while fitting u32.
+        assert!(shm_buffer_layout(1 << 29, 1).is_err());
+        // Normal HD frame succeeds with exact byte counts.
+        assert_eq!(
+            shm_buffer_layout(1920, 1080),
+            Ok((1920, 1080, 7680, 1920 * 1080 * 4, 1920 * 1080 * 4))
+        );
+    }
+
+    #[test]
+    fn rebinding_a_sink_to_another_tile_preserves_bijection_and_clears_old_live_size() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(64, 48);
+        let t1 = TileId(1);
+        let t2 = TileId(2);
+        let s7 = SinkId(7);
+        let s8 = SinkId(8);
+
+        layer.bind_sink(t1, s7);
+        layer.place(t1, placed(true));
+        layer.send_frame(source.picture(s7), Instant::now());
+        until("t1 shows s7", || !compositor.attached(0).is_empty());
+        assert_eq!(layer.tile_content_size(t1), Some((64, 48)));
+
+        // Move live sink s7 to t2, then bind new sink s8 onto t1.
+        layer.bind_sink(t2, s7);
+        assert_eq!(
+            layer.tile_content_size(t1),
+            None,
+            "moved live sink must not keep reporting content size on old tile"
+        );
+        layer.bind_sink(t1, s8);
+
+        let s = layer.shared.lock().unwrap();
+        assert_eq!(s.sink_to_tile.get(&s7), Some(&t2));
+        assert_eq!(s.tile_to_sink.get(&t2), Some(&s7));
+        assert_eq!(s.sink_to_tile.get(&s8), Some(&t1));
+        assert_eq!(s.tile_to_sink.get(&t1), Some(&s8));
+    }
+
+    #[test]
+    fn mid_stream_aspect_ratio_resize_in_show_waits_for_window_frame() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut wide = Source::new(160, 90);
+        let mut tall = Source::new(90, 160);
+        let shown = settled_tile(&layer, &mut compositor, &mut wide);
+        let from = compositor.seen();
+
+        layer.send_frame(tall.picture(SINK), Instant::now());
+        until("tall picture is attached", || {
+            !compositor.attached(from).is_empty()
+        });
+        assert_eq!(
+            compositor.on_screen(0),
+            shown,
+            "aspect-ratio resize must stay synchronized until the next window frame"
+        );
+        window_draws(&layer);
+        let now = compositor.on_screen(0);
+        assert_ne!(now.size, shown.size);
+    }
+
+    #[test]
+    fn buffer_cache_caps_inflight_at_three_per_sink_and_prunes_duplicate_idle_buffers() {
+        let mut screen = Screen::new();
+        let (b1, _) = screen.show(1, key(1, 0));
+        let (b2, _) = screen.show(1, key(1, 1));
+        let (b3, _) = screen.show(1, key(1, 0));
+        assert!(!screen.cache.can_hold(SinkId(1)));
+        assert_eq!(screen.cache.inflight_for_sink(SinkId(1)), 3);
+        // Another sink has its own independent 3-buffer allowance.
+        assert!(screen.cache.can_hold(SinkId(2)));
+
+        // Releasing both buffers of key(1, 0) keeps only one idle buffer and destroys the duplicate.
+        assert!(screen.cache.released(b1));
+        assert!(screen.cache.can_hold(SinkId(1)));
+        assert_eq!(screen.destroyed(), Vec::<u32>::new());
+        assert!(screen.cache.released(b3));
+        assert_eq!(screen.destroyed().len(), 1);
+        assert!(screen.destroyed().contains(&b1) || screen.destroyed().contains(&b3));
+        let remaining_idle = screen
+            .cache
+            .buffers
+            .values()
+            .filter(|c| c.key == key(1, 0) && c.shown.is_none())
+            .count();
+        assert_eq!(remaining_idle, 1);
+        assert!(screen.cache.released(b2));
+    }
+
+    #[test]
+    fn source_of_computes_crop_from_full_buffer_even_for_whole_part() {
+        let (layer, _compositor) = software_layer(|_| {});
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, placed(true));
+        let mut s = layer.shared.lock().unwrap();
+        let t = s.tiles.get_mut(&TILE).unwrap();
+        t.attached = Some(Attached {
+            origin: (0.0, 0.0),
+            size: (160, 90),
+            whole: SourceCrop {
+                x: 35.0,
+                y: 0.0,
+                width: 90.0,
+                height: 90.0,
+            },
+        });
+        let contain_crop = SourceCrop {
+            x: 0.0,
+            y: 0.0,
+            width: 160.0,
+            height: 90.0,
+        };
+        assert_eq!(t.source_of(contain_crop), Some(contain_crop));
+    }
+
+    #[test]
+    fn switching_cover_to_contain_replaces_crop_with_full_visible_region() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(160, 90);
+        // Narrow strip tile in Cover mode crops horizontally to the center.
+        let strip = TilePlacement {
+            rect: LogicalRect {
+                x: 10.0,
+                y: 54.0,
+                width: 90.0,
+                height: 90.0,
+            },
+            scale: 1.0,
+            visible: true,
+            z_order: 0,
+            fit: ScaleFit::Cover,
+            part: Part::WHOLE,
+        };
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, strip);
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("cover picture is attached", || {
+            !compositor.attached(0).is_empty()
+        });
+        window_draws(&layer);
+        let from = compositor.seen();
+        let cover_src = *compositor.sources(0).last().unwrap();
+        assert!(
+            cover_src[2] < 160 * 256,
+            "expected cropped cover width: {cover_src:?}"
+        );
+
+        // Promote tile to wide Contain stage without sending a new frame.
+        let stage = TilePlacement {
+            rect: LogicalRect {
+                x: 10.0,
+                y: 54.0,
+                width: 320.0,
+                height: 180.0,
+            },
+            scale: 1.0,
+            visible: true,
+            z_order: 0,
+            fit: ScaleFit::Contain,
+            part: Part::WHOLE,
+        };
+        layer.place(TILE, stage);
+        until("re-converted full-frame buffer is attached", || {
+            !compositor.attached(from).is_empty()
+        });
+        let latest = *compositor.sources(from).last().unwrap();
+        assert_eq!(
+            latest,
+            [0, 0, 160 * 256, 90 * 256],
+            "expected full visible region after Cover -> Contain promotion"
+        );
+    }
+
+    #[test]
+    fn shutdown_destroys_bound_globals_on_the_wire() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        layer.shutdown();
+        let sub_destroy = compositor.asked(0, "wl_subcompositor", "destroy");
+        let vp_destroy = compositor.asked(0, "wp_viewporter", "destroy");
+        assert_eq!(sub_destroy.len(), 1, "wl_subcompositor must be destroyed");
+        assert_eq!(vp_destroy.len(), 1, "wp_viewporter must be destroyed");
+    }
+
+    #[test]
+    fn shm_shrink_reuses_high_water_backing_without_creating_another_pool() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        shown_tile(&layer, &mut compositor, &mut Source::new(96, 64));
+        let first_buf = compositor.attached(0)[0];
+        compositor.release(first_buf);
+        until("first buffer released", || {
+            layer.stats().wl_buffer_releases >= 1
+        });
+        layer.send_frame(Source::new(64, 48).picture(SINK), Instant::now());
+        until("second frame attached", || {
+            compositor.attached(0).len() == 2
+        });
+        let pools = compositor.asked(0, "wl_shm", "create_pool");
+        assert_eq!(
+            pools.len(),
+            1,
+            "shrinking within existing ShmSlot capacity must not allocate a new wl_shm_pool"
+        );
+    }
+
+    #[test]
+    fn hiding_tile_reclaims_free_shm_slots() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        shown_tile(&layer, &mut compositor, &mut Source::new(64, 48));
+        let first_buf = compositor.attached(0)[0];
+        compositor.release(first_buf);
+        until("first buffer released", || {
+            layer.stats().wl_buffer_releases >= 1
+        });
+        layer.place(TILE, placed(false));
+        let remaining = layer.shared.lock().unwrap().tiles[&TILE].shm_slots.len();
+        assert_eq!(
+            remaining, 0,
+            "free shm_slots must be dropped when tile becomes hidden"
+        );
+    }
+
+    #[test]
+    fn dmabuf_feedback_tranche_filtering_excludes_foreign_gpu_modifiers() {
+        let stats = Arc::new(AtomicStats::default());
+        let feedback = Arc::new(Mutex::new(None));
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let queue: EventQueue<WaylandState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut state = WaylandState::new(stats, feedback);
+        let dmabuf: ZwpLinuxDmabufV1 = conn.display().get_registry(&qh, ()).bind(1, 4, &qh, ());
+        let fb: ZwpLinuxDmabufFeedbackV1 = dmabuf.get_default_feedback(&qh, ());
+
+        let active_dev: u64 = 0xE280;
+        let foreign_dev: u64 = 0xE281;
+        state.format_table = vec![
+            (DRM_FORMAT_NV12, 0x0100_0000_0000_0001),
+            (DRM_FORMAT_NV12, 0x0200_0000_0000_0002),
+        ];
+
+        <WaylandState as Dispatch<ZwpLinuxDmabufFeedbackV1, ()>>::event(
+            &mut state,
+            &fb,
+            zwp_linux_dmabuf_feedback_v1::Event::MainDevice {
+                device: active_dev.to_ne_bytes().to_vec(),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandState as Dispatch<ZwpLinuxDmabufFeedbackV1, ()>>::event(
+            &mut state,
+            &fb,
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice {
+                device: foreign_dev.to_ne_bytes().to_vec(),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandState as Dispatch<ZwpLinuxDmabufFeedbackV1, ()>>::event(
+            &mut state,
+            &fb,
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats {
+                indices: 1u16.to_ne_bytes().to_vec(),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandState as Dispatch<ZwpLinuxDmabufFeedbackV1, ()>>::event(
+            &mut state,
+            &fb,
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone,
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandState as Dispatch<ZwpLinuxDmabufFeedbackV1, ()>>::event(
+            &mut state,
+            &fb,
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice {
+                device: active_dev.to_ne_bytes().to_vec(),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandState as Dispatch<ZwpLinuxDmabufFeedbackV1, ()>>::event(
+            &mut state,
+            &fb,
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats {
+                indices: 0u16.to_ne_bytes().to_vec(),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandState as Dispatch<ZwpLinuxDmabufFeedbackV1, ()>>::event(
+            &mut state,
+            &fb,
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone,
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandState as Dispatch<ZwpLinuxDmabufFeedbackV1, ()>>::event(
+            &mut state,
+            &fb,
+            zwp_linux_dmabuf_feedback_v1::Event::Done,
+            &(),
+            &conn,
+            &qh,
+        );
+
+        assert!(dmabuf_format_supported(
+            &state.formats,
+            DRM_FORMAT_NV12,
+            0x0100_0000_0000_0001
+        ));
+        assert!(
+            !dmabuf_format_supported(&state.formats, DRM_FORMAT_NV12, 0x0200_0000_0000_0002),
+            "modifiers belonging only to a foreign GPU tranche must be excluded"
+        );
+        drop(queue);
+    }
+
+    #[test]
+    fn active_dev_tranche_overrides_main_device_and_falls_back_when_absent() {
+        let main_dev = 0xE280u64;
+        let decode_dev = 0xE281u64;
+        let missing_dev = 0xE299u64;
+        let tranches = vec![
+            DmabufTranche {
+                target_device: Some(main_dev),
+                formats: vec![(DRM_FORMAT_NV12, 1)],
+            },
+            DmabufTranche {
+                target_device: Some(decode_dev),
+                formats: vec![(DRM_FORMAT_NV12, 2)],
+            },
+        ];
+        let legacy = HashSet::from([(DRM_FORMAT_NV12, 99)]);
+
+        let on_decode =
+            filter_tranche_formats(&tranches, Some(decode_dev), Some(main_dev), &legacy);
+        assert_eq!(on_decode, HashSet::from([(DRM_FORMAT_NV12, 2)]));
+
+        let fallback_main =
+            filter_tranche_formats(&tranches, Some(missing_dev), Some(main_dev), &legacy);
+        assert_eq!(fallback_main, HashSet::from([(DRM_FORMAT_NV12, 1)]));
+
+        let fallback_legacy =
+            filter_tranche_formats(&[], Some(decode_dev), Some(main_dev), &legacy);
+        assert_eq!(fallback_legacy, legacy);
+    }
+
+    #[test]
+    fn step_down_on_import_refusal_prefers_vpp_before_shm_or_software() {
+        assert_eq!(
+            step_down_on_import_refusal(DmaBufMode::DirectNv12, Some(VaRgbFormat::Xr24), false),
+            StepDownOutcome::SwitchTo(DmaBufMode::VppRgb(VaRgbFormat::Xr24))
+        );
+        assert_eq!(
+            step_down_on_import_refusal(DmaBufMode::DirectNv12, None, true),
+            StepDownOutcome::SwitchTo(DmaBufMode::ShmOnly)
+        );
+        assert_eq!(
+            step_down_on_import_refusal(DmaBufMode::DirectNv12, None, false),
+            StepDownOutcome::FallbackToSoftware
+        );
+        assert_eq!(
+            step_down_on_import_refusal(
+                DmaBufMode::VppRgb(VaRgbFormat::Xr24),
+                Some(VaRgbFormat::Ar24),
+                true
+            ),
+            StepDownOutcome::SwitchTo(DmaBufMode::ShmOnly)
+        );
+        assert_eq!(
+            step_down_on_import_refusal(
+                DmaBufMode::VppRgb(VaRgbFormat::Xr24),
+                Some(VaRgbFormat::Ar24),
+                false
+            ),
+            StepDownOutcome::FallbackToSoftware
+        );
+        assert_eq!(
+            step_down_on_import_refusal(DmaBufMode::ShmOnly, Some(VaRgbFormat::Xr24), true),
+            StepDownOutcome::FallbackToSoftware
+        );
+    }
+
+    #[test]
+    fn dispatch_waiting_returns_on_deadline_and_on_shutdown_signal() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let mut queue: EventQueue<WaylandState> = conn.new_event_queue();
+        let stats = Arc::new(AtomicStats::default());
+        let feedback = Arc::new(Mutex::new(None));
+        let mut state = WaylandState::new(stats, feedback);
+        let wake = make_eventfd().unwrap();
+        let shutdown = AtomicBool::new(false);
+
+        let started = Instant::now();
+        let err = dispatch_waiting(
+            &conn,
+            &mut queue,
+            &mut state,
+            &wake,
+            &shutdown,
+            started + Duration::from_millis(40),
+        )
+        .expect_err("stalled compositor must time out");
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(matches!(
+            err,
+            DispatchError::Backend(WaylandError::Io(e)) if e.kind() == ErrorKind::TimedOut
+        ));
+
+        let wake2 = Arc::new(make_eventfd().unwrap());
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let wake_trigger = wake2.clone();
+        let shutdown_trigger = shutdown2.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            shutdown_trigger.store(true, Ordering::Release);
+            wake_eventfd(&wake_trigger);
+        });
+        let started2 = Instant::now();
+        let err2 = dispatch_waiting(
+            &conn,
+            &mut queue,
+            &mut state,
+            &wake2,
+            &shutdown2,
+            started2 + Duration::from_secs(5),
+        )
+        .expect_err("shutdown signal must wake dispatch_waiting");
+        assert!(started2.elapsed() < Duration::from_millis(500));
+        assert!(matches!(
+            err2,
+            DispatchError::Backend(WaylandError::Io(e)) if e.kind() == ErrorKind::Interrupted
+        ));
+    }
+
+    #[test]
+    fn instant_from_clock_ns_converts_non_monotonic_realtime_clock() {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: writes to local timespec.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut ts) },
+            0
+        );
+        let past_sec = (ts.tv_sec as u64).saturating_sub(1);
+        let before = Instant::now();
+        let converted =
+            instant_from_clock_ns(libc::CLOCK_REALTIME as u32, past_sec, ts.tv_nsec as u32);
+        let delta = before.saturating_duration_since(converted);
+        assert!(
+            delta >= Duration::from_millis(900) && delta <= Duration::from_millis(1200),
+            "expected ~1s ago from CLOCK_REALTIME, got {delta:?}"
+        );
+    }
+
+    #[test]
+    fn path_b2_clears_stale_color_surface_when_next_frame_is_unsupported() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let queue: EventQueue<WaylandState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let compositor: WlCompositor = registry.bind(1, 4, &qh, ());
+        let subcompositor: WlSubcompositor = registry.bind(2, 1, &qh, ());
+        let viewporter: WpViewporter = registry.bind(3, 1, &qh, ());
+        let color_mgr: WpColorRepresentationManagerV1 = registry.bind(4, 1, &qh, ());
+        let parent = compositor.create_surface(&qh, ());
+        let surface = compositor.create_surface(&qh, ());
+        let subsurface = subcompositor.get_subsurface(&surface, &parent, &qh, ());
+        let viewport = viewporter.get_viewport(&surface, &qh, ());
+
+        let mut tile = TileSurface {
+            surface,
+            subsurface,
+            viewport,
+            color_surface: None,
+            color_applied: None,
+            placement: None,
+            applied_dst: None,
+            applied_source: None,
+            attached: None,
+            crop_dirty: false,
+            last_visible: None,
+            showing: None,
+            ended: None,
+            held: None,
+            shm_slots: Vec::new(),
+            vpp_slots: Vec::new(),
+        };
+        let bt709 = ResolvedColor {
+            matrix: ColorMatrix::Bt709,
+            range: ColorRange::Limited,
+        };
+        apply_or_clear_color_surface(
+            &mut tile,
+            Some(&color_mgr),
+            bt709,
+            Some((WpCoefficients::Bt709, WpRange::Limited)),
+            &qh,
+        );
+        assert!(tile.color_surface.is_some());
+        assert_eq!(tile.color_applied, Some(bt709));
+
+        let bt2020 = ResolvedColor {
+            matrix: ColorMatrix::Bt2020,
+            range: ColorRange::Limited,
+        };
+        apply_or_clear_color_surface(&mut tile, Some(&color_mgr), bt2020, None, &qh);
+        assert!(tile.color_surface.is_none());
+        assert_eq!(tile.color_applied, None);
+    }
+
+    #[test]
+    fn teardown_destroys_subsurfaces_and_globals_in_order_on_shutdown() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        shown_tile(&layer, &mut compositor, &mut Source::new(64, 48));
+        layer.shutdown();
+        compositor.read();
+        let pos = |iface: &str, name: &str| {
+            compositor
+                .requests
+                .iter()
+                .position(|r| r.interface == iface && r.name == name)
+        };
+        let subsurface_destroy = pos("wl_subsurface", "destroy").expect("subsurface destroyed");
+        let subcompositor_destroy =
+            pos("wl_subcompositor", "destroy").expect("subcompositor destroyed");
+        let viewporter_destroy = pos("wp_viewporter", "destroy").expect("viewporter destroyed");
+        assert!(subsurface_destroy < subcompositor_destroy);
+        assert!(subsurface_destroy < viewporter_destroy);
     }
 }

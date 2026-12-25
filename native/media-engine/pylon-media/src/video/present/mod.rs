@@ -244,11 +244,12 @@ impl<P: FramePayload> PresenterLoop<P> {
             .name("pylon-media present".into())
             .spawn(move || {
                 let _ended = ended_tx;
+                let mut output = output;
                 let mut sync = sync;
                 let mut core = Core::with_glass(epoch, MAX_QUEUED, thread_glass);
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(
-                        output,
+                        output.as_mut(),
                         &mut sync,
                         &mut core,
                         commands_rx,
@@ -258,14 +259,12 @@ impl<P: FramePayload> PresenterLoop<P> {
                         thread_probe,
                     )
                 }));
+                // Release atomic audio holds unconditionally on exit and panic unwind (even when
+                // abandoned) without touching the output, before dropping leases or output whose
+                // drop may block.
+                core.release_all_holds(&mut sync);
                 if res.is_err() {
                     tracing::error!("presenter thread panicked");
-                    // The sound goes on without its pictures: nothing else would ever let it go.
-                    // Before the panic is told, and before the waiting pictures' leases are given
-                    // back, whose drop may block.
-                    if !thread_abandoned.load(Ordering::Acquire) {
-                        core.release_all_holds(&mut sync);
-                    }
                     drop(core);
                     thread_panicked.store(true, Ordering::Release);
                 }
@@ -506,7 +505,7 @@ fn drain_inputs<P: FramePayload>(
 }
 
 fn run<P: FramePayload>(
-    mut output: Box<dyn PayloadOutput<P>>,
+    output: &mut dyn PayloadOutput<P>,
     sync: &mut SyncInputs,
     core: &mut Core<P>,
     commands: Receiver<Command<P>>,
@@ -546,42 +545,40 @@ fn run<P: FramePayload>(
                     let _ = done.send(());
                 }
                 Ok(Command::Stats { reply }) => {
-                    if !drain_inputs(&mut inputs, core, sync, output.as_mut(), &mut out, abandoned) {
+                    if !drain_inputs(&mut inputs, core, sync, output, &mut out, abandoned) {
                         return;
                     }
                     let now = Instant::now();
                     core.poll(sync, now, &mut out);
-                    if !deliver(output.as_mut(), &mut out, abandoned) {
+                    if !deliver(output, &mut out, abandoned) {
                         return;
                     }
                     let _ = reply.send(core.stats(now));
                 }
                 Ok(Command::SinkStats { sink, reply }) => {
-                    if !drain_inputs(&mut inputs, core, sync, output.as_mut(), &mut out, abandoned) {
+                    if !drain_inputs(&mut inputs, core, sync, output, &mut out, abandoned) {
                         return;
                     }
                     let now = Instant::now();
                     core.poll(sync, now, &mut out);
-                    if !deliver(output.as_mut(), &mut out, abandoned) {
+                    if !deliver(output, &mut out, abandoned) {
                         return;
                     }
                     let _ = reply.send(core.sink_stats(sink, now));
                 }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
-                    if !abandoned.load(Ordering::Acquire) {
-                        core.release_all_holds(sync);
-                    }
+                    core.release_all_holds(sync);
                     return;
                 }
                 Err(TryRecvError::Empty) => break,
             }
         }
 
-        if !drain_inputs(&mut inputs, core, sync, output.as_mut(), &mut out, abandoned) {
+        if !drain_inputs(&mut inputs, core, sync, output, &mut out, abandoned) {
             return;
         }
         core.poll(sync, Instant::now(), &mut out);
-        if !deliver(output.as_mut(), &mut out, abandoned) {
+        if !deliver(output, &mut out, abandoned) {
             return;
         }
 

@@ -368,9 +368,10 @@ fn a_layer_frame_that_does_not_open_drops_its_picture_and_the_next_that_opens_as
     // Picture 1's upper layer sealed with another key: the picture goes whole.
     rig.layer(3000, 0, 0, &plain(1, 0), None);
     rig.layer(3000, 1, END, &plain(1, 1), Some(&mut stranger));
-    let got = rig.pictures();
-    assert_eq!(got.iter().map(|f| f.rtp_time).collect::<Vec<_>>(), vec![0]);
-    assert_eq!(rig.asked(), (0, vec![]), "nothing asked while frames do not open");
+    assert_eq!(rig.frames.recv_timeout(Duration::from_secs(2)).map(|f| f.rtp_time), Ok(0));
+    rig.wait_for(|| rig.counters.decrypt_drops().auth == 1);
+    assert!(matches!(rig.frames.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(rig.asked(), (0, vec![]), "no immediate key frame request on a single auth drop");
     // Picture 2 opens: dropped (it needs picture 1), and a key frame is asked for.
     rig.layer(6000, 0, 0, &plain(2, 0), None);
     rig.layer(6000, 1, END, &plain(2, 1), None);
@@ -1028,4 +1029,145 @@ fn two_losses_without_key_picture_still_retry_after_250_ms() {
     }
     let asked = driven.wait_until(1500);
     assert_eq!(asked, vec![111, 361, 861]);
+}
+
+#[test]
+fn a_truncated_frame_failing_auth_after_a_gap_does_not_suppress_key_frame_retries() {
+    let keys = Arc::new(Keys::default());
+    keys.set_key(SENDER, v1(), 0, [1; KEY_LEN]);
+    let (frames, _frame_rx) = mpsc::sync_channel(8);
+    let (commands, command_rx) = mpsc::channel();
+    let counters = Arc::new(VideoCounters::default());
+    counters.rtt_micros.store(1_000, Ordering::Relaxed);
+    let mut worker = Worker::new(WorkerParams {
+        sink: SinkId(5),
+        codec: RecvCodec::Vp9,
+        depacketizer: Box::new(OneFramePerPacket),
+        opener: Some(Opener { keys: keys.clone(), sender: SENDER, source: Source::webcam() }),
+        frames,
+        gate: Arc::new(Mutex::new(true)),
+        session: SessionLink { commands, wake: None },
+        counters: counters.clone(),
+        reports: SenderReports::default(),
+        tap: None,
+    });
+    let mut sealer = Encryptor::new(0, 0);
+    sealer.set_key(v1(), 0, &[1; KEY_LEN]);
+    let mut stranger = Encryptor::new(0, 500);
+    stranger.set_key(v1(), 0, &[2; KEY_LEN]);
+
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+
+    // Initial good keyframe.
+    let good = [&[0, KEY | END][..], &sealer.encrypt(Codec::Vp9, &Source::webcam(), &plain(0, 0)).unwrap()].concat();
+    worker.arrived(VideoPacket { seq: 100, rtp_time: 0, marker: true, payload: Arc::from(good), arrival: at(0) });
+    worker.drain(at(0)).unwrap();
+    worker.ask_again(at(0));
+
+    // Gap (seq 101 lost), then a truncated frame failing Auth (sealed with wrong key here).
+    let bad = [&[0, KEY | END][..], &stranger.encrypt(Codec::Vp9, &Source::webcam(), &plain(1, 0)).unwrap()].concat();
+    worker.arrived(VideoPacket { seq: 102, rtp_time: 3000, marker: true, payload: Arc::from(bad.clone()), arrival: at(10) });
+    worker.drain(at(200)).unwrap();
+    worker.ask_again(at(200));
+    assert_eq!(counters.decrypt_drops().auth, 1);
+    assert!(worker.ask_again_at().is_some(), "single Auth failure after a gap must not suppress PLI retries");
+
+    // Repeated Auth errors interrupted by a gap reset the counter and keep retrying.
+    worker.arrived(VideoPacket { seq: 103, rtp_time: 6000, marker: true, payload: Arc::from(bad.clone()), arrival: at(220) });
+    worker.drain(at(220)).unwrap();
+    assert_eq!(counters.decrypt_drops().auth, 2);
+    assert!(worker.ask_again_at().is_some());
+    worker.arrived(VideoPacket { seq: 105, rtp_time: 9000, marker: true, payload: Arc::from(bad.clone()), arrival: at(240) });
+    worker.drain(at(450)).unwrap();
+    assert_eq!(counters.decrypt_drops().auth, 3);
+    assert!(worker.ask_again_at().is_some(), "gap between Auth errors must reset the consecutive counter");
+
+    // Three consecutive Auth errors without an intervening gap/ok suppress PLIs.
+    for (i, seq) in [106u64, 107, 108].into_iter().enumerate() {
+        worker.arrived(VideoPacket { seq, rtp_time: 12000 + 3000 * i as u32, marker: true, payload: Arc::from(bad.clone()), arrival: at(460 + 10 * i as u64) });
+        worker.drain(at(460 + 10 * i as u64)).unwrap();
+    }
+    assert_eq!(worker.ask_again_at(), None, "repeated consecutive Auth errors must suppress PLI retries");
+    drop(command_rx);
+}
+
+#[test]
+fn missing_sender_key_immediately_suppresses_key_frame_retries() {
+    let keys = Arc::new(Keys::default());
+    let (frames, _frame_rx) = mpsc::sync_channel(8);
+    let (commands, _command_rx) = mpsc::channel();
+    let counters = Arc::new(VideoCounters::default());
+    counters.rtt_micros.store(1_000, Ordering::Relaxed);
+    let mut worker = Worker::new(WorkerParams {
+        sink: SinkId(5),
+        codec: RecvCodec::Vp9,
+        depacketizer: Box::new(OneFramePerPacket),
+        opener: Some(Opener { keys, sender: SENDER, source: Source::webcam() }),
+        frames,
+        gate: Arc::new(Mutex::new(true)),
+        session: SessionLink { commands, wake: None },
+        counters: counters.clone(),
+        reports: SenderReports::default(),
+        tap: None,
+    });
+    let mut sealer = Encryptor::new(0, 0);
+    sealer.set_key(v1(), 0, &[1; KEY_LEN]);
+    let sealed = [&[0, KEY | END][..], &sealer.encrypt(Codec::Vp9, &Source::webcam(), &plain(0, 0)).unwrap()].concat();
+    let at = Instant::now();
+    worker.arrived(VideoPacket { seq: 1, rtp_time: 0, marker: true, payload: Arc::from(sealed), arrival: at });
+    worker.drain(at).unwrap();
+    assert_eq!(counters.decrypt_drops().no_key, 1);
+    assert_eq!(worker.ask_again_at(), None, "NoKey must immediately suppress PLI retries");
+}
+
+#[test]
+fn vp9_dangling_delta_after_unfinished_prior_frame_is_never_delivered() {
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(Vp9Depacketizer::default()));
+    // Initial valid keyframe.
+    let key = packetize(&[7; 500], &Layout::chromium(1, 0, 0, true, false), 1100);
+    driven.packet(0, 1, 0, true, &key[0]);
+    driven.look(0);
+    assert_eq!(driven.pictures().len(), 1);
+
+    // Start a multi-packet delta frame whose end never arrives.
+    let broken = packetize(&[8; 2500], &Layout::chromium(2, 0, 0, false, false), 1100);
+    assert!(broken.len() >= 2);
+    driven.packet(10, 2, 3000, false, &broken[0]);
+    driven.look(10);
+
+    // Single-packet delta frame arrives next (B=1, E=1, marker=true). It must NOT be delivered
+    // across the lost prior frame.
+    let delta = packetize(&[9; 400], &Layout::chromium(3, 0, 0, false, false), 1100);
+    assert_eq!(delta.len(), 1);
+    driven.packet(20, 3, 6000, true, &delta[0]);
+    driven.look(20);
+    assert!(driven.pictures().is_empty(), "dangling delta frame must not be delivered after an unfinished prior frame");
+    assert!(driven.asked() >= 1);
+}
+
+#[test]
+fn vp9_svc_recovery_keyframe_base_layer_is_preserved_after_unfinished_prior_frame() {
+    let mut driven = Driven::new(8, Duration::from_millis(1), Box::new(Vp9Depacketizer::default()));
+    // Start a multi-packet frame whose end never arrives.
+    let broken = packetize(&[1; 2500], &Layout::chromium(1, 0, 0, false, false), 1100);
+    assert!(broken.len() >= 2);
+    driven.packet(0, 1, 0, false, &broken[0]);
+    driven.look(0);
+
+    // A 3-layer SVC recovery keyframe arrives whose base layer S0 fits in a single packet
+    // (B=1, E=1, P=0, D=0, marker=false), followed by S1 and S2 (marker=true).
+    let s0 = packetize(&[10; 400], &Layout::chromium(2, 0, 0, true, true), 1100);
+    let s1 = packetize(&[11; 400], &Layout::chromium(2, 1, 0, true, false), 1100);
+    let s2 = packetize(&[12; 400], &Layout::chromium(2, 2, 0, true, false), 1100);
+    assert_eq!((s0.len(), s1.len(), s2.len()), (1, 1, 1));
+    driven.packet(10, 2, 3000, false, &s0[0]);
+    driven.packet(10, 3, 3000, false, &s1[0]);
+    driven.packet(10, 4, 3000, true, &s2[0]);
+    driven.look(10);
+
+    let got = driven.pictures();
+    assert_eq!(got.len(), 1, "3-layer SVC recovery keyframe must be preserved after an unfinished prior frame");
+    assert!(got[0].key);
+    assert_eq!(got[0].layers.iter().map(|l| l.spatial).collect::<Vec<_>>(), vec![0, 1, 2]);
 }

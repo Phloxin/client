@@ -87,6 +87,13 @@ impl Resizes {
         }
     }
 
+    /// Re-arms a resize whose reopen failed so a subsequent turn or still-screen idle wake
+    /// retries after `RESIZE_SPACING` instead of dropping the change.
+    pub(crate) fn rearm(&mut self, size: (u32, u32), now: Instant) {
+        self.wanted = Some((size, now));
+        self.opened = Some(now);
+    }
+
     /// When a size asked for and not yet taken up will be, if it stays the same.
     pub(crate) fn due(&self) -> Option<Instant> {
         let (_, since) = self.wanted?;

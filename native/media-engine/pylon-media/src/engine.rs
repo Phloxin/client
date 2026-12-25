@@ -967,6 +967,7 @@ impl Engine {
             send_intervals: Vec::new(),
             stream_preview: None,
             preview_layer: 0,
+            preview_layer_0_streak: 0,
             sustain: Sustain::default(),
         };
         let thread = std::thread::Builder::new()
@@ -1368,8 +1369,12 @@ struct Transport {
     send_intervals: Vec<f64>,
     /// The sharer's preview as the share itself, while it is on.
     stream_preview: Option<StreamPreview>,
-    /// The layer the preview gets: the highest one made since the source began or a layer was shed.
+    /// The layer the preview gets: the highest active one, falling back to layer 0 when the large
+    /// layer is shed or suppressed.
     preview_layer: u8,
+    /// Consecutive layer 0 frames seen while `preview_layer > 0` without an intervening frame of
+    /// `preview_layer`.
+    preview_layer_0_streak: u32,
     /// The rate to sustain with padding, as handed to str0m.
     sustain: Sustain,
 }
@@ -1686,6 +1691,7 @@ impl Transport {
     /// Hands the preview `layer` from its next key frame on.
     fn preview_from(&mut self, layer: u8) {
         self.preview_layer = layer;
+        self.preview_layer_0_streak = 0;
         if let Some(preview) = &mut self.stream_preview {
             preview.waiting_for_key = true;
             self.control.want_key_frame();
@@ -1723,6 +1729,7 @@ impl Transport {
             layer.waiting_for_key = true;
         }
         self.preview_layer = 0;
+        self.preview_layer_0_streak = 0;
         if let Some(preview) = &mut self.stream_preview {
             preview.waiting_for_key = true;
         }
@@ -2204,12 +2211,26 @@ impl Transport {
         self.emit(Event::Stats(stats));
     }
 
-    /// Whether the preview takes a frame of `layer`. A layer above the one it has takes its place.
+    /// Whether the preview takes a frame of `layer`. A higher active layer takes its place; if the
+    /// current upper layer is shed, absent, or stops arriving for several consecutive layer 0
+    /// frames, fall back to layer 0 so the local preview does not freeze.
     fn preview_wants(&mut self, layer: u8, key: bool) -> bool {
+        const LAYER_0_FALLBACK_STREAK: u32 = 3;
+        if self.preview_layer > 0 && (self.shed() || !self.layers.iter().any(|l| l.number == self.preview_layer)) {
+            self.preview_from(0);
+        }
         if layer > self.preview_layer {
             self.preview_layer = layer;
+            self.preview_layer_0_streak = 0;
             if let Some(preview) = &mut self.stream_preview {
                 preview.waiting_for_key = true;
+            }
+        } else if layer == self.preview_layer {
+            self.preview_layer_0_streak = 0;
+        } else if layer == 0 && self.preview_layer > 0 {
+            self.preview_layer_0_streak += 1;
+            if self.preview_layer_0_streak >= LAYER_0_FALLBACK_STREAK {
+                self.preview_from(0);
             }
         }
         layer == self.preview_layer && self.stream_preview.as_ref().is_some_and(|preview| preview.wants(key))
@@ -4369,6 +4390,41 @@ pub(crate) mod tests {
             assert_eq!(previewed[1], (true, 1));
             assert!(previewed[1..].iter().all(|(_, number)| large(*number)));
             assert!(previewed.windows(2).all(|p| p[1].1 > p[0].1));
+        }
+
+        #[test]
+        fn stream_preview_falls_back_to_layer_0_when_layer_1_stops_and_returns_when_it_resumes() {
+            let mut call = Call::open(camera(), Layers::Two);
+            let (feeder, source) = Feeder::new();
+            let previewed = Arc::new(Mutex::new(Vec::new()));
+            let tap: PreviewTap = {
+                let previewed = previewed.clone();
+                Box::new(move |frame: PreviewFrame| {
+                    previewed.lock().unwrap().push(which(&frame.data));
+                    true
+                })
+            };
+            call.engine.set_stream_preview(Some(tap)).unwrap();
+            call.engine.start(source).unwrap();
+            let send = |frames: &[(u8, bool, u32)]| frames.iter().for_each(|(layer, key, number)| feeder.order(Order::Send(*layer, *key, *number)));
+            let previews = |count: usize| soon(&format!("{count} previews"), || previewed.lock().unwrap().len() >= count);
+
+            // Start with both layers so preview latches onto layer 1.
+            send(&[(0, true, 0), (1, true, 1)]);
+            previews(2);
+
+            // Layer 1 stops arriving while layer 0 continues.
+            send(&[(0, false, 2), (0, false, 3), (0, false, 4), (0, true, 5), (0, false, 6)]);
+            previews(4);
+            let after_fallback = previewed.lock().unwrap().clone();
+            assert_eq!(&after_fallback[2..4], &[(true, 5), (false, 6)]);
+
+            // Layer 1 resumes and takes the preview back.
+            send(&[(1, true, 7), (1, false, 8)]);
+            previews(6);
+            let after_resume = previewed.lock().unwrap().clone();
+            assert_eq!(&after_resume[4..6], &[(true, 7), (false, 8)]);
+            call.close();
         }
 
         #[test]

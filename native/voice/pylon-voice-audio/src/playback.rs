@@ -88,6 +88,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::{
     chain::{MonitorBlock, monitor_ring},
     cue::{CueCounts, CueMixer, CueSender, cues},
+    program::ProgramTap,
     reference::ReferenceTap,
 };
 
@@ -521,8 +522,25 @@ pub struct AudioSide {
     cues: CueMixer,
     /// The cues' other end, until it is taken.
     cue_sender: Option<CueSender>,
+    /// Optional continuous file-player output mixed after call processing and before AEC ref.
+    program: Option<ProgramTap>,
+    /// Wait-free slot installing a new `ProgramTap` from outside the audio callback.
+    program_in: Consumer<ProgramTap>,
+    /// Wait-free slot returning a displaced or removed `ProgramTap` so the callback never frees it.
+    program_out: Producer<ProgramTap>,
+    /// Signals the audio callback to move `self.program` into `self.program_out`.
+    program_take: Arc<AtomicBool>,
+    /// Control end for `ProgramTap` handoff, until taken by `VoiceAudio`.
+    program_control: Option<ProgramControl>,
     /// Where what the mixer made goes as the echo canceller's reference, if anywhere.
     tap: Option<ReferenceTap>,
+}
+
+/// Off-thread handoff end for installing and reclaiming `ProgramTap` without locking the callback.
+pub(crate) struct ProgramControl {
+    pub(crate) tx: Producer<ProgramTap>,
+    pub(crate) rx: Consumer<ProgramTap>,
+    pub(crate) take_requested: Arc<AtomicBool>,
 }
 
 /// What became of a packet offered to the mixer.
@@ -644,6 +662,14 @@ fn playback_with(
     mixer.set_master_gain(master);
     let clocks = PlayedClocks::new(MAX_STREAMS);
     let (cue_sender, cues) = cues();
+    let (program_in_tx, program_in_rx) = RingBuffer::new(1);
+    let (program_out_tx, program_out_rx) = RingBuffer::new(2);
+    let program_take = Arc::new(AtomicBool::new(false));
+    let program_control = ProgramControl {
+        tx: program_in_tx,
+        rx: program_out_rx,
+        take_requested: Arc::clone(&program_take),
+    };
     let feeder = Feeder {
         packets,
         commands,
@@ -693,6 +719,11 @@ fn playback_with(
             monitor: MonitorPlayer::new(),
             cues,
             cue_sender: Some(cue_sender),
+            program: None,
+            program_in: program_in_rx,
+            program_out: program_out_tx,
+            program_take,
+            program_control: Some(program_control),
             tap: None,
         },
     )
@@ -1300,6 +1331,41 @@ impl AudioSide {
         self.cue_sender.take()
     }
 
+    /// The control end that hands `ProgramTap` into and back from the callback, once.
+    pub(crate) fn take_program_control(&mut self) -> Option<ProgramControl> {
+        self.program_control.take()
+    }
+
+    /// Installs `tap` directly when this side is off the audio thread.
+    pub(crate) fn set_program_local(&mut self, tap: ProgramTap, ctrl: &mut ProgramControl) {
+        while ctrl.rx.pop().is_ok() {}
+        while self.program_in.pop().is_ok() {}
+        ctrl.take_requested.store(false, Ordering::Release);
+        self.program = Some(tap);
+    }
+
+    /// Reclaims the newest `ProgramTap` when this side is off the audio thread.
+    pub(crate) fn take_program_local(&mut self, ctrl: &mut ProgramControl) -> Option<ProgramTap> {
+        let mut found = None;
+        while let Ok(tap) = ctrl.rx.pop() {
+            found = Some(tap);
+        }
+        if let Some(tap) = self.program.take() {
+            found = Some(tap);
+        }
+        while let Ok(tap) = self.program_in.pop() {
+            found = Some(tap);
+        }
+        ctrl.take_requested.store(false, Ordering::Release);
+        found
+    }
+
+    /// Installs a `ProgramTap` directly for tests driving `AudioSide::pull`.
+    #[cfg(test)]
+    pub(crate) fn set_program_for_test(&mut self, tap: ProgramTap) {
+        self.program = Some(tap);
+    }
+
     /// Hands back every cue, waiting or playing. Called off the audio thread while no callback
     /// holds this side.
     pub(crate) fn drop_cues(&mut self) {
@@ -1537,6 +1603,22 @@ impl AudioSide {
         }
         // After the output volume, before the reference is taken.
         self.cues.mix(out, now, &mut self.counts.cues);
+        if let Ok(new_tap) = self.program_in.pop()
+            && let Some(old_tap) = self.program.replace(new_tap)
+            && let Err(rtrb::PushError::Full(old_tap)) = self.program_out.push(old_tap)
+        {
+            // Never drop a tap on the audio thread; leak instead if the return ring is full.
+            std::mem::forget(old_tap);
+        }
+        if self.program_take.swap(false, Ordering::AcqRel)
+            && let Some(old_tap) = self.program.take()
+            && let Err(rtrb::PushError::Full(old_tap)) = self.program_out.push(old_tap)
+        {
+            std::mem::forget(old_tap);
+        }
+        if let Some(program) = &mut self.program {
+            program.mix_into(out);
+        }
         if let Some(tap) = &mut self.tap {
             tap.take(out, play_time);
         }
@@ -4005,5 +4087,152 @@ mod tests {
         assert_eq!(pull(&mut side, &mut out, 20.0), 0);
         let ((), freed) = watched(|| cues.collect());
         assert_eq!(freed, 1);
+    }
+
+    // ─── Program stream ────────────────────────────────────────────
+
+    #[test]
+    fn idle_program_tap_leaves_call_mix_bit_for_bit_identical_and_allocates_nothing() {
+        let packets = tone_packets(440.0, 0.35, 30, |_| false);
+        let call = |with_idle_tap: bool| {
+            let (mut feeder, mut side) = playing(0.65, HashMap::new());
+            let mut feed_guard = None;
+            if with_idle_tap {
+                let (feed, tap) = crate::program::program();
+                side.set_program_for_test(tap);
+                feed_guard = Some(feed);
+            }
+            let clock = Clock(Instant::now());
+            let mut captured = Vec::new();
+            let mut out = vec![0f32; 2 * BLOCK];
+            feeder.add(1, 100).unwrap();
+            for pull in 0..40usize {
+                let at = pull as f64 * 10.0;
+                if pull % 2 == 0
+                    && let Some(data) = &packets[pull / 2]
+                {
+                    feeder.packet(&received(1, pull / 2, data.clone(), clock.at(at)));
+                }
+                out.fill(0.0);
+                let ((), allocs) =
+                    watched(|| side.pull(&mut out, clock.at(at + 20.0), clock.at(at)));
+                if with_idle_tap && pull >= 10 {
+                    assert_eq!(allocs, 0);
+                }
+                captured.extend(out.iter().map(|s| s.to_bits()));
+            }
+            assert_eq!(feed_guard.as_ref().map(|f| f.heard()).unwrap_or(0), 0);
+            captured
+        };
+        assert_eq!(call(false), call(true));
+    }
+
+    #[test]
+    fn program_plays_through_deafen_and_zero_volume_and_feeds_echo_reference() {
+        let packets = tone_packets(440.0, 0.4, 10, |_| false);
+        let (mut feeder, mut side) = playing(0.0, HashMap::new());
+        let (own_in, mut own_out) = crate::reference::reference_ring();
+        let drops = crate::reference::ReferenceDrops::default();
+        side.set_reference_tap(ReferenceTap::new(own_in, drops));
+        let (mut feed, tap) = crate::program::program();
+        feed.set_running(true);
+        feed.set_gain(0.5);
+        let samples: Vec<f32> = (0..BLOCK)
+            .flat_map(|i| {
+                let l = 0.4 + (i as f32) * 1e-4;
+                let r = -0.3 - (i as f32) * 1e-4;
+                [l, r]
+            })
+            .collect();
+        assert_eq!(feed.push(&samples), samples.len());
+        side.set_program_for_test(tap);
+
+        let clock = Clock(Instant::now());
+        feeder.set_deafened(true);
+        feeder.add(1, 100).unwrap();
+        if let Some(data) = &packets[0] {
+            feeder.packet(&received(1, 0, data.clone(), clock.at(0.0)));
+        }
+
+        let mut out = vec![0f32; 2 * BLOCK];
+        let ((), allocs) = watched(|| side.pull(&mut out, clock.at(20.0), clock.at(0.0)));
+        assert_eq!(allocs, 0);
+        assert_eq!(feed.heard(), BLOCK as u64);
+
+        for (i, pair) in out.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(pair[0], samples[i * 2] * 0.5);
+            assert_eq!(pair[1], samples[i * 2 + 1] * 0.5);
+        }
+
+        // The echo canceller's reference captures the mixed mono average of the program signal.
+        let ref_block = own_out.pop().expect("reference block emitted");
+        for i in 0..BLOCK {
+            let expected_mono = (samples[i * 2] * 0.5 + samples[i * 2 + 1] * 0.5) * 0.5;
+            assert!((ref_block.samples[i] - expected_mono).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn program_callback_active_and_muted_perform_zero_allocations() {
+        let (_feeder, mut side) = playing(1.0, HashMap::new());
+        let (mut feed, tap) = crate::program::program();
+        feed.set_running(true);
+        side.set_program_for_test(tap);
+        let clock = Clock(Instant::now());
+        let block = vec![0.25_f32; 2 * BLOCK];
+        let mut out = vec![0.0_f32; 2 * BLOCK];
+
+        for i in 0..200 {
+            if i == 100 {
+                feed.set_gain(0.0);
+            }
+            assert_eq!(feed.push(&block), block.len());
+            out.fill(0.0);
+            let at = f64::from(i) * 10.0;
+            let ((), allocs) = watched(|| side.pull(&mut out, clock.at(at + 20.0), clock.at(at)));
+            assert_eq!(allocs, 0);
+        }
+        assert_eq!(feed.heard(), (200 * BLOCK) as u64);
+    }
+
+    #[test]
+    fn program_callback_timing_over_10000_pulls() {
+        const ITERS: usize = 10_000;
+        let run = |active: bool| -> (f64, f64) {
+            let (_feeder, mut side) = playing(1.0, HashMap::new());
+            let mut feed_opt = None;
+            if active {
+                let (mut feed, tap) = crate::program::program();
+                feed.set_running(true);
+                feed.set_gain(0.75);
+                let init = vec![0.25_f32; 2 * BLOCK];
+                assert_eq!(feed.push(&init), init.len());
+                side.set_program_for_test(tap);
+                feed_opt = Some(feed);
+            }
+            let clock = Clock(Instant::now());
+            let block = vec![0.25_f32; 2 * BLOCK];
+            let mut out = vec![0.0_f32; 2 * BLOCK];
+            let mut times_ns = Vec::with_capacity(ITERS);
+            for i in 0..ITERS {
+                if let Some(feed) = feed_opt.as_mut() {
+                    let _ = feed.push(&block);
+                }
+                out.fill(0.0);
+                let at = i as f64 * 10.0;
+                let t0 = Instant::now();
+                side.pull(&mut out, clock.at(at + 20.0), clock.at(at));
+                times_ns.push(t0.elapsed().as_nanos() as u64);
+            }
+            times_ns.sort_unstable();
+            let p99 = times_ns[(ITERS * 99) / 100] as f64 / 1000.0;
+            let max = times_ns[ITERS - 1] as f64 / 1000.0;
+            (p99, max)
+        };
+        let (base_p99, base_max) = run(false);
+        let (prog_p99, prog_max) = run(true);
+        eprintln!(
+            "callback timing ({ITERS} pulls): without_program p99={base_p99:.2}us max={base_max:.2}us; with_program p99={prog_p99:.2}us max={prog_max:.2}us"
+        );
     }
 }

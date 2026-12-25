@@ -33,6 +33,9 @@
 #   ffmpeg-build.sh <work directory> <install prefix>
 #     both as MSYS2 paths, for example /c/pylon/ffbuild-engine /c/pylon/ffmpeg-9.0.2-engine
 #     JOBS=<n> in the environment limits how many compilers run at once (default: one per core)
+#     PYLON_FFMPEG_FILES=1 (default) also builds libavformat (custom I/O only, no protocols or
+#     network) and libswresample with the container demuxers, audio decoders, VP8 and parsers for
+#     chat file playback (set PYLON_FFMPEG_FILES=0 for the lean call-only build).
 set -e -o pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 patch_files=("$here/../nvenc-reconfig-no-idr.patch" "$here/../amf-reconfig-no-idr.patch" "$here/../ffmpeg-openh264-reconfig.patch")
@@ -101,17 +104,26 @@ deps
 dav1d
 openh264
 mkdir build && cd build
+files=${PYLON_FFMPEG_FILES:-1}
+decoders=h264,vp9,av1,libdav1d
+parsers=h264,vp9,av1
+extra_flags=(--disable-avformat --disable-swresample)
+if [ "$files" = "1" ]; then
+  decoders="$decoders,aac,mp3,flac,vorbis,opus,vp8,pcm_s16le,pcm_s24le,pcm_f32le"
+  parsers="$parsers,aac,mpegaudio,flac,vorbis,opus,vp8"
+  extra_flags=(--disable-protocols --enable-demuxer=mov,matroska,ogg,mp3,flac,wav,aac)
+fi
 export PKG_CONFIG_PATH=$top/dav1d-prefix/lib/pkgconfig:$openh264/lib/pkgconfig:$top/deps/lib/pkgconfig:/ucrt64/lib/pkgconfig
 t0=$(date +%s)
 ../src/configure --prefix="$pfx" \
   --enable-shared --disable-static --disable-doc --disable-autodetect \
   --disable-everything --disable-programs \
-  --disable-avformat --disable-avdevice --disable-swscale --disable-swresample --disable-network \
+  "${extra_flags[@]}" --disable-avdevice --disable-swscale --disable-network \
   --enable-w32threads --enable-d3d11va \
   --enable-libvpl --enable-ffnvcodec --enable-nvenc --enable-libdav1d \
   --enable-amf --enable-libopenh264 \
   --enable-encoder=h264_qsv,h264_nvenc,h264_amf,av1_amf,libopenh264,mjpeg \
-  --enable-decoder=h264,vp9,av1,libdav1d --enable-parser=h264,vp9,av1 \
+  --enable-decoder="$decoders" --enable-parser="$parsers" \
   --enable-hwaccel=h264_d3d11va,h264_d3d11va2,vp9_d3d11va,vp9_d3d11va2,av1_d3d11va,av1_d3d11va2 \
   "--extra-ldflags=-static-libgcc -L$top/deps/lib" | tee configure.out
 echo "configure took $(( $(date +%s) - t0 )) s"
@@ -126,6 +138,17 @@ done
 for want in h264 vp9 av1; do
   enabled parsers "$want" || { echo "configure did not enable the parser $want" >&2; exit 1; }
 done
+if [ "$files" = "1" ]; then
+  for want in mov matroska ogg mp3 flac wav aac; do
+    enabled demuxers "$want" || { echo "configure did not enable the demuxer $want" >&2; exit 1; }
+  done
+  for want in aac mp3 flac vorbis opus vp8 pcm_s16le pcm_s24le pcm_f32le; do
+    enabled decoders "$want" || { echo "configure did not enable the decoder $want" >&2; exit 1; }
+  done
+  for want in aac mpegaudio flac vorbis opus vp8; do
+    enabled parsers "$want" || { echo "configure did not enable the parser $want" >&2; exit 1; }
+  done
+fi
 for want in h264_d3d11va h264_d3d11va2 vp9_d3d11va vp9_d3d11va2 av1_d3d11va av1_d3d11va2; do
   enabled hwaccels "$want" || { echo "configure did not enable the hwaccel $want" >&2; exit 1; }
 done

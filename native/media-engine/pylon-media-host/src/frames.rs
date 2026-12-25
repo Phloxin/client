@@ -44,7 +44,7 @@ mod linux;
 use linux as transport;
 
 /// The largest message either way.
-pub const MAX_MESSAGE: usize = 4096;
+pub const MAX_MESSAGE: usize = 65_536;
 
 /// Whether this sidecar hands pictures out on this system: whether `hello` says `video`, and
 /// `frame_channel` connects. The one place that decides it; nothing else asks the system. Off
@@ -112,8 +112,8 @@ pub enum Returned {
 
 /// What keeps a picture's surface while the window holds it, and is told when it comes back.
 pub trait Lease: Send + 'static {
-    /// The sink the picture belongs to.
-    fn sink(&self) -> u64;
+    /// The internal monotonic sink identifier the picture belongs to.
+    fn sink(&self) -> SinkId;
     /// The picture is no longer the window's; dropping the lease gives the surface back.
     fn returned(self: Box<Self>, how: Returned);
 }
@@ -203,7 +203,7 @@ impl FrameChannel {
 
     /// Lets go of every picture of `sink` the window holds (the sidecar waits for no release of a
     /// sink removed).
-    pub fn sink_removed(&self, sink: u64) -> usize {
+    pub fn sink_removed(&self, sink: SinkId) -> usize {
         let gone: Vec<HeldPicture> = {
             let mut held = lock(&self.shared.held);
             let frames: Vec<u64> = held.iter().filter(|(_, h)| h.lease.sink() == sink).map(|(frame, _)| *frame).collect();
@@ -217,7 +217,7 @@ impl FrameChannel {
     }
 
     /// How many pictures of `sink` the window holds.
-    pub fn held_of(&self, sink: u64) -> usize {
+    pub fn held_of(&self, sink: SinkId) -> usize {
         lock(&self.shared.held).values().filter(|h| h.lease.sink() == sink).count()
     }
 
@@ -252,6 +252,10 @@ impl Shared {
 fn read_releases(shared: &Shared, connection: &Connection) {
     let mut buffer = vec![0u8; MAX_MESSAGE];
     while let Some(n) = connection.transport.recv(&mut buffer) {
+        if n > buffer.len() {
+            tracing::warn!(received = n, capacity = buffer.len(), "frame channel: dropped truncated release message");
+            continue;
+        }
         match parse_release(&buffer[..n]) {
             Some(frames) => {
                 for frame in frames {
@@ -445,7 +449,7 @@ impl SinkNames {
         lock(&self.0).get(&id).cloned()
     }
 
-    fn remove(&self, id: SinkId) -> Option<Named> {
+    pub(crate) fn remove(&self, id: SinkId) -> Option<Named> {
         lock(&self.0).remove(&id)
     }
 }
@@ -465,7 +469,7 @@ impl FrameChannelOutput {
 
 /// A picture the window holds.
 struct PictureLease {
-    sink: u64,
+    sink: SinkId,
     /// Keeps the surface while the window holds the picture.
     _picture: DecodedFrame,
     sent: Instant,
@@ -473,7 +477,7 @@ struct PictureLease {
 }
 
 impl Lease for PictureLease {
-    fn sink(&self) -> u64 {
+    fn sink(&self) -> SinkId {
         self.sink
     }
 
@@ -522,7 +526,7 @@ impl FrameOutput<DecodedFrame> for FrameChannelOutput {
         let test = named.test_fps.map(|fps| {
             let unix_us = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
             serde_json::json!({"pattern_frame": picture.rtp_time, "fps": fps, "handed_out_unix_us": unix_us,
-                "surface": picture.surface.id(), "held": self.channel.held_of(named.sink)})
+                "surface": picture.surface.id(), "held": self.channel.held_of(picture.sink)})
         });
         let message = PictureMessage {
             sink: named.sink,
@@ -540,7 +544,7 @@ impl FrameOutput<DecodedFrame> for FrameChannelOutput {
             timestamp_us: frame.timestamp_us,
             test,
         };
-        let lease = Box::new(PictureLease { sink: named.sink, _picture: frame.picture, sent: Instant::now(), counters: named.counters.clone() });
+        let lease = Box::new(PictureLease { sink: frame.picture.sink, _picture: frame.picture, sent: Instant::now(), counters: named.counters.clone() });
         let sent = self.channel.send(&message, handle, lease);
         let done = Instant::now();
         let mut counters = lock(&named.counters);
@@ -554,8 +558,8 @@ impl FrameOutput<DecodedFrame> for FrameChannelOutput {
     }
 
     fn sink_removed(&mut self, sink: SinkId) {
-        if let Some(named) = self.names.remove(sink) {
-            self.channel.sink_removed(named.sink);
+        if self.names.remove(sink).is_some() {
+            self.channel.sink_removed(sink);
         }
     }
 }

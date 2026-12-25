@@ -30,7 +30,7 @@ use super::{
     seed_in_call, seed_online, streams,
     world::{
         self, AVATAR_ME, AVATAR_MIA, CH_ANSWERED, CH_ARCHIVE, CH_BACKLOG, CH_BROKEN,
-        CH_BROKEN_HISTORY, CH_CHEERED, CH_DM_ANA, CH_DM_BEN, CH_LINKS, CH_LOUNGE, CH_NEW,
+        CH_BROKEN_HISTORY, CH_CHEERED, CH_DM_ANA, CH_DM_BEN, CH_LINKS, CH_LOUNGE, CH_MEDIA, CH_NEW,
         CH_PHOTOS, CH_POLLS, CH_RECORDINGS, CH_RESULTS, CH_SIGNS, CH_SLOW, CH_SLOW_HISTORY,
         CH_SURVEY, CH_SURVEY_TALK, HANDBOOK_FILE, LARGE_FILE, LOG_FILE, NOTES_FILE, PANORAMA_FILE,
         PANORAMA_MESSAGE, PICTURE_MESSAGE, RIDGE_FILE, WAITING_FILE,
@@ -160,6 +160,16 @@ pub const PRESETS: &[Preset] = &[
             let mut seed = start.in_call();
             seed.act(Action::FocusClientStream(CLIENT_MIA.into()));
             seed.act(Action::ToggleTheatre);
+            seed.act(Action::StagePointerMoved);
+        },
+    ),
+    preset(
+        "popped-out",
+        "in a call with the stage popped out into its own window",
+        |start| {
+            let mut seed = start.in_call();
+            seed.act(Action::SelectStage);
+            seed.act(Action::PopOutStage);
             seed.act(Action::StagePointerMoved);
         },
     ),
@@ -523,6 +533,21 @@ pub const PRESETS: &[Preset] = &[
         "link previews: a picture, a video, a film, words alone and nothing",
         |start| {
             start.chat(CH_LINKS);
+        },
+    ),
+    // In-chat media playback.
+    preset(
+        "media",
+        "sound and film cards ready to play from fixture clips",
+        |start| {
+            start.chat(CH_MEDIA);
+        },
+    ),
+    preset(
+        "media-playing",
+        "sound and film cards with active fixture clip playback",
+        |start| {
+            start.chat(CH_MEDIA);
         },
     ),
     // Files.
@@ -1622,6 +1647,13 @@ mod tests {
                 let people = pylon_client_state::call::people_on_stage(model);
                 assert!(people.len() > 2 && people.iter().any(|person| person.speaking));
             }
+            "popped-out" => {
+                assert!(model.ui.popped_out);
+                assert_eq!(
+                    model.stage_owner(),
+                    Some(pylon_client_state::chat::layout::StageOwner::PoppedOut)
+                );
+            }
             "tiles" => {
                 assert!(model.core.settings.motion.enabled);
                 assert_eq!(model.stream_partition().main.len(), 3);
@@ -1949,6 +1981,14 @@ mod tests {
             "embeds" => {
                 let rows = window(CH_LINKS).rows();
                 assert_eq!(rows.iter().map(|row| row.embeds.len()).sum::<usize>(), 8);
+            }
+            "media" | "media-playing" => {
+                let rows = window(CH_MEDIA).rows();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    rows.iter().map(|row| row.attachments.len()).sum::<usize>(),
+                    4
+                );
             }
             "channel-details" => {
                 let details = model.channel_details(&CH_GAMES.into()).unwrap();

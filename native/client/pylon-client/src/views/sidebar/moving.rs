@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui::Instant;
 use pylon_call_api::{ChannelId, ClientId};
 use pylon_client_state::ChannelRow;
-use pylon_ui::motion::{Arrivals, Curve, Fold, OVERSHOOT, Pace, SHIFT, SPRING};
+use pylon_ui::motion::{Arrivals, Curve, EASE_OUT, Fold, OVERSHOOT, Pace, SHIFT, SPRING};
 
 /// How long a channel takes to appear.
 const CHANNEL_COMES: Duration = Duration::from_millis(260);
@@ -16,11 +16,31 @@ pub(super) const MAKES_ROOM: Pace = Pace::Curve(CHANNEL_COMES, SHIFT);
 /// How long somebody who joins takes to appear, and the part of it in which the row gets its room.
 const JOINS: Duration = Duration::from_millis(240);
 const ROOM_BY: f32 = 0.6;
+/// How far left a joining person row starts before springing into place.
+const JOIN_SLIDE_PX: f32 = 14.0;
+/// How long a joined channel's highlight card fades in.
+const JOINED_HIGHLIGHT: Duration = Duration::from_millis(200);
 /// When the first picture of a folded channel comes, and how long after it each other one.
 const FIRST_PICTURE: Duration = Duration::from_millis(50);
 const NEXT_PICTURE: Duration = Duration::from_millis(40);
 /// How many pictures there are at most. The number of the others comes last.
 pub(super) const PICTURES: usize = 3;
+
+/// How a person who just joined a channel is drawn in this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PersonJoin {
+    pub share: f32,
+    pub opacity: f32,
+    pub offset_x: f32,
+}
+
+impl PersonJoin {
+    pub const RESTING: Self = Self {
+        share: 1.0,
+        opacity: 1.0,
+        offset_x: 0.0,
+    };
+}
 
 /// What of it is switched on.
 #[derive(Clone, Copy)]
@@ -34,6 +54,7 @@ struct Known {
     /// Since when it is folded, once that was seen to happen.
     folded: Option<Instant>,
     people: HashSet<ClientId>,
+    joined: bool,
 }
 
 pub(super) struct ListMotion {
@@ -44,6 +65,7 @@ pub(super) struct ListMotion {
     known: HashMap<ChannelId, Known>,
     came: Arrivals<ChannelId>,
     joined: Arrivals<(ChannelId, ClientId)>,
+    joined_channels: Arrivals<ChannelId>,
 }
 
 /// How the people of a channel are drawn in this frame.
@@ -61,6 +83,7 @@ impl ListMotion {
             known: HashMap::new(),
             came: Arrivals::new(CHANNEL_COMES),
             joined: Arrivals::new(JOINS),
+            joined_channels: Arrivals::new(JOINED_HIGHLIGHT),
         }
     }
 
@@ -83,6 +106,7 @@ impl ListMotion {
         }
         if !allowed.joins {
             self.joined.clear();
+            self.joined_channels.clear();
         }
 
         let mut folds = false;
@@ -93,7 +117,12 @@ impl ListMotion {
                 fold: Fold::resting(open),
                 folded: None,
                 people: people.clone(),
+                joined: row.joined,
             });
+            if allowed.joins && row.joined && !known.joined {
+                self.joined_channels.arrive(row.id.clone(), now);
+            }
+            known.joined = row.joined;
             if allowed.joins && open {
                 for id in people.difference(&known.people) {
                     self.joined.arrive((row.id.clone(), id.clone()), now);
@@ -121,7 +150,7 @@ impl ListMotion {
             }
             folds |= known.fold.at(now).2 || pictures;
         }
-        self.came.sweep(now) | self.joined.sweep(now) | folds
+        self.came.sweep(now) | self.joined.sweep(now) | self.joined_channels.sweep(now) | folds
     }
 
     /// `None`: they are folded away, and nothing is drawn.
@@ -136,11 +165,26 @@ impl ListMotion {
         (came.map_or(1.0, |t| risen(OVERSHOOT, t)), came.is_some())
     }
 
-    /// The share of its room somebody's row has, which is its opacity too.
-    pub fn person(&self, channel: &ChannelId, client: &ClientId, now: Instant) -> f32 {
+    /// How somebody who just joined a channel enters: room height, opacity, and horizontal pop.
+    pub fn person(&self, channel: &ChannelId, client: &ClientId, now: Instant) -> PersonJoin {
         let key = (channel.clone(), client.clone());
-        let came = self.joined.progress(&key, now);
-        came.map_or(1.0, |t| risen(OVERSHOOT, t / ROOM_BY))
+        let Some(t) = self.joined.progress(&key, now) else {
+            return PersonJoin::RESTING;
+        };
+        let room_t = (t / ROOM_BY).clamp(0.0, 1.0);
+        let slide = OVERSHOOT.at(t);
+        PersonJoin {
+            share: risen(OVERSHOOT, room_t),
+            opacity: room_t,
+            offset_x: -JOIN_SLIDE_PX * (1.0 - slide),
+        }
+    }
+
+    /// How far a joined channel's highlight card has faded in (0..=1).
+    pub fn joined_channel(&self, channel: &ChannelId, now: Instant) -> f32 {
+        self.joined_channels
+            .progress(channel, now)
+            .map_or(1.0, |t| EASE_OUT.at(t).clamp(0.0, 1.0))
     }
 
     /// How far to the right of its place the picture `ix` of a folded channel is, and its opacity.

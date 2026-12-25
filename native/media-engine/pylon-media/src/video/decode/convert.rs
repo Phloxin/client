@@ -16,9 +16,12 @@ pub(crate) fn surface_size(width: u32, height: u32) -> (u32, u32) {
 /// Copies `frame`, an 8-bit 4:2:0 planar picture, into `out`, whose size is `surface_size` of the
 /// frame's.
 pub(crate) fn planar_to_nv12(frame: &ff::AVFrame, out: &mut Nv12Picture) -> Result<(), Error> {
+    if frame.width <= 0 || frame.height <= 0 {
+        return Err(Error::Media(format!("a {}x{} picture has non-positive dimensions", frame.width, frame.height)));
+    }
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    if w == 0 || h == 0 || out.size() != surface_size(w as u32, h as u32) {
+    if out.size() != surface_size(w as u32, h as u32) {
         return Err(Error::Media(format!("a {w}x{h} picture into a {:?} surface", out.size())));
     }
     let strides = [frame.linesize[0], frame.linesize[1], frame.linesize[2]];
@@ -125,5 +128,17 @@ mod tests {
         let mut out = Nv12Picture::new(4, 4).unwrap();
         // SAFETY: the frame holds a picture.
         assert!(planar_to_nv12(unsafe { &*frame.0 }, &mut out).is_err());
+    }
+
+    #[test]
+    fn non_positive_frame_dimensions_are_refused() {
+        let mut out = Nv12Picture::new(4, 4).unwrap();
+        for (w, h) in [(-1, 2), (4, -1), (-4, 2), (4, -2), (-2, -2), (0, 2), (2, 0)] {
+            // SAFETY: zero-initialized frame is valid for reading dimension fields.
+            let mut frame: ff::AVFrame = unsafe { std::mem::zeroed() };
+            frame.width = w;
+            frame.height = h;
+            assert!(planar_to_nv12(&frame, &mut out).is_err(), "{w}x{h} should be refused");
+        }
     }
 }

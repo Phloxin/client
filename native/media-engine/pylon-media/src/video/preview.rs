@@ -106,12 +106,17 @@ pub enum PreviewEvent {
     Failed(String),
 }
 
+trait PreviewWake: Send + Sync {
+    fn wake(&self);
+}
+
 /// The preview of one source, shared by its host and its pipeline: the host asks with
 /// `request`, the pictures come to the callback given to `new`, on the preview's own thread.
 pub struct Preview {
     /// A generation counter (high 32 bits) and the packed request (low 32 bits), so that the
     /// pipeline reads both with one load and never waits.
     state: AtomicU64,
+    wakers: Mutex<Vec<std::sync::Weak<dyn PreviewWake>>>,
     on_event: Box<dyn Fn(PreviewEvent) + Send + Sync>,
 }
 
@@ -125,7 +130,34 @@ impl std::fmt::Debug for Preview {
 impl Preview {
     /// A preview that makes nothing until asked, with `on_event` for its pictures and failures.
     pub fn new(on_event: impl Fn(PreviewEvent) + Send + Sync + 'static) -> Arc<Preview> {
-        Arc::new(Preview { state: AtomicU64::new(0), on_event: Box::new(on_event) })
+        Arc::new(Preview { state: AtomicU64::new(0), wakers: Mutex::new(Vec::new()), on_event: Box::new(on_event) })
+    }
+
+    fn register_wake(&self, waker: std::sync::Weak<dyn PreviewWake>) {
+        if let Ok(mut wakers) = self.wakers.lock() {
+            wakers.retain(|w| w.strong_count() > 0);
+            wakers.push(waker);
+        }
+    }
+
+    fn wake_stopped(&self) {
+        let live: Vec<Arc<dyn PreviewWake>> = match self.wakers.lock() {
+            Ok(mut wakers) => {
+                let mut live = Vec::with_capacity(wakers.len());
+                wakers.retain(|w| match w.upgrade() {
+                    Some(arc) => {
+                        live.push(arc);
+                        true
+                    }
+                    None => false,
+                });
+                live
+            }
+            Err(_) => return,
+        };
+        for w in live {
+            w.wake();
+        }
     }
 
     /// Asks for pictures as `request` says, in place of what was asked before. `fps` 0 stops.
@@ -133,6 +165,9 @@ impl Preview {
         request.check()?;
         let bits = if request.fps == 0 { 0 } else { request.pack() };
         self.update(|state| Some(next_generation(state) | bits));
+        if bits == 0 {
+            self.wake_stopped();
+        }
         Ok(())
     }
 
@@ -242,6 +277,20 @@ struct SlotState<F> {
     replaced: u64,
 }
 
+enum SlotEvent<F> {
+    Frame(F),
+    Stopped,
+}
+
+impl<F: Send> PreviewWake for PreviewSlot<F> {
+    fn wake(&self) {
+        // Locking `state` before notifying prevents missing a stop between the worker's
+        // `preview.current()` check and entering `ready.wait`.
+        let _guard = self.state.lock();
+        self.ready.notify_all();
+    }
+}
+
 impl<F> PreviewSlot<F> {
     pub(crate) fn new() -> Self {
         PreviewSlot { state: Mutex::new(SlotState { frame: None, closed: false, replaced: 0 }), ready: Condvar::new() }
@@ -268,6 +317,7 @@ impl<F> PreviewSlot<F> {
     }
 
     /// Waits for a frame. `None` once the slot is closed.
+    #[cfg(test)]
     pub(crate) fn take(&self) -> Option<F> {
         let mut state = self.state.lock().ok()?;
         loop {
@@ -276,6 +326,24 @@ impl<F> PreviewSlot<F> {
             }
             if let Some(frame) = state.frame.take() {
                 return Some(frame);
+            }
+            state = self.ready.wait(state).ok()?;
+        }
+    }
+
+    /// Waits for a frame, or returns `SlotEvent::Stopped` when `has_maker` is true and the preview
+    /// request is cleared so the worker drops its maker promptly while idle.
+    fn take_or_stopped(&self, preview: &Preview, has_maker: bool) -> Option<SlotEvent<F>> {
+        let mut state = self.state.lock().ok()?;
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(frame) = state.frame.take() {
+                return Some(SlotEvent::Frame(frame));
+            }
+            if has_maker && preview.current().1.is_none() {
+                return Some(SlotEvent::Stopped);
             }
             state = self.ready.wait(state).ok()?;
         }
@@ -466,6 +534,7 @@ impl<F: Send + 'static> PreviewWorker<F> {
         M: PreviewMaker<Frame = F>,
     {
         let slot = Arc::new(PreviewSlot::new());
+        preview.register_wake(Arc::downgrade(&slot) as std::sync::Weak<dyn PreviewWake>);
         let worker_slot = slot.clone();
         let thread = std::thread::Builder::new()
             .name("pylon-media preview".into())
@@ -495,9 +564,17 @@ fn work<F, M: PreviewMaker<Frame = F>>(slot: &PreviewSlot<F>, preview: &Preview,
     let mut maker: Option<M> = None;
     let timing = timing_on();
     let mut timing_log = TimingLog::new(Instant::now());
-    while let Some(frame) = slot.take() {
+    while let Some(event) = slot.take_or_stopped(preview, maker.is_some()) {
+        let frame = match event {
+            SlotEvent::Stopped => {
+                maker = None;
+                continue;
+            }
+            SlotEvent::Frame(frame) => frame,
+        };
         // Stopped or changed while the frame waited: what is asked now counts.
         let (generation, Some(request)) = preview.current() else {
+            maker = None;
             continue;
         };
         let mut times = StageTimes::new(timing);
@@ -826,5 +903,52 @@ mod tests {
     fn pictures_print_without_their_bytes() {
         let picture = PreviewPicture { width: 2, height: 2, jpeg: vec![0xab; 3] };
         assert_eq!(format!("{picture:?}"), "PreviewPicture { width: 2, height: 2, bytes: 3 }");
+    }
+
+    #[test]
+    fn stopping_preview_drops_the_maker_even_without_another_frame() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountedMaker {
+            live: Arc<AtomicUsize>,
+        }
+        impl Drop for CountedMaker {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        impl PreviewMaker for CountedMaker {
+            type Frame = u32;
+            fn make(&mut self, _frame: &u32, max: (u32, u32), _times: &mut StageTimes) -> Result<Option<PreviewPicture>, Error> {
+                let (width, height) = fit(1920, 1080, max.0, max.1);
+                Ok(Some(PreviewPicture { width, height, jpeg: vec![0xff, 0xd8] }))
+            }
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (events_tx, events) = mpsc::channel();
+        let events_tx = Mutex::new(events_tx);
+        let preview = Preview::new(move |event| {
+            let _ = events_tx.lock().unwrap().send(event);
+        });
+        let worker_live = live.clone();
+        let worker = PreviewWorker::start(preview.clone(), move || {
+            worker_live.fetch_add(1, Ordering::AcqRel);
+            Ok(CountedMaker { live: worker_live.clone() })
+        })
+        .unwrap();
+
+        preview.request(request(5, 480, 270)).unwrap();
+        offer_until_taken(&worker, 1);
+        assert!(matches!(events.recv_timeout(Duration::from_secs(2)).unwrap(), PreviewEvent::Picture(_)));
+        assert_eq!(live.load(Ordering::Acquire), 1);
+
+        // Stop preview without offering any more frames: the maker must be dropped promptly.
+        preview.request(request(0, 480, 270)).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while live.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(live.load(Ordering::Acquire), 0, "maker was retained after preview stopped");
     }
 }

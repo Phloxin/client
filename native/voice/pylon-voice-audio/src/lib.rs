@@ -28,6 +28,7 @@ mod audio;
 mod chain;
 pub mod cue;
 mod playback;
+pub mod program;
 mod reference;
 mod revival;
 mod test_devices;
@@ -45,6 +46,10 @@ pub use chain::{BlockSink, ChainReport, MicLevel, MonitorBlock, RawCounts, Speak
 pub use playback::{
     AudioSide, CallbackCounts, Feeder, FeederCounts, MAX_PACKET, MAX_STREAMS, OutputState, Report,
     StreamKind, playback,
+};
+pub use program::{
+    CHANNELS as PROGRAM_CHANNELS, ProgramFeed, ProgramSignal, ProgramTap,
+    RING_FRAMES as PROGRAM_RING_FRAMES, SAMPLE_RATE as PROGRAM_SAMPLE_RATE, program,
 };
 pub use pylon_voice_capture::{
     InputMode, NoiseSuppression, Profile, Settings, StageState, StageStates,

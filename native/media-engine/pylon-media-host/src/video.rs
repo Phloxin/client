@@ -157,17 +157,21 @@ impl CallVideo {
 
     /// Whether a stream's picture follows the sound of audio sink `id`.
     pub fn holds(&self, id: SinkId) -> bool {
+        if self.presenter.as_ref().is_some_and(Presenter::panicked) {
+            return false;
+        }
         self.sinks.iter().any(|video| video.failed.is_none() && video.follow == Follow::Sound { audio: id })
     }
 
-    /// The call's GPU device: the one there is, unless lost; else a new one, opened within the GPU
-    /// deadline. Once an open times out, the call remembers it and refuses later sinks at once.
+    /// The call's GPU device: the one there is, unless unusable (lost or stuck); else a new one,
+    /// opened within the GPU deadline. Once an open times out, the call remembers it and refuses
+    /// later sinks at once.
     fn device(&mut self) -> Result<GpuDevice, String> {
         if let Some(message) = &self.device_timed_out {
             return Err(message.clone());
         }
-        if self.device.as_ref().is_some_and(GpuDevice::lost) {
-            tracing::warn!("the GPU device is lost: a new one opens for the next sinks");
+        if self.device.as_ref().is_some_and(GpuDevice::unusable) {
+            tracing::warn!("the GPU device is unusable (lost or stuck): a new one opens for the next sinks");
             self.device = None;
         }
         if let Some(device) = &self.device {
@@ -192,6 +196,9 @@ impl CallVideo {
     }
 
     fn presenter(&mut self) -> Result<&Presenter, String> {
+        if self.presenter.as_ref().is_some_and(Presenter::panicked) {
+            return Err("the presenter panicked".to_string());
+        }
         if self.presenter.is_none() {
             let output = FrameChannelOutput::new(self.pictures.channel.clone(), self.names.clone());
             let presenter = Presenter::start(Box::new(output), self.sync.clone(), self.pictures.epoch).map_err(|e| e.to_string())?;
@@ -262,6 +269,8 @@ impl CallVideo {
                 if let Some(presenter) = &self.presenter {
                     presenter.remove_sink(id);
                 }
+                self.names.remove(id);
+                self.pictures.channel.sink_removed(id);
                 Err(decode_failure(failure).1)
             }
         }
@@ -287,6 +296,10 @@ impl CallVideo {
         if let Some(presenter) = &self.presenter {
             presenter.remove_sink(video.id);
         }
+        // Release names and leases directly by internal SinkId so a timed-out remove_sink never
+        // leaks surfaces or affects a newly added sink that reuses the external u32 number.
+        self.names.remove(video.id);
+        self.pictures.channel.sink_removed(video.id);
         if let Err(error) = recv.remove_sink(video.id) {
             tracing::warn!(sink = video.sink, %error, "a video sink's receiving");
         }
@@ -306,23 +319,15 @@ impl CallVideo {
         let present = self.presenter.as_ref().and_then(|presenter| presenter.sink_stats(video.id));
         let live_receive = recv.video_sink_stats(video.id);
         let receive = live_receive.as_ref().or_else(|| received.and_then(|stats| stats.video_sinks.iter().find(|row| row.sink == video.id)));
-        let held = self.pictures.channel.held_of(video.sink.into()) as u32;
-        let mut row = live_row(&mut video, receive, present.as_ref(), held);
-        if present.is_none()
-            && let Some(prev) = &video.last
-        {
-            row.frames_presented = prev.frames_presented;
-            row.width = prev.width;
-            row.height = prev.height;
-            row.jitter_ms = prev.jitter_ms;
-        }
+        let held = self.pictures.channel.held_of(video.id) as u32;
+        let row = merge_row(&mut video, receive, present.as_ref(), held);
         video.last = Some(row);
         video.failed = Some(reason);
         self.take_down(recv, &mut video);
         let sink = video.sink;
         self.sinks[at] = video;
-        if self.device.as_ref().is_some_and(GpuDevice::lost) {
-            tracing::warn!("the GPU device is lost: a new one opens for the next sinks");
+        if self.device.as_ref().is_some_and(GpuDevice::unusable) {
+            tracing::warn!("the GPU device is unusable (lost or stuck): a new one opens for the next sinks");
             self.device = None;
         }
         tracing::warn!(sink, reason, %message, "video sink failed");
@@ -420,10 +425,21 @@ impl CallVideo {
                 }
                 let receive = received.and_then(|stats| stats.video_sinks.iter().find(|row| row.sink == video.id));
                 let present = presented.iter().find(|row| row.sink == video.id);
-                let row = live_row(video, receive, present, channel.held_of(video.sink.into()) as u32);
+                let row = merge_row(video, receive, present, channel.held_of(video.id) as u32);
                 video.last = Some(row.clone());
                 row
             })
+            .collect()
+    }
+
+    /// Checks whether the presenter panicked and fails any live sinks.
+    pub fn check_presenter(&mut self, recv: &mut RecvSession, received: Option<&RecvStats>) -> Vec<Message> {
+        if !self.presenter.as_ref().is_some_and(Presenter::panicked) {
+            return Vec::new();
+        }
+        let ids: Vec<SinkId> = self.sinks.iter().filter(|video| video.failed.is_none()).map(|video| video.id).collect();
+        ids.into_iter()
+            .filter_map(|id| self.fail(recv, received, id, "internal", "the presenter panicked".into()))
             .collect()
     }
 
@@ -519,6 +535,35 @@ fn empty_row(video: &VideoSink) -> VideoSinkOut {
         sync_offset_ms: None,
         surfaces_held: 0,
     }
+}
+
+/// A live sink's row preserving prior presented/receive counters across empty or timed-out ticks.
+fn merge_row(video: &mut VideoSink, receive: Option<&VideoSinkStats>, present: Option<&PresentStats>, held: u32) -> VideoSinkOut {
+    let mut row = live_row(video, receive, present, held);
+    if present.is_none()
+        && let Some(prev) = &video.last
+    {
+        row.frames_presented = prev.frames_presented;
+        row.width = prev.width;
+        row.height = prev.height;
+        row.jitter_ms = prev.jitter_ms;
+    }
+    if receive.is_none()
+        && let Some(prev) = &video.last
+    {
+        row.packets = prev.packets;
+        row.bytes = prev.bytes;
+        row.packets_lost = prev.packets_lost;
+        row.loss_fraction = prev.loss_fraction;
+        row.nacks = prev.nacks;
+        row.plis = prev.plis;
+        row.key_frames = prev.key_frames;
+        row.decrypt_drops = prev.decrypt_drops;
+        row.frames_received = prev.frames_received;
+        row.frames_dropped.incomplete = prev.frames_dropped.incomplete;
+        row.frames_dropped.behind = prev.frames_dropped.behind;
+    }
+    row
 }
 
 /// A live sink's row: the receiving, the decoding and the presenting joined.
@@ -722,5 +767,137 @@ mod tests {
         assert_eq!(serde_json::to_value(&row).unwrap()["failed"], "decoder");
         assert_eq!(serde_json::to_value(empty_row(&sink)).unwrap()["failed"], false);
         assert_eq!(row.decoder.as_deref(), Some("h264 (vaapi)"));
+    }
+
+    #[test]
+    fn call_video_preserves_last_stats_across_empty_or_timed_out_ticks() {
+        let mut sink = video(VideoKind::Stream, 7, Some("k"));
+        sink.sink = 1;
+        sink.id = SinkId(10);
+        let mut last = empty_row(&sink);
+        last.packets = 123;
+        last.frames_received = 60;
+        last.frames_presented = 58;
+        last.width = Some(1920);
+        last.height = Some(1080);
+        last.jitter_ms = 3.5;
+        sink.last = Some(last);
+        let mut call = call_video(vec![sink]);
+        let rows = call.rows(None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].frames_presented, 58, "last frames_presented must survive empty/timed-out tick");
+        assert_eq!((rows[0].width, rows[0].height), (Some(1920), Some(1080)));
+        assert_eq!(rows[0].jitter_ms, 3.5);
+        assert_eq!(rows[0].packets, 123);
+        assert_eq!(rows[0].frames_received, 60);
+        // Second consecutive empty tick must still preserve them.
+        let rows2 = call.rows(None);
+        assert_eq!(rows2[0].frames_presented, 58);
+        assert_eq!(rows2[0].width, Some(1920));
+    }
+
+    #[test]
+    fn call_video_device_replaces_stuck_gpu_device() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let mut call = call_video(Vec::new());
+        call.set_device_opener(std::sync::Arc::new(move || {
+            calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(GpuDevice::software_only())
+        }));
+        let first = call.device().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        first.mark_stuck();
+        let _second = call.device().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "stuck GPU device must be reopened");
+    }
+
+    #[test]
+    fn call_video_take_down_removes_old_sink_name_without_touching_reused_external_number() {
+        let (main, _) = mpsc::channel();
+        let channel = FrameChannel::new();
+        let pictures = Pictures { hello: VideoHello::unanswered(), channel, epoch: Instant::now() };
+        let mut call = CallVideo::new(pictures, PlayedClocks::new(4), SenderReports::default(), main);
+        call.names.insert(SinkId(10), Named::new(1, None));
+        call.names.insert(SinkId(11), Named::new(1, None));
+
+        let mut old = video(VideoKind::Stream, 7, Some("k"));
+        old.sink = 1;
+        old.id = SinkId(10);
+        let caps = serde_json::from_str(include_str!("../../pylon-media/testdata/router_rtp_capabilities_opus.json")).unwrap();
+        let transport = serde_json::from_str(include_str!("../../pylon-media/testdata/transport.json")).unwrap();
+        let (mut recv, _, _, _) = RecvSession::open(pylon_media::RecvParams {
+            router_rtp_capabilities: caps,
+            transport,
+            e2ee: false,
+            video: false,
+        })
+        .unwrap();
+        call.take_down(&mut recv, &mut old);
+        assert!(call.names.get(SinkId(10)).is_none(), "old SinkId name must be removed directly in take_down");
+        assert!(call.names.get(SinkId(11)).is_some(), "new SinkId sharing external u32 number must stay registered");
+    }
+
+    #[test]
+    fn call_video_fails_live_sinks_when_presenter_panicked() {
+        use pylon_media::{
+            video::{
+                decode::{ColorDescription, DecodedFrame, UploadPool, Nv12Picture},
+                present::{FrameOutput, PresentedFrame},
+            },
+        };
+        struct PanicOutput;
+        impl FrameOutput<DecodedFrame> for PanicOutput {
+            fn present(&mut self, _frame: PresentedFrame) {
+                panic!("simulated presenter output panic");
+            }
+            fn sink_removed(&mut self, _sink: SinkId) {}
+        }
+        let sync = SyncInputs { played: PlayedClocks::new(4), reports: SenderReports::default() };
+        let presenter = Presenter::start(Box::new(PanicOutput), sync, Instant::now()).unwrap();
+        let tx = presenter.add_sink(SinkId(10), Follow::Own);
+        let pool = UploadPool::new(&GpuDevice::software_only(), 16, 16, 1).unwrap();
+        let surface = pool.upload(&Nv12Picture::new(16, 16).unwrap()).unwrap().unwrap();
+        let frame = DecodedFrame {
+            sink: SinkId(10),
+            surface,
+            width: 16,
+            height: 16,
+            visible: pylon_media::video::decode::Rect { x: 0, y: 0, width: 16, height: 16 },
+            color: ColorDescription { primaries: 1, transfer: 1, matrix: 1, full_range: false },
+            key: true,
+            rtp_time: 0,
+            capture_time: None,
+            arrival: Instant::now(),
+            decoded: Instant::now(),
+            decode_time: std::time::Duration::ZERO,
+        };
+        let _ = tx.try_send(frame);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !presenter.panicked() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(presenter.panicked());
+
+        let mut sink = video(VideoKind::Stream, 7, Some("k"));
+        sink.sink = 42;
+        sink.id = SinkId(10);
+        let mut call = call_video(vec![sink]);
+        call.presenter = Some(presenter);
+
+        let caps = serde_json::from_str(include_str!("../../pylon-media/testdata/router_rtp_capabilities_opus.json")).unwrap();
+        let transport = serde_json::from_str(include_str!("../../pylon-media/testdata/transport.json")).unwrap();
+        let (mut recv, _, _, _) = RecvSession::open(pylon_media::RecvParams {
+            router_rtp_capabilities: caps,
+            transport,
+            e2ee: false,
+            video: false,
+        })
+        .unwrap();
+        let msgs = call.check_presenter(&mut recv, None);
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(&msgs[0], Message::VideoSinkFailed { sink: 42, reason: "internal", .. }));
+        assert_eq!(call.sinks[0].failed, Some("internal"));
+        assert!(call.presenter().is_err());
     }
 }

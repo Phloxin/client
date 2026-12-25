@@ -227,30 +227,44 @@ fn drives(adapter: &IDXGIAdapter1, monitor: isize) -> bool {
     false
 }
 
-/// The adapter `which` names (an index, `intel` or `nvidia`), else the one that drives `monitor`
-/// when one is given (the captured screen), else the first hardware adapter whose
-/// vendor has an encoder here. `need` says whether one without an encoder will do.
 #[cfg(feature = "encode")]
-fn choose(adapters: Vec<Adapter>, which: Option<&str>, monitor: Option<isize>, need: Need, amf: Amf) -> Result<(Adapter, Option<Vendor>), Error> {
-    let with_vendor = |found: Adapter, role: &str| {
-        let vendor = Vendor::of(found.vendor_id, amf);
+#[derive(Clone, Copy, Debug)]
+struct AdapterMeta {
+    index: u32,
+    vendor_id: u32,
+    software: bool,
+}
+
+#[cfg(feature = "encode")]
+fn choose_adapter_index(
+    adapters: &[AdapterMeta],
+    which: Option<&str>,
+    monitor_owner: Option<usize>,
+    monitor_id: Option<isize>,
+    need: Need,
+    amf: Amf,
+) -> Result<(usize, Option<Vendor>), &'static str> {
+    let _ = monitor_id;
+    let check_vendor = |meta: &AdapterMeta| -> Result<Option<Vendor>, &'static str> {
+        let vendor = Vendor::of(meta.vendor_id, amf);
         if vendor.is_none() && need == Need::Encoder {
-            return Err(Error::Media(format!("{} {role}(vendor {:#06x}) has no encoder here", found.name(), found.vendor_id)));
+            return Err("no_encoder");
         }
-        Ok((found, vendor))
+        Ok(vendor)
     };
-    #[cfg(not(feature = "capture"))]
-    let _ = monitor;
     #[cfg(feature = "capture")]
     if which.is_none()
-        && let Some(monitor) = monitor
+        && monitor_id.is_some()
+        && let Some(owner_idx) = monitor_owner
+        && let Some(owner) = adapters.get(owner_idx)
     {
-        let found = adapters
-            .into_iter()
-            .find(|a| drives(&a.adapter, monitor))
-            .ok_or_else(|| Error::Media(format!("no adapter drives the monitor {monitor:#x}")))?;
-        return with_vendor(found, "drives the captured monitor and ");
+        let vendor = Vendor::of(owner.vendor_id, amf);
+        if need == Need::AnyAdapter || (!owner.software && vendor.is_some()) {
+            return Ok((owner_idx, vendor));
+        }
     }
+    #[cfg(not(feature = "capture"))]
+    let _ = monitor_owner;
     if let Some(which) = which {
         let wanted = match which.to_ascii_lowercase().as_str() {
             "intel" => Some(0x8086),
@@ -259,22 +273,80 @@ fn choose(adapters: Vec<Adapter>, which: Option<&str>, monitor: Option<isize>, n
         };
         let index: Option<u32> = which.parse().ok();
         if wanted.is_none() && index.is_none() {
-            return Err(Error::invalid(format!("{ADAPTER_VARIABLE}={which}: an index, intel or nvidia")));
+            return Err("bad_adapter_var");
         }
-        let found = adapters
-            .into_iter()
-            .find(|a| Some(a.vendor_id) == wanted || Some(a.index) == index)
-            .ok_or_else(|| Error::Media(format!("{ADAPTER_VARIABLE}={which} names no adapter")))?;
-        return with_vendor(found, "");
+        let Some(pos) = adapters.iter().position(|a| Some(a.vendor_id) == wanted || Some(a.index) == index) else {
+            return Err("adapter_var_missing");
+        };
+        return Ok((pos, check_vendor(&adapters[pos])?));
     }
-    let encodes = |a: &Adapter| !a.software && Vendor::of(a.vendor_id, amf).is_some();
+    let encodes = |a: &AdapterMeta| !a.software && Vendor::of(a.vendor_id, amf).is_some();
     let at = adapters.iter().position(encodes).or_else(|| {
-        // The system's software adapter comes last, for a machine without a GPU.
         let any = || adapters.iter().position(|a| !a.software).or((!adapters.is_empty()).then_some(0));
         (need == Need::AnyAdapter).then(any).flatten()
     });
-    let found = at.and_then(|at| adapters.into_iter().nth(at));
-    with_vendor(found.ok_or_else(|| Error::Media("no hardware adapter with an encoder here (Intel, NVIDIA or AMD)".into()))?, "")
+    let Some(pos) = at else {
+        return Err("no_hardware_encoder");
+    };
+    Ok((pos, check_vendor(&adapters[pos])?))
+}
+
+/// The adapter `which` names (an index, `intel` or `nvidia`), else the one that drives `monitor`
+/// when one is given (the captured screen) and meets `need`, else the first hardware adapter whose
+/// vendor has an encoder here. `need` says whether one without an encoder will do.
+#[cfg(feature = "encode")]
+fn choose(adapters: Vec<Adapter>, which: Option<&str>, monitor: Option<isize>, need: Need, amf: Amf) -> Result<(Adapter, Option<Vendor>), Error> {
+    let metas: Vec<AdapterMeta> = adapters
+        .iter()
+        .map(|a| AdapterMeta { index: a.index, vendor_id: a.vendor_id, software: a.software })
+        .collect();
+    #[cfg(feature = "capture")]
+    let monitor_owner = if which.is_none() {
+        monitor.and_then(|m| adapters.iter().position(|a| drives(&a.adapter, m)))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "capture"))]
+    let monitor_owner = None;
+    #[cfg(feature = "capture")]
+    if which.is_none() && let Some(m) = monitor {
+        match monitor_owner {
+            None => tracing::warn!(monitor = format!("{m:#x}"), "no DXGI output matched captured monitor; falling back to best available adapter"),
+            Some(idx) if need == Need::Encoder && (adapters[idx].software || Vendor::of(adapters[idx].vendor_id, amf).is_none()) => {
+                tracing::warn!(
+                    monitor = format!("{m:#x}"),
+                    adapter = %adapters[idx].name(),
+                    vendor = format!("{:#06x}", adapters[idx].vendor_id),
+                    "captured monitor adapter cannot encode; falling back to best available encoding adapter"
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    match choose_adapter_index(&metas, which, monitor_owner, monitor, need, amf) {
+        Ok((pos, vendor)) => Ok((adapters.into_iter().nth(pos).expect("index in bounds"), vendor)),
+        Err("bad_adapter_var") => Err(Error::invalid(format!("{ADAPTER_VARIABLE}={}: an index, intel or nvidia", which.unwrap_or("")))),
+        Err("adapter_var_missing") => Err(Error::Media(format!("{ADAPTER_VARIABLE}={} names no adapter", which.unwrap_or("")))),
+        Err("no_encoder") => {
+            let pos = if let Some(w) = which {
+                let wanted = match w.to_ascii_lowercase().as_str() {
+                    "intel" => Some(0x8086),
+                    "nvidia" => Some(0x10de),
+                    _ => None,
+                };
+                let index: Option<u32> = w.parse().ok();
+                adapters.iter().position(|a| Some(a.vendor_id) == wanted || Some(a.index) == index)
+            } else {
+                None
+            };
+            let found = pos.and_then(|i| adapters.get(i));
+            match found {
+                Some(a) => Err(Error::Media(format!("{} (vendor {:#06x}) has no encoder here", a.name(), a.vendor_id))),
+                None => Err(Error::Media("no hardware adapter with an encoder here (Intel, NVIDIA or AMD)".into())),
+            }
+        }
+        Err(_) => Err(Error::Media("no hardware adapter with an encoder here (Intel, NVIDIA or AMD)".into())),
+    }
 }
 
 /// The vendors whose encoders this machine's adapters have, of the adapter `PYLON_MEDIA_ADAPTER`
@@ -489,6 +561,22 @@ pub(crate) fn needing<R>(need: Need, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+struct MultithreadGuard(ID3D11Multithread);
+
+impl Drop for MultithreadGuard {
+    fn drop(&mut self) {
+        // SAFETY: paired with `Enter()` acquired strictly after `TimedContextLock`.
+        unsafe { self.0.Leave() };
+    }
+}
+
+fn enter_multithread(device: &ID3D11Device) -> Option<MultithreadGuard> {
+    let mt: ID3D11Multithread = device.cast().ok()?;
+    // SAFETY: caller holds `TimedContextLock`; reverse drop order leaves before unlock.
+    unsafe { mt.Enter() };
+    Some(MultithreadGuard(mt))
+}
+
 #[cfg(feature = "encode")]
 impl Device {
     /// Runs `f` with the immediate context under FFmpeg's lock of the device (the one its own
@@ -502,6 +590,7 @@ impl Device {
         }
         self.lock.lock();
         let _unlock = Unlock(&self.lock);
+        let _mt = enter_multithread(&self.device);
         f(&self.context)
     }
 
@@ -755,11 +844,14 @@ impl DefaultDevice {
     /// Runs `f` with the immediate context under FFmpeg's lock, for calls that do not wait for the
     /// GPU.
     pub(crate) fn with_context<R>(&self, f: impl FnOnce(&ID3D11DeviceContext) -> R) -> R {
-        locked(&self.ffmpeg, &self.context, f)
+        locked(&self.ffmpeg, &self.context, |context| {
+            let _mt = enter_multithread(&self.device);
+            f(context)
+        })
     }
 
     /// Attempts to run `f` with the immediate context under FFmpeg's lock, returning `None` if the
-    /// lock cannot be acquired within `timeout` (M20).
+    /// lock cannot be acquired within `timeout`.
     pub(crate) fn try_with_context<R>(&self, timeout: Duration, f: impl FnOnce(&ID3D11DeviceContext) -> R) -> Option<R> {
         if !self.lock.try_lock_for(timeout) {
             return None;
@@ -771,6 +863,7 @@ impl DefaultDevice {
             }
         }
         let _unlock = Unlock(&self.lock);
+        let _mt = enter_multithread(&self.device);
         Some(f(&self.context))
     }
 
@@ -1134,6 +1227,24 @@ mod encoder_tests {
         assert_eq!(Amf::from_text(Some("h264")), Some(Amf::H264));
         assert_eq!(Amf::from_text(Some("av1")), Some(Amf::Av1));
         assert_eq!(Amf::from_text(Some("on")), None);
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn choose_adapter_falls_back_when_monitor_has_no_output_or_non_encoding_adapter() {
+        let adapters = [
+            AdapterMeta { index: 0, vendor_id: 0x17e9, software: false }, // DisplayLink
+            AdapterMeta { index: 1, vendor_id: 0x8086, software: false }, // Intel
+            AdapterMeta { index: 2, vendor_id: 0x10de, software: false }, // NVIDIA
+        ];
+        // No matching DXGI output (RDP/virtual monitor) falls back to best encoding adapter.
+        assert_eq!(choose_adapter_index(&adapters, None, None, Some(0x100), Need::Encoder, Amf::H264), Ok((1, Some(Vendor::Intel))));
+        // DisplayLink driving captured monitor cannot encode: falls back to Intel.
+        assert_eq!(choose_adapter_index(&adapters, None, Some(0), Some(0x100), Need::Encoder, Amf::H264), Ok((1, Some(Vendor::Intel))));
+        // DisplayLink is accepted when CPU encoding is allowed (`Need::AnyAdapter`).
+        assert_eq!(choose_adapter_index(&adapters, None, Some(0), Some(0x100), Need::AnyAdapter, Amf::H264), Ok((0, None)));
+        // An encoding adapter driving the captured monitor is still preferred.
+        assert_eq!(choose_adapter_index(&adapters, None, Some(2), Some(0x100), Need::Encoder, Amf::H264), Ok((2, Some(Vendor::Nvidia))));
     }
 
     #[cfg(feature = "capture")]

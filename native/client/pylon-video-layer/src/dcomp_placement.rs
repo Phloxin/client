@@ -82,6 +82,7 @@ pub(crate) enum PlaceAction {
 pub(crate) struct PlaceResult {
     pub action: PlaceAction,
     pub unhidden: bool,
+    pub z_changed: bool,
 }
 
 /// Per-tile placement state machine shared by the Windows layer and its cross-platform unit tests.
@@ -185,16 +186,35 @@ impl TileVisualState {
     /// visible tile or uncovers a part of its place, records the placement as deferred and leaves
     /// the live visual untouched so immediate commits on other tiles cannot flush it early.
     pub(crate) fn place(&mut self, placement: TilePlacement, now: Instant) -> PlaceResult {
-        if self.desired_placement() == Some(placement) {
+        let prev_desired = self.desired_placement();
+        if prev_desired == Some(placement) {
             return PlaceResult {
                 action: PlaceAction::Unchanged,
                 unhidden: false,
+                z_changed: false,
             };
         }
+        let z_changed = prev_desired.is_none_or(|p| p.z_order != placement.z_order);
         let was_seen = self.seen();
         let unhidden = placement_is_seen(placement) && !was_seen;
 
         let update = compute_visual_update(placement, self.content_size, self.last_visible);
+        let prev_live_update = self
+            .live_placement
+            .and_then(|p| compute_visual_update(p, self.content_size, self.last_visible));
+        let visual_same = self.deferred_placement.is_none()
+            && self.live_placement.is_some()
+            && update == prev_live_update;
+        // Skip COM calls and commits when sub-pixel float jitter snaps to the identical update
+        // and z-order is unchanged.
+        if visual_same && !z_changed {
+            self.live_placement = Some(placement);
+            return PlaceResult {
+                action: PlaceAction::Unchanged,
+                unhidden,
+                z_changed: false,
+            };
+        }
         let should_defer = match update {
             Some(VisualUpdate::Hide) => self.live_phys.is_some(),
             Some(VisualUpdate::Show { dst, .. }) => {
@@ -209,6 +229,7 @@ impl TileVisualState {
             return PlaceResult {
                 action: PlaceAction::Deferred,
                 unhidden,
+                z_changed,
             };
         }
 
@@ -221,16 +242,20 @@ impl TileVisualState {
             None => {}
         }
         PlaceResult {
-            action: PlaceAction::ApplyAndCommit(update),
+            action: PlaceAction::ApplyAndCommit(if visual_same { None } else { update }),
             unhidden,
+            z_changed,
         }
     }
 
-    /// Promotes any pending deferred placement to live and returns the visual update to apply
+    /// Promotes any pending deferred placement to live and returns `(update, z_changed)` to apply
     /// before the single deferred `dcomp.Commit()`. Returns `None` if nothing was deferred.
-    pub(crate) fn apply_deferred(&mut self) -> Option<VisualUpdate> {
+    pub(crate) fn apply_deferred(&mut self) -> Option<(Option<VisualUpdate>, bool)> {
         self.deferred_since = None;
         let placement = self.deferred_placement.take()?;
+        let z_changed = self
+            .live_placement
+            .is_none_or(|p| p.z_order != placement.z_order);
         self.live_placement = Some(placement);
         let update = compute_visual_update(placement, self.content_size, self.last_visible);
         match update {
@@ -238,7 +263,7 @@ impl TileVisualState {
             Some(VisualUpdate::Show { dst, .. }) => self.live_phys = Some(dst),
             None => {}
         }
-        update
+        Some((update, z_changed))
     }
 
     /// Records newly bound swap-chain content with a picture of `sink` on the video thread and
@@ -300,6 +325,35 @@ impl TileVisualState {
             .min()
     }
 
+    /// Clears live content association when `sink` is rebound to another tile.
+    /// Leaves dead-sink placeholders untouched so placeholder handover still completes.
+    pub(crate) fn on_sink_moved_away(&mut self, sink: SinkId) {
+        if self.showing == Some(sink) && self.ended.is_none() {
+            self.showing = None;
+            self.last_visible = None;
+        }
+    }
+
+    /// Whether binding `content_size`/`visible` against the live placement would uncover part of
+    /// the currently shown rectangle (for example, after a mid-stream aspect-ratio shrink).
+    pub(crate) fn will_uncover_with(&self, content_size: (u32, u32), visible: Rect) -> bool {
+        let Some(placement) = self.live_placement else {
+            return false;
+        };
+        matches!(
+            compute_visual_update(placement, Some(content_size), Some(visible)),
+            Some(VisualUpdate::Show { dst, .. }) if uncovers(self.live_phys, dst)
+        )
+    }
+
+    /// Whether updating the current content's visible rect would uncover part of the live region.
+    pub(crate) fn will_uncover_visible(&self, visible: Rect) -> bool {
+        let Some(content_size) = self.content_size else {
+            return false;
+        };
+        self.will_uncover_with(content_size, visible)
+    }
+
     /// Clears bound content when it was taken off the visual or the layer tears down.
     pub(crate) fn on_content_detached(&mut self) {
         self.showing = None;
@@ -344,6 +398,9 @@ struct Left<V> {
     content: u64,
     visual: V,
     until: Instant,
+    /// True when the cover protects an uncovered band from a video-thread aspect-ratio shrink
+    /// until the window draws its next frame (or `WINDOW_FRAME_LIMIT` elapses).
+    awaiting_window: bool,
 }
 
 pub(crate) struct Tile<V> {
@@ -363,10 +420,14 @@ impl<V: Visual> Tile<V> {
     }
 }
 
-/// A copy of what `t` shows on the screen, to stay when it shows something else.
-fn cover<V: Visual>(t: &Tile<V>, now: Instant) -> Option<Left<V>> {
+fn cover_for<V: Visual>(
+    t: &Tile<V>,
+    now: Instant,
+    limit: Duration,
+    awaiting_window: bool,
+) -> Option<Left<V>> {
     let content = t.content.filter(|_| t.state.live_phys.is_some())?;
-    let mut until = now + FRAME_SHOWN_LIMIT;
+    let mut until = now + limit;
     if let Some(ended) = t.state.ended {
         until = until.min(ended + WINDOW_FRAME_LIMIT);
     }
@@ -374,6 +435,7 @@ fn cover<V: Visual>(t: &Tile<V>, now: Instant) -> Option<Left<V>> {
         content,
         visual: t.visual.copy_below()?,
         until,
+        awaiting_window,
     })
 }
 
@@ -381,7 +443,15 @@ fn cover<V: Visual>(t: &Tile<V>, now: Instant) -> Option<Left<V>> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeferredChanges {
     pub any: bool,
+    pub z_changed: bool,
     pub error: Option<String>,
+}
+
+/// Orders tile IDs from lowest to highest `z_order`, breaking ties by `TileId`.
+pub(crate) fn sorted_z_order(entries: impl IntoIterator<Item = (TileId, i32)>) -> Vec<TileId> {
+    let mut ordered: Vec<(i32, TileId)> = entries.into_iter().map(|(id, z)| (z, id)).collect();
+    ordered.sort();
+    ordered.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The tiles of a layer, and those that are gone but whose picture the window still has a hole for.
@@ -416,6 +486,15 @@ impl<V: Visual> Tiles<V> {
         self.tiles.get_mut(&tile)
     }
 
+    /// Live tiles ordered from lowest to highest `z_order` (bottom to top among video tiles).
+    pub(crate) fn z_order_list(&self) -> Vec<TileId> {
+        sorted_z_order(
+            self.tiles
+                .iter()
+                .map(|(&id, t)| (id, t.state.live_placement.map_or(0, |p| p.z_order))),
+        )
+    }
+
     pub(crate) fn insert(&mut self, tile: TileId, visual: V) {
         let made = Tile {
             instance: self.instances,
@@ -439,11 +518,35 @@ impl<V: Visual> Tiles<V> {
         all.any(|t| t.content == Some(content)) || self.left.iter().any(|l| l.content == content)
     }
 
-    /// The visual of `tile` is about to be given another content: the one it has covers its place
-    /// until that is surely shown.
-    pub(crate) fn content_changes(&mut self, tile: TileId, now: Instant) {
+    /// The visual of `tile` is about to be given another content of `(content_size, visible)`.
+    /// Keeps the cover for `WINDOW_FRAME_LIMIT` (shortened on the next `commit_deferred()`) when
+    /// the new destination uncovers part of the previous live rectangle.
+    pub(crate) fn content_changes_with_size(
+        &mut self,
+        tile: TileId,
+        content_size: (u32, u32),
+        visible: Rect,
+        now: Instant,
+    ) {
         if let Some(t) = self.tiles.get(&tile) {
-            self.left.extend(cover(t, now));
+            let shrinks = t.state.will_uncover_with(content_size, visible);
+            let limit = if shrinks {
+                WINDOW_FRAME_LIMIT
+            } else {
+                FRAME_SHOWN_LIMIT
+            };
+            self.left.extend(cover_for(t, now, limit, shrinks));
+        }
+    }
+
+    /// Leaves a cover below `tile` when updating its visible rect on the same swap chain would
+    /// uncover part of its previous live rectangle.
+    pub(crate) fn cover_if_picture_shrinks(&mut self, tile: TileId, visible: Rect, now: Instant) {
+        if let Some(t) = self.tiles.get(&tile)
+            && t.state.will_uncover_visible(visible)
+        {
+            self.left
+                .extend(cover_for(t, now, WINDOW_FRAME_LIMIT, true));
         }
     }
 
@@ -481,23 +584,38 @@ impl<V: Visual> Tiles<V> {
     /// The window has drawn a frame: applies what waited for it, and covers what is left by it.
     pub(crate) fn commit_deferred(&mut self, now: Instant) -> DeferredChanges {
         let mut changes = DeferredChanges::default();
+        for l in &mut self.left {
+            if l.awaiting_window {
+                l.awaiting_window = false;
+                l.until = l.until.min(now + FRAME_SHOWN_LIMIT);
+            }
+        }
         for t in self.tiles.values_mut() {
             if !t.state.waits() {
                 continue;
             }
-            self.left.extend(cover(t, now));
-            if let Some(update) = t.state.apply_deferred() {
-                changes.any = true;
-                if let Err(err) = t.visual.apply(update) {
-                    changes.error.get_or_insert(err);
+            self.left
+                .extend(cover_for(t, now, FRAME_SHOWN_LIMIT, false));
+            if let Some((maybe_update, z_changed)) = t.state.apply_deferred() {
+                if z_changed {
+                    changes.z_changed = true;
+                    changes.any = true;
+                }
+                if let Some(update) = maybe_update {
+                    changes.any = true;
+                    if let Err(err) = t.visual.apply(update) {
+                        changes.error.get_or_insert(err);
+                    }
                 }
                 if t.state.to_be_taken_off(now) {
                     t.clear();
+                    changes.any = true;
                 }
             }
         }
         for mut t in self.leaving.drain(..) {
-            self.left.extend(cover(&t, now));
+            self.left
+                .extend(cover_for(&t, now, FRAME_SHOWN_LIMIT, false));
             t.visual.remove();
             changes.any = true;
         }
@@ -518,7 +636,7 @@ impl<V: Visual> Tiles<V> {
             }
             if t.state.to_be_taken_off(now) {
                 t.clear();
-            } else if let Some(update) = t.state.apply_deferred()
+            } else if let Some((Some(update), _)) = t.state.apply_deferred()
                 && let Err(err) = t.visual.apply(update)
             {
                 tracing::warn!(%err, "a tile's change could not be shown");
@@ -723,12 +841,13 @@ mod tests {
 
         fn bind_picture_of(&mut self, tile: TileId, sink: SinkId, size: (u32, u32)) {
             self.tile(tile);
-            self.tiles.content_changes(tile, self.now);
+            let visible = whole(size.0, size.1);
+            self.tiles
+                .content_changes_with_size(tile, size, visible, self.now);
             let content = self.tiles.new_content();
             let t = self.tile(tile);
             t.content = Some(content);
             t.visual.content = true;
-            let visible = whole(size.0, size.1);
             if let Some(update) = t.state.on_content_bound(sink, size, visible) {
                 t.visual.apply(update).unwrap();
             }
@@ -740,6 +859,7 @@ mod tests {
         }
 
         fn update_visible_rect(&mut self, tile: TileId, visible: Rect) {
+            self.tiles.cover_if_picture_shrinks(tile, visible, self.now);
             let t = self.tile(tile);
             if let Some(maybe_update) = t.state.on_picture(SINK, visible) {
                 if let Some(update) = maybe_update {
@@ -1636,9 +1756,161 @@ mod tests {
         // Half of the tile shows the black edge beside the picture now.
         let result = state.place(zoomed(rect, 0.125, 0.0), now);
         assert_eq!(result.action, PlaceAction::Deferred);
-        let Some(VisualUpdate::Show { dst, .. }) = state.apply_deferred() else {
+        let Some((Some(VisualUpdate::Show { dst, .. }), _)) = state.apply_deferred() else {
             panic!("it is shown");
         };
         assert_eq!((dst.x, dst.width), (600, 600));
+    }
+
+    #[test]
+    fn mid_stream_aspect_ratio_shrink_keeps_cover_until_window_frame_or_limit() {
+        let wide = LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1200.0,
+            height: 600.0,
+        };
+        let mut layer = SimDCompLayer::default();
+        layer.place(TILE, visible_placement(wide));
+        layer.bind_picture(TILE, (1200, 600));
+        let before = layer.on_screen(TileId(1)).unwrap();
+        assert_eq!(before.width, 1200);
+
+        // Aspect ratio shrinks from 2:1 to 1:2: new destination uncovers left/right pillarbox bands.
+        layer.bind_picture(TILE, (300, 600));
+        let after = layer.on_screen(TileId(1)).unwrap();
+        assert!(after.width < before.width, "{after:?} vs {before:?}");
+        assert_eq!(layer.covered(), vec![before]);
+
+        // Cover stays alive past FRAME_SHOWN_LIMIT while the window has not yet repainted chrome.
+        layer.thread_looks_after(FRAME_SHOWN_LIMIT);
+        assert_eq!(
+            layer.covered(),
+            vec![before],
+            "aspect-ratio shrink cover vanished before window painted pillarbox bands"
+        );
+
+        // Once the window presents its frame, cover shortens to FRAME_SHOWN_LIMIT and clears.
+        layer.commit_deferred();
+        assert_eq!(layer.covered(), vec![before]);
+        layer.thread_looks_after(FRAME_SHOWN_LIMIT);
+        assert_eq!(layer.covered(), []);
+
+        // Same-chain visible rect aspect-ratio shrink also leaves a cover below.
+        layer.place(TILE, visible_placement(wide));
+        layer.bind_picture(TILE, (1200, 600));
+        let before_vis = layer.on_screen(TileId(1)).unwrap();
+        layer.thread_looks_after(WINDOW_FRAME_LIMIT);
+        assert_eq!(layer.covered(), []);
+        layer.update_visible_rect(
+            TILE,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 600,
+            },
+        );
+        assert_eq!(
+            layer.covered(),
+            vec![before_vis],
+            "on_picture aspect-ratio shrink uncovered old region without a cover"
+        );
+        layer.thread_looks_after(WINDOW_FRAME_LIMIT);
+        assert_eq!(layer.covered(), []);
+    }
+
+    #[test]
+    fn on_sink_moved_away_clears_live_content_but_preserves_dead_placeholder() {
+        let now = Instant::now();
+        let rect = LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 360.0,
+        };
+        let mut live = TileVisualState::default();
+        live.place(visible_placement(rect), now);
+        live.on_content_bound(SinkId(7), (640, 360), whole(640, 360));
+        assert_eq!(live.tile_content_size(Some(SinkId(7))), Some((640, 360)));
+        live.on_sink_moved_away(SinkId(7));
+        assert_eq!(live.tile_content_size(Some(SinkId(7))), None);
+        assert!(!live.has_content());
+
+        let mut dead = TileVisualState::default();
+        dead.place(visible_placement(rect), now);
+        dead.on_content_bound(SinkId(7), (640, 360), whole(640, 360));
+        dead.end(now);
+        dead.on_sink_moved_away(SinkId(7));
+        assert!(dead.has_content());
+        assert_eq!(dead.tile_content_size(Some(SinkId(7))), Some((640, 360)));
+        assert_eq!(dead.tile_content_size(Some(SinkId(8))), None);
+    }
+
+    #[test]
+    fn sub_pixel_jitter_with_identical_snapped_rect_and_z_order_is_unchanged() {
+        let mut layer = SimDCompLayer::default();
+        let tile = TileId(1);
+        layer.bind_picture(tile, (1280, 720));
+        let first = visible_placement(LogicalRect {
+            x: 100.1,
+            y: 50.1,
+            width: 320.1,
+            height: 180.1,
+        });
+        assert!(matches!(
+            layer.place(tile, first).action,
+            PlaceAction::ApplyAndCommit(Some(VisualUpdate::Show { .. }))
+        ));
+
+        let jittered = visible_placement(LogicalRect {
+            x: 100.2,
+            y: 50.2,
+            width: 320.2,
+            height: 180.2,
+        });
+        assert_eq!(
+            layer.place(tile, jittered).action,
+            PlaceAction::Unchanged,
+            "sub-pixel jitter snapping to the exact same VisualUpdate must short-circuit"
+        );
+    }
+
+    #[test]
+    fn z_order_list_orders_tiles_ascending_and_flags_z_order_changes() {
+        let mut layer = SimDCompLayer::default();
+        let rect = LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 180.0,
+        };
+        let with_z = |z_order| TilePlacement {
+            rect,
+            scale: 1.0,
+            visible: true,
+            z_order,
+            fit: ScaleFit::Contain,
+            part: Part::WHOLE,
+        };
+        layer.bind_picture(TileId(1), (1280, 720));
+        layer.bind_picture(TileId(2), (1280, 720));
+        layer.bind_picture(TileId(3), (1280, 720));
+
+        assert!(layer.place(TileId(1), with_z(10)).z_changed);
+        assert!(layer.place(TileId(2), with_z(0)).z_changed);
+        assert!(layer.place(TileId(3), with_z(5)).z_changed);
+        assert_eq!(
+            layer.tiles.z_order_list(),
+            vec![TileId(2), TileId(3), TileId(1)]
+        );
+
+        let r = layer.place(TileId(2), with_z(20));
+        assert!(r.z_changed);
+        assert_eq!(r.action, PlaceAction::ApplyAndCommit(None));
+        assert_eq!(
+            layer.tiles.z_order_list(),
+            vec![TileId(3), TileId(1), TileId(2)]
+        );
     }
 }

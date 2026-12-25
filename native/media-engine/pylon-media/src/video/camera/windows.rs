@@ -26,14 +26,14 @@ use windows::{
     Win32::{
         Foundation::{E_ACCESSDENIED, E_NOINTERFACE, E_POINTER, S_OK},
         Media::MediaFoundation::{
-            IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderCallback,
+            IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderCallback,
             IMFSourceReaderCallback_Vtbl, IMFSourceReaderEx,
             MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
             MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING, MF_E_NO_MORE_TYPES,
             MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
             MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ALL_STREAMS,
             MF_SOURCE_READER_ASYNC_CALLBACK, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-            MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MF2DBuffer_LockFlags_Read, MFMediaType_Video, MFNominalRange_0_255,
+            MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFMediaType_Video, MFNominalRange_0_255,
             MFSTARTUP_LITE, MFSampleExtension_DeviceTimestamp, MFVideoFormat_H264, MFVideoFormat_I420, MFVideoFormat_IYUV, MFVideoFormat_MJPG,
             MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoTransferMatrix_BT709,
         },
@@ -181,14 +181,22 @@ struct Mode {
 
 /// The modes that will do, by their place in `modes`, the best first: 1280x720 at 30 or more, not
 /// compressed before MJPG; then the largest picture within that size at 15 or more. Of the same size
-/// the rate nearest to 30 comes first, a higher one before a lower one.
+/// the rate nearest to 30 comes first, a higher one before a lower one. When a mode does not fit
+/// within 1280x720 (such as 1080p-only capture dongles or portrait phone cameras), it follows as a
+/// fallback ordered smallest area first.
 fn in_order(modes: &[Mode]) -> Vec<usize> {
-    let fits = |mode: &Mode| (2..=WIDTH).contains(&mode.width) && (2..=HEIGHT).contains(&mode.height) && mode.fps >= LEAST_FPS;
-    let mut fitting: Vec<usize> = (0..modes.len()).filter(|&at| fits(&modes[at])).collect();
+    let valid = |mode: &Mode| mode.width >= 2 && mode.height >= 2 && mode.fps >= LEAST_FPS;
+    let fits = |mode: &Mode| mode.width <= WIDTH && mode.height <= HEIGHT;
+    let mut fitting: Vec<usize> = (0..modes.len()).filter(|&at| valid(&modes[at])).collect();
     // Equals stay in the camera's own order.
     fitting.sort_by_key(|&at| {
         let mode = modes[at];
-        (std::cmp::Reverse(mode.width * mode.height), FPS.saturating_sub(mode.fps), mode.format.rank(), mode.fps)
+        let area = u64::from(mode.width) * u64::from(mode.height);
+        if fits(&mode) {
+            (0u8, std::cmp::Reverse(area), area, FPS.saturating_sub(mode.fps), mode.format.rank(), mode.fps)
+        } else {
+            (1u8, std::cmp::Reverse(0), area, FPS.saturating_sub(mode.fps), mode.format.rank(), mode.fps)
+        }
     });
     fitting
 }
@@ -805,7 +813,7 @@ fn set_up(media: &MediaFoundation, reader: &IMFSourceReader) -> Result<Mode, Str
     }
     Err(match refused {
         Some((mode, e)) => describe(&format!("Windows makes no usable picture of what the camera gives ({} at {}x{})", mode.format.name(), mode.width, mode.height), &e),
-        None => format!("the camera gives no picture that can be used (none of its {} modes is within {WIDTH}x{HEIGHT} at {LEAST_FPS} a second or more)", modes.len()),
+        None => format!("the camera gives no picture that can be used (none of its {} modes is at {LEAST_FPS} a second or more)", modes.len()),
     })
 }
 
@@ -937,35 +945,33 @@ impl Feed<'_> {
     }
 }
 
-/// Copies a picture out of Media Foundation's memory.
+/// Copies a picture out of Media Foundation's memory packed at tight width stride so NV12's UV
+/// plane starts immediately after `line(width) * height` bytes instead of at an aligned height.
 fn copy(sample: &IMFSample, layout: Layout, at: Instant, to: &mut Picture) -> Result<(), String> {
     let failed = |e: windows::core::Error| format!("a camera's picture cannot be reached: {e}");
+    let tight = layout.output.line(layout.width);
     // SAFETY: a live sample. One that is in one piece already gives that piece.
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(failed)?;
     to.bytes.clear();
-    let stride = match buffer.cast::<IMF2DBuffer2>() {
+    match buffer.cast::<IMF2DBuffer>() {
         Ok(buffer) => copy_lines(&buffer, &mut to.bytes),
-        Err(_) => copy_all(&buffer, &mut to.bytes).map(|()| layout.stride),
+        Err(_) => copy_all(&buffer, &mut to.bytes),
     }
     .map_err(failed)?;
-    to.layout = Layout { stride, ..layout };
+    to.layout = Layout { stride: tight, ..layout };
     to.at = at;
     Ok(())
 }
 
-/// Memory that knows its lines: how far apart they are.
-fn copy_lines(buffer: &IMF2DBuffer2, to: &mut Vec<u8>) -> windows::core::Result<usize> {
-    let (mut first, mut pitch, mut start, mut length) = (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
-    // SAFETY: each is written to. Until the unlocking `length` bytes from `start` on can be read, and
-    // `first`, where the first line begins, is among them.
+/// Memory that knows its lines: packed contiguously from each 2D subresource offset at tight width
+/// stride via `ContiguousCopyTo`.
+fn copy_lines(buffer: &IMF2DBuffer, to: &mut Vec<u8>) -> windows::core::Result<()> {
+    // SAFETY: `GetContiguousLength` returns the exact byte count written by `ContiguousCopyTo`.
     unsafe {
-        buffer.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut first, &mut pitch, &mut start, &mut length)?;
-        let bytes = std::slice::from_raw_parts(start, length as usize);
-        to.extend_from_slice(bytes.get(first.addr() - start.addr()..).unwrap_or_default());
-        buffer.Unlock2D()?;
+        let length = buffer.GetContiguousLength()? as usize;
+        to.resize(length, 0);
+        buffer.ContiguousCopyTo(to)
     }
-    // Below zero for lines from the bottom up: then none fit, and the picture is passed over.
-    Ok(usize::try_from(pitch).unwrap_or(0))
 }
 
 fn copy_all(buffer: &IMFMediaBuffer, to: &mut Vec<u8>) -> windows::core::Result<()> {
@@ -1009,7 +1015,21 @@ mod tests {
         let vga = mode(Format::Yuy2, (640, 480), 30);
         assert_eq!(first(&[mode(Format::Yuy2, HD, 10), mode(Format::Mjpg, (320, 240), 30), vga]), Some(vga));
         assert_eq!(first(&[vga, mode(Format::Yuy2, HD, 15)]), Some(mode(Format::Yuy2, HD, 15)));
-        assert_eq!(first(&[mode(Format::Yuy2, HD, 14), mode(Format::Mjpg, (1920, 1080), 30), mode(Format::Yuy2, (720, 1280), 30)]), None);
+        assert_eq!(first(&[mode(Format::Yuy2, HD, 14)]), None);
+    }
+
+    #[test]
+    fn falls_back_to_portrait_or_larger_modes_when_no_720p_landscape_exists() {
+        let portrait = mode(Format::Yuy2, (720, 1280), 30);
+        let fhd = mode(Format::Mjpg, (1920, 1080), 30);
+        let uhd = mode(Format::Mjpg, (3840, 2160), 30);
+        // Only 1080p dongle: accepted instead of rejecting the camera.
+        assert_eq!(first(&[mode(Format::Yuy2, HD, 14), fhd, uhd]), Some(fhd));
+        // Portrait phone webcam (720x1280) is smaller than 1080p so it wins over 1080p/4K.
+        assert_eq!(first(&[mode(Format::Yuy2, HD, 14), fhd, portrait, uhd]), Some(portrait));
+        // A <= 720p landscape mode still wins when present.
+        let vga = mode(Format::Yuy2, (640, 480), 30);
+        assert_eq!(first(&[fhd, portrait, vga]), Some(vga));
     }
 
     #[test]
@@ -1175,5 +1195,20 @@ mod tests {
         assert!(camera.is_err_and(|e| e.to_string().contains("cannot be opened")));
         // The camera's thread, which had the other end, is gone.
         assert_eq!(told.recv(), Err(mpsc::RecvError));
+    }
+
+    #[test]
+    fn tight_stride_matches_contiguous_nv12_and_yuy2_layouts() {
+        assert_eq!(Output::Nv12.line(4), 4);
+        assert_eq!(Output::Nv12.line(5), 6);
+        assert_eq!(Output::Yuy2.line(4), 8);
+        assert_eq!(Output::Yuy2.line(5), 10);
+        // Contiguously packed NV12 places UV right at `line(width) * height`, not an aligned height.
+        let stride = Output::Nv12.line(4);
+        let mut bytes = vec![10u8; stride * 2];
+        bytes.extend_from_slice(&[100, 140, 101, 141]);
+        let pic = picture(Output::Nv12, (4, 2), stride, bytes);
+        let Samples::Nv12 { y, uv } = pic.samples().unwrap() else { panic!("expected nv12") };
+        assert_eq!((y.stride, uv.stride, uv.bytes), (4, 4, &[100, 140, 101, 141][..]));
     }
 }

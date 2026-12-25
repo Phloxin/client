@@ -30,10 +30,10 @@ mod tests;
 mod texts;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
     },
     thread::JoinHandle,
@@ -46,25 +46,31 @@ use pylon_call_api::{
     ClientId, KeyAction, KeyEvent, KeyName, KeySettings, NativeSettings, ResumeCall, Secret,
     ShareState, SinkId, StoredInputMode, TileKey, VideoSource,
 };
-use pylon_call_core::{AudioBackend, ClientConfig, DecodeAdapter, RefreshTokenSink, TestRoutes};
-use pylon_chat_api::{ChatCore, ChatEvent, ChatEventSink, Epoch};
+use pylon_call_core::{
+    AudioBackend, ClientConfig, CustomVideoOutput, DecodeAdapter, ProgramFeed, RefreshTokenSink,
+    TestRoutes, VideoDevice, VideoOutputBuilder, client::VideoDeviceSource,
+};
+use pylon_chat_api::{ChatCore, ChatEvent, ChatEventSink, Epoch, FileParts};
 use pylon_chat_core::{ChatConfig, chat_channel, run_chat};
 use pylon_client_host::{
     awake::DisplayAwake,
     crash::{unbiased_now_ms, wall_now_ms},
     heartbeat::WorkerPulse,
     instance::Invite,
-    layer_glue::{CurrentLayer, WindowHandles, output_on, use_for_call, video_output_builder},
+    layer_glue::{
+        CurrentLayer, WindowHandles, output_on, use_for_call, video_device as layer_video_device,
+        video_output_builder,
+    },
     parent,
     program::APP_ID,
-    recovery_driver::{Attempted, Recovered, RecoveryDriver},
+    recovery_driver::{Attempted, LayerShutdown, Recovered, RecoveryDriver},
     reduced_motion,
     supervisor::{self, RESTART_NORMAL_EXIT_CODE},
     tray::TrayEvent,
 };
 use pylon_client_state::{
     Action, Changed, ClientModel, HostChange, KeySource as StateKeySource, Outcome, Page,
-    ServerAction, SettingsTab, StartHost, VideoState, WindowHost,
+    ServerAction, SettingsTab, StartHost, TileVisualState, VideoState, WindowHost,
     chat::{layout::PaneId, rows::RowsChange},
 };
 use pylon_global_keys::{
@@ -86,6 +92,7 @@ use crate::{
     call_file::{ClientActiveCall, resolve_restart_call},
     cli::{Cli, ProcessRole},
     fixture::{FixtureChat, FixtureCore, apply_fixture},
+    pop_out::{PopOutState, open_pop_out_window},
 };
 
 use self::{
@@ -178,6 +185,9 @@ pub enum ControlCommand {
         tab: Option<String>,
     },
     CloseSettings,
+    PopOut,
+    DockBack,
+    FocusPopOut,
     /// Changes the look, as the Appearance page does. What is left out is as a new client has it.
     Appearance(AppearanceSettings),
     Keystroke {
@@ -198,6 +208,62 @@ enum Wake {
     GlobalKey(KeyEvent),
     SupervisorGone,
     CoreExited,
+}
+
+fn startup_video_output<L: Clone + Send + 'static>(
+    no_video: bool,
+    current_layer: CurrentLayer<L>,
+    output_of: impl Fn(L) -> CustomVideoOutput + Send + 'static,
+) -> Option<VideoOutputBuilder> {
+    (!no_video).then(|| video_output_builder(current_layer, output_of))
+}
+
+fn startup_video_device<L: Clone + Send + 'static>(
+    no_video: bool,
+    current_layer: CurrentLayer<L>,
+    device_of: impl Fn(&L) -> VideoDevice + Send + Sync + 'static,
+) -> Option<VideoDeviceSource> {
+    (!no_video).then(|| {
+        Arc::new(move || current_layer.get().map(|layer| device_of(&layer))) as VideoDeviceSource
+    })
+}
+
+/// Finishes a recovery attempt, immediately shutting down an opened layer and skipping installation
+/// when the client is quitting.
+fn finish_layer_attempt<L: LayerShutdown + Send + 'static>(
+    quitting: bool,
+    recovery: &mut RecoveryDriver<L>,
+    attempted: Attempted<L>,
+    now: Instant,
+) -> Option<Recovered<L>> {
+    let recovered = recovery.finished(now, attempted);
+    if quitting {
+        if let Recovered::Layer { layer, .. } = recovered {
+            layer.shutdown();
+        }
+        return None;
+    }
+    Some(recovered)
+}
+
+trait TileLayerOps {
+    fn bind_sink(&self, tile: TileId, sink: SinkId);
+    fn unbind_tile(&self, tile: TileId);
+    fn place(&self, tile: TileId, placement: TilePlacement);
+}
+
+impl TileLayerOps for VideoLayerHandle {
+    fn bind_sink(&self, tile: TileId, sink: SinkId) {
+        VideoLayerHandle::bind_sink(self, tile, sink);
+    }
+
+    fn unbind_tile(&self, tile: TileId) {
+        VideoLayerHandle::unbind_tile(self, tile);
+    }
+
+    fn place(&self, tile: TileId, placement: TilePlacement) {
+        VideoLayerHandle::place(self, tile, placement);
+    }
 }
 
 struct ChannelCore {
@@ -253,6 +319,8 @@ pub struct ClientApp {
     model: ClientModel,
     core: Option<Arc<dyn ClientCore>>,
     chat: Option<Arc<dyn ChatCore>>,
+    /// Producer end for mixing chat media playback into the call's speaker callback.
+    program_feed: Option<Arc<Mutex<ProgramFeed>>>,
     /// What outcomes asked for beyond calls and is still to be done.
     noted: Outcome,
     desk: Desk,
@@ -262,7 +330,13 @@ pub struct ClientApp {
     clock: Clock,
     /// `None` in a fixture, whose core answers at once and has no video to give.
     core_thread: Option<JoinHandle<()>>,
-    layer: Option<VideoLayerHandle>,
+    /// Main window's video layer, kept open with hidden tiles while the stage is popped out.
+    main_layer: Option<VideoLayerHandle>,
+    /// Pop-out window state while the stage is open in a separate window.
+    pop_out: Option<PopOutState>,
+    pop_out_opening: bool,
+    layer_cfg_adapter: Option<DecodeAdapter>,
+    layer_cfg_force_software: bool,
     current_layer: CurrentLayer<VideoLayerHandle>,
     recovery: RecoveryDriver<VideoLayerHandle>,
     display_awake: DisplayAwake,
@@ -279,6 +353,7 @@ pub struct ClientApp {
     next_tile_id: u64,
     bound_sinks: BTreeMap<TileKey, SinkId>,
     last_laid_out: Vec<TileKey>,
+    last_visible_holes: BTreeSet<TileKey>,
     last_picture_sizes: BTreeMap<TileKey, (u32, u32)>,
 
     data_dir: PathBuf,
@@ -366,12 +441,13 @@ impl ClientApp {
 
         let current_layer = CurrentLayer::new(layer.clone());
 
-        let handles_for_recovery = start.handles;
-        let adapter_for_recovery = saved_settings
+        let layer_cfg_adapter = saved_settings
             .video
             .decode_adapter
             .clone()
             .map(DecodeAdapter::Named);
+        let handles_for_recovery = start.handles;
+        let adapter_for_recovery = layer_cfg_adapter.clone();
         let layer_done_tx = wake_tx.clone();
         let recovery = RecoveryDriver::new(
             move |software| {
@@ -433,17 +509,25 @@ impl ClientApp {
         // Spawn `pylon-core` tokio runtime (2 worker threads, 8 MiB stack) when not in fixture
         // mode. The chat core runs beside the call core on it, on the call core's session.
         let chat: Option<Arc<dyn ChatCore>>;
+        let program_feed: Option<Arc<Mutex<ProgramFeed>>>;
         let (core, core_thread): (Option<Arc<dyn ClientCore>>, Option<JoinHandle<()>>) =
             if is_fixture {
                 let (made_up_core, made_up_chat) = fixture_cores(&model, unix_ms, &wake_tx);
                 chat = Some(made_up_chat);
+                program_feed = None;
                 (Some(made_up_core), None)
             } else {
                 start.pulse.active();
                 let (cmd_tx, cmd_rx) = unbounded_channel();
-                let video_output = layer
-                    .is_some()
-                    .then(|| video_output_builder(current_layer.clone(), output_on));
+                let video_output =
+                    startup_video_output(start.cli.no_video, current_layer.clone(), output_on);
+                let video_device = startup_video_device(
+                    start.cli.no_video,
+                    current_layer.clone(),
+                    |layer: &VideoLayerHandle| {
+                        layer_video_device(layer.gpu_device().as_ref(), layer.adapter())
+                    },
+                );
                 let on_refresh_token: Option<RefreshTokenSink> =
                     (start.cli.role == ProcessRole::Worker).then(|| {
                         Arc::new(|tok: String| {
@@ -491,6 +575,8 @@ impl ClientApp {
                         let _ = core_wake_tx.send(Wake::Core(event));
                     }
                 });
+                let (feed, program_tap) = pylon_call_core::program();
+                program_feed = Some(Arc::new(Mutex::new(feed)));
                 let thread = std::thread::Builder::new()
                     .name("pylon-core".into())
                     .stack_size(pylon_call_core::CALL_STACK)
@@ -503,13 +589,17 @@ impl ClientApp {
                             .build()
                             .expect("tokio runtime");
                         rt.spawn(run_chat(chat_config, chat_inbox, chat_events));
-                        rt.block_on(pylon_call_core::run_client_with_lifecycle(
-                            config,
-                            system::version_label(),
-                            on_session_lifecycle,
-                            cmd_rx,
-                            event_sink,
-                        ));
+                        rt.block_on(
+                            pylon_call_core::client::run_client_with_video_device_and_program(
+                                config,
+                                system::version_label(),
+                                on_session_lifecycle,
+                                video_device,
+                                Some(program_tap),
+                                cmd_rx,
+                                event_sink,
+                            ),
+                        );
                         let _ = core_exit_tx.send(Wake::CoreExited);
                     })
                     .expect("spawn pylon-core thread");
@@ -592,6 +682,7 @@ impl ClientApp {
             model,
             core,
             chat,
+            program_feed,
             noted: Outcome::default(),
             desk,
             pictures: Pictures::default(),
@@ -599,7 +690,11 @@ impl ClientApp {
             openings,
             clock,
             core_thread,
-            layer,
+            main_layer: layer,
+            pop_out: None,
+            pop_out_opening: false,
+            layer_cfg_adapter,
+            layer_cfg_force_software: force_software,
             current_layer,
             recovery,
             display_awake: DisplayAwake::new("Watching video in a Pylon call"),
@@ -614,6 +709,7 @@ impl ClientApp {
             next_tile_id: 1,
             bound_sinks: BTreeMap::new(),
             last_laid_out: Vec::new(),
+            last_visible_holes: BTreeSet::new(),
             last_picture_sizes: BTreeMap::new(),
             data_dir: start.data_dir,
             state_file: start.state_file,
@@ -639,10 +735,38 @@ impl ClientApp {
 
         app.set_motion_switches(cx);
         app.follow_look(cx);
+        app.sync_player_gain();
         app.read_reduced_motion(cx);
         app.sync_tiles_and_layer(cx);
         app.start_background_tasks(wake_rx, cx);
         app.finish_outcome(asked, cx);
+        if app.model.ui.popped_out {
+            let entity = cx.entity();
+            cx.defer(move |cx| {
+                entity.update(cx, |app, cx| app.sync_pop_out_window(cx));
+            });
+        }
+        if start.cli.fixture.as_deref() == Some("media-playing") {
+            let view_app = crate::views::connection::ViewApp::live(cx.entity());
+            let key = crate::views::media::MediaKey::new(
+                129u64.into(),
+                "/files/attachments/fixture/mast.mp4".to_owned(),
+            );
+            let media_entity = crate::views::media::player(cx);
+            cx.defer(move |cx| {
+                media_entity.update(cx, |player, cx| {
+                    player.open_and_play(
+                        &view_app,
+                        key,
+                        crate::views::media::MediaKind::Film,
+                        "mast.mp4".to_owned(),
+                        Some(7_585),
+                        Some((380, 214)),
+                        cx,
+                    );
+                });
+            });
+        }
         app
     }
 
@@ -662,6 +786,7 @@ impl ClientApp {
             model,
             core: None,
             chat: None,
+            program_feed: None,
             noted: Outcome::default(),
             desk: Desk::apart(),
             pictures: Pictures::default(),
@@ -669,7 +794,11 @@ impl ClientApp {
             openings: Openings::default(),
             clock: Clock::of_system(),
             core_thread: None,
-            layer: None,
+            main_layer: None,
+            pop_out: None,
+            pop_out_opening: false,
+            layer_cfg_adapter: None,
+            layer_cfg_force_software: false,
             current_layer,
             recovery,
             display_awake: DisplayAwake::new("test"),
@@ -684,6 +813,7 @@ impl ClientApp {
             next_tile_id: 1,
             bound_sinks: BTreeMap::new(),
             last_laid_out: Vec::new(),
+            last_visible_holes: BTreeSet::new(),
             last_picture_sizes: BTreeMap::new(),
             data_dir: PathBuf::new(),
             state_file: None,
@@ -876,7 +1006,16 @@ impl ClientApp {
     }
 
     pub fn layer(&self) -> Option<VideoLayerHandle> {
-        self.layer.clone()
+        if let Some(pop_out) = &self.pop_out {
+            pop_out.layer.clone()
+        } else {
+            self.main_layer.clone()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_pop_out_window(&self) -> bool {
+        self.pop_out.is_some()
     }
 
     pub fn tile_id_for(&self, key: &TileKey) -> Option<TileId> {
@@ -917,6 +1056,18 @@ impl ClientApp {
     pub fn act(&mut self, action: Action, cx: &mut Context<Self>) {
         if matches!(action, Action::RetryVideo) {
             self.trigger_retry_video(cx);
+            return;
+        }
+        if matches!(action, Action::FocusPopOut) {
+            self.focus_pop_out_window(cx);
+            return;
+        }
+        if matches!(action, Action::PopOutStage) {
+            self.pop_out_stage(cx);
+            return;
+        }
+        if matches!(action, Action::DockStage) {
+            self.dock_stage(cx);
             return;
         }
         if matches!(action, Action::RetryKey(_)) {
@@ -1108,6 +1259,15 @@ impl ClientApp {
             ControlCommand::CloseSettings => {
                 self.act(Action::CloseSettings, cx);
             }
+            ControlCommand::PopOut => {
+                self.act(Action::PopOutStage, cx);
+            }
+            ControlCommand::DockBack => {
+                self.act(Action::DockStage, cx);
+            }
+            ControlCommand::FocusPopOut => {
+                self.act(Action::FocusPopOut, cx);
+            }
             ControlCommand::Appearance(look) => self.act(Action::SetAppearance(look), cx),
             ControlCommand::Chat(command) => self.handle_chat_control(command, cx),
             ControlCommand::Keystroke { .. } | ControlCommand::Quit => {}
@@ -1266,7 +1426,7 @@ impl ClientApp {
             })
             .unwrap_or_default();
 
-        let layer_stats = self.layer.as_ref().map(|l| {
+        let layer_stats = self.layer().map(|l| {
             let st = l.stats();
             json!({
                 "frames_presented": st.frames_presented,
@@ -1290,6 +1450,8 @@ impl ClientApp {
             "muted": self.model.core.call.muted,
             "deafened": self.model.core.call.deafened,
             "fullscreen": self.model.host.window.fullscreen,
+            "popped_out": self.model.ui.popped_out,
+            "pop_out_window_open": self.pop_out.is_some(),
             "rejoined_after_crash": self.model.host.start.rejoined_after_crash,
             "video_state": video_state,
             "layer": layer_stats,
@@ -1341,11 +1503,15 @@ impl ClientApp {
         if self.core_thread.is_none() || self.recovery.busy() {
             return;
         }
+        if self.pop_out.is_some() || self.model.ui.popped_out {
+            self.dock_stage_inner(cx);
+        }
         let now = Instant::now();
-        let old = self.layer.take();
+        let old = self.main_layer.take();
         self.current_layer.set(None);
         self.bound_sinks.clear();
         self.last_picture_sizes.clear();
+        self.last_visible_holes.clear();
         let started = self
             .recovery
             .trigger(now, "user requested video retry", move || {
@@ -1366,6 +1532,7 @@ impl ClientApp {
     /// immediately.
     pub fn begin_quit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.exit_ready {
+            self.close_pop_out_for_quit(cx);
             return true;
         }
         if self.quitting {
@@ -1373,6 +1540,8 @@ impl ClientApp {
         }
         self.save_window_place(cx);
         self.quitting = true;
+        self.close_pop_out_for_quit(cx);
+        self.recovery.close();
         self.pulse.ended("quit");
         self.keep_call(None);
         let now = Instant::now();
@@ -1479,7 +1648,15 @@ impl ClientApp {
             match wake {
                 Wake::Core(event) => {
                     if let ClientEvent::VideoOutputLost(ref reason) = event {
-                        self.trigger_layer_recovery(reason, now, &mut changed, &mut commands);
+                        if self.pop_out.is_some() {
+                            tracing::warn!(
+                                %reason,
+                                "video output lost while popped out; returning stage to main window"
+                            );
+                            self.dock_stage_inner(cx);
+                        } else {
+                            self.trigger_layer_recovery(reason, now, &mut changed, &mut commands);
+                        }
                     }
                     let avatar_to_decode = match &event {
                         ClientEvent::Avatar {
@@ -1593,6 +1770,9 @@ impl ClientApp {
         let outcome = self.model.chat_event(epoch, event, now);
         if over {
             self.forget_all_pictures(cx);
+            if let Some(entity) = crate::views::media::try_player(cx) {
+                entity.update(cx, |player, cx| player.stop(cx));
+            }
         }
         for key in lost {
             self.forget_picture(&key, cx);
@@ -1610,7 +1790,7 @@ impl ClientApp {
     }
 
     fn poll_layer(&mut self, cx: &mut Context<Self>) {
-        let Some(layer) = self.layer.clone() else {
+        let Some(layer) = self.layer() else {
             return;
         };
         let now = Instant::now();
@@ -1619,6 +1799,14 @@ impl ClientApp {
         let mut wake_at = None;
 
         if let Some(reason) = layer.needs_recovery() {
+            if self.pop_out.is_some() {
+                tracing::warn!(
+                    %reason,
+                    "pop-out video layer lost; returning stage to main window"
+                );
+                self.dock_stage(cx);
+                return;
+            }
             self.trigger_layer_recovery(&reason, now, &mut changed, &mut commands);
             self.finish_outcomes(changed, commands, wake_at, cx);
             return;
@@ -1660,10 +1848,11 @@ impl ClientApp {
         }
         tracing::warn!(%reason, "video layer lost; triggering background recovery");
         self.last_video_error = reason.to_string();
-        let old = self.layer.take();
+        let old = self.main_layer.take();
         self.current_layer.set(None);
         self.bound_sinks.clear();
         self.last_picture_sizes.clear();
+        self.last_visible_holes.clear();
         let reopen = self.recovery.trigger(now, reason, move || {
             if let Some(layer) = old {
                 layer.shutdown();
@@ -1689,18 +1878,26 @@ impl ClientApp {
         commands: &mut Vec<ClientCommand>,
         wake_at: &mut Option<Instant>,
     ) {
-        match self.recovery.finished(now, attempted) {
+        let Some(recovered) =
+            finish_layer_attempt(self.quitting, &mut self.recovery, attempted, now)
+        else {
+            return;
+        };
+        match recovered {
             Recovered::Layer { layer, software } => {
                 layer.record_recovered();
-                self.layer = Some(layer.clone());
+                self.main_layer = Some(layer.clone());
                 self.bound_sinks.clear();
                 self.last_picture_sizes.clear();
-                let core = self.core.clone();
-                use_for_call(&self.current_layer, layer, || {
-                    if let Some(core) = core {
-                        core.send(ClientCommand::RestartVideo);
-                    }
-                });
+                self.last_visible_holes.clear();
+                if self.pop_out.is_none() {
+                    let core = self.core.clone();
+                    use_for_call(&self.current_layer, layer, || {
+                        if let Some(core) = core {
+                            core.send(ClientCommand::RestartVideo);
+                        }
+                    });
+                }
                 let state = if software {
                     VideoState::Software {
                         reason: self.last_video_error.clone(),
@@ -1900,9 +2097,85 @@ impl ClientApp {
         }
         if changed.intersects(Changed::SETTINGS) {
             self.follow_look(cx);
+            self.sync_player_gain();
         }
+        if changed.intersects(Changed::SIGN_IN | Changed::TABS | Changed::ROSTER | Changed::SIDEBAR)
+        {
+            self.check_media_active(cx);
+        }
+        self.sync_pop_out_window(cx);
         if !changed.is_empty() {
             cx.emit(ModelChanged(changed));
+        }
+    }
+
+    pub(crate) fn program_feed(&self) -> Option<Arc<Mutex<ProgramFeed>>> {
+        self.program_feed.clone()
+    }
+
+    #[cfg_attr(not(feature = "files"), allow(dead_code))]
+    pub(crate) fn open_file_parts(&self, url: String) -> Arc<dyn FileParts> {
+        struct Unreadable;
+        impl FileParts for Unreadable {
+            fn read_at(&self, _at: u64, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            }
+
+            fn len(&self) -> std::io::Result<u64> {
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            }
+
+            fn close(&self) {}
+        }
+
+        let (Some(chat), Some(epoch)) = (self.chat.clone(), self.model.chat.messages.epoch())
+        else {
+            return Arc::new(Unreadable);
+        };
+        chat.open_file(epoch, url)
+    }
+
+    fn sync_player_gain(&self) {
+        if let Some(feed) = &self.program_feed {
+            let p = &self.model.core.settings.player;
+            let gain = if p.muted {
+                0.0
+            } else {
+                (p.volume.min(100) as f32) / 100.0
+            };
+            if let Ok(feed) = feed.lock() {
+                feed.set_gain(gain);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_media_active_for_test(&self, cx: &mut App) {
+        self.check_media_active(cx);
+    }
+
+    fn check_media_active(&self, cx: &mut App) {
+        let should_stop = {
+            let Some(entity) = crate::views::media::try_player(cx) else {
+                return;
+            };
+            let Some(active) = entity.read(cx).active_key().cloned() else {
+                return;
+            };
+            let disconnected =
+                self.model.server_host().is_none() || self.model.chat.messages.epoch().is_none();
+            let channel_gone = !self
+                .model
+                .core
+                .directory
+                .channels
+                .iter()
+                .any(|c| c.id == active.channel)
+                || !self.model.sees(&active.channel);
+            disconnected || channel_gone
+        };
+        if should_stop && let Some(entity) = crate::views::media::try_player(cx) {
+            entity.update(cx, |player, cx| player.stop(cx));
         }
     }
 
@@ -1956,6 +2229,11 @@ impl ClientApp {
     /// Reconciles `TileId` allocation, sink bindings, and `place(visible: false)` for tiles that
     /// left `ClientModel::laid_out()`. Returns `true` when any previously placed tile was hidden.
     fn sync_tiles_and_layer(&mut self, _cx: &mut Context<Self>) -> bool {
+        let layer = self.layer();
+        self.sync_tiles_with(layer.as_ref().map(|l| l as &dyn TileLayerOps))
+    }
+
+    fn sync_tiles_with(&mut self, layer: Option<&dyn TileLayerOps>) -> bool {
         let all_tiles = self.model.all_tiles();
         for key in &all_tiles {
             self.tile_ids.entry(key.clone()).or_insert_with(|| {
@@ -2001,7 +2279,7 @@ impl ClientApp {
             }
         }
 
-        if let Some(layer) = &self.layer {
+        if let Some(layer) = layer {
             // Unbind removed tiles or tiles whose sink disappeared.
             let stale_keys: Vec<TileKey> = self
                 .bound_sinks
@@ -2028,33 +2306,48 @@ impl ClientApp {
             }
         }
 
-        // Explicitly hide any tile that left `laid_out()` since the previous update, and prime any
-        // newly bound laid-out tile whose first picture size has not arrived yet so the video
-        // layer accepts and reports its first frame instead of dropping it as unplaced while the
-        // UI renders the loading placeholder above the opaque stage background.
+        // Hide any tile that left `laid_out()` or stopped mounting a video hole while its sink
+        // stays bound (for example, hiding self-preview leaves the tile unwatched in the strip).
+        // Prime any newly bound watched laid-out tile whose first picture size has not arrived
+        // yet so the video layer accepts and reports its first frame instead of dropping it as
+        // unplaced while the UI renders the loading placeholder above the opaque stage background.
         let now_laid_out = self.model.laid_out();
+        let now_watched = self.model.watched_tiles();
+        let now_visible_holes: BTreeSet<TileKey> = self
+            .model
+            .stage_tiles(Instant::now())
+            .into_iter()
+            .filter(|tile| {
+                now_laid_out.contains(&tile.key)
+                    && matches!(
+                        tile.visual,
+                        TileVisualState::Playing | TileVisualState::Paused
+                    )
+            })
+            .map(|tile| tile.key)
+            .collect();
         let mut layer_touched = false;
-        if let Some(layer) = &self.layer {
+        if let Some(layer) = layer {
+            let mut to_hide: BTreeSet<TileKey> = BTreeSet::new();
             for old_key in &self.last_laid_out {
-                if !now_laid_out.contains(old_key)
-                    && let Some(&tile_id) = self.tile_ids.get(old_key)
-                {
-                    layer.place(
-                        tile_id,
-                        TilePlacement {
-                            rect: LogicalRect::default(),
-                            scale: 1.0,
-                            visible: false,
-                            z_order: 0,
-                            fit: ScaleFit::Contain,
-                            part: Default::default(),
-                        },
-                    );
+                if !now_laid_out.contains(old_key) {
+                    to_hide.insert(old_key.clone());
+                }
+            }
+            for old_key in &self.last_visible_holes {
+                if self.bound_sinks.contains_key(old_key) && !now_visible_holes.contains(old_key) {
+                    to_hide.insert(old_key.clone());
+                }
+            }
+            for old_key in &to_hide {
+                if let Some(&tile_id) = self.tile_ids.get(old_key) {
+                    layer.place(tile_id, hidden_tile_placement());
                     layer_touched = true;
                 }
             }
             for key in &now_laid_out {
-                if self.bound_sinks.contains_key(key)
+                if now_watched.contains(key)
+                    && self.bound_sinks.contains_key(key)
                     && !self.last_picture_sizes.contains_key(key)
                     && !self.model.host.video.sizes.contains_key(key)
                     && let Some(&tile_id) = self.tile_ids.get(key)
@@ -2080,6 +2373,7 @@ impl ClientApp {
             }
         }
         self.last_laid_out = now_laid_out;
+        self.last_visible_holes = now_visible_holes;
         layer_touched
     }
 
@@ -2203,11 +2497,247 @@ impl ClientApp {
         }
     }
 
+    fn pop_out_layer_config(&self) -> Option<VideoLayerConfig> {
+        self.main_layer.as_ref().map(|_| VideoLayerConfig {
+            adapter_override: self.layer_cfg_adapter.clone(),
+            force_software: self.layer_cfg_force_software,
+            ..Default::default()
+        })
+    }
+
+    fn hide_bound_tiles_on(&self, layer: &VideoLayerHandle) {
+        if self.hide_bound_tiles_with(layer) {
+            layer.commit_deferred();
+        }
+    }
+
+    fn hide_bound_tiles_with(&self, layer: &dyn TileLayerOps) -> bool {
+        let mut touched = false;
+        for key in &self.last_laid_out {
+            if let Some(&tile_id) = self.tile_ids.get(key) {
+                layer.place(tile_id, hidden_tile_placement());
+                touched = true;
+            }
+        }
+        for key in self.bound_sinks.keys() {
+            if let Some(&tile_id) = self.tile_ids.get(key) {
+                layer.place(tile_id, hidden_tile_placement());
+                touched = true;
+            }
+        }
+        touched
+    }
+
+    fn clear_tile_layer_cache(&mut self) {
+        self.bound_sinks.clear();
+        self.last_laid_out.clear();
+        self.last_visible_holes.clear();
+        self.last_picture_sizes.clear();
+    }
+
+    fn pop_out_stage(&mut self, cx: &mut Context<Self>) {
+        if self.quitting || !self.model.in_call() {
+            return;
+        }
+        let now = Instant::now();
+        let outcome = self.model.act(Action::PopOutStage, now);
+        self.finish_outcome(outcome, cx);
+        self.focus_pop_out_window(cx);
+    }
+
+    fn sync_pop_out_window(&mut self, cx: &mut Context<Self>) {
+        if self.model.ui.popped_out && !self.quitting {
+            if self.pop_out.is_none() && !self.pop_out_opening {
+                self.begin_open_pop_out(cx);
+            }
+        } else if self.pop_out.is_some() {
+            self.dock_stage_inner(cx);
+        }
+    }
+
+    fn begin_open_pop_out(&mut self, cx: &mut Context<Self>) {
+        if self.pop_out.is_some() || self.pop_out_opening || self.quitting {
+            return;
+        }
+        self.pop_out_opening = true;
+        let app_entity = cx.entity();
+        let layer_cfg = self.pop_out_layer_config();
+        let task = open_pop_out_window(app_entity, layer_cfg, cx);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| app.finish_open_pop_out(result, cx));
+        })
+        .detach();
+    }
+
+    fn finish_open_pop_out(
+        &mut self,
+        result: Result<crate::pop_out::OpenedPopOut, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pop_out_opening = false;
+        let opened = match result {
+            Ok(opened) => opened,
+            Err(err) => {
+                tracing::error!(%err, "failed to open pop-out window; returning stage to main window");
+                let outcome = self.model.act(Action::DockStage, Instant::now());
+                self.finish_outcome(outcome, cx);
+                return;
+            }
+        };
+
+        // If the call ended or the user docked/quit while the window was opening, tear it down.
+        if self.quitting || !self.model.in_call() || !self.model.ui.popped_out {
+            if let Some(Ok(layer)) = opened.layer {
+                layer.shutdown();
+            }
+            let _ = opened.window.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+            return;
+        }
+
+        let pop_layer = match opened.layer {
+            Some(Ok(layer)) => Some(layer),
+            Some(Err(reason)) => {
+                tracing::error!(%reason, "pop-out video layer failed to open; returning stage to main window");
+                let _ = opened.window.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+                let outcome = self.model.act(Action::DockStage, Instant::now());
+                self.finish_outcome(outcome, cx);
+                return;
+            }
+            None => None,
+        };
+
+        // Hide every tile on the main layer before swapping `CurrentLayer` so only one layer ever
+        // holds visible tiles at a time.
+        if let Some(main_layer) = &self.main_layer {
+            self.hide_bound_tiles_on(main_layer);
+        }
+        self.clear_tile_layer_cache();
+
+        self.pop_out = Some(PopOutState {
+            window: opened.window,
+            layer: pop_layer.clone(),
+            closing: false,
+        });
+
+        if let Some(layer) = pop_layer {
+            let core = self.core.clone();
+            let in_call = self.model.in_call();
+            use_for_call(&self.current_layer, layer, || {
+                if in_call && let Some(core) = core {
+                    core.send(ClientCommand::RestartVideo);
+                }
+            });
+        }
+
+        let outcome = self.model.host(HostChange::NewLayer, Instant::now());
+        self.sync_tiles_and_layer(cx);
+        let outcome = self.noted(outcome);
+        cx.emit(ModelChanged(
+            outcome.changed | Changed::STAGE | Changed::TABS | Changed::CALL_BAR,
+        ));
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn dock_stage_from_window_close(&mut self, cx: &mut Context<Self>) {
+        if let Some(pop_out) = &mut self.pop_out {
+            pop_out.closing = true;
+        }
+        self.dock_stage(cx);
+    }
+
+    pub(crate) fn dock_stage(&mut self, cx: &mut Context<Self>) {
+        let had_window = self.pop_out.is_some();
+        let outcome = self.model.act(Action::DockStage, Instant::now());
+        if had_window {
+            self.dock_stage_inner(cx);
+        }
+        self.finish_outcome(outcome, cx);
+    }
+
+    fn dock_stage_inner(&mut self, cx: &mut Context<Self>) {
+        let was_popped = self.model.ui.popped_out;
+        self.model.ui.popped_out = false;
+
+        let main_layer = self.main_layer.clone();
+        self.current_layer.set(main_layer.clone());
+
+        let pop_out = self.pop_out.take();
+        if let Some(pop_out) = pop_out {
+            if let Some(pop_layer) = pop_out.layer {
+                self.hide_bound_tiles_on(&pop_layer);
+                pop_layer.shutdown();
+            }
+            if !pop_out.closing {
+                let _ = pop_out.window.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+        }
+
+        self.clear_tile_layer_cache();
+        if let Some(layer) = main_layer
+            && self.model.in_call()
+            && !self.quitting
+        {
+            let core = self.core.clone();
+            use_for_call(&self.current_layer, layer, || {
+                if let Some(core) = core {
+                    core.send(ClientCommand::RestartVideo);
+                }
+            });
+        }
+
+        let host_out = self.model.host(HostChange::NewLayer, Instant::now());
+        self.sync_tiles_and_layer(cx);
+        if was_popped {
+            let outcome = self.noted(host_out);
+            cx.emit(ModelChanged(
+                outcome.changed | Changed::STAGE | Changed::TABS | Changed::CALL_BAR,
+            ));
+        } else {
+            cx.emit(ModelChanged(host_out.changed | Changed::STAGE));
+        }
+        cx.refresh_windows();
+    }
+
+    fn close_pop_out_for_quit(&mut self, cx: &mut Context<Self>) {
+        self.model.ui.popped_out = false;
+        if let Some(pop_out) = self.pop_out.take() {
+            if let Some(pop_layer) = pop_out.layer {
+                self.hide_bound_tiles_on(&pop_layer);
+                pop_layer.shutdown();
+            }
+            if !pop_out.closing {
+                let _ = pop_out.window.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+        }
+    }
+
+    fn focus_pop_out_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(pop_out) = &self.pop_out {
+            let _ = pop_out.window.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        }
+    }
+
     fn shutdown_video_layer(&mut self) {
         self.display_awake.set(false);
         self.current_layer.set(None);
         self.recovery.stop(GPU_OPEN_DEADLINE);
-        if let Some(layer) = self.layer.take() {
+        if let Some(pop_out) = self.pop_out.take()
+            && let Some(layer) = pop_out.layer
+        {
+            layer.shutdown();
+        }
+        if let Some(layer) = self.main_layer.take() {
             layer.shutdown();
         }
     }
@@ -2268,6 +2798,17 @@ pub(crate) fn load_settings(path: &Path) -> NativeSettings {
         return NativeSettings::default();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn hidden_tile_placement() -> TilePlacement {
+    TilePlacement {
+        rect: LogicalRect::default(),
+        scale: 1.0,
+        visible: false,
+        z_order: 0,
+        fit: ScaleFit::Contain,
+        part: Default::default(),
+    }
 }
 
 fn default_device_name() -> String {

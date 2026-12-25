@@ -513,7 +513,7 @@ impl TabStrip {
     }
 
     /// The icon and title, which the tab and its ghost under the pointer share.
-    fn render_label(tab: &TabItem, icon_color: Hsla) -> [gpui::Div; 2] {
+    fn render_label(tab: &TabItem, icon_color: Hsla, picture_id: &'static str) -> [gpui::Div; 2] {
         let icon = div()
             .flex_none()
             .size(px(TAB_PICTURE_SIZE))
@@ -524,6 +524,7 @@ impl TabStrip {
             TabIcon::Glyph(glyph) => icon.child(glyph.render(px(TAB_ICON_SIZE), icon_color)),
             TabIcon::Picture(picture) => icon.child(
                 img(picture.clone())
+                    .id(picture_id)
                     .size(px(TAB_PICTURE_SIZE))
                     .object_fit(ObjectFit::Cover)
                     .rounded_full(),
@@ -620,7 +621,7 @@ impl TabStrip {
         } else {
             theme::text_2()
         };
-        let [icon, title] = Self::render_label(tab, icon_color.into());
+        let [icon, title] = Self::render_label(tab, icon_color.into(), "tab-picture");
 
         let pin = (tab.pinnable && buttons).then(|| {
             let (icon, color, event) = if tab.pinned {
@@ -793,7 +794,7 @@ impl TabStrip {
     fn render_ghost(&self) -> Option<impl IntoElement + use<>> {
         let (press, drag) = self.drag()?;
         let tab = self.tab(press.id)?;
-        let label = Self::render_label(tab, theme::primary().into());
+        let label = Self::render_label(tab, theme::primary().into(), "tab-ghost-picture");
         let ghost = div()
             .debug_selector(|| "tab-ghost".into())
             .w(press.width)

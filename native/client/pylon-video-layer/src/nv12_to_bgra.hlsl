@@ -1,9 +1,11 @@
 cbuffer ConvertParams : register(b0) {
-    float4 uv_rect;   // (u0, v0, du, dv) normalized crop inside coded texture
-    float4 row_r;     // (r_y, r_u, r_v, r_bias)
-    float4 row_g;     // (g_y, g_u, g_v, g_bias)
-    float4 row_b;     // (b_y, b_u, b_v, b_bias)
-    float4 slice_info; // (array_slice, 0, 0, 0)
+    float4 uv_rect;    // (u0, v0, du, dv) normalized visible crop inside coded texture
+    float4 y_clamp;    // (min_u, min_v, max_u, max_v) visible luma texel-center bounds
+    float4 uv_clamp;   // (min_u, min_v, max_u, max_v) visible chroma texel-center bounds
+    float4 row_r;      // (r_y, r_u, r_v, r_bias)
+    float4 row_g;      // (g_y, g_u, g_v, g_bias)
+    float4 row_b;      // (b_y, b_u, b_v, b_bias)
+    float4 slice_info; // (array_slice, chroma_shift_x, 0, 0)
 };
 
 struct VsOut {
@@ -36,14 +38,17 @@ float4 yuv_to_rgb(float y, float2 uv) {
 }
 
 float4 ps_main_2d(VsOut i) : SV_Target {
-    float y = tex_y_2d.Sample(linear_clamp, i.uv);
-    float2 uv = tex_uv_2d.Sample(linear_clamp, i.uv);
+    float2 y_uv = clamp(i.uv, y_clamp.xy, y_clamp.zw);
+    float2 c_uv = clamp(float2(i.uv.x + slice_info.y, i.uv.y), uv_clamp.xy, uv_clamp.zw);
+    float y = tex_y_2d.Sample(linear_clamp, y_uv);
+    float2 uv = tex_uv_2d.Sample(linear_clamp, c_uv);
     return yuv_to_rgb(y, uv);
 }
 
 float4 ps_main_array(VsOut i) : SV_Target {
-    float3 coord = float3(i.uv, slice_info.x);
-    float y = tex_y_arr.Sample(linear_clamp, coord);
-    float2 uv = tex_uv_arr.Sample(linear_clamp, coord);
+    float2 y_uv = clamp(i.uv, y_clamp.xy, y_clamp.zw);
+    float2 c_uv = clamp(float2(i.uv.x + slice_info.y, i.uv.y), uv_clamp.xy, uv_clamp.zw);
+    float y = tex_y_arr.Sample(linear_clamp, float3(y_uv, slice_info.x));
+    float2 uv = tex_uv_arr.Sample(linear_clamp, float3(c_uv, slice_info.x));
     return yuv_to_rgb(y, uv);
 }

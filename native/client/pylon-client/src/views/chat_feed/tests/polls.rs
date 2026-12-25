@@ -654,21 +654,26 @@ fn a_video_and_a_film_elsewhere_open_in_the_browser_and_ours_in_a_program(cx: &m
         ..preview("https://example.org/film")
     };
     for (embed, expected) in [
-        (preview(watch), format!("open_link {watch}")),
+        (preview(watch), Some(format!("open_link {watch}"))),
         (
             film("https://example.org/a.mp4"),
-            "open_link https://example.org/a.mp4".to_owned(),
+            Some("open_link https://example.org/a.mp4".to_owned()),
         ),
         (
             film("/files/9/a.mp4"),
-            format!("open_with_system {GENERAL} /files/9/a.mp4"),
+            (!crate::views::media::file_player_available())
+                .then(|| format!("open_with_system {GENERAL} /files/9/a.mp4")),
         ),
     ] {
         feed.previews(1060, vec![embed]);
-        assert!(feed.shows("embed-play"));
-        feed.press("embed-media");
-        assert_eq!(calls(feed.cx), [expected]);
-        assert!(feed.model(|m| m.chat.viewer.is_none()));
+        if let Some(expected) = expected {
+            assert!(feed.shows("embed-play"));
+            feed.press("embed-media");
+            assert_eq!(calls(feed.cx), [expected]);
+            assert!(feed.model(|m| m.chat.viewer.is_none()));
+        } else {
+            assert!(feed.shows("embed-film-1060-0"));
+        }
     }
 }
 

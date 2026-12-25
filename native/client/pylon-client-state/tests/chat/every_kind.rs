@@ -61,7 +61,7 @@ kinds!(Action, action_kind, ACTIONS:
     JoinAndWatch LeaveCall Ring AnswerRing DeclineRing HideIncomingOverlay ToggleMute SetMuted
     ToggleDeafen SetDeafened SetPeerAudio SetStreamAudio ClickTile DoubleClickTile WatchTile
     FocusTile UnfocusTile FocusClientStream ToggleStripCollapsed StagePointerMoved
-    SetStageControlFocused ToggleFullscreen ToggleTheatre ZoomStream MoveZoom ToggleWindowFullscreen ToggleShare OpenSharePicker
+    SetStageControlFocused ToggleFullscreen ToggleTheatre PopOutStage DockStage FocusPopOut ZoomStream MoveZoom ToggleWindowFullscreen ToggleShare OpenSharePicker
     CloseSharePicker SelectSharePickerTab StartShare RetuneShare PauseShare StopShare ToggleCamera
     StartCamera PauseCamera StopCamera SetAudio SetVideo SetKeys SetSounds SetInterface SetChat
     SetMotion SetAppearance SetPlayer SetGeneral SetNotifications SetShortcuts SetWindowBounds SetMicTest ToggleMicTest PreviewCue
@@ -713,6 +713,20 @@ fn every_action_of_the_call_and_the_window() {
         case(at_the_stage, Action::SetStageControlFocused(true), C::STAGE),
         case(at_the_stage, Action::ToggleFullscreen, C::STAGE | C::TABS),
         case(at_the_stage, Action::ToggleTheatre, C::STAGE | C::TABS),
+        case(
+            at_the_stage,
+            Action::PopOutStage,
+            C::STAGE | C::TABS | C::CALL_BAR,
+        ),
+        made(
+            at_the_stage,
+            |desk| {
+                desk.act(Action::PopOutStage);
+                Action::DockStage
+            },
+            C::STAGE | C::TABS | C::CALL_BAR,
+        ),
+        case(at_the_stage, Action::FocusPopOut, answered),
         case(
             stream_zoomed,
             Action::ZoomStream {

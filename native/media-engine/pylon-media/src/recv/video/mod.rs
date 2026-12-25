@@ -57,6 +57,10 @@ const KEY_FRAME_LONGEST_WAIT: Duration = Duration::from_secs(1);
 /// How often a worker whose sender's frames do not open looks whether a key of the sender was set.
 const KEY_LOOK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Consecutive authentication failures (without an intervening gap, incomplete frame, or opened
+/// frame) before key frame requests stop until a key is set or a frame opens again.
+const AUTH_FAIL_LIMIT: u32 = 3;
+
 /// The most layer frames of one picture: a VP9 payload descriptor names eight spatial layers.
 const MOST_LAYERS: usize = 8;
 
@@ -351,6 +355,8 @@ struct Worker {
     /// key picture would not open either, so none is asked for until a key is set or a picture opens
     /// again.
     failing: Option<u64>,
+    /// Consecutive `FrameError::Auth` failures since the last gap, incomplete frame, or decrypt.
+    consecutive_auth_errors: u32,
     /// When this worker last asked for a key frame.
     asked: Option<Instant>,
     /// When it asks again if the need for one lasts, and how long it waited or waits for that.
@@ -422,6 +428,7 @@ impl Worker {
             picture: None,
             need_key: true,
             failing: None,
+            consecutive_auth_errors: 0,
             asked: None,
             ask_at: Instant::now() + KEY_FRAME_LONGEST_WAIT,
             ask_wait: KEY_FRAME_INTERVAL,
@@ -519,16 +526,28 @@ impl Worker {
                     let rtp = RtpIn { seq: packet.seq, rtp_time: packet.rtp_time, marker: packet.marker, payload: &packet.payload, arrival: packet.arrival };
                     let mut finished = std::mem::take(&mut self.finished);
                     let result = self.depacketizer.push(&rtp, &mut finished);
-                    // Frames it finished come before the packet: an error is about the packet's
-                    // own frame, which is newer.
-                    for frame in finished.drain(..) {
-                        self.layer_frame(frame, now);
-                    }
-                    self.finished = finished;
-                    match result {
-                        Ok(()) => {}
-                        Err(DepacketizeError::Malformed(why)) => self.given_up(why, now),
-                        Err(DepacketizeError::NotReceived(why)) => return Err(why),
+                    // VP9 reports a prior unfinished layer frame alongside the new layer frame
+                    // that superseded it: drop the prior frame before handling the new one so a
+                    // delta frame is never delivered across the loss and a new recovery keyframe
+                    // base layer is not wiped.
+                    if result == Err(DepacketizeError::Malformed(vp9::UNFINISHED_LAYER_FRAME)) {
+                        self.given_up(vp9::UNFINISHED_LAYER_FRAME, now);
+                        for frame in finished.drain(..) {
+                            self.layer_frame(frame, now);
+                        }
+                        self.finished = finished;
+                    } else {
+                        // Frames it finished come before the packet: an error is about the packet's
+                        // own frame, which is newer.
+                        for frame in finished.drain(..) {
+                            self.layer_frame(frame, now);
+                        }
+                        self.finished = finished;
+                        match result {
+                            Ok(()) => {}
+                            Err(DepacketizeError::Malformed(why)) => self.given_up(why, now),
+                            Err(DepacketizeError::NotReceived(why)) => return Err(why),
+                        }
                     }
                 }
             }
@@ -539,6 +558,7 @@ impl Worker {
     /// A frame was given up before it was finished: the picture under way goes with it.
     fn given_up(&mut self, why: &'static str, now: Instant) {
         self.picture = None;
+        self.consecutive_auth_errors = 0;
         self.picture_lost(why, now);
     }
 
@@ -589,16 +609,28 @@ impl Worker {
                 self.picture_lost("a picture of more layers or more bytes than any", now);
             }
             Ok(data) if !picture.dropped => {
+                self.consecutive_auth_errors = 0;
                 let start = picture.data.len();
                 picture.data.extend_from_slice(&data);
                 picture.layers.push(LayerSpan { spatial: frame.spatial, range: start..picture.data.len() });
             }
-            Ok(_) => {}
+            Ok(_) => {
+                self.consecutive_auth_errors = 0;
+            }
             Err(error) => {
                 self.counters.decrypt_drops.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).count(error);
                 picture.dropped = true;
-                if error != FrameError::Replay {
-                    picture.failing.get_or_insert(keys_set);
+                match error {
+                    FrameError::NoKey | FrameError::CounterExhausted => {
+                        picture.failing.get_or_insert(keys_set);
+                    }
+                    FrameError::Auth => {
+                        self.consecutive_auth_errors += 1;
+                        if self.consecutive_auth_errors >= AUTH_FAIL_LIMIT {
+                            picture.failing.get_or_insert(keys_set);
+                        }
+                    }
+                    FrameError::Replay | FrameError::NoTrailer | FrameError::Malformed => {}
                 }
                 let drops = self.counters.decrypt_drops();
                 if self.dropped_logged.is_none_or(|at| now.saturating_duration_since(at) >= DROP_LOG_INTERVAL) {

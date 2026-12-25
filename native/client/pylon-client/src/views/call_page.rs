@@ -718,6 +718,10 @@ fn render_participant_chip(
                 .children(rings.into_iter().flatten())
                 .child(
                     Avatar::new(entry.name.clone())
+                        .id(SharedString::from(format!(
+                            "call-page-avatar-{}",
+                            entry.id.as_str()
+                        )))
                         .image(avatar)
                         .size(avatar_size)
                         .speaking(entry.speaking),

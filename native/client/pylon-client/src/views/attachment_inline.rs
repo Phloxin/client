@@ -27,7 +27,7 @@ use pylon_ui::widgets::viewers::{
 use self::attachments::{calls, memory};
 use crate::{
     app::PictureState,
-    views::{connection::ViewApp, menus},
+    views::{connection::ViewApp, media, menus},
 };
 
 /// Draws `file` of `message` in `channel`'s feed. `view` is the feed that draws the row: it is
@@ -41,6 +41,17 @@ pub(crate) fn render(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    if media::file_player_available() {
+        match file.kind {
+            AttachmentKind::Audio => {
+                return media::sound_card::render(app, channel, message, file, cx);
+            }
+            AttachmentKind::Video => {
+                return media::film_card::render(app, channel, message, file, window, cx);
+            }
+            _ => {}
+        }
+    }
     let body = if file.kind == AttachmentKind::Image {
         picture(app, view, channel, file, window, cx)
     } else {
@@ -216,9 +227,20 @@ pub(crate) fn height_stamp(
             bytes: usize,
             opened: bool,
         },
+        Film {
+            active: bool,
+            picture: Option<(u32, u32)>,
+        },
     }
 
-    let takes = if file.kind == AttachmentKind::Image {
+    let takes = if media::file_player_available() && file.kind == AttachmentKind::Video {
+        let key = media::MediaKey::new(_channel.clone(), file.url.clone());
+        let snap = media::try_player(cx).and_then(|p| p.read(cx).snapshot_for(&key));
+        Takes::Film {
+            active: snap.is_some(),
+            picture: snap.and_then(|s| s.picture_size),
+        }
+    } else if file.kind == AttachmentKind::Image {
         if file.size > INLINE_IMAGE_MAX_BYTES {
             Takes::Card
         } else {

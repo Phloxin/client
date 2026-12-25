@@ -426,10 +426,19 @@ impl WatchedVideo {
         let device = self.device()?;
         let generation = self.next_generation;
         self.next_generation += 1;
-        let told = forward_notices(generation, notices)?;
         let presenter = self.presenter.as_ref().ok_or("the presenter has stopped")?;
         let pictures = presenter.add_sink(sink.id, follow);
-        let stage = match DecodeStage::start(sink.id, sink.codec, DecodePolicy { hardware }, device, sink.frames, pictures, told) {
+        let stage = match DecodeStage::start_with_notice_cb(
+            sink.id,
+            sink.codec,
+            DecodePolicy { hardware },
+            device,
+            sink.frames,
+            pictures,
+            move |notice| {
+                let _ = notices.send(WatchNotice { generation, notice });
+            },
+        ) {
             Ok(stage) => stage,
             Err(failure) => {
                 presenter.remove_sink(sink.id);
@@ -633,23 +642,6 @@ impl Drop for WatchedVideo {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-/// A sender for one sink's stage whose notices reach `notices` marked with `generation`, through a
-/// thread of their own that ends once the stage has let go of its end.
-fn forward_notices(generation: u64, notices: Sender<WatchNotice>) -> Result<Sender<DecodeNotice>, String> {
-    let (told, heard) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("pylon-media decode notices".into())
-        .spawn(move || {
-            for notice in heard {
-                if notices.send(WatchNotice { generation, notice }).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(|error| format!("no thread for a sink's notices: {error}"))?;
-    Ok(told)
 }
 
 /// Stops a sink's pieces: no picture of it is handed out after this; its surfaces come back as

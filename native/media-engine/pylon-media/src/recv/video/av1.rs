@@ -99,6 +99,8 @@ struct Building {
     last_seq: u64,
     /// N on its first packet: a new coded video sequence.
     key: bool,
+    /// Whether an `OBU_SEQUENCE_HEADER` was added to this unit.
+    has_seq_header: bool,
     /// The highest temporal id of an OBU extension header in it.
     temporal: Option<u8>,
     first_arrival: Instant,
@@ -143,6 +145,9 @@ impl Building {
         };
         if matches!(header >> 3 & 0x0f, OBU_TEMPORAL_DELIMITER | OBU_TILE_LIST) {
             return Ok(());
+        }
+        if header >> 3 & 0x0f == OBU_SEQUENCE_HEADER {
+            self.has_seq_header = true;
         }
         self.temporal = self.temporal.max(temporal);
         self.data.push(header | OBU_HAS_SIZE);
@@ -210,11 +215,14 @@ pub(super) struct Av1Depacketizer {
     frame: Option<Building>,
     /// From the start, as after a gap: a stream may be joined in the middle of a unit.
     skip: Skip,
+    /// Set after a packet gap until a unit carrying `OBU_SEQUENCE_HEADER` completes, so a packet
+    /// claiming `N=1` without a sequence header is never marked as a key frame.
+    after_gap: bool,
 }
 
 impl Default for Av1Depacketizer {
     fn default() -> Self {
-        Av1Depacketizer { frame: None, skip: Skip::UntilStart(None) }
+        Av1Depacketizer { frame: None, skip: Skip::UntilStart(None), after_gap: false }
     }
 }
 
@@ -226,10 +234,14 @@ impl Av1Depacketizer {
         Err(DepacketizeError::Malformed(why))
     }
 
-    fn finish(frame: Building, out: &mut Vec<LayerFrame>) {
+    fn finish(&mut self, frame: Building, out: &mut Vec<LayerFrame>) {
         // Only delimiters and tile lists: nothing to send on.
         if frame.data.is_empty() {
             return;
+        }
+        let key = frame.key && (!self.after_gap || frame.has_seq_header);
+        if frame.has_seq_header {
+            self.after_gap = false;
         }
         out.push(LayerFrame {
             rtp_time: frame.rtp_time,
@@ -237,7 +249,7 @@ impl Av1Depacketizer {
             last_seq: frame.last_seq,
             spatial: 0,
             temporal: frame.temporal,
-            key: frame.key,
+            key,
             end_of_picture: true,
             first_arrival: frame.first_arrival,
             last_arrival: frame.last_arrival,
@@ -267,7 +279,7 @@ impl Depacketizer for Av1Depacketizer {
                 // before the error.
                 return self.give_up(packet.rtp_time, "a temporal unit whose last OBU never ended");
             }
-            Self::finish(frame, out);
+            self.finish(frame, out);
         }
         if self.frame.is_none() {
             if header & Z != 0 {
@@ -278,6 +290,7 @@ impl Depacketizer for Av1Depacketizer {
                 first_seq: packet.seq,
                 last_seq: packet.seq,
                 key: header & N != 0,
+                has_seq_header: false,
                 temporal: None,
                 first_arrival: packet.arrival,
                 last_arrival: packet.arrival,
@@ -303,7 +316,7 @@ impl Depacketizer for Av1Depacketizer {
                 self.skip = Skip::No;
                 return Err(DepacketizeError::Malformed("the marker inside an OBU's fragments"));
             }
-            Self::finish(frame, out);
+            self.finish(frame, out);
         }
         Ok(())
     }
@@ -311,6 +324,7 @@ impl Depacketizer for Av1Depacketizer {
     fn gap(&mut self) {
         let avoid = self.frame.take().map(|frame| frame.rtp_time);
         self.skip = Skip::UntilStart(avoid);
+        self.after_gap = true;
     }
 
     fn unfinished(&self) -> bool {
@@ -653,5 +667,20 @@ mod tests {
         let (got, errors) = run(&mut depacketizer(), &packets[2..]);
         assert!(errors.is_empty());
         assert_eq!(got.iter().map(|f| f.rtp_time).collect::<Vec<_>>(), vec![3000, 6000]);
+    }
+
+    #[test]
+    fn after_a_gap_a_unit_claiming_n_without_sequence_header_is_not_a_key_frame() {
+        let mut d = depacketizer();
+        let seq = obu(OBU_SEQUENCE_HEADER, None, false, &[1, 2, 3]);
+        let frame = obu(OBU_FRAME, None, false, &[4; 20]);
+        let (initial, errors) = run(&mut d, &[(1, 0, true, [&[0x10 | N][..], &seq].concat())]);
+        assert!(errors.is_empty());
+        assert!(initial[0].key);
+        d.gap();
+        let (got, errors) = run(&mut d, &[(3, 3000, true, [&[0x10 | N][..], &frame].concat())]);
+        assert!(errors.is_empty());
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].key, "a unit with N=1 after a gap lacking OBU_SEQUENCE_HEADER must not be marked as a key frame");
     }
 }

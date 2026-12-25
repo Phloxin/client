@@ -15,7 +15,7 @@ use audio_capture_core::ProcessEntry;
 /// Where the walk up the parents stops: the shell, the service hosts and the usual script hosts.
 /// Walking past them would root everything the person launched at the shell, and every window
 /// would be related to every other one.
-const HOSTS: [&str; 15] = [
+const HOSTS: [&str; 16] = [
     "system",
     "idle",
     "explorer.exe",
@@ -31,7 +31,12 @@ const HOSTS: [&str; 15] = [
     "pwsh.exe",
     "windowsterminal.exe",
     "conhost.exe",
+    "applicationframehost.exe",
 ];
+
+fn is_host(exe: &str) -> bool {
+    HOSTS.iter().any(|host| exe.eq_ignore_ascii_case(host))
+}
 
 /// The most parents walked up, so that a long chain of launchers cannot make a long loop.
 const MAX_DEPTH: usize = 8;
@@ -78,13 +83,17 @@ pub fn app_root(pid: u32, processes: &[ProcessEntry]) -> Option<u32> {
     }
     let by_pid: HashMap<u32, &ProcessEntry> = processes.iter().map(|entry| (entry.pid, entry)).collect();
     let mut current = *by_pid.get(&pid)?;
+    // A window owned directly by a shared shell or host process must never match another
+    // unrelated window hosted by that same process.
+    if is_host(&current.exe) {
+        return None;
+    }
     let mut seen = HashSet::from([current.pid]);
     for _ in 0..MAX_DEPTH {
         // A parent that has exited, or whose number has been given again further down the chain,
         // ends the walk.
         let Some(&parent) = by_pid.get(&current.ppid) else { break };
-        let is_host = HOSTS.iter().any(|host| parent.exe.eq_ignore_ascii_case(host));
-        if is_host || !seen.insert(parent.pid) {
+        if is_host(&parent.exe) || !seen.insert(parent.pid) {
             break;
         }
         current = parent;
@@ -284,5 +293,17 @@ mod tests {
     fn a_long_chain_of_launchers_is_walked_eight_parents_up() {
         let chain: Vec<_> = (1..=12).map(|pid| process(pid, pid - 1, "launcher.exe")).collect();
         assert_eq!(app_root(12, &chain), Some(4));
+    }
+
+    #[test]
+    fn host_processes_themselves_have_no_root_and_never_follow_unrelated_windows() {
+        for exe in ["explorer.exe", "windowsterminal.exe", "applicationframehost.exe", "ApplicationFrameHost.EXE"] {
+            let procs = [process(100, 1, exe), process(101, 100, "child.exe")];
+            assert_eq!(app_root(100, &procs), None, "{exe} itself must not be an application root");
+            assert_eq!(app_root(101, &procs), Some(101), "child of {exe} must stop at itself");
+            let shared = SharedWindow { id: "window:1:0", root: app_root(100, &procs) };
+            let other = Candidate { id: "window:2:0".into(), name: "Unrelated".into(), pid: 100 };
+            assert_eq!(pick_follow_target(&shared, &[other], &procs, &ids(&["window:1:0"]), &[]), None, "{exe}");
+        }
     }
 }

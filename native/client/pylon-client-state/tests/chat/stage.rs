@@ -691,3 +691,66 @@ fn moving_the_focus_ends_the_zoom_for_good() {
         "the focus is where it was"
     );
 }
+
+#[test]
+fn pop_out_owns_the_stage_keeps_tiles_laid_out_and_clears_on_dock_or_call_end() {
+    let mut desk = in_call(GENERAL);
+    show_streams(&mut desk, GENERAL);
+    desk.event(ClientEvent::Video(vec![
+        remote_video(MIA, VideoSource::Screen, WatchState::Yes),
+        remote_video(ANA, VideoSource::Screen, WatchState::Yes),
+    ]));
+    desk.host(HostChange::PictureSize(screen(MIA), (1920, 1080)));
+    desk.act(Action::FocusTile(screen(MIA)));
+    desk.act(Action::ToggleTheatre);
+    assert!(desk.model.ui.theatre);
+
+    // Popping out leaves theatre mode in the main window and hands ownership to the pop-out.
+    desk.act(Action::PopOutStage);
+    assert!(desk.model.ui.popped_out);
+    assert!(!desk.model.ui.theatre);
+    assert_eq!(
+        desk.model.stage_owner(),
+        Some(pylon_client_state::chat::layout::StageOwner::PoppedOut)
+    );
+    assert!(!desk.model.laid_out().is_empty());
+
+    // Minimising the main window or opening Settings does not hide tiles in the pop-out window.
+    desk.window(false, false, true);
+    assert!(!desk.model.laid_out().is_empty());
+    assert!(desk.model.keeps_display_awake());
+    desk.act(Action::OpenSettings(SettingsTab::Audio));
+    assert!(!desk.model.laid_out().is_empty());
+    desk.act(Action::CloseSettings);
+    desk.window(true, false, false);
+
+    // Escape in the main window does not unfocus the popped-out stream.
+    desk.act(Action::Escape);
+    assert_eq!(desk.model.ui.selected_tile, Some(screen(MIA)));
+
+    // Docking back returns ownership to the main window's Streams pane.
+    desk.act(Action::DockStage);
+    assert!(!desk.model.ui.popped_out);
+    assert!(matches!(
+        desk.model.stage_owner(),
+        Some(pylon_client_state::chat::layout::StageOwner::Streams(_))
+    ));
+
+    // Ending the call docks back automatically.
+    desk.act(Action::PopOutStage);
+    assert!(desk.model.ui.popped_out);
+    desk.event(ClientEvent::Call(pylon_call_api::CallState {
+        phase: CallPhase::None,
+        ..Default::default()
+    }));
+    assert!(!desk.model.ui.popped_out);
+    assert_eq!(desk.model.stage_owner(), None);
+}
+
+#[test]
+fn pop_out_without_an_active_call_does_nothing() {
+    let mut desk = Desk::connected();
+    desk.act(Action::PopOutStage);
+    assert!(!desk.model.ui.popped_out);
+    assert_eq!(desk.model.stage_owner(), None);
+}

@@ -47,6 +47,7 @@ const VA_GENERIC_VALUE_TYPE_POINTER: i32 = 3;
 const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
 const VA_EXPORT_SURFACE_READ_ONLY: u32 = 0x0001;
 const VA_EXPORT_SURFACE_SEPARATE_LAYERS: u32 = 0x0004;
+const VA_EXPORT_SURFACE_COMPOSED_LAYERS: u32 = 0x0008;
 
 const VA_PROC_PIPELINE_PARAMETER_BUFFER_TYPE: i32 = 41;
 const VA_PROC_COLOR_STANDARD_BT601: i32 = 1;
@@ -294,6 +295,106 @@ unsafe extern "C" {
         flags: u32,
         descriptor: *mut c_void,
     ) -> i32;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrimePlaneLayout {
+    object_index: usize,
+    offset: u32,
+    stride: u32,
+    size: u32,
+}
+
+fn parse_prime_layout(desc: &VaDrmPrimeSurfaceDescriptor) -> Result<(u32, u64, Vec<PrimePlaneLayout>), Error> {
+    let num_objects = desc.num_objects as usize;
+    if num_objects == 0 || num_objects > desc.objects.len() {
+        return Err(Error::Media(format!("VPP RGB surface exported invalid num_objects {num_objects}")));
+    }
+    if desc.num_layers != 1 {
+        return Err(Error::Media(format!("VPP RGB surface exported as {} layers", desc.num_layers)));
+    }
+    let layer = &desc.layers[0];
+    let num_planes = layer.num_planes as usize;
+    if !(1..=4).contains(&num_planes) {
+        return Err(Error::Media(format!("VPP RGB surface exported unsupported plane count {num_planes}")));
+    }
+    let mut planes = Vec::with_capacity(num_planes);
+    for plane in 0..num_planes {
+        let obj_idx = layer.object_index[plane] as usize;
+        if obj_idx >= num_objects {
+            return Err(Error::Media(format!(
+                "VPP RGB plane {plane} references object {obj_idx} out of {num_objects}"
+            )));
+        }
+        let obj = &desc.objects[obj_idx];
+        if obj.fd < 0 {
+            return Err(Error::Media(format!("VPP RGB plane {plane} references negative fd slot {obj_idx}")));
+        }
+        let offset = layer.offset[plane];
+        let stride = layer.pitch[plane];
+        let size = obj.size.saturating_sub(offset);
+        planes.push(PrimePlaneLayout { object_index: obj_idx, offset, stride, size });
+    }
+    let modifier = desc.objects[planes[0].object_index].drm_format_modifier;
+    Ok((layer.drm_format, modifier, planes))
+}
+
+fn check_same_va_display(vpp_display: *mut c_void, src_display: Option<*mut c_void>) -> Result<(), Error> {
+    match src_display {
+        Some(display) if display == vpp_display => Ok(()),
+        Some(_) => Err(Error::Media("source surface belongs to a different VA-API display".into())),
+        None => Err(Error::Media("source surface has no VA-API display".into())),
+    }
+}
+
+fn clamp_src_rect(src_rect: pylon_video_output::Rect, src_size: (u32, u32)) -> Result<VaRect, Error> {
+    let (src_w, src_h) = src_size;
+    if src_rect.width == 0 || src_rect.height == 0 || src_rect.x >= src_w || src_rect.y >= src_h {
+        return Err(Error::Media(format!(
+            "empty VPP source rect ({}, {} {}x{}) for surface {src_w}x{src_h}",
+            src_rect.x, src_rect.y, src_rect.width, src_rect.height
+        )));
+    }
+    let end_x = src_rect.x.saturating_add(src_rect.width).min(src_w);
+    let end_y = src_rect.y.saturating_add(src_rect.height).min(src_h);
+    let width = end_x.saturating_sub(src_rect.x);
+    let height = end_y.saturating_sub(src_rect.y);
+    if width == 0 || height == 0 {
+        return Err(Error::Media(format!(
+            "clamped VPP source rect is empty for surface {src_w}x{src_h}"
+        )));
+    }
+    Ok(VaRect {
+        x: i16::try_from(src_rect.x).map_err(|_| Error::Media(format!("source x {} exceeds VARectangle", src_rect.x)))?,
+        y: i16::try_from(src_rect.y).map_err(|_| Error::Media(format!("source y {} exceeds VARectangle", src_rect.y)))?,
+        width: u16::try_from(width).map_err(|_| Error::Media(format!("source width {width} exceeds VARectangle")))?,
+        height: u16::try_from(height).map_err(|_| Error::Media(format!("source height {height} exceeds VARectangle")))?,
+    })
+}
+
+/// Runs a VA-API picture submission ensuring `end` runs whenever `begin` succeeded, including on
+/// `render` error or unwind.
+fn run_vpp_picture(
+    begin: impl FnOnce() -> Result<(), Error>,
+    render: impl FnOnce() -> Result<(), Error>,
+    end: impl FnOnce() -> Result<(), Error>,
+    sync: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    struct EndGuard<F: FnOnce() -> Result<(), Error>>(Option<F>);
+    impl<F: FnOnce() -> Result<(), Error>> Drop for EndGuard<F> {
+        fn drop(&mut self) {
+            if let Some(end) = self.0.take() {
+                let _ = end();
+            }
+        }
+    }
+    begin()?;
+    let mut guard = EndGuard(Some(end));
+    let render_res = render();
+    let end_res = guard.0.take().map(|f| f()).unwrap_or(Ok(()));
+    render_res?;
+    end_res?;
+    sync()
 }
 
 fn va_display(device: &GpuDevice) -> Option<*mut c_void> {
@@ -550,15 +651,25 @@ impl VaVppRgb {
     /// altering transfer function or gamut. `filter_flags` carries `VA_SRC_BT709`/`VA_SRC_BT601`
     /// for drivers such as Intel iHD that inspect it.
     pub fn blit(&self, src: &Surface, dst: &VaRgbSurface, bt709: bool, full_range: bool) -> Result<(), Error> {
-        let display = va_display(&self.device).ok_or_else(|| Error::Media("VA-API display unavailable".into()))?;
-        let src_id = src.va_surface_id().ok_or_else(|| Error::Media("source surface is not a VA surface".into()))?;
         let (src_w, src_h) = src.size();
-        let src_rect = VaRect {
-            x: 0,
-            y: 0,
-            width: u16::try_from(src_w).map_err(|_| Error::Media(format!("source width {src_w} exceeds VARectangle")))?,
-            height: u16::try_from(src_h).map_err(|_| Error::Media(format!("source height {src_h} exceeds VARectangle")))?,
-        };
+        self.blit_rect(src, pylon_video_output::Rect { x: 0, y: 0, width: src_w, height: src_h }, dst, bt709, full_range)
+    }
+
+    /// Converts `src_rect` within `src` (NV12 VA surface) into `dst` (RGB VA surface), verifying
+    /// `src` belongs to the same `VADisplay` before calling `vaBeginPicture` and guaranteeing
+    /// `vaEndPicture` runs whenever `vaBeginPicture` succeeds.
+    pub fn blit_rect(
+        &self,
+        src: &Surface,
+        src_rect: pylon_video_output::Rect,
+        dst: &VaRgbSurface,
+        bt709: bool,
+        full_range: bool,
+    ) -> Result<(), Error> {
+        let display = va_display(&self.device).ok_or_else(|| Error::Media("VA-API display unavailable".into()))?;
+        check_same_va_display(display, src.va_display_ptr())?;
+        let src_id = src.va_surface_id().ok_or_else(|| Error::Media("source surface is not a VA surface".into()))?;
+        let src_rect = clamp_src_rect(src_rect, src.size())?;
         let dst_rect = VaRect {
             x: 0,
             y: 0,
@@ -600,13 +711,12 @@ impl VaVppRgb {
                 ),
                 "vaCreateBuffer (VPP)",
             )?;
-            let result = (|| {
-                va_check(vaBeginPicture(display, self.context, dst.surface_id), "vaBeginPicture (VPP)")?;
-                va_check(vaRenderPicture(display, self.context, &mut buf_id, 1), "vaRenderPicture (VPP)")?;
-                va_check(vaEndPicture(display, self.context), "vaEndPicture (VPP)")?;
-                va_check(vaSyncSurface(display, dst.surface_id), "vaSyncSurface (VPP)")?;
-                Ok(())
-            })();
+            let result = run_vpp_picture(
+                || va_check(vaBeginPicture(display, self.context, dst.surface_id), "vaBeginPicture (VPP)"),
+                || va_check(vaRenderPicture(display, self.context, &mut buf_id, 1), "vaRenderPicture (VPP)"),
+                || va_check(vaEndPicture(display, self.context), "vaEndPicture (VPP)"),
+                || va_check(vaSyncSurface(display, dst.surface_id), "vaSyncSurface (VPP)"),
+            );
             let _ = vaDestroyBuffer(display, buf_id);
             result
         }
@@ -648,50 +758,54 @@ impl VaRgbSurface {
         self.format
     }
 
-    /// Exports this surface as a single-layer, single-plane DRM PRIME 2 DMA-BUF handle.
+    /// Exports this surface as a single-layer (1..=4 plane) DRM PRIME 2 DMA-BUF handle, preferring
+    /// `VA_EXPORT_SURFACE_COMPOSED_LAYERS` and preserving exact `objects` indices.
     pub fn export(&self) -> Result<SurfaceHandle, Error> {
         let display = va_display(&self.device).ok_or_else(|| Error::Media("VA-API display unavailable".into()))?;
         let mut desc = VaDrmPrimeSurfaceDescriptor::default();
         // SAFETY: libva writes `desc` and transfers ownership of every returned fd to us.
-        let status = unsafe {
+        let mut status = unsafe {
             vaExportSurfaceHandle(
                 display,
                 self.surface_id,
                 VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+                VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS,
                 (&raw mut desc).cast(),
             )
         };
-        va_check(status, "vaExportSurfaceHandle (VPP RGB)")?;
-        // Take ownership of every returned object fd immediately so error paths never leak fds.
-        let num_objects = (desc.num_objects as usize).min(desc.objects.len());
-        let objects: Vec<OwnedFd> = desc.objects[..num_objects]
-            .iter()
-            .filter(|o| o.fd >= 0)
-            // SAFETY: libva transferred ownership of each non-negative fd to us.
-            .map(|o| unsafe { OwnedFd::from_raw_fd(o.fd) })
-            .collect();
-        if desc.num_layers != 1 || desc.layers[0].num_planes != 1 {
-            return Err(Error::Media(format!(
-                "VPP RGB surface exported as {} layers with {} planes",
-                desc.num_layers, desc.layers[0].num_planes
-            )));
+        if status != VA_STATUS_SUCCESS {
+            desc = VaDrmPrimeSurfaceDescriptor::default();
+            // SAFETY: fallback to separate layers for drivers that do not support composed export.
+            status = unsafe {
+                vaExportSurfaceHandle(
+                    display,
+                    self.surface_id,
+                    VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                    VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+                    (&raw mut desc).cast(),
+                )
+            };
         }
-        let layer = &desc.layers[0];
-        let obj_idx = layer.object_index[0] as usize;
-        let obj_fd = objects
-            .get(obj_idx)
-            .ok_or_else(|| Error::Media("VPP RGB plane names missing DMA-BUF object".into()))?;
-        let obj = &desc.objects[obj_idx];
-        let fd = obj_fd.try_clone().map_err(|e| Error::io("duplicate VPP RGB DMA-BUF", e))?;
-        let offset = layer.offset[0];
-        let stride = layer.pitch[0];
-        let size = obj.size.saturating_sub(offset);
-        Ok(SurfaceHandle::DmaBuf {
-            fourcc: layer.drm_format,
-            modifier: obj.drm_format_modifier,
-            planes: vec![DmaBufPlaneHandle { fd, offset, stride, size }],
-        })
+        va_check(status, "vaExportSurfaceHandle (VPP RGB)")?;
+        // Take ownership of every returned object fd immediately at its exact slot so error paths
+        // never leak fds and `object_index` references never shift.
+        let num_objects = (desc.num_objects as usize).min(desc.objects.len());
+        let objects: Vec<Option<OwnedFd>> = desc.objects[..num_objects]
+            .iter()
+            // SAFETY: libva transferred ownership of each non-negative fd to us.
+            .map(|o| (o.fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(o.fd) }))
+            .collect();
+        let (fourcc, modifier, plane_layouts) = parse_prime_layout(&desc)?;
+        let mut planes = Vec::with_capacity(plane_layouts.len());
+        for layout in plane_layouts {
+            let obj_fd = objects
+                .get(layout.object_index)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::Media("VPP RGB plane names missing DMA-BUF object".into()))?;
+            let fd = obj_fd.try_clone().map_err(|e| Error::io("duplicate VPP RGB DMA-BUF", e))?;
+            planes.push(DmaBufPlaneHandle { fd, offset: layout.offset, stride: layout.stride, size: layout.size });
+        }
+        Ok(SurfaceHandle::DmaBuf { fourcc, modifier, planes })
     }
 }
 
@@ -711,6 +825,153 @@ impl Drop for VaRgbSurface {
 mod tests {
     use super::*;
     use crate::video::decode::{Nv12Picture, SurfaceLayout, UploadPool};
+
+    fn dummy_desc() -> VaDrmPrimeSurfaceDescriptor {
+        VaDrmPrimeSurfaceDescriptor {
+            fourcc: VA_FOURCC_BGRX,
+            width: 64,
+            height: 64,
+            num_objects: 3,
+            objects: [
+                VaDrmPrimeObject { fd: -1, size: 0, drm_format_modifier: 0 },
+                VaDrmPrimeObject { fd: 11, size: 65536, drm_format_modifier: 0x0200_0000_0000_1234 },
+                VaDrmPrimeObject { fd: 12, size: 4096, drm_format_modifier: 0x0200_0000_0000_1234 },
+                VaDrmPrimeObject::default(),
+            ],
+            num_layers: 1,
+            layers: [
+                VaDrmPrimeLayer {
+                    drm_format: DRM_FORMAT_XRGB8888,
+                    num_planes: 3,
+                    object_index: [1, 2, 1, 0],
+                    offset: [0, 0, 32768, 0],
+                    pitch: [256, 64, 128, 0],
+                },
+                VaDrmPrimeLayer::default(),
+                VaDrmPrimeLayer::default(),
+                VaDrmPrimeLayer::default(),
+            ],
+        }
+    }
+
+    #[test]
+    fn parse_prime_layout_preserves_object_indices_for_multi_plane_composed_descriptor() {
+        let desc = dummy_desc();
+        let (fourcc, modifier, planes) = parse_prime_layout(&desc).expect("3-plane composed descriptor");
+        assert_eq!(fourcc, DRM_FORMAT_XRGB8888);
+        assert_eq!(modifier, 0x0200_0000_0000_1234);
+        assert_eq!(
+            planes,
+            vec![
+                PrimePlaneLayout { object_index: 1, offset: 0, stride: 256, size: 65536 },
+                PrimePlaneLayout { object_index: 2, offset: 0, stride: 64, size: 4096 },
+                PrimePlaneLayout { object_index: 1, offset: 32768, stride: 128, size: 32768 },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_prime_layout_rejects_invalid_descriptors() {
+        let mut neg_fd = dummy_desc();
+        neg_fd.layers[0].object_index[1] = 0; // points at fd == -1
+        assert!(parse_prime_layout(&neg_fd).is_err());
+
+        let mut oob = dummy_desc();
+        oob.layers[0].object_index[0] = 3; // num_objects == 3
+        assert!(parse_prime_layout(&oob).is_err());
+
+        let mut zero_planes = dummy_desc();
+        zero_planes.layers[0].num_planes = 0;
+        assert!(parse_prime_layout(&zero_planes).is_err());
+
+        let mut too_many_planes = dummy_desc();
+        too_many_planes.layers[0].num_planes = 5;
+        assert!(parse_prime_layout(&too_many_planes).is_err());
+
+        let mut zero_layers = dummy_desc();
+        zero_layers.num_layers = 0;
+        assert!(parse_prime_layout(&zero_layers).is_err());
+    }
+
+    #[test]
+    fn check_same_va_display_rejects_mismatch_or_missing_display() {
+        let a = 0x1000usize as *mut c_void;
+        let b = 0x2000usize as *mut c_void;
+        assert!(check_same_va_display(a, Some(a)).is_ok());
+        assert!(check_same_va_display(a, Some(b)).is_err());
+        assert!(check_same_va_display(a, None).is_err());
+    }
+
+    #[test]
+    fn clamp_src_rect_clamps_bounds_and_rejects_empty() {
+        let r = clamp_src_rect(pylon_video_output::Rect { x: 10, y: 20, width: 100, height: 80 }, (64, 64)).unwrap();
+        assert_eq!((r.x, r.y, r.width, r.height), (10, 20, 54, 44));
+        assert!(clamp_src_rect(pylon_video_output::Rect { x: 0, y: 0, width: 0, height: 10 }, (64, 64)).is_err());
+        assert!(clamp_src_rect(pylon_video_output::Rect { x: 0, y: 0, width: 10, height: 0 }, (64, 64)).is_err());
+        assert!(clamp_src_rect(pylon_video_output::Rect { x: 64, y: 0, width: 10, height: 10 }, (64, 64)).is_err());
+        assert!(clamp_src_rect(pylon_video_output::Rect { x: 0, y: 64, width: 10, height: 10 }, (64, 64)).is_err());
+    }
+
+    #[test]
+    fn run_vpp_picture_always_ends_after_begin_and_never_before() {
+        use std::cell::Cell;
+        // begin fails -> end and sync must not run
+        let ended = Cell::new(false);
+        let synced = Cell::new(false);
+        let res = run_vpp_picture(
+            || Err(Error::Media("begin failed".into())),
+            || Ok(()),
+            || {
+                ended.set(true);
+                Ok(())
+            },
+            || {
+                synced.set(true);
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        assert!(!ended.get());
+        assert!(!synced.get());
+
+        // render fails -> end MUST run, sync must not run, render error preserved
+        let ended = Cell::new(false);
+        let synced = Cell::new(false);
+        let res = run_vpp_picture(
+            || Ok(()),
+            || Err(Error::Media("render failed".into())),
+            || {
+                ended.set(true);
+                Err(Error::Media("end failed".into()))
+            },
+            || {
+                synced.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(res.unwrap_err().to_string(), Error::Media("render failed".into()).to_string());
+        assert!(ended.get(), "vaEndPicture must run when vaRenderPicture fails after vaBeginPicture");
+        assert!(!synced.get(), "vaSyncSurface must not run when render failed");
+
+        // all succeed -> end and sync both run
+        let ended = Cell::new(false);
+        let synced = Cell::new(false);
+        run_vpp_picture(
+            || Ok(()),
+            || Ok(()),
+            || {
+                ended.set(true);
+                Ok(())
+            },
+            || {
+                synced.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ended.get());
+        assert!(synced.get());
+    }
 
     #[repr(C)]
     #[derive(Default)]

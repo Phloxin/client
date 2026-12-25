@@ -1,7 +1,8 @@
 FFmpeg in Pylon's media engine (Linux)
 
-The libraries in this folder (libavcodec, libavfilter, libavutil) are FFmpeg 9.0.2, licensed
-under the GNU Lesser General Public License version 2.1 or later (COPYING.LGPLv2.1 in licenses/).
+The libraries in this folder (libavcodec, libavfilter, libavutil, libavformat and libswresample)
+are FFmpeg 9.0.2, licensed under the GNU Lesser General Public License version 2.1 or later
+(COPYING.LGPLv2.1 in licenses/).
 They were built without --enable-gpl and without --enable-nonfree. pylon-media-host links them
 dynamically and loads them from this folder (its run path is $ORIGIN); they may be replaced by a
 compatible build.

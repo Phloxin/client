@@ -201,6 +201,8 @@ pub struct UiState {
     pub was_fullscreen: bool,
     /// The stage fills the window, which stays the size it is, with the people of the call on it.
     pub theatre: bool,
+    /// The stage is open in a separate pop-out window instead of inside the main window.
+    pub popped_out: bool,
     /// The focused stream while it is zoomed in, and how far. What it is for the tile that is
     /// focused now says `ClientModel::stage_zoom`.
     pub zoomed: Option<(TileKey, Zoom)>,
@@ -244,6 +246,7 @@ impl Default for UiState {
             stage_only: false,
             was_fullscreen: false,
             theatre: false,
+            popped_out: false,
             zoomed: None,
             tab_drag: None,
             capturing_shortcut: None,
@@ -326,6 +329,12 @@ pub enum Action {
     ToggleFullscreen,
     /// The stage alone in the window without fullscreen, with the people of the call on it.
     ToggleTheatre,
+    /// Opens the video stage in a separate opaque window while leaving the main window free.
+    PopOutStage,
+    /// Returns the video stage from its pop-out window back into the main window.
+    DockStage,
+    /// Brings an open pop-out video stage window to the front.
+    FocusPopOut,
     /// One step closer to the focused stream, or back; what is under `at`, 0 to 1 of the tile's width
     /// and height, stays there.
     ZoomStream {

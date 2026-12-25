@@ -19,6 +19,7 @@ use super::{
     SurfaceLayout,
     TestFailure,
     decoder::{Software, TestHardware, frames_generation, number_frames_context},
+    stage::hw_frame_coded_size,
     tests::{annex_b_packets, clip, decoder, ivf_frames},
 };
 use crate::{
@@ -1806,4 +1807,52 @@ fn a_change_of_picture_size_is_one_change_of_generation() {
     let packets = h264("h264-size-change-320x180-to-256x144.h264");
     let (pictures, generations) = generations_through_the_stage(RecvCodec::H264High, &packets, 1);
     assert_eq!((pictures, generations.len()), (60, 2), "(pictures, generations)");
+}
+
+#[test]
+fn hw_frame_coded_size_prefers_frames_context_dimensions_and_falls_back_to_surface_size() {
+    let mut memory = Box::new(std::mem::MaybeUninit::uninit());
+    // SAFETY: `memory` outlives `frames` and holds the single context made in it.
+    let frames = unsafe { frames_context_in(memory.as_mut_ptr()) };
+
+    // AV1 1080p padded to 1920x1152 and H.264 1080p padded to 1920x1088.
+    for (coded_w, coded_h) in [(1920, 1152), (1920, 1088)] {
+        // SAFETY: exclusive test access before any frame reads it.
+        unsafe {
+            let ctx = (*frames.0).data as *mut ff::AVHWFramesContext;
+            (*ctx).width = coded_w;
+            (*ctx).height = coded_h;
+        }
+        let frame = frame_of(&frames);
+        // SAFETY: `frame` is freshly allocated and valid.
+        unsafe {
+            (*frame.0).width = 1920;
+            (*frame.0).height = 1080;
+            assert_eq!(hw_frame_coded_size(&*frame.0), (coded_w as u32, coded_h as u32));
+        }
+    }
+
+    // Non-positive dimensions in hw_frames_ctx fall back to even-rounded visible dimensions.
+    // SAFETY: exclusive test access.
+    unsafe {
+        let ctx = (*frames.0).data as *mut ff::AVHWFramesContext;
+        (*ctx).width = 0;
+        (*ctx).height = -1;
+    }
+    let frame = frame_of(&frames);
+    // SAFETY: `frame` is freshly allocated and valid.
+    unsafe {
+        (*frame.0).width = 1920;
+        (*frame.0).height = 1080;
+        assert_eq!(hw_frame_coded_size(&*frame.0), (1920, 1080));
+    }
+
+    // Null hw_frames_ctx falls back to even-rounded visible dimensions.
+    let plain = Frame::alloc().unwrap();
+    // SAFETY: `plain` is freshly allocated and valid.
+    unsafe {
+        (*plain.0).width = 321;
+        (*plain.0).height = 181;
+        assert_eq!(hw_frame_coded_size(&*plain.0), (322, 182));
+    }
 }

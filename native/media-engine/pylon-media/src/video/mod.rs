@@ -64,6 +64,9 @@ mod timing;
 // With `decode` alone only the decoder's D3D11 device and the textures it hands pictures out in.
 #[cfg(all(target_os = "windows", any(feature = "encode", feature = "decode")))]
 mod windows;
+// Portable encoder pool-reuse and capture callback-gate rules used on Windows, tested everywhere.
+#[cfg_attr(not(all(target_os = "windows", any(feature = "encode", feature = "capture"))), allow(dead_code))]
+mod windows_policy;
 
 use std::{
     collections::VecDeque,
@@ -378,18 +381,24 @@ impl OutputMeter {
         Some(over_window)
     }
 
-    fn asked_bps(&self) -> Option<u64> {
-        if self.frames.is_empty() {
-            return None;
+    fn asked_bps(&self, now: Instant) -> Option<u64> {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for &(at, _, asked) in &self.frames {
+            if now.saturating_duration_since(at) >= OUTPUT_WINDOW {
+                continue;
+            }
+            sum = sum.saturating_add(asked);
+            count += 1;
         }
-        Some(self.frames.iter().map(|(_, _, asked)| asked).sum::<u64>() / self.frames.len() as u64)
+        (count > 0).then(|| sum / count)
     }
 
     /// What to ask the encoder for so that its output meets `target`: scaled down by how much
     /// it produced over what it was asked for, never above `target` nor below 0.7 of it.
     fn bitrate_for(&self, now: Instant, target: u64) -> u64 {
         let lowest = (target as f64 * LOWEST_SHARE).round() as u64;
-        match (self.output_bps(now), self.asked_bps()) {
+        match (self.output_bps(now), self.asked_bps(now)) {
             (Some(output), Some(asked)) if output > 0 => {
                 let scaled = target as f64 * asked as f64 / output as f64;
                 (scaled.round() as u64).clamp(lowest, target)
@@ -1010,6 +1019,8 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         self.keys = KeyFrames::default();
         self.meter = OutputMeter::default();
         self.cadence.restart();
+        self.cadence.seen = 0;
+        self.last_encoded = None;
         self.ladder.restart();
         self.last_skipped = self.last.is_some();
     }
@@ -1019,6 +1030,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
     fn encoder_did_not_open(&mut self, control: &SourceControl, error: Error) {
         tracing::warn!(%error, stream = self.stream, "the encoder did not open, nothing is sent until another codec is asked for");
         self.encoder_failed = true;
+        self.sustain(control, self.ladder.rung, 0);
         control.encoder_failed(self.stream, error.to_string());
     }
 
@@ -1422,6 +1434,65 @@ mod tests {
         meter.record(t + Duration::from_millis(1501), 10_000, target);
         let out = meter.output_bps(t + Duration::from_millis(1501)).unwrap();
         assert_eq!(out, 160_000, "two 10 KB frames in 1 s window = 160 kbps");
+    }
+
+    #[test]
+    fn meter_excludes_expired_asked_bitrate_entries_from_bitrate_scaling() {
+        let t = Instant::now();
+        let mut meter = OutputMeter::default();
+        // Old entries outside the window at `now = t + 1200 ms`, asked at 2 Mbps.
+        for n in 0..10u64 {
+            meter.record(t + Duration::from_millis(n * 10), 1_000, 2_000_000);
+        }
+        // Single recent entry inside `[t + 200 ms, t + 1200 ms]`, asked at 8 Mbps, producing 10 Mbps.
+        meter.record(t + Duration::from_millis(500), 1_250_000, 8_000_000);
+        let now = t + Duration::from_millis(1200);
+        assert_eq!(meter.output_bps(now), Some(10_000_000));
+        // With only in-window asked entries (8 Mbps) and output 10 Mbps, target 10 Mbps scales to 8 Mbps.
+        assert_eq!(meter.bitrate_for(now, 10_000_000), 8_000_000);
+    }
+
+    #[test]
+    fn failed_encoder_open_clears_sustain_bitrate() {
+        use crate::VideoCodec::H264High;
+        let mut encoder = Codecs::new(H264High);
+        encoder.refuses = vec![H264High];
+        let mut pipeline = VideoPipeline::new(Frames(2), encoder);
+        let control = SourceControl::default();
+        control.set_target_bitrate(2_000_000);
+        pipeline.sustain(&control, 1, 4_665_600);
+        assert_eq!(control.sustain_bitrate(), 4_665_600);
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(control.sustain_bitrate(), 0);
+    }
+
+    #[test]
+    fn codec_change_resets_cadence_phase_and_encodes_initial_keyframe_immediately_when_slowed() {
+        use crate::VideoCodec::{H264, H264High};
+        let mut pipeline = VideoPipeline::new(Script(VecDeque::from(vec![true, false, true])), Codecs::new(H264High));
+        pipeline.cadence.index = 2; // divisor = 3
+        pipeline.cadence.seen = 1; // mid-phase: next frame would be skipped without reset
+        let control = SourceControl::default();
+        control.set_target_bitrate(1_000_000);
+        let (sink, frames, _) = frame_channel(16);
+        // Prime `last` and `last_encoded` with a recent timestamp.
+        pipeline.cadence.seen = 0;
+        assert!(pipeline.step(&sink, &control).unwrap());
+        let _ = frames.try_iter().count();
+        assert_eq!(pipeline.cadence.seen, 1);
+
+        // Request a codec change while divisor = 3 and last_encoded is just now.
+        control.want_codec(H264, 1);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.cadence.seen, 0);
+        // On the idle turn immediately after, the new codec's kept keyframe must not be delayed
+        // by `interval * divisor`.
+        assert_eq!(
+            streams(&frames),
+            vec![(1, true, "H264".into())],
+            "new codec keyframe must not wait for the previous codec's cadence interval"
+        );
     }
 
     #[test]

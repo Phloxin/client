@@ -24,7 +24,68 @@ use pw::spa::{
 
 use super::{BufferId, CaptureEvent, CaptureInfo, Events, Held, Raw, Shared, ToLoop, egl, fourcc_text};
 use crate::VideoCodec;
-use crate::video::{DmaBufFrame, DmaBufObject, DmaBufPlane, EncoderConfig, VaapiEncoder, timing::CaptureClock};
+use crate::video::{DmaBufFrame, DmaBufObject, DmaBufPlane, EncoderConfig, VaapiEncoder};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenegotiateAction {
+    AlreadyRejected,
+    PruneAndRenegotiate,
+    FallbackToMemory,
+}
+
+fn prune_modifier(offered: &mut Vec<(u32, Vec<u64>)>, fourcc: u32, rejected: u64) -> bool {
+    if let Some((_, list)) = offered.iter_mut().find(|(f, _)| *f == fourcc) {
+        let before = list.len();
+        list.retain(|&m| m != rejected);
+        if list.len() == before {
+            // Compositor chose a modifier we did not offer: drop this fourcc so we do not loop.
+            list.clear();
+        }
+    }
+    offered.retain(|(_, list)| !list.is_empty());
+    !offered.is_empty()
+}
+
+fn reject_dmabuf_modifier(
+    offered: &mut Vec<(u32, Vec<u64>)>,
+    rejected: &mut std::collections::HashSet<(u32, Option<u64>)>,
+    format: Negotiated,
+) -> RenegotiateAction {
+    if !rejected.insert((format.fourcc, format.modifier)) {
+        return RenegotiateAction::AlreadyRejected;
+    }
+    if let Some(modifier) = format.modifier
+        && prune_modifier(offered, format.fourcc, modifier)
+    {
+        RenegotiateAction::PruneAndRenegotiate
+    } else {
+        RenegotiateAction::FallbackToMemory
+    }
+}
+
+fn compute_dmabuf_crop(
+    raw_x: i32,
+    raw_y: i32,
+    raw_w: u32,
+    raw_h: u32,
+    buf_w: u32,
+    buf_h: u32,
+) -> Option<crate::video::linux::DmaBufCrop> {
+    if raw_w == 0 || raw_h == 0 || raw_x < 0 || raw_y < 0 {
+        return None;
+    }
+    let x = raw_x as u32;
+    let y = raw_y as u32;
+    if x >= buf_w || y >= buf_h {
+        return None;
+    }
+    let width = raw_w.min(buf_w - x);
+    let height = raw_h.min(buf_h - y);
+    if width == 0 || height == 0 || (x, y, width, height) == (0, 0, buf_w, buf_h) {
+        return None;
+    }
+    Some(crate::video::linux::DmaBufCrop { x, y, width, height })
+}
 
 /// What the portal said, for `capture_ready`.
 pub(super) struct Context {
@@ -168,10 +229,17 @@ fn buffer_pods(dmabuf: bool) -> Result<Vec<Vec<u8>>, String> {
     };
     // Stated as flags, any of which will do: a plain number would have to match the producer's mask exactly.
     let types = Value::Choice(ChoiceValue::Int(Choice(ChoiceFlags::empty(), ChoiceEnum::Flags { default: types, flags: Vec::new() })));
+    let count = Value::Choice(ChoiceValue::Int(Choice(
+        ChoiceFlags::empty(),
+        ChoiceEnum::Range { default: 6, min: 2, max: 16 },
+    )));
     let buffers = serialize(Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
-        properties: vec![property(spa_sys::SPA_PARAM_BUFFERS_dataType, types)],
+        properties: vec![
+            property(spa_sys::SPA_PARAM_BUFFERS_buffers, count),
+            property(spa_sys::SPA_PARAM_BUFFERS_dataType, types),
+        ],
     })?;
     let meta = |kind: u32, size: usize| {
         serialize(Object {
@@ -225,15 +293,17 @@ struct Local {
     verified: bool,
     /// The encoder the import check uses, kept for the next check.
     checker: Option<VaapiEncoder>,
+    /// Remaining offered DMA-BUF `(fourcc, modifiers)` pairs after pruning rejected modifiers.
+    offered: Vec<(u32, Vec<u64>)>,
+    /// `(fourcc, modifier)` pairs already rejected so duplicate frames do not trigger repeated renegotiation.
+    rejected: std::collections::HashSet<(u32, Option<u64>)>,
     ready: bool,
     streaming: bool,
     connected_at: Instant,
     format_at: Option<Instant>,
     /// What the capture ended with, once it has.
     over: Option<CaptureEvent>,
-    /// The frames' capture times, DMA-BUF and memory frames alike, and whether the first frame
-    /// said which clock it is timed by.
-    clock: CaptureClock,
+    /// Whether the first frame logged which clock it is timed by.
     clock_logged: bool,
 }
 
@@ -333,6 +403,23 @@ unsafe fn cropped(buffer: *mut pw::sys::pw_buffer, format: Negotiated) -> Negoti
     }
 }
 
+unsafe fn dmabuf_crop(buffer: *mut pw::sys::pw_buffer, format: Negotiated) -> Option<crate::video::linux::DmaBufCrop> {
+    // SAFETY: as for `usable`.
+    unsafe {
+        let spa = (*buffer).buffer;
+        let metas = if (*spa).metas.is_null() { &[][..] } else { std::slice::from_raw_parts((*spa).metas, (*spa).n_metas as usize) };
+        let crop = metas
+            .iter()
+            .find(|meta| meta.type_ == spa_sys::SPA_META_VideoCrop && !meta.data.is_null() && meta.size as usize >= size_of::<spa_sys::spa_meta_region>())
+            .map(|meta| (*(meta.data as *const spa_sys::spa_meta_region)).region)?;
+        compute_dmabuf_crop(crop.position.x, crop.position.y, crop.size.width, crop.size.height, format.width, format.height)
+    }
+}
+
+fn dmabuf_object_size(stat_len: u64, maxsize: u32) -> usize {
+    (stat_len as usize).max(maxsize as usize)
+}
+
 /// The DMA-BUF frame in `buffer`, its file descriptors duplicated.
 ///
 /// # Safety
@@ -358,16 +445,17 @@ unsafe fn dmabuf_frame(buffer: *mut pw::sys::pw_buffer, format: Negotiated, arri
             let file = std::fs::File::from(fd);
             let meta = file.metadata().map_err(|e| format!("DMA-BUF stat: {e}"))?;
             let buffer = (std::os::unix::fs::MetadataExt::dev(&meta), std::os::unix::fs::MetadataExt::ino(&meta));
+            let size = dmabuf_object_size(meta.len(), data.maxsize);
             let object = match buffers.iter().position(|b| *b == buffer) {
                 Some(object) => {
-                    objects[object].size = objects[object].size.max(data.maxsize as usize);
+                    objects[object].size = objects[object].size.max(size);
                     object
                 }
                 None => {
                     buffers.push(buffer);
                     objects.push(DmaBufObject {
                         fd: OwnedFd::from(file),
-                        size: data.maxsize as usize,
+                        size,
                         modifier: format.modifier.unwrap_or(egl::DRM_FORMAT_MOD_INVALID),
                     });
                     objects.len() - 1
@@ -376,7 +464,8 @@ unsafe fn dmabuf_frame(buffer: *mut pw::sys::pw_buffer, format: Negotiated, arri
             let chunk = &*data.chunk;
             planes.push(DmaBufPlane { object, offset: chunk.offset as usize, pitch: chunk.stride.max(0) as usize });
         }
-        Ok(DmaBufFrame { width: format.width, height: format.height, fourcc: format.fourcc, objects, planes, capture_time: arrived })
+        let crop = dmabuf_crop(buffer, format);
+        Ok(DmaBufFrame { width: format.width, height: format.height, fourcc: format.fourcc, objects, planes, crop, capture_time: arrived })
     }
 }
 
@@ -425,6 +514,7 @@ fn check_import(checker: &mut Option<VaapiEncoder>, frame: &DmaBufFrame) -> Resu
 
 /// Verifies DMA-BUF import for a negotiated format; on failure requests memory buffers once and
 /// drops further unchecked DMA-BUF frames while PipeWire renegotiates.
+#[cfg(test)]
 fn verify_dmabuf_import(
     verified: &mut bool,
     shared: &Shared,
@@ -494,12 +584,13 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
         generation: 0,
         verified: false,
         checker: None,
+        offered: modifiers.clone(),
+        rejected: std::collections::HashSet::new(),
         ready: false,
         streaming: false,
         connected_at: Instant::now(),
         format_at: None,
         over: None,
-        clock: CaptureClock::default(),
         clock_logged: false,
     }));
     let context = Rc::new(context);
@@ -576,6 +667,7 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
         let (s1, s2, s3) = (shared.clone(), shared.clone(), shared.clone());
         let (end1, ready1) = (end.clone(), ready.clone());
         let events = events.clone();
+        let max_fps_for_renegotiate = context.max_fps;
         stream
             .add_local_listener_with_user_data(())
             .state_changed(move |_stream, _, old, new| {
@@ -665,6 +757,7 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
                     && state.pending.as_ref().is_some_and(|held| held.buffer == Some(BufferId { address: buffer as usize, generation }))
                 {
                     state.pending = None;
+                    state.pending_composed = None;
                 }
             })
             .process(move |stream, _| {
@@ -694,19 +787,74 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
                         continue;
                     };
                     let held = if data.type_ == spa_sys::SPA_DATA_DmaBuf {
+                        let handle_reject = |l: &mut Local, reason: &str| {
+                            match reject_dmabuf_modifier(&mut l.offered, &mut l.rejected, format) {
+                                RenegotiateAction::AlreadyRejected => {}
+                                RenegotiateAction::PruneAndRenegotiate => {
+                                    tracing::warn!(
+                                        reason,
+                                        format = %fourcc_text(format.fourcc),
+                                        modifier = ?format.modifier.map(|m| format!("{m:#018x}")),
+                                        remaining_formats = l.offered.len(),
+                                        "DMA-BUF rejected; pruning modifier and renegotiating"
+                                    );
+                                    let updated = format_pods(&l.offered, false, max_fps_for_renegotiate).and_then(|bytes| {
+                                        let mut params = pods(&bytes)?;
+                                        stream.update_params(&mut params).map_err(|e| format!("renegotiate formats: {e}"))
+                                    });
+                                    if let Err(err) = updated {
+                                        tracing::error!(%err, "DMA-BUF renegotiation failed; falling back to memory buffers");
+                                        s3.ask_for_memory();
+                                    }
+                                }
+                                RenegotiateAction::FallbackToMemory => {
+                                    tracing::error!(
+                                        reason,
+                                        format = %fourcc_text(format.fourcc),
+                                        modifier = ?format.modifier.map(|m| format!("{m:#018x}")),
+                                        "no DMA-BUF modifiers remain; falling back to memory buffers"
+                                    );
+                                    s3.ask_for_memory();
+                                }
+                            }
+                        };
                         // SAFETY: a usable buffer of DMA-BUF data.
                         let frame = match unsafe { dmabuf_frame(buffer, format, arrived) } {
                             Ok(frame) => frame,
                             Err(message) => {
-                                tracing::warn!(%message, "capture buffer skipped");
+                                tracing::warn!(%message, "capture buffer failed to extract; renegotiating");
+                                let mut l = l5.borrow_mut();
+                                handle_reject(&mut l, &message);
                                 queue();
                                 continue;
                             }
                         };
                         let ok = {
                             let mut l = l5.borrow_mut();
-                            let Local { verified, checker, .. } = &mut *l;
-                            verify_dmabuf_import(verified, &s3, &frame, format, || check_import(checker, &frame))
+                            if l.verified {
+                                true
+                            } else if s3.memory.load(Ordering::SeqCst) {
+                                false
+                            } else {
+                                let began = Instant::now();
+                                let res = check_import(&mut l.checker, &frame);
+                                match res {
+                                    Ok(()) => {
+                                        tracing::info!(
+                                            ms = began.elapsed().as_millis() as u64,
+                                            planes = frame.planes.len(),
+                                            objects = frame.objects.len(),
+                                            "the compositor's DMA-BUFs import"
+                                        );
+                                        l.verified = true;
+                                        true
+                                    }
+                                    Err(message) => {
+                                        handle_reject(&mut l, &message);
+                                        false
+                                    }
+                                }
+                            }
                         };
                         if !ok {
                             queue();
@@ -725,28 +873,22 @@ pub(super) fn run(remote: OwnedFd, node_id: u32, context: Context, shared: Arc<S
                         queue();
                         continue;
                     };
-                    // The frame's capture time: when the compositor composed it, else its
-                    // arrival, the clock said once.
-                    let mut held = held;
-                    let untimed = {
+                    // Pass raw arrival and compositor timestamps; `CaptureClock::stamp` runs only
+                    // when a producer actually takes the frame so dropped frames never advance it.
+                    let composed = age.and_then(|age| composed_at(arrived, age));
+                    {
                         let mut l = l5.borrow_mut();
-                        let before = l.clock.untimed;
-                        held.arrived = l.clock.stamp(arrived, age.and_then(|age| composed_at(arrived, age)));
                         if !std::mem::replace(&mut l.clock_logged, true) {
                             tracing::info!(
-                                clock = if l.clock.untimed == before { "compositor" } else { "arrival" },
+                                clock = if composed.is_some() { "compositor" } else { "arrival" },
                                 age_us = ?age.map(|age| age / 1000),
                                 "capture clock"
                             );
                         }
-                        l.clock.untimed
-                    };
+                    }
 
                     let replaced = match s3.state.lock() {
-                        Ok(mut state) => {
-                            state.untimed = untimed;
-                            state.offer(held)
-                        }
+                        Ok(mut state) => state.offer_composed(held, composed),
                         Err(_) => None,
                     };
                     s3.changed.notify_all();
@@ -927,6 +1069,7 @@ mod tests {
 
     #[test]
     fn a_pts_ahead_of_now_is_trusted_within_the_capture_clocks_window() {
+        use crate::video::timing::CaptureClock;
         // A compositor that stamps the time a frame is shown, as Windows does.
         let arrived = Instant::now() + Duration::from_secs(10);
         let ms = |v: u64| Duration::from_millis(v);
@@ -1070,6 +1213,7 @@ mod tests {
             fourcc: format.fourcc,
             objects: Vec::new(),
             planes: Vec::new(),
+            crop: None,
             capture_time: Instant::now(),
         };
         let mut verified = false;
@@ -1102,6 +1246,46 @@ mod tests {
         assert_eq!(tried, vec![VideoCodec::H264, VideoCodec::Av1]);
     }
 
+    #[test]
+    fn prune_modifier_renegotiates_before_falling_back_to_memory() {
+        let xr24 = u32::from_le_bytes(*b"XR24");
+        let ar24 = u32::from_le_bytes(*b"AR24");
+        let mut offered = vec![(xr24, vec![7, egl::DRM_FORMAT_MOD_INVALID]), (ar24, vec![9])];
+        let mut rejected = std::collections::HashSet::new();
+        let fmt = |fourcc, modifier| Negotiated { width: 1280, height: 720, fourcc, modifier: Some(modifier) };
+
+        // First rejection prunes modifier 7 from XR24 and requests renegotiation.
+        assert_eq!(reject_dmabuf_modifier(&mut offered, &mut rejected, fmt(xr24, 7)), RenegotiateAction::PruneAndRenegotiate);
+        assert_eq!(offered[0], (xr24, vec![egl::DRM_FORMAT_MOD_INVALID]));
+
+        // Repeated frame with the already-rejected modifier is ignored while renegotiating.
+        assert_eq!(reject_dmabuf_modifier(&mut offered, &mut rejected, fmt(xr24, 7)), RenegotiateAction::AlreadyRejected);
+
+        // Unlisted modifier clears that fourcc's list so negotiation cannot loop forever.
+        assert_eq!(reject_dmabuf_modifier(&mut offered, &mut rejected, fmt(xr24, 99)), RenegotiateAction::PruneAndRenegotiate);
+        assert_eq!(offered, vec![(ar24, vec![9])]);
+
+        // Pruning the very last modifier across all formats falls back to memory.
+        assert_eq!(reject_dmabuf_modifier(&mut offered, &mut rejected, fmt(ar24, 9)), RenegotiateAction::FallbackToMemory);
+        assert!(offered.is_empty());
+    }
+
+    #[test]
+    fn compute_dmabuf_crop_clamps_nonzero_origin_and_skips_full_frame() {
+        assert_eq!(compute_dmabuf_crop(0, 0, 1920, 1080, 1920, 1080), None);
+        assert_eq!(
+            compute_dmabuf_crop(16, 8, 1280, 720, 1920, 1080),
+            Some(crate::video::linux::DmaBufCrop { x: 16, y: 8, width: 1280, height: 720 })
+        );
+        assert_eq!(
+            compute_dmabuf_crop(100, 50, 2000, 2000, 1920, 1080),
+            Some(crate::video::linux::DmaBufCrop { x: 100, y: 50, width: 1820, height: 1030 })
+        );
+        assert_eq!(compute_dmabuf_crop(-1, 0, 100, 100, 1920, 1080), None);
+        assert_eq!(compute_dmabuf_crop(1920, 0, 100, 100, 1920, 1080), None);
+        assert_eq!(compute_dmabuf_crop(0, 0, 0, 100, 1920, 1080), None);
+    }
+
     /// As a plain number PipeWire requires the producer to match the exact combined mask rather
     /// than accepting any listed memory kind.
     #[test]
@@ -1127,5 +1311,34 @@ mod tests {
             };
             assert_eq!(*default, expected, "dmabuf={dmabuf}");
         }
+    }
+
+    #[test]
+    fn buffer_pods_request_six_buffers_in_range() {
+        use pw::spa::pod::deserialize::PodDeserializer;
+
+        for dmabuf in [false, true] {
+            let bytes = buffer_pods(dmabuf).unwrap();
+            let (_, Value::Object(object)) = PodDeserializer::deserialize_any_from(&bytes[0]).unwrap() else {
+                panic!("buffer pod is not an object");
+            };
+            let count = object
+                .properties
+                .iter()
+                .find(|p| p.key == spa_sys::SPA_PARAM_BUFFERS_buffers)
+                .map(|p| &p.value);
+            let Some(Value::Choice(ChoiceValue::Int(Choice(_, ChoiceEnum::Range { default, min, max })))) = count else {
+                panic!("dmabuf={dmabuf}: expected ChoiceEnum::Range for buffer count, got {count:?}");
+            };
+            assert_eq!((*default, *min, *max), (6, 2, 16), "dmabuf={dmabuf}");
+        }
+    }
+
+    #[test]
+    fn dmabuf_object_size_uses_max_of_stat_len_and_maxsize() {
+        assert_eq!(dmabuf_object_size(8_388_608, 0), 8_388_608);
+        assert_eq!(dmabuf_object_size(8_388_608, 4_096), 8_388_608);
+        assert_eq!(dmabuf_object_size(4_096, 8_388_608), 8_388_608);
+        assert_eq!(dmabuf_object_size(0, 0), 0);
     }
 }

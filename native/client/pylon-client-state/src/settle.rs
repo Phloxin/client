@@ -148,6 +148,11 @@ impl ClientModel {
             self.leave_theatre(&mut changed);
             self.chat.mark(changed);
         }
+        if self.ui.popped_out && !self.in_call() {
+            self.ui.popped_out = false;
+            self.chat
+                .mark(Changed::STAGE | Changed::TABS | Changed::CALL_BAR);
+        }
         if self.chat.layout_host.is_none() {
             return;
         }

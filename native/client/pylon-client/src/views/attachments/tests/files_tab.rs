@@ -259,7 +259,11 @@ fn a_picture_and_a_text_open_in_their_viewers_and_a_film_does_not(cx: &mut TestA
     desk.files(FileAction::CloseViewer, cx);
     click(cx, "file-open-2");
     assert_eq!(viewed(cx), "ring.rs");
-    assert!(!shows(cx, "file-open-3"));
+    if crate::views::media::file_player_available() {
+        assert!(shows(cx, "file-open-3"));
+    } else {
+        assert!(!shows(cx, "file-open-3"));
+    }
 }
 
 #[gpui::test]

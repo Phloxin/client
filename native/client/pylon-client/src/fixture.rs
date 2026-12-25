@@ -305,7 +305,7 @@ fn seed_in_call(seed: &mut Seed<'_>) {
         loss_in: Some(0.0),
     })));
     seed.event(ClientEvent::Encryption(Encryption {
-        call_code: Some("4829 1047".into()),
+        call_code: Some("48291 04736 29104 83725 61904 58273".into()),
         can_decrypt: vec![me, mia.clone(), ana.clone()],
         failed: false,
     }));

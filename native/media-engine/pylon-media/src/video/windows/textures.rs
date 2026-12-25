@@ -153,20 +153,29 @@ fn make_texture(device: &DefaultDevice, desc: &D3D11_TEXTURE2D_DESC, what: &str)
     made.ok_or_else(|| Error::Media(format!("{what}: none made")))
 }
 
+fn same_device_bind_order(decoder: u32, srv: u32) -> [(u32, &'static str); 3] {
+    [(decoder | srv, "DECODER|SRV"), (srv, "SRV"), (decoder, "DECODER")]
+}
+
 impl Texture {
-    /// A new texture: either same-device (`MiscFlags = 0`, `DECODER|SHADER_RESOURCE` falling back
-    /// to `DECODER` alone) for the native viewer, or NT-handle shared for the frozen sidecar.
+    /// A new texture: either same-device (`MiscFlags = 0`, trying `DECODER|SRV`, then `SRV`, then
+    /// `DECODER`) for the native viewer, or NT-handle shared for the frozen sidecar.
     fn make(device: &DefaultDevice, width: u32, height: u32) -> Result<Texture, Error> {
         if device.same_device_direct {
-            let combined = (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
-            let desc = nv12(width, height, D3D11_USAGE_DEFAULT, combined, 0, 0);
-            let texture = match make_texture(device, &desc, &format!("a same-device {width}x{height} NV12 texture (DECODER|SRV)")) {
-                Ok(tex) => tex,
-                Err(_) => {
-                    let fallback = nv12(width, height, D3D11_USAGE_DEFAULT, D3D11_BIND_DECODER.0 as u32, 0, 0);
-                    make_texture(device, &fallback, &format!("a same-device {width}x{height} NV12 texture (DECODER)"))?
+            let candidates = same_device_bind_order(D3D11_BIND_DECODER.0 as u32, D3D11_BIND_SHADER_RESOURCE.0 as u32);
+            let mut last_err = None;
+            let mut created = None;
+            for (bind, label) in candidates {
+                let desc = nv12(width, height, D3D11_USAGE_DEFAULT, bind, 0, 0);
+                match make_texture(device, &desc, &format!("a same-device {width}x{height} NV12 texture ({label})")) {
+                    Ok(tex) => {
+                        created = Some(tex);
+                        break;
+                    }
+                    Err(err) => last_err = Some(err),
                 }
-            };
+            }
+            let texture = created.ok_or_else(|| last_err.unwrap_or_else(|| Error::Media("same-device NV12 texture creation failed".into())))?;
             return Ok(Texture { id: device.texture_id(), width, height, texture, handle: None, mutex: None });
         }
         let sharing = if device.keyed_mutex { D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX } else { D3D11_RESOURCE_MISC_SHARED };
@@ -496,6 +505,13 @@ impl Leased {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_device_bind_order_prefers_combined_then_srv_then_decoder() {
+        let dec = D3D11_BIND_DECODER.0 as u32;
+        let srv = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        assert_eq!(same_device_bind_order(dec, srv), [(dec | srv, "DECODER|SRV"), (srv, "SRV"), (dec, "DECODER")]);
+    }
 
     #[test]
     fn a_timed_out_context_lock_is_still_busy_unless_the_device_was_removed() {

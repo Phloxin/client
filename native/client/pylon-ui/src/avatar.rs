@@ -1,26 +1,31 @@
 use std::sync::Arc;
 
-use crate::pictures::{MAX_PICTURE_DIMENSION, decode_first_frame};
+use crate::pictures::{AVATAR_SIDE, MAX_PICTURE_DIMENSION, decode_for_box};
 use crate::theme;
 use gpui::{
-    App, FontWeight, IntoElement, ObjectFit, ParentElement, Pixels, RenderImage, RenderOnce,
-    Styled, StyledImage, Window, div, img, px,
+    App, DevicePixels, ElementId, FontWeight, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Pixels, RenderImage, RenderOnce, Styled, StyledImage, Window, div, img, px,
+    size,
 };
 
-/// Maximum encoded avatar payload accepted for decoding (8 MiB).
-pub const MAX_AVATAR_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum encoded avatar payload accepted for decoding (5 MiB, matching the server's
+/// `MAX_IMAGE_BYTES`).
+pub const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum avatar width or height accepted before allocating pixel buffers.
 pub const MAX_AVATAR_DIMENSION: u32 = MAX_PICTURE_DIMENSION;
 
-/// Decodes a PNG, JPEG, WebP, or GIF image into a single-frame GPUI `RenderImage`.
+/// Decodes a PNG, JPEG, WebP, or GIF image into a GPUI `RenderImage`.
 ///
-/// Enforces byte and dimension bounds before allocating decoded pixels and takes the first frame
-/// of an animation.
+/// Enforces byte and dimension bounds before allocating decoded pixels. Animated GIFs and WebPs
+/// keep their frames (bounded to [`AVATAR_SIDE`] device pixels and the picture decoder's
+/// animation limits).
 pub fn decode_avatar_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
         return None;
     }
-    decode_first_frame(bytes)
+    let side = DevicePixels(AVATAR_SIDE as i32);
+    decode_for_box(bytes, size(side, side))
+        .map(|picture| picture.image)
         .inspect_err(|error| tracing::warn!(%error, "rejected avatar image"))
         .ok()
 }
@@ -79,6 +84,7 @@ impl Presence {
 /// speaking ring and presence dot.
 #[derive(IntoElement)]
 pub struct Avatar {
+    id: Option<ElementId>,
     name: String,
     image: Option<Arc<RenderImage>>,
     size: AvatarSize,
@@ -90,6 +96,7 @@ pub struct Avatar {
 impl Avatar {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
+            id: None,
             name: name.into(),
             image: None,
             size: AvatarSize::Sm,
@@ -97,6 +104,12 @@ impl Avatar {
             presence: None,
             opaque_stack: false,
         }
+    }
+
+    /// Assigns an element ID to the rendered image so GPUI animates multi-frame GIF/WebP avatars.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     pub fn image(mut self, image: Option<Arc<RenderImage>>) -> Self {
@@ -138,17 +151,22 @@ impl RenderOnce for Avatar {
         };
 
         let inner = match self.image {
-            Some(render_image) => div()
-                .size(diameter)
-                .rounded_full()
-                .overflow_hidden()
-                .bg(bg)
-                .child(
-                    img(render_image)
-                        .size(diameter)
-                        .object_fit(ObjectFit::Cover)
-                        .rounded_full(),
-                ),
+            Some(render_image) => {
+                let image = img(render_image)
+                    .size(diameter)
+                    .object_fit(ObjectFit::Cover)
+                    .rounded_full();
+                let image = match self.id {
+                    Some(id) => image.id(id).into_any_element(),
+                    None => image.into_any_element(),
+                };
+                div()
+                    .size(diameter)
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(bg)
+                    .child(image)
+            }
             None => div()
                 .size(diameter)
                 .rounded_full()
@@ -268,6 +286,29 @@ mod tests {
             assert_eq!(i32::from(size.width), 8);
             assert_eq!(i32::from(size.height), 8);
         }
+    }
+
+    #[test]
+    fn decode_animated_gif_preserves_frames() {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        use image::{Delay, Frame};
+
+        let mut buf = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut buf);
+            encoder.set_repeat(Repeat::Infinite).expect("set repeat");
+            for color in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
+                let frame = Frame::from_parts(
+                    RgbaImage::from_pixel(8, 8, Rgba(color)),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(80, 1),
+                );
+                encoder.encode_frame(frame).expect("encode gif frame");
+            }
+        }
+        let decoded = decode_avatar_image(&buf).expect("animated GIF decodes");
+        assert_eq!(decoded.frame_count(), 3);
     }
 
     #[test]

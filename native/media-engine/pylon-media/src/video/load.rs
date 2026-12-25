@@ -156,7 +156,7 @@ impl EncodeLoad {
         let room = back.is_some_and(|(step, to)| match step {
             Step::Size => {
                 let grows = area(turn.sizes[to]) as f64 / area(turn.sizes[turn.rung]).max(1) as f64;
-                total * grows <= ROOM_SHARE_OF_BUDGET * budget
+                total * grows <= ROOM_SHARE_OF_BUDGET * interval * f64::from(self.divisor())
             }
             Step::Rate => total <= ROOM_SHARE_OF_BUDGET * interval * f64::from(DIVISORS[to]),
         });
@@ -452,5 +452,44 @@ mod tests {
             share.load.restart();
         }
         assert_eq!((share.taken().len(), share.load.rung()), (1, 1));
+    }
+
+    #[test]
+    fn network_cadence_divisor_does_not_lift_cpu_size_cap() {
+        let mut load = EncodeLoad::default();
+        let start = Instant::now();
+        let interval = Duration::from_nanos(16_666_666);
+        // Step down from 1080p to 720p under CPU load (divisor stays 1).
+        for n in 0..20u32 {
+            let turn = Turn {
+                now: start + Duration::from_millis(100) * n,
+                cost: EncodeCost { total: Duration::from_millis(16), fixed: Duration::ZERO },
+                interval,
+                divisor: 1,
+                rung: load.rung(),
+                sizes: HD,
+                motion: true,
+            };
+            load.update(&turn);
+        }
+        assert_eq!(load.rung(), 1);
+        assert_eq!(load.divisor(), 1);
+
+        // Network congestion slows Cadence to divisor 2, while 720p still takes 6 ms
+        // (projected 1080p = 6 * 2.25 = 13.5 ms, above 0.70 * 16.667 = 11.67 ms).
+        // EncodeLoad must keep the size cap at 720p instead of counting Cadence's divisor.
+        for n in 0..20u32 {
+            let turn = Turn {
+                now: start + Duration::from_secs(15) + Duration::from_secs(1) * n,
+                cost: EncodeCost { total: Duration::from_millis(6), fixed: Duration::ZERO },
+                interval,
+                divisor: 2,
+                rung: load.rung(),
+                sizes: HD,
+                motion: true,
+            };
+            load.update(&turn);
+        }
+        assert_eq!(load.rung(), 1, "Cadence divisor must not give EncodeLoad headroom to lift its CPU size cap");
     }
 }

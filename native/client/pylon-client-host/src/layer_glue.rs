@@ -137,6 +137,27 @@ pub fn hole_element(
     hole_element_of_part(tile_id, z_order, fit, Part::WHOLE, layer, holes)
 }
 
+/// Video layer operations required to place a tile hole and commit deferred changes after paint.
+pub trait HoleLayer {
+    fn place(&self, tile: TileId, placement: TilePlacement);
+    fn tile_content_size(&self, tile: TileId) -> Option<(u32, u32)>;
+    fn commit_deferred(&self);
+}
+
+impl HoleLayer for VideoLayerHandle {
+    fn place(&self, tile: TileId, placement: TilePlacement) {
+        VideoLayerHandle::place(self, tile, placement);
+    }
+
+    fn tile_content_size(&self, tile: TileId) -> Option<(u32, u32)> {
+        VideoLayerHandle::tile_content_size(self, tile)
+    }
+
+    fn commit_deferred(&self) {
+        VideoLayerHandle::commit_deferred(self);
+    }
+}
+
 /// `hole_element` of a tile that shows `part` of itself, as large as the whole would be.
 pub fn hole_element_of_part(
     tile_id: TileId,
@@ -146,12 +167,25 @@ pub fn hole_element_of_part(
     layer: Option<VideoLayerHandle>,
     holes: Rc<RefCell<Holes>>,
 ) -> impl IntoElement {
+    hole_element_of_part_with(tile_id, z_order, fit, part, layer, holes)
+}
+
+/// `hole_element_of_part` generic over `HoleLayer` so tests can verify placement and deferred
+/// commit scheduling without opening a platform video layer.
+pub fn hole_element_of_part_with<L: HoleLayer + Clone + 'static>(
+    tile_id: TileId,
+    z_order: i32,
+    fit: ScaleFit,
+    part: Part,
+    layer: Option<L>,
+    holes: Rc<RefCell<Holes>>,
+) -> impl IntoElement {
     canvas(
         move |bounds, _, _| {
             holes.borrow_mut().insert(tile_id, bounds);
             bounds
         },
-        move |_, bounds, window, _| {
+        move |_, bounds, window, cx| {
             let scale = window.scale_factor();
             let rect = LogicalRect {
                 x: f32::from(bounds.origin.x),
@@ -171,6 +205,11 @@ pub fn hole_element_of_part(
                         part,
                     },
                 );
+                // Flush deferred placements even when a view-local redraw skips `RootView`.
+                let commit_layer = layer.clone();
+                cx.defer(move |_| {
+                    commit_layer.commit_deferred();
+                });
             }
             // Only a picture the layer shows leaves a part of the tile unpainted.
             let content = layer.as_ref().and_then(|l| l.tile_content_size(tile_id));

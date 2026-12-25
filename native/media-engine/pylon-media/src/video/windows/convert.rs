@@ -1,7 +1,7 @@
 // Colour conversion and scaling on the GPU with our own D3D11 video processor (FFmpeg's
 // scale_d3d11 does not work on some machines): BGRA full range in, NV12 BT.709 limited range out.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ::windows::{
     Win32::{
@@ -14,7 +14,7 @@ use ::windows::{
                 D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
                 D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Texture2D,
                 ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorEnumerator1,
-                ID3D11VideoProcessorOutputView,
+                ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
             },
             Dxgi::Common::{
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -62,8 +62,42 @@ pub(super) enum Output {
     Pool(Buffer),
 }
 
+const VIEW_CACHE_CAPACITY: usize = 16;
+
+/// Bounded cache of video processor views keyed by texture pointer while retaining a COM
+/// `ID3D11Texture2D` reference per entry so the allocator cannot free and reuse the address.
+struct ViewCache<V> {
+    entries: Vec<(usize, ID3D11Texture2D, V)>,
+}
+
+impl<V> Default for ViewCache<V> {
+    fn default() -> Self {
+        ViewCache { entries: Vec::new() }
+    }
+}
+
+impl<V: Clone> ViewCache<V> {
+    fn get_or_create(&mut self, texture: &ID3D11Texture2D, create: impl FnOnce() -> Result<V, Error>) -> Result<V, Error> {
+        let key = texture.as_raw() as usize;
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key) {
+            let entry = self.entries.remove(pos);
+            let view = entry.2.clone();
+            self.entries.push(entry);
+            return Ok(view);
+        }
+        let view = create()?;
+        if self.entries.len() >= VIEW_CACHE_CAPACITY {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, texture.clone(), view.clone()));
+        Ok(view)
+    }
+}
+
 /// Core D3D11 video processor configured for BGRA full-range to NV12 BT.709 limited-range.
 struct VideoProcessor {
+    // Cached views drop before the enumerator, processor, and device they belong to.
+    in_views: Mutex<ViewCache<ID3D11VideoProcessorInputView>>,
     // Keeps the device the views and textures are on.
     device: Arc<Device>,
     video_device: ID3D11VideoDevice,
@@ -121,26 +155,36 @@ impl VideoProcessor {
                     video_context.VideoProcessorSetOutputBackgroundColor(&processor, true, &black);
                 }
             });
-            Ok(VideoProcessor { device, video_device, video_context, enumerator, processor })
+            Ok(VideoProcessor { in_views: Mutex::default(), device, video_device, video_context, enumerator, processor })
         }
     }
 
     fn blit(&self, frame: &D3d11Frame, out_view: &ID3D11VideoProcessorOutputView) -> Result<(), Error> {
         let failed = |what: &str, e: ::windows::core::Error| Error::Media(format!("video processor: {what}: {e}"));
+        let in_view = self
+            .in_views
+            .lock()
+            .map_err(|_| Error::Media("video processor: input view cache poisoned".into()))?
+            .get_or_create(&frame.texture, || {
+                // SAFETY: COM call on owned interfaces; the texture and enumerator remain alive.
+                unsafe {
+                    let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        FourCC: 0,
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+                    };
+                    let mut in_view = None;
+                    self.video_device
+                        .CreateVideoProcessorInputView(&frame.texture, &self.enumerator, &in_desc, Some(&mut in_view))
+                        .map_err(|e| failed("input view", e))?;
+                    in_view.ok_or_else(|| Error::Media("video processor: no input view".into()))
+                }
+            })?;
         // SAFETY: COM calls on owned interfaces; the input view lives through the blit.
         unsafe {
-            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
-            };
-            let mut in_view = None;
-            self.video_device
-                .CreateVideoProcessorInputView(&frame.texture, &self.enumerator, &in_desc, Some(&mut in_view))
-                .map_err(|e| failed("input view", e))?;
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: BOOL::from(true),
-                pInputSurface: std::mem::ManuallyDrop::new(in_view),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
                 ..Default::default()
             }];
             let blit = self.device.with_context(|_| {
@@ -156,6 +200,8 @@ impl VideoProcessor {
 /// The video processor for one input size and one output size, feeding a hardware encoder's FFmpeg
 /// D3D11 frames pool.
 pub(super) struct Converter {
+    // Output views drop before the video processor and frames pool they reference.
+    out_views: Mutex<ViewCache<ID3D11VideoProcessorOutputView>>,
     vp: VideoProcessor,
     /// The NV12 textures it writes: `out_height` rows, or more with the picture at the top.
     pub(super) frames: Buffer,
@@ -181,7 +227,7 @@ impl Converter {
             )?,
             Output::Pool(frames) => frames,
         };
-        Ok(Converter { vp, frames })
+        Ok(Converter { out_views: Mutex::default(), vp, frames })
     }
 
     /// `frame` converted into a new NV12 texture of the pool, as an FFmpeg D3D11 frame with the
@@ -195,16 +241,22 @@ impl Converter {
             check(ff::av_hwframe_get_buffer(self.frames.0, out.0, 0), "video processor output texture")?;
             let raw = (*out.0).data[0] as *mut std::ffi::c_void;
             let texture = ID3D11Texture2D::from_raw_borrowed(&raw).ok_or_else(|| Error::Media("video processor output has no texture".into()))?;
-            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
-            };
-            let mut out_view = None;
-            self.vp
-                .video_device
-                .CreateVideoProcessorOutputView(texture, &self.vp.enumerator, &out_desc, Some(&mut out_view))
-                .map_err(|e| failed("output view", e))?;
-            let out_view = out_view.ok_or_else(|| Error::Media("video processor: no output view".into()))?;
+            let out_view = self
+                .out_views
+                .lock()
+                .map_err(|_| Error::Media("video processor: output view cache poisoned".into()))?
+                .get_or_create(texture, || {
+                    let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+                    };
+                    let mut out_view = None;
+                    self.vp
+                        .video_device
+                        .CreateVideoProcessorOutputView(texture, &self.vp.enumerator, &out_desc, Some(&mut out_view))
+                        .map_err(|e| failed("output view", e))?;
+                    out_view.ok_or_else(|| Error::Media("video processor: no output view".into()))
+                })?;
             self.vp.blit(frame, &out_view)?;
             (*out.0).color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
             (*out.0).colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;

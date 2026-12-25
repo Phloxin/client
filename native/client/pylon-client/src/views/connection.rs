@@ -12,7 +12,7 @@ use gpui::{
 use pylon_call_api::{CallQuality, ChannelId, ClientId};
 use pylon_client_state::{Action, Changed, ClientModel, ConnectionQuality, DebugAction, OpenMenu};
 use pylon_ui::{
-    Avatar, AvatarSize, Icon, emoji_text, icon,
+    Avatar, AvatarSize, Icon, code_font, emoji_text, icon,
     motion::{MENU, Moves, appears},
     theme,
     widgets::{Button, ButtonSize, ButtonVariant, IconButton},
@@ -242,6 +242,7 @@ impl Render for ConnectionPopoverView {
                         .gap(px(theme::SPACE_2))
                         .child(
                             Avatar::new(display.clone())
+                                .id(("conn-e2ee-listener-avatar", ix))
                                 .image(avatar_img)
                                 .size(AvatarSize::Custom(18.0)),
                         )
@@ -393,9 +394,12 @@ impl Render for ConnectionPopoverView {
                                         .child("Call code"),
                                 ),
                         )
-                        .child(
-                            div()
+                        .child({
+                            let words: Vec<&str> = code.split_whitespace().collect();
+                            let code_box = div()
+                                .debug_selector(|| "connection-popover-code".into())
                                 .w_full()
+                                .overflow_hidden()
                                 .py(px(theme::SPACE_2))
                                 .px(px(theme::SPACE_3))
                                 .rounded(px(theme::RADIUS_MD))
@@ -403,14 +407,29 @@ impl Render for ConnectionPopoverView {
                                 .border_1()
                                 .border_color(theme::hairline())
                                 .flex()
+                                .flex_col()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(20.0))
-                                .font_weight(FontWeight::BOLD)
+                                .gap(px(2.0))
+                                .font(code_font(cx))
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .font_features(theme::tabular_nums())
-                                .text_color(theme::text())
-                                .child(code),
-                        ),
+                                .text_color(theme::text());
+                            if words.len() >= 4 {
+                                code_box.children(words.chunks(3).map(|row| {
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .justify_center()
+                                        .gap_x(px(8.0))
+                                        .children(row.iter().map(|group| (*group).to_owned()))
+                                }))
+                            } else {
+                                code_box.child(code)
+                            }
+                        }),
                 )
             })
             .child(
@@ -710,7 +729,7 @@ pub(crate) mod test_store {
             self.event(
                 ClientEvent::Encryption(Encryption {
                     failed: false,
-                    call_code: Some("4829 1047".into()),
+                    call_code: Some("48291 04736 29104 83725 61904 58273".into()),
                     can_decrypt: vec![me, mia, ClientId::from(999u64)],
                 }),
                 cx,
@@ -753,9 +772,19 @@ mod tests {
         assert!(store.read_with(cx, |s, _| {
             matches!(s.model.ui.open_menu, Some(OpenMenu::ConnectionPopover))
                 && s.model.connection_bar().is_some_and(|b| {
-                    b.e2ee.unknown_count == 1 && b.e2ee.call_code.as_deref() == Some("4829 1047")
+                    b.e2ee.unknown_count == 1
+                        && b.e2ee.call_code.as_deref()
+                            == Some("48291 04736 29104 83725 61904 58273")
                 })
         }));
+
+        // The 30-digit call code box stays within the popover width.
+        let popover = cx.debug_bounds("connection-popover").unwrap();
+        let code_box = cx.debug_bounds("connection-popover-code").unwrap();
+        assert!(
+            code_box.left() >= popover.left() && code_box.right() <= popover.right(),
+            "call code box {code_box:?} escapes popover {popover:?}"
+        );
 
         // Escape dismisses the popover.
         cx.simulate_keystrokes("escape");

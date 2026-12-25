@@ -100,12 +100,24 @@ struct Shared {
 
 struct State {
     device: Device,
+    /// True while a thread is dropping the camera outside `state` so concurrent `close()` calls
+    /// still wait synchronously for teardown to complete.
+    closing: bool,
     /// The last picture, for the readers beside the one that took it. Kept only while there are
     /// several, so that one alone gets a picture nobody else holds.
     newest: Option<Arc<I420Frame>>,
     /// Counts the pictures taken from the device.
     number: u64,
     readers: usize,
+}
+
+struct FinishClosing<'a>(&'a Shared);
+
+impl Drop for FinishClosing<'_> {
+    fn drop(&mut self) {
+        self.0.lock().closing = false;
+        self.0.changed.notify_all();
+    }
 }
 
 /// Where the device is.
@@ -127,7 +139,7 @@ impl Shared {
 
 impl OpenCamera {
     pub fn new(camera: Box<dyn Camera>) -> OpenCamera {
-        let state = State { device: Device::Here(camera), newest: None, number: 0, readers: 0 };
+        let state = State { device: Device::Here(camera), closing: false, newest: None, number: 0, readers: 0 };
         OpenCamera { shared: Arc::new(Shared { state: Mutex::new(state), changed: Condvar::new() }) }
     }
 
@@ -135,20 +147,34 @@ impl OpenCamera {
     /// this returns, after `TURN` at most and what the device takes for it. Not to be called from
     /// the camera's own threads (its events), which the device may wait for.
     pub fn close(&self) {
-        let mut state = self.shared.lock();
-        loop {
-            match state.device {
-                Device::Here(_) => {
-                    state.device = Device::Ended(None);
-                    self.shared.changed.notify_all();
-                    return;
+        let camera = {
+            let mut state = self.shared.lock();
+            loop {
+                match state.device {
+                    Device::Here(_) => {
+                        let Device::Here(camera) = std::mem::replace(&mut state.device, Device::Ended(None)) else {
+                            unreachable!();
+                        };
+                        state.closing = true;
+                        self.shared.changed.notify_all();
+                        break Some(camera);
+                    }
+                    Device::Reading | Device::Closing => {
+                        state.device = Device::Closing;
+                        state = self.shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    Device::Ended(_) => {
+                        while state.closing {
+                            state = self.shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        break None;
+                    }
                 }
-                Device::Reading | Device::Closing => {
-                    state.device = Device::Closing;
-                    state = self.shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-                }
-                Device::Ended(_) => return,
             }
+        };
+        if let Some(camera) = camera {
+            let _finish = FinishClosing(&self.shared);
+            drop(camera);
         }
     }
 
@@ -185,6 +211,25 @@ impl Drop for Turn<'_> {
 }
 
 impl Pictures {
+    /// Waits up to `wait` for the camera to end without pulling or decoding a picture.
+    /// Returns `Ok(true)` once closed/ended, `Err` if it failed, `Ok(false)` on timeout.
+    pub fn wait_ended(&self, wait: Duration) -> Result<bool, Error> {
+        let mut state = self.shared.lock();
+        let deadline = Instant::now() + wait;
+        loop {
+            match &state.device {
+                Device::Ended(None) => return Ok(true),
+                Device::Ended(Some(reason)) => return Err(Error::Media(reason.clone())),
+                _ => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            state = self.shared.changed.wait_timeout(state, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
     /// The next picture, waiting for one until `until` at the latest. `End` once the camera has gone
     /// or was closed, an error once it has failed.
     pub fn next(&mut self, until: Instant) -> Result<Produced<Arc<I420Frame>>, Error> {
@@ -219,12 +264,16 @@ impl Pictures {
             let mut turn = Turn { shared, camera: Some(camera) };
             let produced = turn.camera.as_mut().map_or(Ok(Produced::End), |camera| camera.next(until.min(now + TURN)));
             state = shared.lock();
-            // In every case but the first the device is dropped, and so closed, right here.
-            state.device = match (&state.device, &produced, turn.camera.take()) {
-                (Device::Reading, Ok(Produced::Frame(_) | Produced::Idle), Some(camera)) => Device::Here(camera),
-                (Device::Reading, Err(error), _) => Device::Ended(Some(error.to_string())),
-                _ => Device::Ended(None),
+            // Extract any retired camera so its Drop runs outside `shared.state`.
+            let (new_device, dropped_camera) = match (&state.device, &produced, turn.camera.take()) {
+                (Device::Reading, Ok(Produced::Frame(_) | Produced::Idle), Some(camera)) => (Device::Here(camera), None),
+                (Device::Reading, Err(error), camera) => (Device::Ended(Some(error.to_string())), camera),
+                (_, _, camera) => (Device::Ended(None), camera),
             };
+            state.device = new_device;
+            if dropped_camera.is_some() {
+                state.closing = true;
+            }
             shared.changed.notify_all();
             if let (Device::Here(_), Ok(Produced::Frame(frame))) = (&state.device, produced) {
                 let frame = Arc::new(frame);
@@ -232,6 +281,14 @@ impl Pictures {
                 self.seen = state.number;
                 state.newest = (state.readers > 1).then(|| frame.clone());
                 return Ok(Produced::Frame(frame));
+            }
+            if let Some(camera) = dropped_camera {
+                drop(state);
+                {
+                    let _finish = FinishClosing(shared);
+                    drop(camera);
+                }
+                state = shared.lock();
             }
         }
     }
@@ -319,6 +376,11 @@ impl FrameMaker {
             Samples::I422([_, u, v]) => [u, v].into_iter().try_for_each(|plane| whole(plane, width / 2, height))?,
         }
         let mut picture = I420::new(&self.pool, width as u32, height as u32)?;
+        if colour == (Colour { matrix: Matrix::Bt709, full_range: false })
+            && copy_bt709_limited_420(samples, &mut picture)
+        {
+            return Ok(I420Frame { picture, capture_time });
+        }
         let weights = Weights::of(colour);
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -328,6 +390,42 @@ impl FrameMaker {
         }
         convert(samples, &weights, &mut self.lines, &mut picture);
         Ok(I420Frame { picture, capture_time })
+    }
+}
+
+/// Copies BT.709 limited-range I420 or NV12 samples directly without matrix conversion.
+fn copy_bt709_limited_420(samples: &Samples, to: &mut I420) -> bool {
+    let width = to.width() as usize;
+    let height = to.height() as usize;
+    let [mut to_y, mut to_u, mut to_v] = to.planes_mut();
+    match samples {
+        Samples::I420([y, u, v]) => {
+            for row in 0..height {
+                to_y.line(row)[..width].copy_from_slice(&y.line(row)[..width]);
+            }
+            let (cw, ch) = (width / 2, height / 2);
+            for row in 0..ch {
+                to_u.line(row)[..cw].copy_from_slice(&u.line(row)[..cw]);
+                to_v.line(row)[..cw].copy_from_slice(&v.line(row)[..cw]);
+            }
+            true
+        }
+        Samples::Nv12 { y, uv } => {
+            for row in 0..height {
+                to_y.line(row)[..width].copy_from_slice(&y.line(row)[..width]);
+            }
+            for row in 0..height / 2 {
+                let src = &uv.line(row)[..width];
+                let du = to_u.line(row);
+                let dv = to_v.line(row);
+                for (([u, v], du), dv) in src.as_chunks::<2>().0.iter().zip(du).zip(dv) {
+                    *du = *u;
+                    *dv = *v;
+                }
+            }
+            true
+        }
+        Samples::Yuy2(_) | Samples::I422(_) => false,
     }
 }
 
@@ -497,7 +595,7 @@ pub(super) mod tests {
     pub(crate) struct Feeder {
         pub(crate) pictures: Sender<Result<Produced<I420Frame>, Error>>,
         open: Arc<AtomicBool>,
-        asked: Arc<AtomicUsize>,
+        pub(crate) asked: Arc<AtomicUsize>,
     }
 
     impl Fed {
@@ -592,6 +690,63 @@ pub(super) mod tests {
         assert!(matches!(later.next(soon()), Ok(Produced::End)));
         assert!(matches!(camera.pictures().next(soon()), Ok(Produced::End)));
         camera.close();
+    }
+
+    #[test]
+    fn close_drops_camera_outside_the_shared_state_lock() {
+        struct LockAwareDrop {
+            shared: Arc<Shared>,
+            entered: Sender<()>,
+            release: Receiver<()>,
+            dropped_without_lock: Arc<AtomicBool>,
+        }
+        impl Camera for LockAwareDrop {
+            fn next(&mut self, _until: Instant) -> Result<Produced<I420Frame>, Error> {
+                Ok(Produced::Idle)
+            }
+        }
+        impl Drop for LockAwareDrop {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+                // Must be able to acquire shared.state while Camera::drop runs.
+                if self.shared.state.try_lock().is_ok() {
+                    self.dropped_without_lock.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let dropped_without_lock = Arc::new(AtomicBool::new(false));
+        let real_shared = Arc::new(Shared {
+            state: Mutex::new(State { device: Device::Ended(None), closing: false, newest: None, number: 0, readers: 0 }),
+            changed: Condvar::new(),
+        });
+        real_shared.lock().device = Device::Here(Box::new(LockAwareDrop {
+            shared: real_shared.clone(),
+            entered: entered_tx,
+            release: release_rx,
+            dropped_without_lock: dropped_without_lock.clone(),
+        }));
+        let camera = OpenCamera { shared: real_shared.clone() };
+        std::thread::scope(|scope| {
+            let closer_a = camera.clone();
+            let t_a = scope.spawn(move || closer_a.close());
+            entered_rx.recv().unwrap();
+            // A concurrent close must still wait for Camera::drop to finish.
+            let closer_b = camera.clone();
+            let (b_done_tx, b_done_rx) = channel();
+            let t_b = scope.spawn(move || {
+                closer_b.close();
+                let _ = b_done_tx.send(());
+            });
+            assert!(b_done_rx.recv_timeout(Duration::from_millis(50)).is_err(), "concurrent close must wait for drop to finish");
+            release_tx.send(()).unwrap();
+            t_a.join().unwrap();
+            b_done_rx.recv_timeout(Duration::from_secs(2)).expect("concurrent close returns after drop");
+            t_b.join().unwrap();
+        });
+        assert!(dropped_without_lock.load(Ordering::SeqCst), "shared.state lock must not be held while Camera::drop runs");
     }
 
     #[test]
@@ -766,6 +921,46 @@ pub(super) mod tests {
             Samples::Yuy2(plane(0, 0, 0, 0)),
         ] {
             assert!(frame(&refused).is_err());
+        }
+    }
+
+    #[test]
+    fn bt709_limited_nv12_and_i420_fast_path_is_bit_identical_to_matrix_conversion() {
+        let bt709 = Colour { matrix: Matrix::Bt709, full_range: false };
+        let weights = Weights::of(bt709);
+        let (width, height) = (1280usize, 720usize);
+        let y: Vec<u8> = (0..width * height).map(|i| (i.wrapping_mul(37)) as u8).collect();
+        let u: Vec<u8> = (0..width * height / 4).map(|i| (i.wrapping_mul(17).wrapping_add(11)) as u8).collect();
+        let v: Vec<u8> = (0..width * height / 4).map(|i| (i.wrapping_mul(29).wrapping_add(53)) as u8).collect();
+        let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(&u, &v)| [u, v]).collect();
+
+        let i420 = Samples::I420([
+            Plane { width, height, stride: width, bytes: &y },
+            Plane { width: width / 2, height: height / 2, stride: width / 2, bytes: &u },
+            Plane { width: width / 2, height: height / 2, stride: width / 2, bytes: &v },
+        ]);
+        let nv12 = Samples::Nv12 {
+            y: Plane { width, height, stride: width, bytes: &y },
+            uv: Plane { width, height: height / 2, stride: width, bytes: &uv },
+        };
+
+        let pool = PicturePool::new();
+        for (name, samples) in [("I420", &i420), ("NV12", &nv12)] {
+            let mut ref_pic = I420::new(&pool, width as u32, height as u32).unwrap();
+            let mut fast_pic = I420::new(&pool, width as u32, height as u32).unwrap();
+            let mut lines = Lines::default();
+            let t0 = Instant::now();
+            convert(samples, &weights, &mut lines, &mut ref_pic);
+            let matrix_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            assert!(copy_bt709_limited_420(samples, &mut fast_pic));
+            let fast_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("FrameMaker {name} 1280x720: matrix={matrix_ms:.3}ms fast={fast_ms:.3}ms");
+            for (r, f) in ref_pic.planes().into_iter().zip(fast_pic.planes()) {
+                for row in 0..r.height {
+                    assert_eq!(f.line(row), r.line(row), "{name} row {row}");
+                }
+            }
         }
     }
 }

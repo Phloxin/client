@@ -24,6 +24,7 @@ use crate::{
     views::{
         attachment_inline::attachments::{self, calls},
         connection::ViewApp,
+        media,
     },
 };
 
@@ -199,6 +200,26 @@ pub(crate) fn render(place: &Place, embed: &EmbedRow, window: &Window, cx: &mut 
 }
 
 fn render_media(place: &Place, embed: &EmbedRow, window: &Window, cx: &mut App) -> AnyElement {
+    if media::file_player_available()
+        && let EmbedKind::Film { film, .. } = &embed.what
+        && !is_elsewhere(&film.url)
+    {
+        let title = embed
+            .title
+            .as_deref()
+            .unwrap_or_else(|| film.url.rsplit('/').next().unwrap_or("video"));
+        let id = SharedString::from(format!("embed-film-{}-{}", place.message, embed.index));
+        return media::film_card::render_embed(
+            place.app,
+            place.channel,
+            id,
+            &film.url,
+            title,
+            told_size(film),
+            window,
+            cx,
+        );
+    }
     let app = place.app;
     let media = picture_of(embed);
     let picture = media.map(|media| {

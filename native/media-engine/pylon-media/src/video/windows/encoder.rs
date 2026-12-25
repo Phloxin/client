@@ -22,15 +22,32 @@ use crate::{
         preview::PreviewWorker,
         sizing::{EncodeLimits, Resizes, encoded_size},
         stages::StageLog,
+        windows_policy::{D3d11Backend as Backend, reuse_encoder_output_pool},
     },
 };
 
 /// The sizes encoded on Windows: a smaller picture is scaled up to the least, a larger
-/// one down to fit the most, as the driver's limits do on Linux.
-const LIMITS: EncodeLimits = EncodeLimits { min: (160, 120), max: (4096, 2304) };
+/// one down to fit the most. Capped at 4096x2160 so 60 fps stays within H.264 Level 5.2
+/// (`256 * 135 * 60 = 2,073,600` MB/s).
+const LIMITS: EncodeLimits = EncodeLimits { min: (160, 120), max: (4096, 2160) };
 /// AMD's encoders: the least is what its AV1 takes, for its H264 too, so that the size stays when the
 /// codec changes.
-const AMF_LIMITS: EncodeLimits = EncodeLimits { min: (256, 128), max: (4096, 2304) };
+const AMF_LIMITS: EncodeLimits = EncodeLimits { min: (256, 128), max: (4096, 2160) };
+/// Bitrate bounds passed to hardware encoders so rate control never sees zero or overflows level 5.2.
+const BITRATES: std::ops::RangeInclusive<u64> = 10_000..=160_000_000;
+
+fn clamp_bitrate(bitrate: u64) -> u64 {
+    bitrate.clamp(*BITRATES.start(), *BITRATES.end())
+}
+
+/// Rate control buffer in bits, floored to at least two frames at the encoder's scaled bitrate so
+/// high frame-rate divisors never cause VBV underflow.
+fn vbv_buffer_bits(bitrate: u64, divisor: u32, fps: u32) -> i32 {
+    let given = bitrate.saturating_mul(u64::from(divisor.max(1)));
+    let two_frames = (u128::from(given).saturating_mul(2) / u128::from(fps.max(1))).min(i32::MAX as u128) as u64;
+    let base = u64::from(buffer_bits(bitrate).max(0) as u32);
+    base.max(two_frames).min(i32::MAX as u64) as i32
+}
 
 /// The stages of a frame that `PYLON_MEDIA_ENCODE_TIMING` times: choosing (or opening) the import
 /// and encoder, the video processor's calls, mapping the texture for Quick Sync, handing the frame
@@ -41,17 +58,6 @@ const CONVERT: usize = 1;
 const MAP: usize = 2;
 const SEND: usize = 3;
 const RECEIVE: usize = 4;
-
-/// Which of libavcodec's encoders runs, from the adapter's vendor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    /// `h264_qsv`, fed Quick Sync frames mapped from the D3D11 textures.
-    QuickSync,
-    /// `h264_nvenc`, fed the D3D11 textures.
-    Nvenc,
-    /// `h264_amf` or `av1_amf`, fed the D3D11 textures.
-    Amf,
-}
 
 impl Backend {
     /// FFmpeg's name for its encoder for `codec`.
@@ -285,7 +291,7 @@ impl D3d11Encoder {
             return Err(Error::invalid(format!("first input {}x{} is empty", first.0, first.1)));
         }
         let size = encoded_size(first.0, first.1, (config.width, config.height), backend.limits());
-        let import = encoder.build_import(first, size, Output::Encoder).map_err(&on)?;
+        let import = encoder.build_import(first, size, Output::Encoder, None).map_err(&on)?;
         let open = encoder.open_encoder(&import, config.start_bitrate).map_err(&on)?;
         encoder.import = Some(import);
         encoder.open = Some(open);
@@ -328,7 +334,6 @@ impl D3d11Encoder {
                 self.resizes.decide(Instant::now(), wanted, None);
                 return Ok(());
             }
-            self.preview = None;
             self.kept = None;
             self.open = None;
             self.import = None;
@@ -336,15 +341,14 @@ impl D3d11Encoder {
         let running = self.open.as_ref().map(|open| open.size);
         let (mut size, reopen) = self.resizes.decide(Instant::now(), wanted, running);
         if reopen && let Some(running) = running {
-            // The preview's worker (with any frame it holds) and the kept frame are from the running
-            // import's pool and go before it.
-            self.preview = None;
+            // The kept frame is from the running import's pool and goes before it. The preview
+            // worker stays alive because each queued frame holds its own buffer reference.
             self.kept = None;
             // The new encoder is opened before the running one goes, which stays if that fails.
             // At the bitrate in force, not the share's start: Quick Sync's buffer is fixed at
             // opening and is to fit the target.
             match self
-                .build_import((frame.width, frame.height), size, Output::Encoder)
+                .build_import((frame.width, frame.height), size, Output::Encoder, None)
                 .and_then(|import| Ok((self.open_encoder(&import, bitrate)?, import)))
             {
                 Ok((open, import)) => {
@@ -364,26 +368,29 @@ impl D3d11Encoder {
         {
             return Ok(());
         }
-        // A new input size needs a new video processor. The encoder takes its output as long as
-        // the output size stays the same.
-        let into = match self.import.take() {
-            // AMD's, though, only from the pool it was opened with: FFmpeg ends the process when a
-            // frame of another comes.
-            Some(import) if self.backend == Backend::Amf && (import.out_width, import.out_height) == size => Output::Pool(Buffer(import.converter.frames.new_ref())),
-            _ => Output::Encoder,
+        // A new input size needs a new video processor. Reuse the existing output pool (and
+        // Quick Sync's derived frames context) across all backends whenever the encoded output
+        // size stays the same so open encoders never lose referenced surfaces or churn pools.
+        let (into, reused_qsv) = match self.import.take() {
+            Some(import) if reuse_encoder_output_pool(self.backend, (import.out_width, import.out_height), size) => {
+                (Output::Pool(import.converter.frames), import.qsv_frames)
+            }
+            _ => (Output::Encoder, None),
         };
-        self.import = Some(self.build_import((frame.width, frame.height), size, into)?);
+        self.import = Some(self.build_import((frame.width, frame.height), size, into, reused_qsv)?);
         Ok(())
     }
 
     /// The video processor for `input` sized frames, putting out `size` into textures of `into`, and
-    /// for Quick Sync the frames context its textures are mapped to.
-    fn build_import(&self, input: (u32, u32), size: (u32, u32), into: Output) -> Result<Import, Error> {
+    /// for Quick Sync the frames context its textures are mapped to (reusing `reused_qsv` when the
+    /// underlying D3D11 pool is reused).
+    fn build_import(&self, input: (u32, u32), size: (u32, u32), into: Output, reused_qsv: Option<Buffer>) -> Result<Import, Error> {
         let (out_width, out_height) = size;
         let rows = self.backend.rows(out_height);
         let converter = Converter::new(self.device.clone(), input, size, rows, self.config.fps, into)?;
-        let qsv_frames = match &self.qsv {
-            Some(qsv) => {
+        let qsv_frames = match (&self.qsv, reused_qsv) {
+            (Some(_), Some(frames)) => Some(frames),
+            (Some(qsv), None) => {
                 let mut frames = ptr::null_mut();
                 // SAFETY: frames receives a new reference on success.
                 let code = unsafe {
@@ -392,7 +399,7 @@ impl D3d11Encoder {
                 check(code, "Quick Sync frames from the D3D11 textures")?;
                 Some(Buffer(frames))
             }
-            None => None,
+            (None, _) => None,
         };
         tracing::info!(width = input.0, height = input.1, out_width, out_height, rows, "D3D11 import");
         Ok(Import { width: input.0, height: input.1, out_width, out_height, converter, qsv_frames })
@@ -425,6 +432,7 @@ impl D3d11Encoder {
     fn open_with(&self, import: &Import, bitrate: u64, low_power: bool) -> Result<Open, Error> {
         let (width, height) = (import.out_width, import.out_height);
         let fps = self.config.fps as i32;
+        let bitrate = clamp_bitrate(bitrate);
         let name = self.name();
         // SAFETY: the context is owned by a guard, the frames context is a new reference.
         unsafe {
@@ -528,6 +536,7 @@ impl D3d11Encoder {
 impl FrameEncoder for D3d11Encoder {
     type Frame = D3d11Frame;
     fn encode(&mut self, frame: &D3d11Frame, bitrate: u64, divisor: u32, key: bool) -> Result<Packet, Error> {
+        let bitrate = clamp_bitrate(bitrate);
         self.stages.begin();
         self.import_for(frame, bitrate.max(REOPEN_LEAST_BITRATE))?;
         self.stages.mark(OPEN);
@@ -646,12 +655,13 @@ impl FrameEncoder for D3d11Encoder {
 impl D3d11Encoder {
     /// Encodes a converted frame, opening the encoder first if needed.
     fn encode_converted(&mut self, converted: Frame, bitrate: u64, divisor: u32, key: bool) -> Result<Packet, Error> {
+        let bitrate = clamp_bitrate(bitrate);
         if self.open.is_none() {
             let Some(import) = &self.import else {
                 return Err(Error::Media("no import".into()));
             };
             // After a codec change at the bitrate in force, as an opening at a new size is.
-            let at = if self.codec_changed { bitrate.max(REOPEN_LEAST_BITRATE) } else { self.config.start_bitrate };
+            let at = if self.codec_changed { bitrate.max(REOPEN_LEAST_BITRATE) } else { clamp_bitrate(self.config.start_bitrate) };
             self.open = Some(self.open_encoder(import, at)?);
             self.codec_changed = false;
         }
@@ -669,18 +679,17 @@ impl D3d11Encoder {
             // The frame rate stays: one frame in `divisor` gets `divisor` times the budget.
             // Keeping `framerate` fixed on the open encoder also avoids an extra IDR on `h264_amf`,
             // which emits a key frame when its framerate property changes dynamically.
-            let given = bitrate.saturating_mul(u64::from(divisor.max(1)));
+            let given = bitrate.saturating_mul(u64::from(divisor.max(1))).min(i64::MAX as u64);
             if open.bitrate != given {
                 // Changed on the open encoder with the next frame, no key frame.
                 (*open.codec.0).bit_rate = given as i64;
                 (*open.codec.0).rc_max_rate = self.backend.max_rate(given) as i64;
                 open.bitrate = given;
             }
-            // NVENC's buffer (and AMF's) follows the bitrate asked for, not the one given: with a divisor
-            // the encoder's clock runs `divisor` times fast, and a quarter of the asked bitrate is
-            // 250 ms of real time.
+            // NVENC's buffer (and AMF's) follows the bitrate asked for, floored to at least two
+            // frames at the encoder's scaled rate so high divisors do not underflow VBV.
             if self.backend != Backend::QuickSync {
-                let buffer = buffer_bits(bitrate);
+                let buffer = vbv_buffer_bits(bitrate, divisor, self.config.fps);
                 if (*open.codec.0).rc_buffer_size != buffer {
                     (*open.codec.0).rc_buffer_size = buffer;
                 }
@@ -854,8 +863,17 @@ mod tests {
         assert_eq!(quick_sync_buffer_bits(4_000_000), 2_000_000);
         assert_eq!(buffer_bits(4_000_000), 1_000_000);
         assert_eq!(encoded_size(100, 50, (1920, 1080), LIMITS), (160, 120));
-        assert_eq!(encoded_size(5120, 2880, (8192, 8192), LIMITS), (4096, 2304));
+        assert_eq!(encoded_size(5120, 2880, (8192, 8192), LIMITS), (3840, 2160));
         assert_eq!(encoded_size(1920, 1080, (1920, 1080), LIMITS), (1920, 1080));
+        assert_eq!(LIMITS.max, (4096, 2160));
+        assert_eq!(AMF_LIMITS.max, (4096, 2160));
+        let max_mbs = u64::from(LIMITS.max.0.div_ceil(16)) * u64::from(LIMITS.max.1.div_ceil(16));
+        assert_eq!(max_mbs * 60, 2_073_600);
+        assert_eq!(clamp_bitrate(0), 10_000);
+        assert_eq!(clamp_bitrate(u64::MAX), 160_000_000);
+        assert_eq!(vbv_buffer_bits(4_000_000, 1, 60), 1_000_000);
+        // At divisor 30 and 60 fps, 2 frames at given = 30 * 1 Mbps is 1 Mbit (> 250 kbit base).
+        assert_eq!(vbv_buffer_bits(1_000_000, 30, 60), 1_000_000);
     }
 
     #[test]

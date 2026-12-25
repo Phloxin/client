@@ -402,6 +402,10 @@ impl ProfileTabView {
         let face = match image {
             Some(image) => div().child(
                 img(image)
+                    .id(gpui::SharedString::from(format!(
+                        "profile-avatar-{}",
+                        self.client.as_str()
+                    )))
                     .size(px(PICTURE_SIZE))
                     .rounded_full()
                     .object_fit(ObjectFit::Cover),

@@ -251,6 +251,7 @@ impl ClientModel {
             self.ui.ptt_active = false;
             self.key_tracker.reset_ptt();
             self.ui.selected_tile = None;
+            self.ui.popped_out = false;
             self.ui.loading_since.clear();
             self.loading_notified.clear();
             self.ui.self_preview_enabled.clear();
@@ -590,6 +591,7 @@ impl ClientModel {
         if from != to {
             self.drop_call_confirm(changed);
             self.ui.selected_tile = None;
+            self.ui.popped_out = false;
             self.ui.loading_since.clear();
             self.loading_notified.clear();
             self.core.tile_stats.clear();
@@ -722,6 +724,7 @@ impl ClientModel {
         self.ui.collapsed_channels.clear();
         self.ui.stage_only = false;
         self.ui.theatre = false;
+        self.ui.popped_out = false;
         self.ui.zoomed = None;
         self.ui.tab_drag = None;
 

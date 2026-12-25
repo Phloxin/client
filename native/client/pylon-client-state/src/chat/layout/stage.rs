@@ -21,11 +21,15 @@ pub struct StageInput<'a> {
     pub call_bar_expanded: bool,
     /// The stage's own fullscreen is on, or its theatre mode.
     pub stage_only: bool,
+    /// The stage is open in its own pop-out window.
+    pub popped_out: bool,
 }
 
 /// Where the stage is mounted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageOwner {
+    /// Open in a separate pop-out window.
+    PoppedOut,
     /// Alone in the whole window.
     StageOnly,
     /// As this pane's view, its Streams tab being in front.
@@ -39,6 +43,9 @@ impl Layout {
     /// something covers the panes (the settings, a minimised window) is the caller's to add.
     pub fn stage_owner(&self, input: StageInput<'_>) -> Option<StageOwner> {
         let call = input.call?;
+        if input.popped_out {
+            return Some(StageOwner::PoppedOut);
+        }
         if input.stage_only {
             return Some(StageOwner::StageOnly);
         }

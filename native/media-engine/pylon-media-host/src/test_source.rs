@@ -218,7 +218,7 @@ impl TestSources {
             .sources
             .iter()
             .map(|(sink, source)| {
-                let held = self.channel.held_of(*sink);
+                let held = self.channel.held_of(SinkId(*sink));
                 let mut channel = source.named.counters();
                 source.stats.with(|c| {
                     let row = json!({

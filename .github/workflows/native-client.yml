@@ -168,7 +168,7 @@ jobs:
           # failure; the release builds need them all to have passed.
           failed=0
           (cd native/audio-capture-core && cargo test --locked --no-fail-fast) || failed=1
-          (cd native/media-engine && cargo test --locked --no-fail-fast -p pylon-media --features audio,decode,encode,capture -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count) || failed=1
+          (cd native/media-engine && cargo test --locked --no-fail-fast -p pylon-media --features audio,decode,encode,capture,files -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count) || failed=1
           # The sidecar without `encode` and `capture`: what such a build refuses.
           (cd native/media-engine && cargo test --locked --no-fail-fast -p pylon-media-host --features pylon-media-host/video --bins) || failed=1
           (cd native/voice && cargo test --locked --no-fail-fast --workspace --all-targets) || failed=1
@@ -177,7 +177,7 @@ jobs:
             echo "tests failed (above): the release builds are not run" >&2
             exit 1
           fi
-          (cd native/media-engine && cargo build --release --locked -p pylon-media --features audio,decode,encode,capture -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count)
+          (cd native/media-engine && cargo build --release --locked -p pylon-media --features audio,decode,encode,capture,files -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count)
           (cd native/voice && cargo build --release --locked -p pylon-voice-cli --bins)
           (cd native/client && cargo build --release --locked --workspace)
 
@@ -210,7 +210,7 @@ jobs:
           Test-Workspace 'native/audio-capture-core' @('test', '--locked', '--no-fail-fast')
           # The media engine as it is shipped. Of pylon-media's examples only two are built: the others
           # use the VA-API encoder, which exists on Linux alone.
-          $engine = @('-p', 'pylon-media', '--features', 'audio,decode,encode,capture', '-p', 'pylon-media-host', '--features', 'pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video', '-p', 'pylon-video-output', '-p', 'pylon-video-count')
+          $engine = @('-p', 'pylon-media', '--features', 'audio,decode,encode,capture,files', '-p', 'pylon-media-host', '--features', 'pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video', '-p', 'pylon-video-output', '-p', 'pylon-video-count')
           $targets = @('--all-targets')
           Test-Workspace 'native/media-engine' (@('test', '--locked', '--no-fail-fast') + $engine + $targets)
           # The sidecar without `encode` and `capture`: what such a build refuses.

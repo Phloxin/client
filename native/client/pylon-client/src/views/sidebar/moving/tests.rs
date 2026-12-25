@@ -165,6 +165,71 @@ fn somebody_who_joins_gets_room_and_somebody_who_leaves_is_gone_at_once(cx: &mut
     assert!(!window.frame(16));
 }
 
+#[test]
+fn person_join_slides_in_with_overshoot_and_settles() {
+    let mut motion = ListMotion::new();
+    let start = Instant::now();
+    let allowed = Allowed {
+        channels: true,
+        joins: true,
+    };
+    let row = |joined: bool, people: &[u64]| -> ChannelRow {
+        ChannelRow {
+            id: GENERAL.into(),
+            name: "General".into(),
+            joined,
+            joining: false,
+            collapsed: false,
+            error: None,
+            members: people
+                .iter()
+                .map(|id| pylon_client_state::MemberRow {
+                    id: (*id).into(),
+                    name: format!("u{id}"),
+                    avatar: None,
+                    is_self: *id == ME,
+                    status: pylon_client_state::MemberStatusIcon::Idle,
+                    connecting: false,
+                    connecting_tooltip: None,
+                    streaming: false,
+                    stream_watchable: false,
+                })
+                .collect(),
+        }
+    };
+
+    // Initial render rests at 1.0 / 0.0.
+    motion.take(&[row(false, &[])], allowed, start);
+    assert_eq!(motion.joined_channel(&GENERAL.into(), start), 1.0);
+
+    // Joining the channel starts both highlight fade and person pop-in.
+    assert!(motion.take(&[row(true, &[ME])], allowed, start));
+    let at_start = motion.person(&GENERAL.into(), &ME.into(), start);
+    assert_eq!(at_start.share, 0.0);
+    assert_eq!(at_start.opacity, 0.0);
+    assert!((at_start.offset_x + JOIN_SLIDE_PX).abs() < 0.01);
+    assert_eq!(motion.joined_channel(&GENERAL.into(), start), 0.0);
+
+    // Mid-flight: overshoots slightly past 0 px and finishes opening height.
+    let mid = start + Duration::from_millis(150);
+    motion.take(&[row(true, &[ME])], allowed, mid);
+    let at_mid = motion.person(&GENERAL.into(), &ME.into(), mid);
+    assert_eq!(at_mid.share, 1.0);
+    assert_eq!(at_mid.opacity, 1.0);
+    assert!(at_mid.offset_x > 0.0, "expected overshoot, got {at_mid:?}");
+    let hl_mid = motion.joined_channel(&GENERAL.into(), mid);
+    assert!(hl_mid > 0.0 && hl_mid < 1.0);
+
+    // After duration completes: everything rests.
+    let done = start + Duration::from_millis(300);
+    assert!(!motion.take(&[row(true, &[ME])], allowed, done));
+    assert_eq!(
+        motion.person(&GENERAL.into(), &ME.into(), done),
+        PersonJoin::RESTING
+    );
+    assert_eq!(motion.joined_channel(&GENERAL.into(), done), 1.0);
+}
+
 fn channel(id: u64, name: &str) -> ChannelInfo {
     ChannelInfo {
         id: id.into(),

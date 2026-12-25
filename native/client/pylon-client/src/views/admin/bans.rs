@@ -96,6 +96,10 @@ impl BansView {
             .hover(|s| s.bg(theme::row_hover()))
             .child(
                 Avatar::new(row.name.clone())
+                    .id(gpui::SharedString::from(format!(
+                        "ban-avatar-{}",
+                        row.client.as_str()
+                    )))
                     .image(picture)
                     .size(AvatarSize::Custom(PICTURE)),
             )

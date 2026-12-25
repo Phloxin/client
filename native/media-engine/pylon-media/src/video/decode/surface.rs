@@ -171,9 +171,9 @@ pub struct Surface {
 /// What is behind a surface.
 enum Backing {
     /// A VA surface: FFmpeg's frame of it, whose reference keeps it from its pool, and its
-    /// DMA-BUF planes, exported when the surface was leased.
+    /// DMA-BUF planes, exported once per `(pool_generation, surface_id)`.
     #[cfg(target_os = "linux")]
-    Va { frame: Frame, exported: Exported },
+    Va { frame: Frame, exported: Arc<Exported> },
     /// A D3D11 texture of a pool, with the picture copied or uploaded into it.
     #[cfg(target_os = "windows")]
     D3d11(Leased),
@@ -200,7 +200,7 @@ unsafe impl Send for Surface {}
 
 /// A VA surface's DMA-BUF planes and their modifier.
 #[cfg(target_os = "linux")]
-struct Exported {
+pub(crate) struct Exported {
     modifier: u64,
     planes: Vec<va::ExportedPlane>,
 }
@@ -242,28 +242,44 @@ pub(crate) fn check_exported_layout(layout: SurfaceLayout, modifier: u64) -> Res
 
 #[cfg(target_os = "linux")]
 impl Surface {
+    /// `(surface_id, coded_width, coded_height)` of a VA frame.
+    pub(crate) fn va_frame_info(frame: &Frame) -> (u32, u32, u32) {
+        // SAFETY: a VA frame's data[3] is its surface id, and its hw_frames_ctx is the frames
+        // context it was made from.
+        unsafe {
+            let frames = (*(*frame.0).hw_frames_ctx).data as *const ff::AVHWFramesContext;
+            ((*frame.0).data[3] as usize as u32, (*frames).width as u32, (*frames).height as u32)
+        }
+    }
+
+    /// Exports the DMA-BUF planes of `frame` and checks its modifier against `layout`.
+    pub(crate) fn export_va(frame: &Frame, layout: SurfaceLayout) -> Result<Arc<Exported>, VaSurfaceError> {
+        let (modifier, planes) = va::export_nv12_planes(frame).map_err(VaSurfaceError::Export)?;
+        check_exported_layout(layout, modifier).map_err(VaSurfaceError::WrongLayout)?;
+        Ok(Arc::new(Exported { modifier, planes }))
+    }
+
+    /// Wraps `frame` with previously exported DMA-BUF metadata (caller must sync the surface first).
+    pub(crate) fn from_va_cached(frame: Frame, pool_generation: u64, counted: Counted, exported: Arc<Exported>) -> Surface {
+        let (id, width, height) = Self::va_frame_info(&frame);
+        Surface {
+            backing: Backing::Va { frame, exported },
+            pool_generation,
+            id,
+            width,
+            height,
+            _counted: Some(counted),
+        }
+    }
+
     /// A lease of the VA surface of `frame`, counted by `counted`. Its planes are exported here,
     /// on the thread that leases it, and the export waits for the GPU's work on the surface (the
     /// decode or the upload): so the lease is handed on finished, and `export` later only
     /// duplicates descriptors, with no driver call that a stuck decode on the same display could
     /// hold up. Refuses a surface whose exported modifier is not in `layout`.
     pub(crate) fn from_va(frame: Frame, pool_generation: u64, counted: Counted, layout: SurfaceLayout) -> Result<Surface, VaSurfaceError> {
-        // SAFETY: a VA frame's data[3] is its surface id, and its hw_frames_ctx is the frames
-        // context it was made from.
-        let (id, width, height) = unsafe {
-            let frames = (*(*frame.0).hw_frames_ctx).data as *const ff::AVHWFramesContext;
-            ((*frame.0).data[3] as usize as u32, (*frames).width as u32, (*frames).height as u32)
-        };
-        let (modifier, planes) = va::export_nv12_planes(&frame).map_err(VaSurfaceError::Export)?;
-        check_exported_layout(layout, modifier).map_err(VaSurfaceError::WrongLayout)?;
-        Ok(Surface {
-            backing: Backing::Va { frame, exported: Exported { modifier, planes } },
-            pool_generation,
-            id,
-            width,
-            height,
-            _counted: Some(counted),
-        })
+        let exported = Self::export_va(&frame, layout)?;
+        Ok(Self::from_va_cached(frame, pool_generation, counted, exported))
     }
 }
 
@@ -344,6 +360,30 @@ impl Surface {
         match self.backing {
             Backing::D3d11Slice { ref texture, slice, device_id, .. } => Some((texture, slice, device_id)),
             Backing::D3d11(ref leased) => Some((leased.texture_ref(), 0, leased.device_id())),
+            _ => None,
+        }
+    }
+
+    /// Underlying libva `VADisplay` pointer for a VA-backed surface (valid while this lease lives).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn va_display_ptr(&self) -> Option<*mut std::ffi::c_void> {
+        match self.backing {
+            // SAFETY: `frame` keeps `hw_frames_ctx` and its owning `AVHWDeviceContext` alive.
+            Backing::Va { ref frame, .. } => unsafe {
+                let frames_ref = (*frame.0).hw_frames_ctx;
+                if frames_ref.is_null() {
+                    return None;
+                }
+                let frames = (*frames_ref).data as *const ff::AVHWFramesContext;
+                if frames.is_null() || (*frames).device_ctx.is_null() {
+                    return None;
+                }
+                let hwctx = (*(*frames).device_ctx).hwctx as *const ff::AVVAAPIDeviceContext;
+                if hwctx.is_null() || (*hwctx).display.is_null() {
+                    return None;
+                }
+                Some((*hwctx).display)
+            },
             _ => None,
         }
     }
@@ -710,6 +750,23 @@ impl UploadPool {
     /// The size of its surfaces.
     pub(crate) fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Whether this pool hands out CPU-backed NV12 pictures in memory.
+    pub(crate) fn is_cpu(&self) -> bool {
+        matches!(self.backend, PoolBackend::Cpu(_))
+    }
+
+    /// Leases a free CPU-backed surface and writes directly into it via `fill`, avoiding an
+    /// intermediate scratch buffer and extra copy. Returns `Ok(None)` while every lease is out.
+    pub(crate) fn place_in_memory(&self, fill: impl FnOnce(&mut Nv12Picture) -> Result<(), Error>) -> Result<Option<Surface>, PlaceError> {
+        let PoolBackend::Cpu(ref pool) = self.backend else {
+            return Err(PlaceError::Surfaces(Error::Media("direct in-memory placement requires a CPU pool".into())));
+        };
+        let Some(counted) = self.leases.take() else {
+            return Ok(None);
+        };
+        Ok(Some(self.fill_in_memory(pool, counted, fill)?))
     }
 
     /// Uploads `picture` into a free surface and leases it out; `None` while every lease is out.

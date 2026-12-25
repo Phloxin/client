@@ -42,6 +42,33 @@ pub(crate) struct ExportedPlane {
     pub(crate) size: u32,
 }
 
+/// Waits for the GPU to finish pending work on a VA surface without re-exporting its DMA-BUF.
+#[cfg(feature = "decode")]
+pub(crate) fn sync_surface(frame: &Frame) -> Result<(), Error> {
+    // SAFETY: `frame` owns a reference to `hw_frames_ctx`, whose `device_ctx` keeps the VA display
+    // alive for the duration of this call.
+    unsafe {
+        let frames_ref = (*frame.0).hw_frames_ctx;
+        if frames_ref.is_null() {
+            return Err(Error::Media("VA frame has no hw_frames_ctx".into()));
+        }
+        let frames = (*frames_ref).data as *const ff::AVHWFramesContext;
+        if frames.is_null() || (*frames).device_ctx.is_null() {
+            return Err(Error::Media("VA frames context has no device_ctx".into()));
+        }
+        let hwctx = (*(*frames).device_ctx).hwctx as *const ff::AVVAAPIDeviceContext;
+        if hwctx.is_null() || (*hwctx).display.is_null() {
+            return Err(Error::Media("VA device context has no display".into()));
+        }
+        let surface_id = (*frame.0).data[3] as usize as u32;
+        let status = vaSyncSurface((*hwctx).display, surface_id);
+        if status != 0 {
+            return Err(Error::Media(format!("vaSyncSurface failed ({status})")));
+        }
+        Ok(())
+    }
+}
+
 /// Exports an NV12 VA surface as its DMA-BUF planes, the luma and then the interleaved chroma,
 /// each with a duplicated file descriptor, and the buffers' format modifier. FFmpeg exports with
 /// separate layers, so an NV12 surface comes as two layers of one plane each (R8 and GR88); a
@@ -245,6 +272,7 @@ pub(crate) fn export_surface(surface: &Frame, width: u32, height: u32, capture_t
             fourcc: layer.format,
             objects,
             planes,
+            crop: None,
             capture_time,
         })
     }
@@ -266,7 +294,16 @@ const VA_ENTRYPOINT_ENC_SLICE_LP: i32 = 8;
 #[cfg(feature = "encode")]
 const VA_CONFIG_ATTRIB_RT_FORMAT: i32 = 0;
 #[cfg(feature = "encode")]
+const VA_CONFIG_ATTRIB_RATE_CONTROL: i32 = 5;
+#[cfg(feature = "encode")]
+const VA_RC_CBR: u32 = 0x0000_0002;
+#[cfg(feature = "encode")]
 const VA_CONFIG_ATTRIB_MAX_PICTURE_WIDTH: i32 = 18;
+
+#[cfg(feature = "encode")]
+pub(crate) fn supports_cbr_rate_control(rc_value: u32) -> bool {
+    rc_value != VA_ATTRIB_NOT_SUPPORTED && (rc_value & VA_RC_CBR) != 0
+}
 #[cfg(feature = "encode")]
 const VA_CONFIG_ATTRIB_MAX_PICTURE_HEIGHT: i32 = 19;
 #[cfg(feature = "encode")]
@@ -309,6 +346,7 @@ unsafe extern "C" {
     pub(crate) fn vaQueryConfigProfiles(display: *mut std::ffi::c_void, profiles: *mut i32, count: *mut i32) -> i32;
     pub(crate) fn vaMaxNumEntrypoints(display: *mut std::ffi::c_void) -> i32;
     pub(crate) fn vaQueryConfigEntrypoints(display: *mut std::ffi::c_void, profile: i32, entrypoints: *mut i32, count: *mut i32) -> i32;
+    fn vaSyncSurface(display: *mut std::ffi::c_void, render_target: u32) -> i32;
 }
 
 /// The VA profiles the driver of the VA display of `va` decodes (a VLD entrypoint), as va.h numbers
@@ -409,10 +447,14 @@ pub(crate) fn encode_limits(va: &Buffer, codec: VideoCodec) -> Result<EncodeLimi
         let mut attributes = [
             VaConfigAttrib { kind: VA_CONFIG_ATTRIB_MAX_PICTURE_WIDTH, value: 0 },
             VaConfigAttrib { kind: VA_CONFIG_ATTRIB_MAX_PICTURE_HEIGHT, value: 0 },
+            VaConfigAttrib { kind: VA_CONFIG_ATTRIB_RATE_CONTROL, value: 0 },
         ];
         let attributes_read =
-            vaGetConfigAttributes(display, profile, entrypoint, attributes.as_mut_ptr(), 2) == 0;
+            vaGetConfigAttributes(display, profile, entrypoint, attributes.as_mut_ptr(), attributes.len() as i32) == 0;
         vaDestroyConfig(display, config);
+        if attributes_read && !supports_cbr_rate_control(attributes[2].value) {
+            return Err(Error::Media(format!("the driver does not support CBR rate control for {name} encode")));
+        }
         if constraints.is_null() {
             return Err(Error::Media(format!("the driver gave no surface limits for {name} encode")));
         }
@@ -468,6 +510,16 @@ pub(crate) fn descriptor_buffer(descriptor: Box<ff::AVDRMFrameDescriptor>) -> Re
 #[cfg(all(test, feature = "encode"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cbr_rate_control_filter_requires_cbr_bit() {
+        assert!(!supports_cbr_rate_control(VA_ATTRIB_NOT_SUPPORTED));
+        assert!(!supports_cbr_rate_control(0));
+        assert!(!supports_cbr_rate_control(0x0000_0004)); // VA_RC_VBR only
+        assert!(!supports_cbr_rate_control(0x0000_0010)); // VA_RC_CQP only
+        assert!(supports_cbr_rate_control(VA_RC_CBR));
+        assert!(supports_cbr_rate_control(VA_RC_CBR | 0x0000_0004));
+    }
 
     #[test]
     fn radeonsi_with_vcn_is_told_from_its_vendor_string() {

@@ -18,6 +18,7 @@ fn owner(
         }),
         call_bar_expanded: expanded,
         stage_only,
+        popped_out: false,
     })
 }
 
@@ -29,6 +30,7 @@ fn no_call_has_no_stage() {
             call: None,
             call_bar_expanded: true,
             stage_only,
+            popped_out: false,
         };
         assert_eq!(layout.stage_owner(input), None);
     }
@@ -131,4 +133,33 @@ fn with_the_calls_chat_in_front_in_both_panes_the_group_tabs_pane_owns_the_stage
         owner(&layout, "v", true, true, false),
         Some(StageOwner::CallBar(panes[1]))
     );
+}
+
+#[test]
+fn popped_out_owns_the_stage_ahead_of_panes_call_bars_and_stage_only() {
+    let channel = id("v");
+    let layout = joined(Layout::new(), "v", Some(GroupTab::Streams));
+    for stage_only in [false, true] {
+        for expanded in [false, true] {
+            for direct in [false, true] {
+                let input = StageInput {
+                    call: Some(StageCall {
+                        channel: &channel,
+                        direct,
+                    }),
+                    call_bar_expanded: expanded,
+                    stage_only,
+                    popped_out: true,
+                };
+                assert_eq!(layout.stage_owner(input), Some(StageOwner::PoppedOut));
+            }
+        }
+    }
+    let no_call = StageInput {
+        call: None,
+        call_bar_expanded: true,
+        stage_only: false,
+        popped_out: true,
+    };
+    assert_eq!(layout.stage_owner(no_call), None);
 }

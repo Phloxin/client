@@ -254,8 +254,15 @@ fn a_text_files_events_reach_the_model_and_the_program(cx: &mut TestAppContext) 
 #[gpui::test]
 fn a_film_is_opened_by_the_program(cx: &mut TestAppContext) {
     let (_, _, cx) = page(file(7, "demo.mp4", "video/mp4"), cx);
-    click(cx, "attachment-open-with");
-    assert_eq!(calls(cx), ["open_with_system 100 /files/7"]);
+    if crate::views::media::file_player_available() {
+        assert!(shows(cx, "film-card-7"));
+        assert!(cx.update(|_, cx| {
+            crate::views::media::try_player(cx).is_none_or(|p| p.read(cx).active_key().is_none())
+        }));
+    } else {
+        click(cx, "attachment-open-with");
+        assert_eq!(calls(cx), ["open_with_system 100 /files/7"]);
+    }
 }
 
 #[gpui::test]

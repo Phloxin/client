@@ -330,6 +330,10 @@ impl SidebarView {
                     )
                     .child(
                         Avatar::new(ban.name.clone())
+                            .id(gpui::SharedString::from(format!(
+                                "ban-filter-avatar-{}",
+                                ban.client.as_str()
+                            )))
                             .image(picture)
                             .size(AvatarSize::Xs)
                             .presence(Some(UiPresence::Offline)),

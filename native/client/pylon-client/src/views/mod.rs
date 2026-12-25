@@ -22,6 +22,7 @@ pub mod emoji_popover;
 pub mod files_tab;
 pub mod header;
 pub mod incoming;
+pub mod media;
 pub mod member_menu;
 pub mod menus;
 pub mod message_row;

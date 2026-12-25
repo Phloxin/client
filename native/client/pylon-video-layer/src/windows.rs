@@ -39,7 +39,7 @@ use pylon_media::{
         present::{DisplaySample, PresentationFeedback, PresentationFlags, PresentedFrame},
     },
 };
-use pylon_video_output::BufferKey;
+use pylon_video_output::{BufferKey, Rect};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use windows::{
     Win32::{
@@ -82,8 +82,10 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
                     DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020,
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
                     DXGI_FORMAT_R8G8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
                 },
@@ -104,11 +106,14 @@ use windows::{
 use windows_numerics::Matrix3x2;
 
 use crate::{
-    Due, FaultInjection, NewestPictures, PerTile, PlatformLayer, PresentTier, TileId,
-    TilePlacement, TileView, Unshown, VideoLayerConfig, VideoLayerError, VideoLayerStats,
-    ViewCache,
+    Due, DxgiPresentRing, FaultInjection, NewestPictures, PerTile, PlatformLayer, PresentTier,
+    TileId, TilePlacement, TileView, Unshown, VideoLayerConfig, VideoLayerError, VideoLayerStats,
+    ViewCache, bind_bijection,
     color::{ColorMatrix, ColorRange, ResolvedColor, resolve_color, yuv_to_rgb_rows},
     dcomp_placement::{PlaceAction, Tiles, Visual, VisualUpdate},
+    layout::{Nv12CopyLayout, hlsl_uv_params, nv12_copy_layout},
+    recovery::{ExitSignal, SHUTDOWN_JOIN_TIMEOUT, shutdown_and_release},
+    should_retry_after_vpiv_fallback,
     stats::AtomicStats,
 };
 
@@ -175,6 +180,8 @@ impl Drop for SurfaceHandle {
 #[derive(Clone, Copy)]
 struct HlslParams {
     uv_rect: [f32; 4],
+    y_clamp: [f32; 4],
+    uv_clamp: [f32; 4],
     row_r: [f32; 4],
     row_g: [f32; 4],
     row_b: [f32; 4],
@@ -353,7 +360,7 @@ unsafe impl Sync for Shared {}
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.release_composition();
+        self.release_composition(true);
     }
 }
 
@@ -371,7 +378,11 @@ impl Shared {
     /// drop root and target, commit and release `IDCompositionDevice` (freeing the HWND's
     /// lower-slot target so recovery `CreateTargetForHwnd(hwnd, false)` succeeds), then
     /// close the composition surface handles the presentation thread left at its end.
-    fn release_composition(&mut self) {
+    ///
+    /// When `clean` is false (the worker thread did not exit before the shutdown timeout),
+    /// skips `WaitForCommitCompletion()` and leaks queued surface handles so a wedged thread
+    /// can never see a handle closed out from under it.
+    fn release_composition(&mut self, clean: bool) {
         self.tiles.remove_all();
         if let Some(target) = &self.target {
             // SAFETY: detach root from target before releasing target.
@@ -386,11 +397,19 @@ impl Shared {
             // SAFETY: flush target detachment and release the dcomp device before CloseHandle.
             unsafe {
                 let _ = dcomp.Commit();
-                let _ = dcomp.WaitForCommitCompletion();
+                if clean {
+                    let _ = dcomp.WaitForCommitCompletion();
+                }
             }
             drop(dcomp);
         }
-        self.handles_to_close.clear();
+        if clean {
+            self.handles_to_close.clear();
+        } else {
+            for handle in self.handles_to_close.drain(..) {
+                std::mem::forget(handle);
+            }
+        }
     }
 
     fn view(&self, sink: SinkId) -> TileView {
@@ -418,6 +437,16 @@ impl Shared {
         Ok(())
     }
 
+    fn bind_sink(&mut self, tile: TileId, sink: SinkId) {
+        let _ = self.ensure_tile(tile);
+        if let Some(old_tile) =
+            bind_bijection(&mut self.tile_to_sink, &mut self.sink_to_tile, tile, sink)
+            && let Some(t) = self.tiles.get_mut(old_tile)
+        {
+            t.state.on_sink_moved_away(sink);
+        }
+    }
+
     fn remove_tile(&mut self, tile: TileId) {
         if let Some(sink) = self.tile_to_sink.remove(&tile)
             && self.sink_to_tile.get(&sink) == Some(&tile)
@@ -426,6 +455,27 @@ impl Shared {
         }
         if self.tiles.remove(tile, Instant::now()) {
             self.commit();
+        }
+    }
+
+    /// Reorders all live tile visuals on `root` by ascending `z_order` while keeping them above
+    /// `tree.left` (the cover container) and beneath GPUI's topmost target.
+    fn restack_tiles(&mut self) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let ordered = self.tiles.z_order_list();
+        let mut prev: IDCompositionVisual = tree.left.clone();
+        for id in ordered {
+            let Some(t) = self.tiles.get(id) else {
+                continue;
+            };
+            // SAFETY: COM calls on our own DirectComposition visuals.
+            unsafe {
+                let _ = tree.root.RemoveVisual(&t.visual.visual);
+                let _ = tree.root.AddVisual(&t.visual.visual, true, &prev);
+            }
+            prev = t.visual.visual.clone();
         }
     }
 }
@@ -503,7 +553,7 @@ pub(crate) struct WindowsVideoLayer {
     adapter: DecodeAdapter,
     tx: Sender<Msg>,
     shutdown_called: AtomicBool,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: Mutex<Option<(JoinHandle<()>, Receiver<()>)>>,
 }
 
 impl WindowsVideoLayer {
@@ -630,10 +680,13 @@ impl WindowsVideoLayer {
         let thread_fb = feedback.clone();
         let thread_recovery = recovery_reason.clone();
         let hwnd_raw = hwnd.0 as isize;
+        let (exit_signal, exit_rx) = ExitSignal::new();
 
         let thread = std::thread::Builder::new()
             .name("pylon-video-dcomp".into())
             .spawn(move || {
+                // Keep exit signal outside catch_unwind so shutdown is notified even on panic.
+                let _exit_signal = exit_signal;
                 let loop_stats = thread_stats.clone();
                 let loop_recovery = thread_recovery.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -668,7 +721,7 @@ impl WindowsVideoLayer {
             adapter,
             tx,
             shutdown_called: AtomicBool::new(false),
-            thread: Mutex::new(Some(thread)),
+            thread: Mutex::new(Some((thread, exit_rx))),
         }))
     }
 }
@@ -676,11 +729,7 @@ impl WindowsVideoLayer {
 impl PlatformLayer for WindowsVideoLayer {
     fn bind_sink(&self, tile: TileId, sink: SinkId) {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.ensure_tile(tile);
-        if let Some(old_sink) = s.tile_to_sink.insert(tile, sink) {
-            s.sink_to_tile.remove(&old_sink);
-        }
-        s.sink_to_tile.insert(sink, tile);
+        s.bind_sink(tile, sink);
         drop(s);
         // Its newest picture may have come before its tile.
         let _ = self.tx.send(Msg::TilesChanged);
@@ -716,7 +765,12 @@ impl PlatformLayer for WindowsVideoLayer {
                     None => Ok(()),
                 };
                 match applied {
-                    Ok(()) => s.commit(),
+                    Ok(()) => {
+                        if result.z_changed {
+                            s.restack_tiles();
+                        }
+                        s.commit();
+                    }
                     Err(err) => {
                         self.stats
                             .set_last_error(format!("tile visual update failed: {err}"));
@@ -745,6 +799,9 @@ impl PlatformLayer for WindowsVideoLayer {
         if let Some(err) = changes.error {
             self.stats
                 .set_last_error(format!("deferred tile visual update failed: {err}"));
+        }
+        if changes.z_changed {
+            s.restack_tiles();
         }
         if changes.any {
             s.commit();
@@ -826,6 +883,10 @@ impl PlatformLayer for WindowsVideoLayer {
         SurfaceLayout::DriverDefault
     }
 
+    fn record_recovered(&self) {
+        self.stats.record_recovered();
+    }
+
     fn stats(&self) -> VideoLayerStats {
         self.stats.snapshot()
     }
@@ -835,13 +896,19 @@ impl PlatformLayer for WindowsVideoLayer {
             return;
         }
         let _ = self.tx.send(Msg::Shutdown);
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+        let worker = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (clean, ()) = shutdown_and_release(worker, SHUTDOWN_JOIN_TIMEOUT, |clean| {
+            self.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release_composition(clean);
+        });
+        if !clean {
+            tracing::warn!(
+                timeout_ms = SHUTDOWN_JOIN_TIMEOUT.as_millis() as u64,
+                "pylon-video-dcomp did not exit before shutdown timeout; detached thread and released composition target without waiting for commit completion"
+            );
         }
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release_composition();
     }
 }
 
@@ -928,14 +995,26 @@ enum ChainBackend {
 struct Nv12Views {
     y: ID3D11ShaderResourceView,
     uv: ID3D11ShaderResourceView,
+    tex_size: (u32, u32),
     is_array: bool,
 }
 
-/// The textures a tile's pictures in memory go through to the GPU, one after the other.
+/// The textures a tile's pictures in memory (or GPU surfaces missing `SHADER_RESOURCE`) go
+/// through to the GPU. Staging textures are double-buffered to avoid CPU-GPU `Map` stalls.
 struct UploadTextures {
     size: (u32, u32),
-    staging: ID3D11Texture2D,
+    staging: Option<[ID3D11Texture2D; 2]>,
+    staging_idx: usize,
     texture: ID3D11Texture2D,
+}
+
+/// Zeroes `surface_id` for array-texture SRV cache keys so one 2-SRV entry covers all slices.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn srv_cache_key(mut key: BufferKey, is_array: bool) -> BufferKey {
+    if is_array {
+        key.surface_id = 0;
+    }
+    key
 }
 
 /// In place of a decoder's texture, the chain's own `UploadTextures`: no pool has generation 0.
@@ -953,7 +1032,7 @@ struct TileChain {
     tier: PresentTier,
     backend: ChainBackend,
     upload: Option<UploadTextures>,
-    last_stat_present_count: u32,
+    present_ring: DxgiPresentRing,
     last_stat_refresh_count: u32,
     last_stat_sync_qpc: i64,
 }
@@ -971,15 +1050,24 @@ impl TileChain {
             tier,
             backend,
             upload: None,
-            last_stat_present_count: 0,
+            present_ring: DxgiPresentRing::new(),
             last_stat_refresh_count: 0,
             last_stat_sync_qpc: 0,
         }
     }
 
-    /// Whether it can show pictures of `size` in `color`.
-    fn fits(&self, size: (u32, u32), color: ResolvedColor) -> bool {
-        self.size == size
+    /// Whether this chain can show `nv12_layout` (Tier 1) or `vis_size` (Tiers 2/3) in `color`.
+    fn fits(
+        &self,
+        nv12_layout: &Nv12CopyLayout,
+        vis_size: (u32, u32),
+        color: ResolvedColor,
+    ) -> bool {
+        let expected_size = match &self.backend {
+            ChainBackend::Tier1Nv12 { .. } => nv12_layout.chain_size,
+            ChainBackend::Tier2BgraVp { .. } | ChainBackend::Tier3BgraHlsl { .. } => vis_size,
+        };
+        self.size == expected_size
             && match &self.backend {
                 ChainBackend::Tier1Nv12 { color: own, .. }
                 | ChainBackend::Tier2BgraVp { color: own, .. } => *own == color,
@@ -1035,48 +1123,59 @@ fn run_dcomp_loop(
 
         let mut first = None;
         if next_due(&mut pictures).is_none() {
-            let wait = if retry_soon {
-                KEPT_PICTURE_RETRY
+            let idle = chains.is_empty()
+                && next_overdue.is_none()
+                && !retry_soon
+                && lock_busy_since.is_none();
+            if idle {
+                match rx.recv() {
+                    Ok(msg) => first = Some(msg),
+                    Err(_) => break,
+                }
             } else {
-                MOST_SLEEP
-            };
-            let left = next_overdue.map(|at| at.saturating_duration_since(Instant::now()));
-            let wait = left.unwrap_or(wait).min(wait);
-            match rx.recv_timeout(wait) {
-                Ok(msg) => first = Some(msg),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) if retry_soon => retry_soon = false,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Probe the shared D3D11 context lock while tiles are active so an M20
-                    // lock hold triggers recovery after 500 ms even when the hung decoder
-                    // itself stops producing new frames.
-                    if lock_busy_since.is_some() || !chains.is_empty() {
-                        if dev
-                            .try_with_context(Duration::from_millis(15), |_| ())
-                            .is_some()
-                        {
-                            lock_busy_since = None;
-                        } else {
-                            let since = *lock_busy_since.get_or_insert_with(Instant::now);
-                            stats
-                                .frames_dropped_lock_busy
-                                .fetch_add(1, Ordering::Relaxed);
-                            if since.elapsed() >= Duration::from_millis(500) {
-                                dev.mark_stuck();
-                                set_recovery(
-                                    &recovery_reason,
-                                    &stats,
-                                    "D3D11 context lock busy >= 500 ms",
-                                );
-                                break;
+                let wait = if retry_soon {
+                    KEPT_PICTURE_RETRY
+                } else {
+                    MOST_SLEEP
+                };
+                let left = next_overdue.map(|at| at.saturating_duration_since(Instant::now()));
+                let wait = left.unwrap_or(wait).min(wait);
+                match rx.recv_timeout(wait) {
+                    Ok(msg) => first = Some(msg),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) if retry_soon => retry_soon = false,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // Probe the shared D3D11 context lock while tiles are active so an M20
+                        // lock hold triggers recovery after 500 ms even when the hung decoder
+                        // itself stops producing new frames.
+                        if lock_busy_since.is_some() || !chains.is_empty() {
+                            if dev
+                                .try_with_context(Duration::from_millis(15), |_| ())
+                                .is_some()
+                            {
+                                lock_busy_since = None;
+                            } else {
+                                let since = *lock_busy_since.get_or_insert_with(Instant::now);
+                                stats
+                                    .frames_dropped_lock_busy
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if since.elapsed() >= Duration::from_millis(500) {
+                                    dev.mark_stuck();
+                                    set_recovery(
+                                        &recovery_reason,
+                                        &stats,
+                                        "D3D11 context lock busy >= 500 ms",
+                                    );
+                                    break;
+                                }
                             }
                         }
+                        if dev.is_unusable() {
+                            set_recovery(&recovery_reason, &stats, "D3D11 device lost or stuck");
+                            break;
+                        }
+                        continue;
                     }
-                    if dev.is_unusable() {
-                        set_recovery(&recovery_reason, &stats, "D3D11 device lost or stuck");
-                        break;
-                    }
-                    continue;
                 }
             }
         }
@@ -1159,20 +1258,28 @@ fn run_dcomp_loop(
 
         let (coded_w, coded_h) = frame.picture.surface.size();
         let vis = frame.picture.visible;
-        if coded_w == 0 || coded_h == 0 || vis.width == 0 || vis.height == 0 {
+        let Some(nv12_layout) = nv12_copy_layout(vis, coded_w, coded_h) else {
             stats.frames_failed.fetch_add(1, Ordering::Relaxed);
             pictures.finish(sink);
             continue;
-        }
-        let out_size = ((coded_w + 1) & !1, (coded_h + 1) & !1);
-        let color = resolve_color(frame.picture.color, coded_h);
+        };
+        let vis_clamped = Rect {
+            x: vis.x,
+            y: vis.y,
+            width: nv12_layout.visible_in_chain.width,
+            height: nv12_layout.visible_in_chain.height,
+        };
+        let vis_size = (vis_clamped.width, vis_clamped.height);
+        let color = resolve_color(frame.picture.color, coded_w, coded_h);
 
         // If size, tier or colour changed, a new swap chain is made, the picture rendered into it,
         // and the visual's content swapped; the old one stays below it for a while, as the new one
         // is empty until the GPU is done.
         let current = content
             .and_then(|content| chains.get_mut(content))
-            .filter(|c| c.fits(out_size, color) && forced_tier.is_none_or(|ft| ft == c.tier));
+            .filter(|c| {
+                c.fits(&nv12_layout, vis_size, color) && forced_tier.is_none_or(|ft| ft == c.tier)
+            });
         let mut new_chain = None;
         let is_new = current.is_none();
         let chain = match current {
@@ -1191,7 +1298,9 @@ fn run_dcomp_loop(
                     factory_media.as_ref(),
                     video_dev.as_ref(),
                     hlsl.as_ref(),
-                    out_size,
+                    (coded_w, coded_h),
+                    &nv12_layout,
+                    vis_size,
                     color,
                     forced_tier,
                     &mut tier1_disabled,
@@ -1218,13 +1327,27 @@ fn run_dcomp_loop(
             }
         };
 
+        let visible_in_chain = match &chain.backend {
+            ChainBackend::Tier1Nv12 { .. } => nv12_layout.visible_in_chain,
+            ChainBackend::Tier2BgraVp { .. } | ChainBackend::Tier3BgraHlsl { .. } => Rect {
+                x: 0,
+                y: 0,
+                width: vis_clamped.width,
+                height: vis_clamped.height,
+            },
+        };
+        let chain_size = chain.size;
+
         let outcome = render_and_present(
             &dev,
             chain,
             frame,
+            &nv12_layout,
+            vis_clamped,
             video_dev.as_ref(),
             hlsl.as_ref(),
             color,
+            forced_tier,
             &mut lock_busy_since,
             &stats,
             &mut tier2_disabled,
@@ -1234,7 +1357,13 @@ fn run_dcomp_loop(
             stats.count_shown(kept);
             // A kept picture's time to its display is mostly the time its tile was hidden.
             if let Some(handout) = handout {
-                report_dxgi_feedback(chain, hwnd, sink, frame.frame, handout, qpc_freq, &feedback);
+                // SAFETY: queries the present count just submitted on our own swap chain.
+                if let Ok(present_count) = unsafe { chain.swap.GetLastPresentCount() } {
+                    chain
+                        .present_ring
+                        .record(present_count, frame.frame, handout);
+                }
+                report_dxgi_feedback(chain, hwnd, sink, qpc_freq, &feedback);
             }
         }
         match outcome {
@@ -1255,13 +1384,20 @@ fn run_dcomp_loop(
                         ChainBackend::Tier1Nv12 { dcomp_surface, .. } => dcomp_surface.cast(),
                         _ => chain.swap.cast::<IUnknown>(),
                     };
-                    s.tiles.content_changes(tile_id, Instant::now());
+                    s.tiles.content_changes_with_size(
+                        tile_id,
+                        chain_size,
+                        visible_in_chain,
+                        Instant::now(),
+                    );
                     let number = bound.unwrap_or_else(|| s.tiles.new_content());
                     if let Some(t) = s.tiles.get_mut(tile_id)
                         && surface.and_then(|s| t.visual.set_content(s)).is_ok()
                     {
                         t.content = Some(number);
-                        if let Some(update) = t.state.on_content_bound(sink, out_size, vis) {
+                        if let Some(update) =
+                            t.state.on_content_bound(sink, chain_size, visible_in_chain)
+                        {
                             let _ = t.visual.apply(update);
                         }
                     }
@@ -1270,13 +1406,17 @@ fn run_dcomp_loop(
                         chains.insert(number, new_chain);
                     }
                     drop_unseen_chains(&s, &mut chains);
-                } else if let Some(t) = s.tiles.get_mut(tile_id)
-                    && let Some(maybe_update) = t.state.on_picture(sink, vis)
-                {
-                    if let Some(update) = maybe_update {
-                        let _ = t.visual.apply(update);
+                } else {
+                    s.tiles
+                        .cover_if_picture_shrinks(tile_id, visible_in_chain, Instant::now());
+                    if let Some(t) = s.tiles.get_mut(tile_id)
+                        && let Some(maybe_update) = t.state.on_picture(sink, visible_in_chain)
+                    {
+                        if let Some(update) = maybe_update {
+                            let _ = t.visual.apply(update);
+                        }
+                        s.commit();
                     }
-                    s.commit();
                 }
             }
             PresentOutcome::Busy | PresentOutcome::LockTimeout { .. } => {
@@ -1385,7 +1525,9 @@ fn create_tile_chain(
     factory_media: Option<&IDXGIFactoryMedia>,
     video_dev: Option<&ID3D11VideoDevice>,
     hlsl: Option<&HlslResources>,
-    size: (u32, u32),
+    coded_size: (u32, u32),
+    nv12_layout: &Nv12CopyLayout,
+    vis_size: (u32, u32),
     color: ResolvedColor,
     forced_tier: Option<PresentTier>,
     tier1_disabled: &mut bool,
@@ -1398,7 +1540,7 @@ fn create_tile_chain(
         None => !*tier1_disabled,
     };
     if try_tier1 && let Some(fm) = factory_media {
-        match create_tier1_chain(device, dcomp, fm, size, color, stats) {
+        match create_tier1_chain(device, dcomp, fm, nv12_layout.chain_size, color, stats) {
             Ok(chain) => return Ok(chain),
             Err(err) => {
                 tracing::warn!(%err, "Tier 1 NV12 composition surface unavailable; falling back to Tier 2");
@@ -1413,7 +1555,7 @@ fn create_tile_chain(
         _ => !*tier2_disabled,
     };
     if try_tier2 && let Some(vdev) = video_dev {
-        match create_tier2_chain(device, factory2, vdev, size, color) {
+        match create_tier2_chain(device, factory2, vdev, coded_size, vis_size, color) {
             Ok(chain) => return Ok(chain),
             Err(err) => {
                 tracing::warn!(%err, "Tier 2 BGRA VideoProcessor unavailable; falling back to Tier 3 HLSL");
@@ -1423,7 +1565,7 @@ fn create_tile_chain(
     }
 
     if hlsl.is_some() {
-        return create_tier3_chain(device, factory2, size);
+        return create_tier3_chain(device, factory2, vis_size);
     }
     Err("no Windows presentation tier available".into())
 }
@@ -1490,10 +1632,11 @@ fn create_tier2_chain(
     device: &ID3D11Device,
     factory2: &IDXGIFactory2,
     video_dev: &ID3D11VideoDevice,
-    size: (u32, u32),
+    input_size: (u32, u32),
+    output_size: (u32, u32),
     color: ResolvedColor,
 ) -> Result<TileChain, String> {
-    let desc = bgra_swap_desc(size);
+    let desc = bgra_swap_desc(output_size);
     // SAFETY: COM calls on owned objects.
     unsafe {
         let swap = factory2
@@ -1506,11 +1649,11 @@ fn create_tier2_chain(
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
-            InputWidth: size.0,
-            InputHeight: size.1,
+            InputWidth: input_size.0,
+            InputHeight: input_size.1,
             OutputFrameRate: rate,
-            OutputWidth: size.0,
-            OutputHeight: size.1,
+            OutputWidth: output_size.0,
+            OutputHeight: output_size.1,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         let enumerator = video_dev
@@ -1528,7 +1671,7 @@ fn create_tier2_chain(
         };
         Ok(TileChain::new(
             swap,
-            size,
+            output_size,
             PresentTier::WindowsTier2BgraVp,
             backend,
         ))
@@ -1589,9 +1732,12 @@ fn render_and_present(
     dev: &PresentDevice,
     chain: &mut TileChain,
     frame: &PresentedFrame,
+    nv12_layout: &Nv12CopyLayout,
+    vis: Rect,
     video_dev: Option<&ID3D11VideoDevice>,
     hlsl: Option<&HlslResources>,
     color: ResolvedColor,
+    forced_tier: Option<PresentTier>,
     lock_busy_since: &mut Option<Instant>,
     stats: &AtomicStats,
     tier2_disabled: &mut bool,
@@ -1612,11 +1758,12 @@ fn render_and_present(
             // The source: the decoder's surface on this device, or the chain's own texture that a
             // picture in memory (degraded software mode) is uploaded into.
             let (src_tex, src_slice, src_key) = if let Some((tex, slice, _)) = d3d_src {
-                (tex, slice, picture.surface.buffer_key())
+                (tex.clone(), slice, picture.surface.buffer_key())
             } else if let Some(planes) = cpu_src {
                 let size = (coded_w, coded_h);
                 let tex =
-                    upload_cpu_nv12(dev.device(), ctx, &mut chain.upload, size, planes, stats)?;
+                    upload_cpu_nv12(dev.device(), ctx, &mut chain.upload, size, planes, stats)?
+                        .clone();
                 (tex, 0, UPLOADED)
             } else {
                 return Err("frame has neither D3D11 texture nor CPU planes".into());
@@ -1626,11 +1773,11 @@ fn render_and_present(
                 ChainBackend::Tier1Nv12 { .. } => {
                     let back = back_buffer()?;
                     let src_box = D3D11_BOX {
-                        left: 0,
-                        top: 0,
+                        left: nv12_layout.src_left,
+                        top: nv12_layout.src_top,
                         front: 0,
-                        right: chain.size.0.min(coded_w),
-                        bottom: chain.size.1.min(coded_h),
+                        right: nv12_layout.src_right,
+                        bottom: nv12_layout.src_bottom,
                         back: 1,
                     };
                     ctx.CopySubresourceRegion(
@@ -1639,7 +1786,7 @@ fn render_and_present(
                         0,
                         0,
                         0,
-                        src_tex,
+                        &src_tex,
                         src_slice,
                         Some(&src_box),
                     );
@@ -1673,17 +1820,24 @@ fn render_and_present(
                         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                     );
                     let src_rect = RECT {
+                        left: vis.x as i32,
+                        top: vis.y as i32,
+                        right: vis.x.saturating_add(vis.width) as i32,
+                        bottom: vis.y.saturating_add(vis.height) as i32,
+                    };
+                    let dst_rect = RECT {
                         left: 0,
                         top: 0,
-                        right: coded_w as i32,
-                        bottom: coded_h as i32,
+                        right: chain.size.0 as i32,
+                        bottom: chain.size.1 as i32,
                     };
                     vctx.VideoProcessorSetStreamSourceRect(processor, 0, true, Some(&src_rect));
+                    vctx.VideoProcessorSetStreamDestRect(processor, 0, true, Some(&dst_rect));
 
                     let in_view = inputs
                         .of_picture(src_key, || {
                             stats.views_created.fetch_add(1, Ordering::Relaxed);
-                            vp_input_view(vdev, enumerator, src_tex, src_slice)
+                            vp_input_view(vdev, enumerator, &src_tex, src_slice)
                         })
                         .map_err(|e| format!("VPIV_FALLBACK:{e}"))?
                         .clone();
@@ -1706,9 +1860,29 @@ fn render_and_present(
                 }
                 ChainBackend::Tier3BgraHlsl { inputs, output } => {
                     let hlsl = hlsl.ok_or_else(|| "missing HLSL resources".to_string())?;
-                    let views = inputs.of_picture(src_key, || {
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    src_tex.GetDesc(&mut src_desc);
+                    let has_srv = (src_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
+                    let (srv_tex, srv_slice, cache_key) = if has_srv {
+                        (
+                            &src_tex,
+                            src_slice,
+                            srv_cache_key(src_key, src_desc.ArraySize > 1),
+                        )
+                    } else {
+                        let copy_size = (src_desc.Width, src_desc.Height);
+                        let copied = ensure_srv_copy_texture(
+                            dev.device(),
+                            &mut chain.upload,
+                            copy_size,
+                            stats,
+                        )?;
+                        ctx.CopySubresourceRegion(copied, 0, 0, 0, 0, &src_tex, src_slice, None);
+                        (copied, 0, UPLOADED)
+                    };
+                    let views = inputs.of_picture(cache_key, || {
                         stats.views_created.fetch_add(1, Ordering::Relaxed);
-                        nv12_views(dev.device(), src_tex)
+                        nv12_views(dev.device(), srv_tex)
                     })?;
                     let target = match output {
                         Some(view) => &*view,
@@ -1717,7 +1891,7 @@ fn render_and_present(
                             &*output.insert(render_target_view(dev.device(), &back_buffer()?)?)
                         }
                     };
-                    draw_hlsl_nv12(ctx, hlsl, views, src_slice, target, chain.size, color)
+                    draw_hlsl_nv12(ctx, hlsl, views, srv_slice, target, chain.size, vis, color)
                 }
             }
         }
@@ -1732,7 +1906,9 @@ fn render_and_present(
     *lock_busy_since = None;
 
     if let Err(err) = render_res {
-        if err.starts_with("VPIV_FALLBACK:") && hlsl.is_some() {
+        if err.starts_with("VPIV_FALLBACK:")
+            && should_retry_after_vpiv_fallback(hlsl.is_some(), forced_tier)
+        {
             *tier2_disabled = true;
             return PresentOutcome::RetryNextTier;
         }
@@ -1788,8 +1964,29 @@ fn nv12_texture(
     texture.ok_or_else(|| windows::core::Error::from(E_FAIL))
 }
 
-/// Uploads a picture in memory into the chain's texture, over the one before: the copy of that one
-/// into its back buffer comes first on the context.
+fn ensure_srv_copy_texture<'a>(
+    device: &ID3D11Device,
+    upload: &'a mut Option<UploadTextures>,
+    size: (u32, u32),
+    stats: &AtomicStats,
+) -> Result<&'a ID3D11Texture2D, String> {
+    if upload.as_ref().is_none_or(|u| u.size != size) {
+        stats.views_created.fetch_add(1, Ordering::Relaxed);
+        let bind_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        let texture = nv12_texture(device, size, D3D11_USAGE_DEFAULT, bind_flags, 0)
+            .map_err(|e| format!("srv copy NV12 tex: {e}"))?;
+        *upload = Some(UploadTextures {
+            size,
+            staging: None,
+            staging_idx: 0,
+            texture,
+        });
+    }
+    Ok(&upload.as_ref().ok_or("no upload texture")?.texture)
+}
+
+/// Uploads a picture in memory into the chain's texture using double-buffered staging textures to
+/// avoid CPU-GPU `Map` stalls.
 fn upload_cpu_nv12<'a>(
     device: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
@@ -1798,30 +1995,43 @@ fn upload_cpu_nv12<'a>(
     planes: Nv12PlanesRef<'_>,
     stats: &AtomicStats,
 ) -> Result<&'a ID3D11Texture2D, String> {
-    // A tile's chain is made for one picture size, so this happens once.
-    if upload.as_ref().is_none_or(|u| u.size != size) {
+    let needs_staging = upload
+        .as_ref()
+        .is_none_or(|u| u.size != size || u.staging.is_none());
+    if needs_staging {
         stats.views_created.fetch_add(1, Ordering::Relaxed);
-        let staging = nv12_texture(
-            device,
-            size,
-            D3D11_USAGE_STAGING,
-            0,
-            D3D11_CPU_ACCESS_WRITE.0 as u32,
-        )
-        .map_err(|e| format!("staging NV12: {e}"))?;
-        // Bound as a shader resource so that every tier accepts it.
-        let bind_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-        let texture = nv12_texture(device, size, D3D11_USAGE_DEFAULT, bind_flags, 0)
-            .map_err(|e| format!("upload NV12 tex: {e}"))?;
-        *upload = Some(UploadTextures {
-            size,
-            staging,
-            texture,
-        });
+        let make_staging = || {
+            nv12_texture(
+                device,
+                size,
+                D3D11_USAGE_STAGING,
+                0,
+                D3D11_CPU_ACCESS_WRITE.0 as u32,
+            )
+            .map_err(|e| format!("staging NV12: {e}"))
+        };
+        let staging = [make_staging()?, make_staging()?];
+        if let Some(u) = upload.as_mut().filter(|u| u.size == size) {
+            u.staging = Some(staging);
+            u.staging_idx = 0;
+        } else {
+            // Bound as a shader resource so that every tier accepts it.
+            let bind_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            let texture = nv12_texture(device, size, D3D11_USAGE_DEFAULT, bind_flags, 0)
+                .map_err(|e| format!("upload NV12 tex: {e}"))?;
+            *upload = Some(UploadTextures {
+                size,
+                staging: Some(staging),
+                staging_idx: 0,
+                texture,
+            });
+        }
     }
-    let UploadTextures {
-        staging, texture, ..
-    } = upload.as_ref().ok_or("no upload texture")?;
+    let state = upload.as_mut().ok_or("no upload texture")?;
+    let stagings = state.staging.as_ref().ok_or("no staging textures")?;
+    let staging = &stagings[state.staging_idx];
+    state.staging_idx = (state.staging_idx + 1) % stagings.len();
+    let texture = &state.texture;
     let (w, h) = (size.0 as usize, size.1 as usize);
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: our own staging texture, on the context whose lock is held.
@@ -1942,10 +2152,12 @@ fn nv12_views(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Nv12Vi
     Ok(Nv12Views {
         y: view("Y", DXGI_FORMAT_R8_UNORM)?,
         uv: view("UV", DXGI_FORMAT_R8G8_UNORM)?,
+        tex_size: (src_desc.Width, src_desc.Height),
         is_array,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_hlsl_nv12(
     ctx: &ID3D11DeviceContext,
     hlsl: &HlslResources,
@@ -1953,15 +2165,24 @@ unsafe fn draw_hlsl_nv12(
     src_slice: u32,
     target: &ID3D11RenderTargetView,
     out_size: (u32, u32),
+    vis: Rect,
     color: ResolvedColor,
 ) -> Result<(), String> {
+    let uv_params = hlsl_uv_params(vis, views.tex_size).ok_or_else(|| {
+        format!(
+            "invalid visible rect {vis:?} for NV12 texture {:?}",
+            views.tex_size
+        )
+    })?;
     let rows = yuv_to_rgb_rows(color);
     let params = HlslParams {
-        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        uv_rect: uv_params.uv_rect,
+        y_clamp: uv_params.y_clamp,
+        uv_clamp: uv_params.uv_clamp,
         row_r: rows[0],
         row_g: rows[1],
         row_b: rows[2],
-        slice_info: [src_slice as f32, 0.0, 0.0, 0.0],
+        slice_info: [src_slice as f32, uv_params.chroma_shift_x, 0.0, 0.0],
     };
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe {
@@ -2006,8 +2227,6 @@ fn report_dxgi_feedback(
     chain: &mut TileChain,
     hwnd: HWND,
     sink: SinkId,
-    frame: u64,
-    handout: Instant,
     qpc_freq: i64,
     feedback: &Mutex<Option<Arc<dyn PresentationFeedback>>>,
 ) {
@@ -2020,7 +2239,7 @@ fn report_dxgi_feedback(
     if unsafe { chain.swap.GetFrameStatistics(&mut st) }.is_err() {
         return;
     }
-    if st.PresentCount == 0 || st.PresentCount == chain.last_stat_present_count {
+    if st.PresentCount == 0 || st.PresentCount <= chain.present_ring.last_stat_present_count() {
         return;
     }
     let refresh_period = if chain.last_stat_sync_qpc > 0
@@ -2039,15 +2258,17 @@ fn report_dxgi_feedback(
     } else {
         dwm_refresh_period(hwnd, qpc_freq)
     };
-    chain.last_stat_present_count = st.PresentCount;
     chain.last_stat_refresh_count = st.PresentRefreshCount;
     chain.last_stat_sync_qpc = st.SyncQPCTime;
 
     let presented = instant_from_qpc(st.SyncQPCTime, qpc_freq);
+    let Some(entry) = chain.present_ring.match_retired(st.PresentCount, presented) else {
+        return;
+    };
     fb.report(DisplaySample {
         sink,
-        frame,
-        handout,
+        frame: entry.frame,
+        handout: entry.handout,
         presented,
         refresh_period,
         discarded: false,
@@ -2116,6 +2337,8 @@ pub(crate) fn dxgi_ycbcr_color_space(color: ResolvedColor) -> DXGI_COLOR_SPACE_T
         (ColorMatrix::Bt709, ColorRange::Full) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
         (ColorMatrix::Bt601, ColorRange::Limited) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
         (ColorMatrix::Bt601, ColorRange::Full) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+        (ColorMatrix::Bt2020, ColorRange::Limited) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020,
+        (ColorMatrix::Bt2020, ColorRange::Full) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020,
     }
 }
 
@@ -2289,7 +2512,7 @@ mod tests {
     };
 
     #[test]
-    fn dxgi_color_space_mapping_covers_bt709_and_bt601_ranges() {
+    fn dxgi_color_space_mapping_covers_bt709_bt601_and_bt2020_ranges() {
         assert_eq!(
             dxgi_ycbcr_color_space(ResolvedColor {
                 matrix: ColorMatrix::Bt709,
@@ -2318,6 +2541,46 @@ mod tests {
             }),
             DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
         );
+        assert_eq!(
+            dxgi_ycbcr_color_space(ResolvedColor {
+                matrix: ColorMatrix::Bt2020,
+                range: ColorRange::Limited,
+            }),
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020
+        );
+        assert_eq!(
+            dxgi_ycbcr_color_space(ResolvedColor {
+                matrix: ColorMatrix::Bt2020,
+                range: ColorRange::Full,
+            }),
+            DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020
+        );
+    }
+
+    #[test]
+    fn srv_cache_key_deduplicates_array_slices_and_preserves_non_array() {
+        let base = BufferKey {
+            pool_generation: 3,
+            surface_id: 17,
+            coded_width: 1920,
+            coded_height: 1080,
+        };
+        assert_eq!(srv_cache_key(base, false), base);
+        assert_eq!(
+            srv_cache_key(base, true),
+            BufferKey {
+                pool_generation: 3,
+                surface_id: 0,
+                coded_width: 1920,
+                coded_height: 1080,
+            }
+        );
+    }
+
+    #[test]
+    fn hlsl_params_matches_cbuffer_16_byte_alignment() {
+        assert_eq!(std::mem::size_of::<HlslParams>(), 7 * 16);
+        assert_eq!(std::mem::size_of::<HlslParams>() % 16, 0);
     }
 
     #[test]

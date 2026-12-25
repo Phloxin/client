@@ -41,6 +41,8 @@ const ITEMS: [(TabMenuItem, &str); 9] = [
 ];
 
 const DETAILS: &str = "channel-details";
+const POP_OUT: &str = "pop-out";
+const DOCK_BACK: &str = "dock-back";
 
 /// The server channel whose details the menu of this tab offers: none on the tab of the details, and
 /// none before the roles are here, with which comes what is set on it.
@@ -66,6 +68,19 @@ fn entries(m: &ClientModel, open: &OpenMenu, cx: &App) -> Option<Vec<MenuEntry>>
             if m.is_dm_channel(channel))
     });
     let mut entries = Vec::new();
+    let is_streams = m
+        .chat
+        .layout
+        .tab(*tab)
+        .is_some_and(|tab| matches!(tab.content, Content::Streams(_)));
+    if is_streams && m.in_call() {
+        if m.ui.popped_out {
+            entries.push(item(DOCK_BACK, "Dock Back", Icon::ArrowBackUp));
+        } else {
+            entries.push(item(POP_OUT, "Pop Out", Icon::ExternalLink));
+        }
+        entries.push(MenuEntry::Separator);
+    }
     if channel_of(m, *tab).is_some() {
         entries.push(item(DETAILS, "Channel Details", Icon::InfoCircle));
         entries.push(MenuEntry::Separator);
@@ -95,6 +110,14 @@ fn chosen(id: &str, of: &OpenMenu, app: &ViewApp, _: &mut Window, cx: &mut App) 
     let OpenMenu::Tab(tab) = of else {
         return;
     };
+    if id == POP_OUT {
+        app.act(Action::PopOutStage, cx);
+        return;
+    }
+    if id == DOCK_BACK {
+        app.act(Action::DockStage, cx);
+        return;
+    }
     if id == DETAILS {
         if let Some(channel) = app.read_model(cx, |m| channel_of(m, *tab).cloned()) {
             let details = Content::ChannelDetails(channel);

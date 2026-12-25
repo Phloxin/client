@@ -125,8 +125,36 @@ pub(crate) fn nvenc_options(codec: VideoCodec) -> Result<Vec<(&'static str, Stri
     ])
 }
 
-/// Looks up FFmpeg's `h264_nvenc` encoder and validates `codec`.
-pub(crate) fn check_encoder(codec: VideoCodec) -> Result<*const ff::AVCodec, Error> {
+pub(crate) fn probe_library_symbol(library: &CStr, symbol: &CStr) -> Result<(), String> {
+    // SAFETY: `library` and `symbol` are NUL-terminated C strings; the opened handle is closed
+    // before returning so probing never leaks a library handle.
+    unsafe {
+        let handle = libc::dlopen(library.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+        if handle.is_null() {
+            let text = libc::dlerror();
+            let reason = if text.is_null() { "no reason given".into() } else { CStr::from_ptr(text).to_string_lossy().into_owned() };
+            return Err(format!("{} could not be loaded: {reason}", library.to_string_lossy()));
+        }
+        let found = libc::dlsym(handle, symbol.as_ptr());
+        let ok = !found.is_null();
+        let _ = libc::dlclose(handle);
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("{} has no {}", library.to_string_lossy(), symbol.to_string_lossy()))
+        }
+    }
+}
+
+fn check_nvenc_library() -> Result<(), Error> {
+    static AVAILABLE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    AVAILABLE
+        .get_or_init(|| probe_library_symbol(c"libnvidia-encode.so.1", c"NvEncodeAPIGetMaxSupportedVersion"))
+        .clone()
+        .map_err(Error::Media)
+}
+
+fn check_ffmpeg_encoder(codec: VideoCodec) -> Result<*const ff::AVCodec, Error> {
     profile(codec)?;
     // SAFETY: a lookup by a terminated name.
     let encoder = unsafe { ff::avcodec_find_encoder_by_name(c"h264_nvenc".as_ptr()) };
@@ -136,9 +164,55 @@ pub(crate) fn check_encoder(codec: VideoCodec) -> Result<*const ff::AVCodec, Err
     Ok(encoder)
 }
 
+/// Looks up FFmpeg's `h264_nvenc` encoder, validates `codec`, and verifies `libnvidia-encode.so.1`
+/// loads and exposes `NvEncodeAPIGetMaxSupportedVersion`.
+pub(crate) fn check_encoder(codec: VideoCodec) -> Result<*const ff::AVCodec, Error> {
+    let encoder = check_ffmpeg_encoder(codec)?;
+    check_nvenc_library()?;
+    Ok(encoder)
+}
+
+/// Owned `Codec` freed on the shared NVIDIA freeing thread when `decode` is enabled so
+/// `cuCtxDestroy` never blocks concurrent in-process NVDEC sinks on the driver lock.
+struct OpenCodec {
+    #[cfg(feature = "decode")]
+    inner: super::nvdec::FreedElsewhere<SendCodec>,
+    #[cfg(not(feature = "decode"))]
+    inner: Codec,
+}
+
+#[cfg(feature = "decode")]
+struct SendCodec(Codec);
+
+// SAFETY: exclusively owned by `OpenCodec`, then moved to the single freeing thread.
+#[cfg(feature = "decode")]
+unsafe impl Send for SendCodec {}
+
+impl OpenCodec {
+    fn new(codec: Codec) -> OpenCodec {
+        OpenCodec {
+            #[cfg(feature = "decode")]
+            inner: super::nvdec::FreedElsewhere::new(SendCodec(codec), "h264_nvenc encoder", super::nvdec::freeing()),
+            #[cfg(not(feature = "decode"))]
+            inner: codec,
+        }
+    }
+
+    fn raw(&self) -> *mut ff::AVCodecContext {
+        #[cfg(feature = "decode")]
+        {
+            self.inner.0.0
+        }
+        #[cfg(not(feature = "decode"))]
+        {
+            self.inner.0
+        }
+    }
+}
+
 /// An open `h264_nvenc` encoder context at one output size.
 struct Open {
-    context: Codec,
+    context: OpenCodec,
     size: (u32, u32),
     bitrate: u64,
     divisor: u32,
@@ -182,7 +256,7 @@ impl NvencEncoder {
         }
         check_fps(config.fps)?;
         ffi::quiet_logs();
-        check_encoder(codec)?;
+        check_ffmpeg_encoder(codec)?;
         // SAFETY: plain allocation.
         let packet = ffi::Packet(unsafe { ff::av_packet_alloc() });
         if packet.0.is_null() {
@@ -297,7 +371,7 @@ impl NvencEncoder {
             tracing::info!(width = size.0, height = size.1, fps, divisor, bitrate, level = (*c).level, codec = self.codec.name(), "h264_nvenc open");
             context
         };
-        Ok(Open { context, size, bitrate, divisor, fresh: true })
+        Ok(Open { context: OpenCodec::new(context), size, bitrate, divisor, fresh: true })
     }
 
     /// Sends `picture` to the open `h264_nvenc` context (opening it lazily if needed) and receives
@@ -322,7 +396,7 @@ impl NvencEncoder {
         let frame = frame_of(picture)?;
         // SAFETY: frame and packet are owned by guards, the codec lives in self.
         unsafe {
-            let c = open.context.0;
+            let c = open.context.raw();
             if open.bitrate != bitrate {
                 (*c).bit_rate = bitrate as i64;
                 (*c).rc_max_rate = bitrate as i64;
@@ -423,7 +497,7 @@ impl FrameEncoder for NvencEncoder {
     }
 
     fn set_codec(&mut self, codec: VideoCodec) -> Result<(), Error> {
-        check_encoder(codec)?;
+        check_ffmpeg_encoder(codec)?;
         // Drop the running session first so the next frame (or kept frame) opens in the new profile.
         self.open = None;
         self.codec = codec;
@@ -543,6 +617,13 @@ fn enlarge(from: &I420, to: &mut I420) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvenc_library_probe_rejects_missing_library_or_symbol() {
+        assert!(probe_library_symbol(c"libnvidia-encode-does-not-exist.so.1", c"NvEncodeAPIGetMaxSupportedVersion").is_err());
+        assert!(probe_library_symbol(c"libc.so.6", c"NvEncodeAPIGetMaxSupportedVersion").is_err());
+        assert!(probe_library_symbol(c"libc.so.6", c"malloc").is_ok());
+    }
 
     fn config(width: u32, height: u32) -> EncoderConfig {
         EncoderConfig { width, height, fps: 60, start_bitrate: 8_000_000, filler: false }

@@ -12,9 +12,9 @@ use pylon_call_api::{ClientCommand, ClientEvent, Presence};
 use pylon_chat_api::{
     AdminAnswer, AdminAsk, Attachment, AttachmentKind, Bookmark, ChannelFileEntry, ChannelId,
     ChatCommand, ChatCore, ChatEvent, ChatEventSink, ClientId, Embed, Epoch, FileFilter, FileId,
-    Message, MessageId, MessageKind, Poll, PollDraft, PollOption, PresenceKind, ProfileExtra,
-    Reaction, RegistrationMode, ReplyPreview, RequestError, ServerFacts, ServerLimits, ServerProbe,
-    UploadSource,
+    FileParts, Message, MessageId, MessageKind, Poll, PollDraft, PollOption, PresenceKind,
+    ProfileExtra, Reaction, RegistrationMode, ReplyPreview, RequestError, ServerFacts,
+    ServerLimits, ServerProbe, UploadSource,
 };
 use pylon_client_state::{
     Action, ChatAction, ClientModel, Outcome, Page, StoredFiles, TabAction,
@@ -41,6 +41,72 @@ pub(super) const MINUTE: u64 = 60_000;
 const PICTURE: &str = "/files/attachments/fixture/picture.png";
 const TALL_PICTURE: &str = "/files/attachments/fixture/tall.png";
 const SOURCE: &str = "/files/attachments/fixture/ring.rs";
+
+const CLIP_MP3: &[u8] =
+    include_bytes!("../../../../media-engine/pylon-media/src/file/clips/clip.mp3");
+const CLIP_WAV: &[u8] =
+    include_bytes!("../../../../media-engine/pylon-media/src/file/clips/clip.wav");
+const CLIP_MP4: &[u8] =
+    include_bytes!("../../../../media-engine/pylon-media/src/file/clips/clip.mp4");
+const CLIP_OGG: &[u8] =
+    include_bytes!("../../../../media-engine/pylon-media/src/file/clips/clip.ogg");
+
+fn fixture_clip_bytes(url: &str) -> Option<&'static [u8]> {
+    match url {
+        world::MEDIA_MP3_URL => Some(CLIP_MP3),
+        world::MEDIA_WAV_URL => Some(CLIP_WAV),
+        world::MEDIA_MP4_URL => Some(CLIP_MP4),
+        world::MEDIA_OGG_URL => Some(CLIP_OGG),
+        _ => None,
+    }
+}
+
+struct MemoryFileParts {
+    bytes: &'static [u8],
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl FileParts for MemoryFileParts {
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        let start = at as usize;
+        if start >= self.bytes.len() {
+            return Ok(0);
+        }
+        let end = start.saturating_add(buf.len()).min(self.bytes.len());
+        let n = end - start;
+        buf[..n].copy_from_slice(&self.bytes[start..end]);
+        Ok(n)
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        Ok(self.bytes.len() as u64)
+    }
+
+    fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct UnreadableParts;
+
+impl FileParts for UnreadableParts {
+    fn read_at(&self, _at: u64, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    fn close(&self) {}
+}
 
 const SOURCE_TEXT: &str = "//! A ring of samples.\n\npub struct Ring {\n    samples: Vec<f32>,\n    \
     at: usize,\n}\n\nimpl Ring {\n    pub fn push(&mut self, sample: f32) {\n        \
@@ -181,6 +247,17 @@ impl ChatCore for FixtureChat {
         }
         for event in events {
             (self.events)(epoch, event);
+        }
+    }
+
+    fn open_file(&self, _epoch: Epoch, url: String) -> Arc<dyn FileParts> {
+        if let Some(bytes) = fixture_clip_bytes(&url) {
+            Arc::new(MemoryFileParts {
+                bytes,
+                closed: std::sync::atomic::AtomicBool::new(false),
+            })
+        } else {
+            Arc::new(UnreadableParts)
         }
     }
 }

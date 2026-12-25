@@ -836,7 +836,8 @@ impl ClientModel {
             preview_tab: self
                 .server_host()
                 .and_then(|_| chat.layout.closable_preview()),
-            focused_stream: chat.layout.active_shows_streams()
+            focused_stream: !self.ui.popped_out
+                && chat.layout.active_shows_streams()
                 && self.focus_resolution().can_unfocus,
         }
     }

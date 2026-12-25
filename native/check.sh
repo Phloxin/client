@@ -250,7 +250,7 @@ PY
 }
 
 clippy_voice() { clippy_ws voice --workspace; }
-ENGINE_ARGS=(-p pylon-media --features audio,decode,encode,capture
+ENGINE_ARGS=(-p pylon-media --features audio,decode,encode,capture,files
   -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video
   -p pylon-video-output -p pylon-video-count)
 

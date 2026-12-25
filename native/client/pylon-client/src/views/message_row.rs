@@ -615,6 +615,10 @@ fn flash(nonce: u64) -> impl IntoElement {
 fn render_avatar(draw: &Draw, author: &Author) -> impl IntoElement + use<> {
     let avatar = div().flex_none().mt(px(2.0)).size(px(AVATAR)).child(
         Avatar::new(author.name.clone())
+            .id(SharedString::from(format!(
+                "author-avatar-img-{}",
+                author.id.as_str()
+            )))
             .image(author.picture.clone())
             .size(AvatarSize::Md),
     );

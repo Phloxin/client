@@ -66,7 +66,8 @@ pub use auth::{
 };
 pub use client::{
     ClientConfig, SessionLifecycle, SessionLifecycleSink, TestRoutes, run_client,
-    run_client_with_lifecycle,
+    run_client_with_lifecycle, run_client_with_video_device,
+    run_client_with_video_device_and_program,
 };
 pub use directory::{Directory, DirectoryChanges, DirectorySink, RingsSink};
 pub use event_bus::{BusConfig, BusEvent, BusSnapshot, EventBus, EventBusSender};
@@ -85,7 +86,8 @@ pub use pylon_media::{
 };
 pub use pylon_voice_audio::{
     Device, DeviceLists, Devices as AudioBackend, EchoReference, InputMode, MicLevel,
-    NoiseSuppression, Profile, Settings as MicSettings,
+    NoiseSuppression, Profile, ProgramFeed, ProgramSignal, ProgramTap, Settings as MicSettings,
+    program,
 };
 pub use pylon_voice_e2ee::Status as E2eeStatus;
 pub use pylon_voice_signal::{

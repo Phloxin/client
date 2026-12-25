@@ -143,6 +143,12 @@ pub enum SessionLifecycle {
     SignedOut { epoch: u64 },
 }
 
+/// Queries the host's currently active video device (adapter or software-only mode).
+pub type VideoDeviceSource = Arc<dyn Fn() -> Option<VideoDevice> + Send + Sync>;
+
+#[cfg(test)]
+type ProbeGpuFn = Arc<dyn Fn(&DecodeAdapter) -> Option<DecodeProbe> + Send + Sync>;
+
 /// Called from the client's loop, a call's included; must return at once.
 pub type SessionLifecycleSink = Arc<dyn Fn(SessionLifecycle) + Send + Sync>;
 
@@ -156,7 +162,7 @@ pub async fn run_client(
     commands: UnboundedReceiver<ClientCommand>,
     events: EventSink,
 ) {
-    run_client_beating(config, None, None, commands, events).await;
+    run_client_beating(config, None, None, None, None, commands, events).await;
 }
 
 /// `run_client`, telling `on_session_lifecycle` of each session. `client_version` is what others see
@@ -177,6 +183,61 @@ pub async fn run_client_with_lifecycle(
         config,
         Some(label),
         Some(on_session_lifecycle),
+        None,
+        None,
+        commands,
+        events,
+    )
+    .await;
+}
+
+/// `run_client_with_lifecycle`, querying `video_device` for the active layer's adapter or
+/// software-only mode when probing decode capabilities and setting up calls.
+pub async fn run_client_with_video_device(
+    config: ClientConfig,
+    client_version: String,
+    on_session_lifecycle: SessionLifecycleSink,
+    video_device: Option<VideoDeviceSource>,
+    commands: UnboundedReceiver<ClientCommand>,
+    events: EventSink,
+) {
+    let label = client_version
+        .chars()
+        .take(MAX_CLIENT_VERSION_CHARS)
+        .collect();
+    run_client_beating(
+        config,
+        Some(label),
+        Some(on_session_lifecycle),
+        video_device,
+        None,
+        commands,
+        events,
+    )
+    .await;
+}
+
+/// `run_client_with_video_device`, handing the file player's speaker tap (`ProgramTap`) across
+/// idle audio and every voice call so playback position stays continuous.
+pub async fn run_client_with_video_device_and_program(
+    config: ClientConfig,
+    client_version: String,
+    on_session_lifecycle: SessionLifecycleSink,
+    video_device: Option<VideoDeviceSource>,
+    program: Option<pylon_voice_audio::ProgramTap>,
+    commands: UnboundedReceiver<ClientCommand>,
+    events: EventSink,
+) {
+    let label = client_version
+        .chars()
+        .take(MAX_CLIENT_VERSION_CHARS)
+        .collect();
+    run_client_beating(
+        config,
+        Some(label),
+        Some(on_session_lifecycle),
+        video_device,
+        program,
         commands,
         events,
     )
@@ -187,6 +248,8 @@ async fn run_client_beating(
     config: ClientConfig,
     client_version: Option<String>,
     on_session_lifecycle: Option<SessionLifecycleSink>,
+    video_device_source: Option<VideoDeviceSource>,
+    program: Option<pylon_voice_audio::ProgramTap>,
     commands: UnboundedReceiver<ClientCommand>,
     events: EventSink,
 ) {
@@ -194,6 +257,8 @@ async fn run_client_beating(
         config,
         client_version,
         on_session_lifecycle,
+        video_device_source,
+        program,
         commands,
         Arc::clone(&events)
     ));
@@ -205,6 +270,52 @@ async fn run_client_beating(
             biased;
             _ = beat.tick() => events(ClientEvent::Heartbeat),
             () = &mut driver => return,
+        }
+    }
+}
+
+/// Maximum number of concurrent avatar HTTP fetches.
+const AVATAR_FETCH_CONCURRENCY: usize = 8;
+/// Backoff delays between transient avatar fetch retries.
+const AVATAR_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(15),
+];
+
+fn is_retryable_avatar_error(err: &AuthError) -> bool {
+    err.is_transient() || matches!(err, AuthError::Refused { status: 429, .. })
+}
+
+async fn fetch_avatar_with_retry(
+    account: &AccountSession,
+    limit: &tokio::sync::Semaphore,
+    client: &ClientId,
+    source: &str,
+) -> Option<Arc<[u8]>> {
+    let mut waits = AVATAR_RETRY_DELAYS.into_iter();
+    loop {
+        let permit = limit.acquire().await.ok()?;
+        let result = account.fetch_avatar(source).await;
+        drop(permit);
+
+        match result {
+            Ok(data) if !data.is_empty() => return Some(Arc::from(data.into_boxed_slice())),
+            Ok(_) => {
+                warn!(%client, %source, "avatar fetch returned empty payload");
+                return None;
+            }
+            Err(err) => {
+                if is_retryable_avatar_error(&err)
+                    && let Some(wait) = waits.next()
+                {
+                    warn!(%client, %source, %err, again_in = ?wait, "avatar fetch failed; retrying");
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                warn!(%client, %source, %err, "avatar fetch failed");
+                return None;
+            }
         }
     }
 }
@@ -387,6 +498,7 @@ struct ClientState {
     tls: rustls::ClientConfig,
     device_name: String,
     video_output: Option<SharedVideoOutputBuilder>,
+    video_device_source: Option<VideoDeviceSource>,
     on_refresh_token: Option<RefreshTokenSink>,
     /// The newest session whose token `on_refresh_token` was given, or that a sign-out ended: it is
     /// given none of an older one.
@@ -417,9 +529,13 @@ struct ClientState {
     // Cached video decode probe for the active video layer (cleared on `RestartVideo`).
     probed_for_layer: bool,
     cached_decodes: Option<DecodeProbe>,
+    #[cfg(test)]
+    probe_gpu: ProbeGpuFn,
 
     // Out-of-call audio (device lists, cues, level meter, mic test) and pre-decoded cue clips.
     cue_clips: Option<CueClips>,
+    program_tap: Option<pylon_voice_audio::ProgramTap>,
+    program_home: Arc<Mutex<Option<pylon_voice_audio::ProgramTap>>>,
     idle_audio: Option<IdleAudio>,
     idle_audio_rx: Option<UnboundedReceiver<IdleEvent>>,
 
@@ -454,6 +570,7 @@ struct ClientState {
     // Background REST channel and session lifecycle notifications.
     bg_tx: UnboundedSender<BgResult>,
     bg_rx: UnboundedReceiver<BgResult>,
+    avatar_fetch_limit: Arc<tokio::sync::Semaphore>,
     session_notices_tx: UnboundedSender<(u64, SessionNotice)>,
     session_notices_rx: UnboundedReceiver<(u64, SessionNotice)>,
     link_state_tx: UnboundedSender<(u64, EventLink)>,
@@ -489,6 +606,7 @@ impl ClientState {
             tls: net::tls_config(),
             device_name: config.device_name,
             video_output,
+            video_device_source: None,
             on_refresh_token: config.on_refresh_token,
             newest_token: Arc::default(),
             on_session_lifecycle: None,
@@ -510,7 +628,11 @@ impl ClientState {
             sound_apps_wanted: false,
             probed_for_layer: false,
             cached_decodes: None,
+            #[cfg(test)]
+            probe_gpu: Arc::new(probe_gpu_for_client),
             cue_clips,
+            program_tap: None,
+            program_home: Arc::new(Mutex::new(None)),
             idle_audio: None,
             idle_audio_rx: None,
             net_watch: None,
@@ -536,6 +658,7 @@ impl ClientState {
             pending_server_name: None,
             bg_tx,
             bg_rx,
+            avatar_fetch_limit: Arc::new(tokio::sync::Semaphore::new(AVATAR_FETCH_CONCURRENCY)),
             session_notices_tx,
             session_notices_rx,
             link_state_tx,
@@ -576,14 +699,32 @@ impl ClientState {
         self.settings_store.set(self.settings.clone());
     }
 
+    fn reclaim_program_tap(&mut self) {
+        if let Some(tap) = self
+            .program_home
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            self.program_tap = Some(tap);
+        }
+    }
+
     fn start_idle_audio(&mut self) {
         if self.idle_audio.is_some() {
             return;
         }
+        self.reclaim_program_tap();
         let Some(clips) = self.cue_clips.clone() else {
             return;
         };
-        match IdleAudio::start_on(self.audio_backend, &self.settings.audio, clips) {
+        let mut tap = self.program_tap.take();
+        match IdleAudio::start_on_with_program(
+            self.audio_backend,
+            &self.settings.audio,
+            clips,
+            &mut tap,
+        ) {
             Ok((idle, rx)) => {
                 if self.level_meter {
                     idle.set_level_meter(true);
@@ -598,17 +739,19 @@ impl ClientState {
                 warn!(%err, "failed to start idle audio");
             }
         }
+        if self.program_tap.is_none() {
+            self.program_tap = tap;
+        }
     }
 
     async fn stop_idle_audio(&mut self, deadline: Option<Instant>) {
         if let Some(idle) = self.idle_audio.take() {
-            match deadline {
-                Some(until) => {
-                    let _ = timeout_at(until, idle.stop()).await;
-                }
-                None => {
-                    idle.stop().await;
-                }
+            let returned = match deadline {
+                Some(until) => timeout_at(until, idle.stop()).await.ok().flatten(),
+                None => idle.stop().await,
+            };
+            if let Some(tap) = returned {
+                self.program_tap = Some(tap);
             }
         }
         if let Some(mut rx) = self.idle_audio_rx.take() {
@@ -684,6 +827,11 @@ impl ClientState {
     }
 
     fn video_device(&self) -> Option<VideoDevice> {
+        if let Some(source) = &self.video_device_source
+            && let Some(device) = source()
+        {
+            return Some(device);
+        }
         if self.settings.video.software_only {
             Some(VideoDevice::SoftwareOnly)
         } else {
@@ -703,17 +851,23 @@ impl ClientState {
         if self.probed_for_layer {
             return ProbeOutcome::Ready(self.cached_decodes.clone());
         }
-        if self.settings.video.software_only {
+        let device = self.video_device();
+        if matches!(device, Some(VideoDevice::SoftwareOnly)) {
             let probe = Some(probe_software());
             self.cached_decodes = probe.clone();
             self.probed_for_layer = true;
             return ProbeOutcome::Ready(probe);
         }
-        let adapter = match self.video_device() {
+        let adapter = match device {
             Some(VideoDevice::Adapter(adapter)) => adapter,
             _ => DecodeAdapter::System,
         };
+        #[cfg(not(test))]
         let mut handle = tokio::task::spawn_blocking(move || probe_gpu_for_client(&adapter));
+        #[cfg(test)]
+        let probe_fn = Arc::clone(&self.probe_gpu);
+        #[cfg(test)]
+        let mut handle = tokio::task::spawn_blocking(move || probe_fn(&adapter));
         loop {
             tokio::select! {
                 biased;
@@ -1105,15 +1259,9 @@ impl ClientState {
         source: String,
     ) {
         let bg_tx = self.bg_tx.clone();
+        let limit = Arc::clone(&self.avatar_fetch_limit);
         tokio::spawn(async move {
-            let bytes = match account.fetch_avatar(&source).await {
-                Ok(data) if !data.is_empty() => Some(Arc::from(data.into_boxed_slice())),
-                Ok(_) => None,
-                Err(err) => {
-                    debug!(%client, %err, "avatar fetch failed");
-                    None
-                }
-            };
+            let bytes = fetch_avatar_with_retry(&account, &limit, &client, &source).await;
             let _ = bg_tx.send(BgResult::Avatar {
                 epoch,
                 client,
@@ -1632,7 +1780,7 @@ impl ClientState {
     }
 
     fn build_call_setup(
-        &self,
+        &mut self,
         server: &str,
         decodes: Option<DecodeProbe>,
         ui_events: CallEventSink,
@@ -1660,6 +1808,9 @@ impl ClientState {
         setup.decodes = decodes;
         setup.decodes_probed = self.probed_for_layer;
         setup.cue_clips = self.cue_clips.clone();
+        self.reclaim_program_tap();
+        setup.program = self.program_tap.take();
+        setup.program_home = Some(Arc::clone(&self.program_home));
         setup.events = Some(ui_events);
         setup.session_events = Some(session_events);
         setup.test_sources = self.via.test_sources;
@@ -1667,13 +1818,14 @@ impl ClientState {
         setup.sides = sides_for_client(use_cpu_sides);
         setup.machine = Machine::for_backend(self.audio_backend);
         if self.video_output.is_some() {
+            let decode_adapter = match setup.video_device.as_ref() {
+                Some(VideoDevice::SoftwareOnly) => None,
+                Some(VideoDevice::Adapter(DecodeAdapter::Named(name))) => Some(name.clone()),
+                _ => self.normalized_decode_adapter(),
+            };
             setup.watch = WatchVideo {
                 receive: true,
-                decode_adapter: if self.settings.video.software_only {
-                    None
-                } else {
-                    self.normalized_decode_adapter()
-                },
+                decode_adapter,
                 ..WatchVideo::default()
             };
         }
@@ -2468,6 +2620,7 @@ impl ClientState {
 
         // Restart outside-call audio once call audio has stopped so leave/end cues and the
         // settings meter/test keep working immediately after the call ends.
+        self.reclaim_program_tap();
         if !matches!(post_call, PostCall::Shutdown(_) | PostCall::JoinNext(_)) {
             self.start_idle_audio();
         }
@@ -2506,12 +2659,16 @@ async fn run_client_driver(
     config: ClientConfig,
     client_version: Option<String>,
     on_session_lifecycle: Option<SessionLifecycleSink>,
+    video_device_source: Option<VideoDeviceSource>,
+    program: Option<pylon_voice_audio::ProgramTap>,
     commands: UnboundedReceiver<ClientCommand>,
     events: EventSink,
 ) {
     let mut state = ClientState::new(config, events);
     state.client_version = client_version;
     state.on_session_lifecycle = on_session_lifecycle;
+    state.video_device_source = video_device_source;
+    state.program_tap = program;
     run_client_loop(state, commands, true).await;
 }
 
@@ -4396,6 +4553,73 @@ mod tests {
         let _ = std::fs::remove_file(settings_path);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn avatar_fetch_retries_transient_errors_and_stops_on_permanent_ones() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_task);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) =
+                        if first_line.starts_with("GET /files/avatars/1/flaky.png ") {
+                            match hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                                0 => ("500 Internal Server Error", b"".as_slice()),
+                                1 => ("429 Too Many Requests", b"".as_slice()),
+                                _ => ("200 OK", b"PNGOK".as_slice()),
+                            }
+                        } else {
+                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            ("404 Not Found", b"".as_slice())
+                        };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                });
+            }
+        });
+
+        let tls = crate::net::tls_config();
+        let account = AccountSession::seeded_for_test(
+            &tls,
+            format!("http://{addr}"),
+            "at-1".into(),
+            None,
+            None,
+            None,
+            crate::auth::AuthTiming::default(),
+        );
+        let limit = tokio::sync::Semaphore::new(AVATAR_FETCH_CONCURRENCY);
+
+        let ok = fetch_avatar_with_retry(&account, &limit, &sf(PEER), "/files/avatars/1/flaky.png")
+            .await;
+        assert_eq!(ok.as_deref(), Some(b"PNGOK".as_slice()));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        let missing =
+            fetch_avatar_with_retry(&account, &limit, &sf(PEER), "/files/avatars/1/missing.png")
+                .await;
+        assert!(missing.is_none());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn fatal_kicked_close_and_outside_call_pickers_transition_cleanly() {
         let cluster = FakeCluster::start(ServerBehavior::default()).await;
@@ -5405,6 +5629,116 @@ mod tests {
             |ev| matches!(ev, ClientEvent::MicLevel(l) if l.level > 0.0),
         )
         .await;
+
+        cmd_tx.send(ClientCommand::Shutdown).unwrap();
+        wait_event(&mut ev_rx, |ev| matches!(ev, ClientEvent::Ended)).await;
+        timeout(WAIT, runner).await.unwrap().unwrap();
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    #[tokio::test]
+    async fn program_tap_advances_monotonically_across_idle_call_and_leave() {
+        let mut cluster = FakeCluster::start(ServerBehavior::default()).await;
+        let settings_path = temp_settings_path("program-handoff");
+        let (mut feed, tap) = pylon_voice_audio::program();
+        let chunk = vec![0.2_f32; 480 * 2 * 40];
+        assert_eq!(feed.push(&chunk), chunk.len());
+        feed.set_running(true);
+
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (ev_tx, mut ev_rx) = unbounded_channel();
+        let sink: EventSink = Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        });
+        let lifecycle: SessionLifecycleSink = Arc::new(|_| {});
+        let runner = tokio::spawn(run_client_with_video_device_and_program(
+            cluster.client_config(settings_path.clone(), None),
+            "test".into(),
+            lifecycle,
+            None,
+            Some(tap),
+            cmd_rx,
+            sink,
+        ));
+
+        // 1. Outside a call: IdleAudio opens test output automatically and advances heard.
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while feed.heard() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "program never played in IdleAudio"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let heard_idle = feed.heard();
+
+        // 2. Enter a call: tap hands over to the call's VoiceAudio and keeps advancing.
+        let _ = feed.push(&chunk);
+        cmd_tx
+            .send(ClientCommand::SignIn {
+                server: "loopback.test".into(),
+                user: "alice".into(),
+                password: Secret::new("secret".into()),
+            })
+            .unwrap();
+        wait_event(&mut ev_rx, |ev| {
+            matches!(
+                ev,
+                ClientEvent::Account(AccountState::Online {
+                    link: EventLink::Connected,
+                    ..
+                })
+            )
+        })
+        .await;
+        cmd_tx.send(ClientCommand::Join(sf(LOBBY))).unwrap();
+        cluster.wait_asked("CreateSource").await;
+        wait_event(&mut ev_rx, |ev| {
+            matches!(
+                ev,
+                ClientEvent::Call(CallState {
+                    phase: CallPhase::Connected { .. },
+                    ..
+                })
+            )
+        })
+        .await;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while feed.heard() <= heard_idle {
+            let _ = feed.push(&chunk);
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "program never resumed in call"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let heard_in_call = feed.heard();
+        assert!(heard_in_call > heard_idle);
+
+        // 3. Leave the call: tap returns to restarted IdleAudio and keeps advancing.
+        let _ = feed.push(&chunk);
+        cmd_tx.send(ClientCommand::Leave).unwrap();
+        wait_event(&mut ev_rx, |ev| {
+            matches!(
+                ev,
+                ClientEvent::Call(CallState {
+                    phase: CallPhase::None,
+                    ..
+                })
+            )
+        })
+        .await;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while feed.heard() <= heard_in_call {
+            let _ = feed.push(&chunk);
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "program never resumed in IdleAudio after leaving call"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let heard_after_leave = feed.heard();
+        assert!(heard_after_leave > heard_in_call);
 
         cmd_tx.send(ClientCommand::Shutdown).unwrap();
         wait_event(&mut ev_rx, |ev| matches!(ev, ClientEvent::Ended)).await;
@@ -6476,6 +6810,80 @@ mod tests {
 
         commands.send(ClientCommand::Shutdown).unwrap();
         timeout(WAIT, runner).await.unwrap().unwrap();
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    #[tokio::test]
+    async fn ensure_decode_probe_uses_active_layer_adapter_and_software_mode() {
+        use pylon_media::video::{decode::DecodeProbe, present::FrameOutput};
+
+        struct DummyOutput;
+        impl FrameOutput<pylon_media::video::decode::DecodedFrame> for DummyOutput {
+            fn present(&mut self, _frame: pylon_media::video::present::PresentedFrame) {}
+            fn sink_removed(&mut self, _sink: SinkId) {}
+        }
+
+        let probed = Arc::new(Mutex::new(Vec::<DecodeAdapter>::new()));
+        let seen = Arc::clone(&probed);
+        let settings_path = temp_settings_path("decode-probe-adapter");
+        let config = ClientConfig {
+            settings_path: settings_path.clone(),
+            device_name: "pylon-test".into(),
+            video_output: Some(Box::new(|_, _| {
+                Ok(crate::CustomVideoOutput {
+                    output: Box::new(DummyOutput),
+                    device: None,
+                    layout: pylon_media::video::decode::SurfaceLayout::Linear,
+                    on_feedback: None,
+                })
+            })),
+            on_refresh_token: None,
+            audio_backend: AudioBackend::Test,
+            via: TestRoutes::default(),
+        };
+        let (events_tx, _events_rx) = unbounded_channel();
+        let mut state = ClientState::new(
+            config,
+            Arc::new(move |ev| {
+                let _ = events_tx.send(ev);
+            }),
+        );
+        state.probe_gpu = Arc::new(move |adapter| {
+            seen.lock().unwrap().push(adapter.clone());
+            Some(DecodeProbe {
+                decode: Vec::new(),
+                surfaces: true,
+            })
+        });
+
+        let active_device = Arc::new(Mutex::new(Some(VideoDevice::Adapter(
+            DecodeAdapter::Named("/dev/dri/renderD129".into()),
+        ))));
+        let device_for_state = Arc::clone(&active_device);
+        state.video_device_source =
+            Some(Arc::new(move || device_for_state.lock().unwrap().clone()));
+
+        let (_cmd_tx, mut cmd_rx) = unbounded_channel();
+        let outcome = state.ensure_decode_probe(&mut cmd_rx).await;
+        assert!(matches!(outcome, ProbeOutcome::Ready(Some(_))));
+        assert_eq!(
+            *probed.lock().unwrap(),
+            vec![DecodeAdapter::Named("/dev/dri/renderD129".into())],
+            "ensure_decode_probe must probe the active layer adapter instead of DecodeAdapter::System"
+        );
+
+        // After a layer recovery degrades to software mode, probing must skip the GPU.
+        *active_device.lock().unwrap() = Some(VideoDevice::SoftwareOnly);
+        state.probed_for_layer = false;
+        state.cached_decodes = None;
+        let outcome = state.ensure_decode_probe(&mut cmd_rx).await;
+        assert!(matches!(outcome, ProbeOutcome::Ready(Some(_))));
+        assert_eq!(
+            probed.lock().unwrap().len(),
+            1,
+            "ensure_decode_probe must not probe a GPU when the active layer is software-only"
+        );
+
         let _ = std::fs::remove_file(settings_path);
     }
 }

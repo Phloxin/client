@@ -216,6 +216,7 @@ pub fn decode_full(bytes: &[u8]) -> Result<Picture, PictureError> {
 }
 
 /// Decodes the first frame alone, at its own size, within the feed's limits.
+#[cfg(test)]
 pub(crate) fn decode_first_frame(bytes: &[u8]) -> Result<Arc<RenderImage>, PictureError> {
     or_damaged(|| {
         let (kind, bytes) = whole_picture(bytes, feed_limits())?;

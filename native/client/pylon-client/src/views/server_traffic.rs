@@ -94,6 +94,10 @@ impl ServerTrafficView {
                     .flex_none()
                     .child(
                         Avatar::new(entry.name.clone())
+                            .id(gpui::SharedString::from(format!(
+                                "traffic-avatar-{}",
+                                entry.id
+                            )))
                             .image(self.app.avatar_for_client(client, cx))
                             .size(AvatarSize::Custom(PICTURE_SIZE)),
                     )

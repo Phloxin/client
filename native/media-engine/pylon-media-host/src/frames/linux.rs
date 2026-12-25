@@ -62,10 +62,15 @@ impl Transport {
     /// data is asked for.
     pub fn recv(&self, buffer: &mut [u8]) -> Option<usize> {
         loop {
-            // SAFETY: the buffer is writable for its length.
-            let n = unsafe { libc::recv(self.socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+            // SAFETY: the buffer is writable for its length; MSG_TRUNC reports full datagram size
+            // when a message exceeds `buffer.len()` so callers can detect and drop truncation.
+            let n = unsafe { libc::recv(self.socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), libc::MSG_TRUNC) };
             if n > 0 {
-                return Some(n as usize);
+                let n = n as usize;
+                if n > buffer.len() {
+                    tracing::warn!(received = n, capacity = buffer.len(), "frame channel: incoming message truncated");
+                }
+                return Some(n);
             }
             if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 return None;
@@ -294,13 +299,13 @@ mod tests {
 
     /// A lease that says how it came back.
     struct Told {
-        sink: u64,
+        sink: SinkId,
         frame: u64,
         tell: mpsc::Sender<(u64, Returned)>,
     }
 
     impl Lease for Told {
-        fn sink(&self) -> u64 {
+        fn sink(&self) -> SinkId {
             self.sink
         }
         fn returned(self: Box<Self>, how: Returned) {
@@ -309,7 +314,7 @@ mod tests {
     }
 
     fn told(sink: u64, frame: u64, tell: &mpsc::Sender<(u64, Returned)>) -> Box<dyn Lease> {
-        Box::new(Told { sink, frame, tell: tell.clone() })
+        Box::new(Told { sink: SinkId(sink), frame, tell: tell.clone() })
     }
 
     fn next(returns: &mpsc::Receiver<(u64, Returned)>) -> (u64, Returned) {
@@ -476,10 +481,10 @@ mod tests {
         let (tell, returns) = mpsc::channel();
         channel.send(&picture(7, 1), no_planes(), told(7, 1, &tell)).unwrap();
         channel.send(&picture(8, 2), no_planes(), told(8, 2, &tell)).unwrap();
-        assert_eq!(channel.held_of(7), 1);
-        assert_eq!(channel.sink_removed(7), 1);
+        assert_eq!(channel.held_of(SinkId(7)), 1);
+        assert_eq!(channel.sink_removed(SinkId(7)), 1);
         assert_eq!(next(&returns), (1, Returned::SinkRemoved));
-        assert_eq!((channel.held_of(7), channel.held_of(8)), (0, 1));
+        assert_eq!((channel.held_of(SinkId(7)), channel.held_of(SinkId(8))), (0, 1));
         // A release of a picture let go already is ignored.
         window::send(&host, br#"{"release":{"frames":[1,2]}}"#);
         assert_eq!(next(&returns), (2, Returned::Released));
@@ -491,6 +496,43 @@ mod tests {
         let listener = Listener::new();
         let error = FrameChannel::new().connect(&Target { name: listener.name.clone(), secret: Some("0".repeat(32)) }).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn removing_old_sink_id_does_not_release_new_sink_with_same_external_number() {
+        let (channel, _host) = connected();
+        let (tell, returns) = mpsc::channel();
+        // Both frames share external wire sink number 1, but belong to distinct internal SinkIds.
+        channel.send(&picture(1, 10), no_planes(), told(100, 10, &tell)).unwrap();
+        channel.send(&picture(1, 11), no_planes(), told(101, 11, &tell)).unwrap();
+        assert_eq!(channel.sink_removed(SinkId(100)), 1);
+        assert_eq!(next(&returns), (10, Returned::SinkRemoved));
+        assert_eq!(channel.held_of(SinkId(100)), 0);
+        assert_eq!(channel.held_of(SinkId(101)), 1);
+    }
+
+    #[test]
+    fn large_batched_release_over_4096_bytes_releases_all_leases() {
+        let (channel, host) = connected();
+        let (tell, returns) = mpsc::channel();
+        let count = 1500u64;
+        for frame in 1..=count {
+            channel.send(&picture(1, frame), no_planes(), told(1, frame, &tell)).unwrap();
+            let _ = window::recv(&host);
+        }
+        let frames: Vec<u64> = (1..=count).collect();
+        let payload = serde_json::to_vec(&serde_json::json!({ "release": { "frames": frames } })).unwrap();
+        assert!(payload.len() > 4096, "payload must exceed legacy 4096-byte buffer (got {})", payload.len());
+        window::send(&host, &payload);
+        let mut released = 0u64;
+        while released < count {
+            match returns.recv_timeout(Duration::from_secs(2)) {
+                Ok((_, Returned::Released)) => released += 1,
+                Ok((frame, how)) => panic!("unexpected return for frame {frame}: {how:?}"),
+                Err(_) => panic!("timed out after releasing {released}/{count} leases (held={})", channel.held()),
+            }
+        }
+        assert_eq!(channel.held(), 0);
     }
 
     #[test]

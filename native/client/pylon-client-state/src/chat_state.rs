@@ -394,6 +394,7 @@ impl ClientModel {
             }),
             call_bar_expanded: self.core.settings.interface.call_bar_expanded,
             stage_only: self.ui.stage_only || self.ui.theatre,
+            popped_out: self.ui.popped_out,
         })
     }
 

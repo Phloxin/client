@@ -854,7 +854,7 @@ impl ClientModel {
     /// Returns whether the display should be kept awake: in a call, window not minimised, and at
     /// least one received remote video picture is laid out and not paused.
     pub fn keeps_display_awake(&self) -> bool {
-        if !self.in_call() || self.host.window.minimised {
+        if !self.in_call() || (self.host.window.minimised && !self.ui.popped_out) {
             return false;
         }
         let laid_out = self.laid_out();
@@ -1207,13 +1207,16 @@ impl ClientModel {
     }
 
     pub(crate) fn is_stage_video_visible(&self) -> bool {
-        if self.host.window.minimised {
-            return false;
-        }
         if matches!(
             self.host.video.state,
             VideoState::Off { .. } | VideoState::SafeMode | VideoState::Restarting
         ) {
+            return false;
+        }
+        if self.ui.popped_out {
+            return self.stage_owner() == Some(chat::layout::StageOwner::PoppedOut);
+        }
+        if self.host.window.minimised {
             return false;
         }
         if matches!(self.ui.page, Page::Settings | Page::SignIn) {

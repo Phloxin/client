@@ -124,6 +124,9 @@ struct Building {
     data: Vec<u8>,
 }
 
+/// Returned when a new layer frame begins before the prior one saw its end bit.
+pub(super) const UNFINISHED_LAYER_FRAME: &str = "a layer frame without its end";
+
 /// Layer frames from VP9 packets.
 pub(super) struct Vp9Depacketizer {
     frame: Option<Building>,
@@ -207,7 +210,7 @@ impl Depacketizer for Vp9Depacketizer {
             return self.give_up("the marker inside a layer frame");
         }
         if unfinished {
-            return Err(DepacketizeError::Malformed("a layer frame without its end"));
+            return Err(DepacketizeError::Malformed(UNFINISHED_LAYER_FRAME));
         }
         Ok(())
     }

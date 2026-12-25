@@ -152,6 +152,18 @@ pub enum Recovered<L> {
 type Open<L> = Arc<dyn Fn(bool) -> Result<L, String> + Send + Sync>;
 type Done<L> = Arc<dyn Fn(Attempted<L>) + Send + Sync>;
 
+/// Handles returned by `RecoveryDriver::open` that must be shut down if discarded after a
+/// timeout, superseding attempt, or closed driver.
+pub trait LayerShutdown {
+    fn shutdown(&self);
+}
+
+impl LayerShutdown for pylon_video_layer::VideoLayerHandle {
+    fn shutdown(&self) {
+        pylon_video_layer::VideoLayerHandle::shutdown(self);
+    }
+}
+
 pub struct RecoveryDriver<L> {
     plan: RecoveryPlan,
     software: bool,
@@ -159,9 +171,11 @@ pub struct RecoveryDriver<L> {
     done: Done<L>,
     gate: Arc<Gate>,
     left_behind: Arc<AtomicUsize>,
+    open_deadline: Duration,
+    close_deadline: Duration,
 }
 
-impl<L: Send + 'static> RecoveryDriver<L> {
+impl<L: LayerShutdown + Send + 'static> RecoveryDriver<L> {
     /// `open` opens a layer, in software when given `true`; `done` takes each attempt's outcome.
     /// Both run on the driver's own threads.
     pub fn new(
@@ -175,7 +189,22 @@ impl<L: Send + 'static> RecoveryDriver<L> {
             done: Arc::new(done),
             gate: Arc::default(),
             left_behind: Arc::default(),
+            open_deadline: GPU_OPEN_DEADLINE,
+            close_deadline: LAYER_CLOSE_DEADLINE,
         }
+    }
+
+    #[cfg(test)]
+    fn with_deadlines(
+        open_deadline: Duration,
+        close_deadline: Duration,
+        open: impl Fn(bool) -> Result<L, String> + Send + Sync + 'static,
+        done: impl Fn(Attempted<L>) + Send + Sync + 'static,
+    ) -> Self {
+        let mut driver = Self::new(open, done);
+        driver.open_deadline = open_deadline;
+        driver.close_deadline = close_deadline;
+        driver
     }
 
     /// The layer is lost: `close` ends what is left of it and an attempt follows, both on another
@@ -245,23 +274,40 @@ impl<L: Send + 'static> RecoveryDriver<L> {
         let done = Arc::clone(&self.done);
         let gate = Arc::clone(&self.gate);
         let left_behind = Arc::clone(&self.left_behind);
+        let open_deadline = self.open_deadline;
+        let close_deadline = self.close_deadline;
+        let attempt_id = gate.next_attempt();
         let attempt = gate.busy();
         let started = std::thread::Builder::new()
             .name("pylon-layer-recovery".into())
             .spawn(move || {
                 let _attempt = attempt;
                 if let Some(close) = close
-                    && within(LAYER_CLOSE_DEADLINE, &left_behind, close).is_err()
+                    && within(close_deadline, &left_behind, close).is_err()
                 {
                     tracing::warn!("the old video layer did not close in time: left behind");
                 }
-                let Some(opening) = gate.enter_after(settle) else {
+                let Some(opening) = gate.enter_after(attempt_id, settle) else {
                     done(Attempted(Err("no layer is opened any more".into())));
                     return;
                 };
-                let layer = within(GPU_OPEN_DEADLINE, &left_behind, move || {
+                let open_gate = Arc::clone(&gate);
+                let layer = within_opening(open_deadline, &left_behind, move || {
                     let _opening = opening;
-                    open(software)
+                    if !open_gate.is_active(attempt_id) {
+                        return Err("no layer is opened any more".into());
+                    }
+                    match open(software) {
+                        Ok(layer) => {
+                            if !open_gate.is_current_for_publish(attempt_id) {
+                                layer.shutdown();
+                                Err("no layer is opened any more".into())
+                            } else {
+                                Ok(layer)
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
                 });
                 done(Attempted(layer.and_then(|opened| opened)));
             });
@@ -330,6 +376,32 @@ fn within<T: Send + 'static>(
     })
 }
 
+/// `work`'s result for an open attempt, shutting down any `Ok(layer)` that arrives after the
+/// receiver was dropped on timeout.
+fn within_opening<L: LayerShutdown + Send + 'static>(
+    deadline: Duration,
+    left_behind: &AtomicUsize,
+    work: impl FnOnce() -> Result<L, String> + Send + 'static,
+) -> Result<Result<L, String>, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("pylon-layer-call".into())
+        .spawn(move || {
+            let outcome = work();
+            if let Err(mpsc::SendError(Ok(layer))) = tx.send(outcome) {
+                layer.shutdown();
+            }
+        })
+        .map_err(|err| format!("no thread for it: {err}"))?;
+    rx.recv_timeout(deadline).map_err(|err| match err {
+        mpsc::RecvTimeoutError::Timeout => {
+            left_behind.fetch_add(1, Ordering::AcqRel);
+            format!("no answer within {} ms", deadline.as_millis())
+        }
+        mpsc::RecvTimeoutError::Disconnected => "it panicked".into(),
+    })
+}
+
 /// Lets opens through until it is closed, and knows how much still uses the window.
 #[derive(Default)]
 struct Gate {
@@ -341,6 +413,8 @@ struct Gate {
 struct GateState {
     closed: bool,
     waited: bool,
+    /// Monotonic id of the latest started recovery attempt so stale threads discard their work.
+    active_attempt: u64,
     /// Attempts and closes under way, each with an end in time.
     busy: usize,
     /// Opens that have not returned, those left behind too.
@@ -356,18 +430,43 @@ impl Gate {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn next_attempt(&self) -> u64 {
+        let mut state = self.state();
+        state.active_attempt = state.active_attempt.wrapping_add(1);
+        let id = state.active_attempt;
+        self.changed.notify_all();
+        id
+    }
+
+    fn is_active(&self, attempt_id: u64) -> bool {
+        let state = self.state();
+        !state.closed && state.active_attempt == attempt_id
+    }
+
+    /// Whether a finished open may still be delivered to the owner instead of being shut down
+    /// immediately. Once `stop` has returned (`waited`) or a newer attempt has begun, nobody will
+    /// take ownership of the handle; a `close` before `stop` still lets the in-flight outcome be
+    /// handed to the owner so `unfinished()` stays true until the owner shuts it down.
+    fn is_current_for_publish(&self, attempt_id: u64) -> bool {
+        let state = self.state();
+        !state.waited && state.active_attempt == attempt_id
+    }
+
     fn busy(self: &Arc<Self>) -> Busy {
         self.state().busy += 1;
         Busy(Arc::clone(self))
     }
 
-    /// Waits `settle` and lets an open through, or returns at once when the gate closes.
-    fn enter_after(self: &Arc<Self>, settle: Duration) -> Option<Opening> {
+    /// Waits `settle` and lets an open through, or returns at once when the gate closes or a
+    /// newer attempt supersedes `attempt_id`.
+    fn enter_after(self: &Arc<Self>, attempt_id: u64, settle: Duration) -> Option<Opening> {
         let (mut state, _) = self
             .changed
-            .wait_timeout_while(self.state(), settle, |state| !state.closed)
+            .wait_timeout_while(self.state(), settle, |state| {
+                !state.closed && state.active_attempt == attempt_id
+            })
             .unwrap_or_else(|e| e.into_inner());
-        if state.closed {
+        if state.closed || state.active_attempt != attempt_id {
             return None;
         }
         state.opening += 1;
@@ -421,6 +520,155 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    impl LayerShutdown for u32 {
+        fn shutdown(&self) {}
+    }
+
+    #[derive(Clone, Debug)]
+    struct TrackLayer {
+        id: u32,
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl LayerShutdown for TrackLayer {
+        fn shutdown(&self) {
+            self.shutdowns.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn a_timed_out_open_returning_after_a_newer_attempt_shuts_down_its_stale_handle() {
+        let (done_tx, done_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let stale_shutdowns = Arc::new(AtomicUsize::new(0));
+        let fresh_shutdowns = Arc::new(AtomicUsize::new(0));
+        let stale_for_open = Arc::clone(&stale_shutdowns);
+        let fresh_for_open = Arc::clone(&fresh_shutdowns);
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let call_count_open = Arc::clone(&call_count);
+
+        let mut driver = RecoveryDriver::with_deadlines(
+            120 * MS,
+            120 * MS,
+            move |_| {
+                let n = call_count_open.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    entered_tx.send(()).unwrap();
+                    let rx = release_rx.lock().unwrap().take().unwrap();
+                    rx.recv_timeout(5_000 * MS).unwrap();
+                    returned_tx.send(()).unwrap();
+                    Ok(TrackLayer {
+                        id: 1,
+                        shutdowns: Arc::clone(&stale_for_open),
+                    })
+                } else {
+                    Ok(TrackLayer {
+                        id: 2,
+                        shutdowns: Arc::clone(&fresh_for_open),
+                    })
+                }
+            },
+            move |attempted| {
+                let _ = done_tx.send(attempted);
+            },
+        );
+
+        driver.trigger(Instant::now(), "lost", || {}).unwrap();
+        entered_rx.recv_timeout(5_000 * MS).unwrap();
+
+        // Attempt 1 times out.
+        let first = done_rx.recv_timeout(5_000 * MS).unwrap();
+        let Recovered::Retrying(again) = driver.finished(Instant::now(), first) else {
+            panic!("expected retry after timeout");
+        };
+        assert_eq!(again.attempt, Some(2));
+
+        // Attempt 2 succeeds while Attempt 1 is still blocked inside `open`.
+        let second = done_rx.recv_timeout(5_000 * MS).unwrap();
+        let Recovered::Layer { layer, .. } = driver.finished(Instant::now(), second) else {
+            panic!("expected attempt 2 layer");
+        };
+        assert_eq!(layer.id, 2);
+
+        // Now Attempt 1 finishes late: its stale handle must be shut down and never published.
+        release_tx.send(()).unwrap();
+        returned_rx.recv_timeout(5_000 * MS).unwrap();
+        let deadline = Instant::now() + 1_000 * MS;
+        while stale_shutdowns.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(5 * MS);
+        }
+        assert_eq!(
+            stale_shutdowns.load(Ordering::Acquire),
+            1,
+            "timed-out stale handle must be shut down immediately"
+        );
+        assert_eq!(fresh_shutdowns.load(Ordering::Acquire), 0);
+        assert!(
+            done_rx.try_recv().is_err(),
+            "stale handle must never be published"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_open_returning_after_close_shuts_down_its_stale_handle() {
+        let (done_tx, done_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let stale_shutdowns = Arc::new(AtomicUsize::new(0));
+        let stale_for_open = Arc::clone(&stale_shutdowns);
+
+        let mut driver = RecoveryDriver::with_deadlines(
+            120 * MS,
+            120 * MS,
+            move |_| {
+                entered_tx.send(()).unwrap();
+                let rx = release_rx.lock().unwrap().take().unwrap();
+                rx.recv_timeout(5_000 * MS).unwrap();
+                returned_tx.send(()).unwrap();
+                Ok(TrackLayer {
+                    id: 1,
+                    shutdowns: Arc::clone(&stale_for_open),
+                })
+            },
+            move |attempted| {
+                let _ = done_tx.send(attempted);
+            },
+        );
+
+        driver.trigger(Instant::now(), "lost", || {}).unwrap();
+        entered_rx.recv_timeout(5_000 * MS).unwrap();
+
+        // Attempt 1 times out.
+        let first = done_rx.recv_timeout(5_000 * MS).unwrap();
+        driver.close();
+        assert!(matches!(
+            driver.finished(Instant::now(), first),
+            Recovered::Off(_)
+        ));
+
+        // Now Attempt 1 finishes late after `close()`: it must shut down immediately.
+        release_tx.send(()).unwrap();
+        returned_rx.recv_timeout(5_000 * MS).unwrap();
+        let deadline = Instant::now() + 1_000 * MS;
+        while stale_shutdowns.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(5 * MS);
+        }
+        assert_eq!(
+            stale_shutdowns.load(Ordering::Acquire),
+            1,
+            "timed-out handle returning after close must be shut down immediately"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "stale handle must never be published"
+        );
+    }
 
     #[test]
     fn a_failed_open_is_tried_again_and_the_third_failure_degrades() {
@@ -639,6 +887,20 @@ mod tests {
         assert!(closed.load(Ordering::Acquire));
         // Well before the wait and a second attempt would have been through.
         assert!(took < 240 * MS, "{took:?}");
+    }
+
+    #[test]
+    fn a_superseded_attempt_never_invokes_open_after_a_newer_attempt_begins() {
+        let gate = Arc::<Gate>::default();
+        let first = gate.next_attempt();
+        assert!(gate.is_active(first));
+        let second = gate.next_attempt();
+        assert!(!gate.is_active(first));
+        assert!(gate.is_active(second));
+        assert!(gate.enter_after(first, 500 * MS).is_none());
+        gate.close();
+        assert!(!gate.is_active(second));
+        assert!(gate.enter_after(second, 500 * MS).is_none());
     }
 
     #[test]

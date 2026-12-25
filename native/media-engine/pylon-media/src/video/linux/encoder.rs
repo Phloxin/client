@@ -21,6 +21,37 @@ use crate::{
     },
 };
 
+const BITRATES: std::ops::RangeInclusive<u64> = 10_000..=160_000_000;
+
+fn clamp_bitrate(bitrate: u64) -> u64 {
+    bitrate.clamp(*BITRATES.start(), *BITRATES.end())
+}
+
+/// Colour range and matrix tags for an imported DMA-BUF frame: NV12 is BT.709 limited range,
+/// RGB desktop frames are full range.
+fn input_colour(fourcc: u32) -> (ff::AVColorRange, ff::AVColorSpace) {
+    if &fourcc.to_le_bytes() == b"NV12" {
+        (ff::AVColorRange::AVCOL_RANGE_MPEG, ff::AVColorSpace::AVCOL_SPC_BT709)
+    } else {
+        (ff::AVColorRange::AVCOL_RANGE_JPEG, ff::AVColorSpace::AVCOL_SPC_RGB)
+    }
+}
+
+/// Releases any kept frame and import surface pool after a DMA-BUF import probe completes.
+fn finish_import_probe<K, I>(kept: &mut Option<K>, import: &mut Option<I>, result: Result<(), Error>) -> Result<(), Error> {
+    *kept = None;
+    *import = None;
+    result
+}
+
+fn frame_crop_margins(buf_w: u32, buf_h: u32, crop: super::DmaBufCrop) -> (usize, usize, usize, usize) {
+    let left = crop.x.min(buf_w) as usize;
+    let top = crop.y.min(buf_h) as usize;
+    let right = buf_w.saturating_sub(crop.x.saturating_add(crop.width)) as usize;
+    let bottom = buf_h.saturating_sub(crop.y.saturating_add(crop.height)) as usize;
+    (left, top, right, bottom)
+}
+
 /// The software format FFmpeg uses for a DRM fourcc the video processor takes.
 fn sw_format(fourcc: u32) -> Option<ff::AVPixelFormat> {
     use ff::AVPixelFormat::*;
@@ -49,6 +80,15 @@ const RECEIVE: usize = 4;
 fn descriptor_for(frame: &DmaBufFrame) -> Result<(*mut u8, Buffer), Error> {
     if frame.objects.is_empty() || frame.objects.len() > 4 || frame.planes.is_empty() || frame.planes.len() > 4 {
         return Err(Error::Media(format!("DMA-BUF with {} objects and {} planes", frame.objects.len(), frame.planes.len())));
+    }
+    for (index, plane) in frame.planes.iter().enumerate() {
+        if plane.object >= frame.objects.len() {
+            return Err(Error::Media(format!(
+                "DMA-BUF plane {index} references object {}, but frame has {} objects",
+                plane.object,
+                frame.objects.len()
+            )));
+        }
     }
     // Owned until the descriptor's buffer takes them over.
     let fds = frame
@@ -153,6 +193,8 @@ pub struct VaapiEncoder {
     /// The codec changed: the next opening is at the bitrate asked for then, not the share's
     /// start.
     codec_changed: bool,
+    /// Current clamped bitrate, used when reopening on resize.
+    bitrate: u64,
     /// Makes every opening fail, to test that the running encoder stays.
     #[cfg(test)]
     fail_open: bool,
@@ -205,6 +247,7 @@ impl VaapiEncoder {
             pts: 0,
             stages: StageLog::new(&STAGES),
             codec_changed: false,
+            bitrate: clamp_bitrate(config.start_bitrate),
             #[cfg(test)]
             fail_open: false,
         })
@@ -235,7 +278,7 @@ impl VaapiEncoder {
             // The kept frame is from the running import's pool and goes before it.
             self.kept = None;
             // The new encoder is opened before the running one goes, which stays if that fails.
-            match self.build_import(frame, size).and_then(|import| Ok((self.open_encoder(&import, self.config.start_bitrate)?, import))) {
+            match self.build_import(frame, size).and_then(|import| Ok((self.open_encoder(&import, self.bitrate)?, import))) {
                 Ok((open, import)) => {
                     tracing::info!(from = ?running, to = ?size, "encoder opened again at the new size");
                     self.open = Some(open);
@@ -256,6 +299,9 @@ impl VaapiEncoder {
         }
         // A new kind of input needs new frames contexts and a new graph. The encoder takes the
         // graph's output as long as its size stays the same.
+        if self.open.is_none() {
+            self.kept = None;
+        }
         self.import = None;
         self.import = Some(self.build_import(frame, size)?);
         Ok(())
@@ -301,8 +347,9 @@ impl VaapiEncoder {
             (*parameters).height = height;
             (*parameters).time_base = ff::AVRational { num: 1, den: self.config.fps as i32 };
             (*parameters).hw_frames_ctx = va_frames.0;
-            (*parameters).color_range = ff::AVColorRange::AVCOL_RANGE_JPEG;
-            (*parameters).color_space = ff::AVColorSpace::AVCOL_SPC_RGB;
+            let (color_range, color_space) = input_colour(frame.fourcc);
+            (*parameters).color_range = color_range;
+            (*parameters).color_space = color_space;
             let set = ff::av_buffersrc_parameters_set(source, parameters);
             ff::av_free(parameters as *mut _);
             check(set, "buffer source parameters")?;
@@ -374,6 +421,7 @@ impl VaapiEncoder {
         }
         let (width, height) = (import.out_width, import.out_height);
         let fps = self.config.fps as i32;
+        let bitrate = clamp_bitrate(bitrate);
         let name = encoder_name(self.codec);
         let name_text = name.to_string_lossy();
         // SAFETY: the context is owned by a guard, the frames context is a new reference.
@@ -481,13 +529,21 @@ impl VaapiEncoder {
             drop(drm);
             self.stages.mark(IMPORT);
             (*imported.0).pts = pts;
-            (*imported.0).color_range = ff::AVColorRange::AVCOL_RANGE_JPEG;
-            (*imported.0).colorspace = ff::AVColorSpace::AVCOL_SPC_RGB;
+            let (color_range, color_space) = input_colour(frame.fourcc);
+            (*imported.0).color_range = color_range;
+            (*imported.0).colorspace = color_space;
             // The desktop's R'G'B' is already display-referred: the frame says its transfer and primaries
             // are the output's, so the driver converts only the matrix and the range (untagged, radeonsi
             // lifts the mid-tones).
             (*imported.0).color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
             (*imported.0).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
+            if let Some(crop) = frame.crop {
+                let (left, top, right, bottom) = frame_crop_margins(frame.width, frame.height, crop);
+                (*imported.0).crop_left = left;
+                (*imported.0).crop_top = top;
+                (*imported.0).crop_right = right;
+                (*imported.0).crop_bottom = bottom;
+            }
             check(ff::av_buffersrc_add_frame_flags(import.source, imported.0, 0), "video processor in")?;
             drop(imported);
             let converted = Frame::alloc()?;
@@ -500,14 +556,16 @@ impl VaapiEncoder {
     /// Whether frames like `frame` can be imported and converted, by doing it once without
     /// encoding (the compositor's buffers are checked before they are relied on).
     pub fn try_import(&mut self, frame: &DmaBufFrame) -> Result<(), Error> {
-        self.import_for(frame)?;
-        self.convert(frame, 0).map(drop)
+        let result = self.import_for(frame).and_then(|()| self.convert(frame, 0).map(drop));
+        finish_import_probe(&mut self.kept, &mut self.import, result)
     }
 }
 
 impl FrameEncoder for VaapiEncoder {
     type Frame = DmaBufFrame;
     fn encode(&mut self, frame: &DmaBufFrame, bitrate: u64, divisor: u32, key: bool) -> Result<Packet, Error> {
+        let bitrate = clamp_bitrate(bitrate);
+        self.bitrate = bitrate;
         self.stages.begin();
         self.import_for(frame)?;
         self.stages.mark(OPEN);
@@ -599,12 +657,14 @@ impl FrameEncoder for VaapiEncoder {
 impl VaapiEncoder {
     /// Encodes a converted frame, opening the encoder first if needed.
     fn encode_converted(&mut self, converted: Frame, bitrate: u64, divisor: u32, key: bool) -> Result<Packet, Error> {
+        let bitrate = clamp_bitrate(bitrate);
+        self.bitrate = bitrate;
         if self.open.is_none() {
             let Some(import) = &self.import else {
                 return Err(Error::Media("no import".into()));
             };
             // After a codec change at the bitrate in force, as a share's first frame at its start.
-            let at = if self.codec_changed { bitrate } else { self.config.start_bitrate };
+            let at = if self.codec_changed { bitrate } else { clamp_bitrate(self.config.start_bitrate) };
             self.open = Some(self.open_encoder(import, at)?);
             self.codec_changed = false;
         }
@@ -683,6 +743,14 @@ mod tests {
     }
 
     #[test]
+    fn frame_crop_margins_computes_left_top_right_bottom() {
+        let crop = super::super::DmaBufCrop { x: 16, y: 8, width: 1280, height: 720 };
+        assert_eq!(frame_crop_margins(1920, 1080, crop), (16, 8, 624, 352));
+        let full = super::super::DmaBufCrop { x: 0, y: 0, width: 1920, height: 1080 };
+        assert_eq!(frame_crop_margins(1920, 1080, full), (0, 0, 0, 0));
+    }
+
+    #[test]
     fn descriptors_close_their_duplicates() {
         let path = std::env::temp_dir().join(format!("pylon-media-descriptor-{}", std::process::id()));
         std::fs::write(&path, [0u8; 16]).unwrap();
@@ -698,6 +766,7 @@ mod tests {
             fourcc: u32::from_le_bytes(*b"XR24"),
             objects: (0..objects).map(|_| object()).collect(),
             planes: vec![super::super::DmaBufPlane { object: 0, offset: 0, pitch: 64 }],
+            crop: None,
             capture_time: Instant::now(),
         };
         let two = frame(2);
@@ -712,6 +781,38 @@ mod tests {
         assert_eq!(open_on(&path), 7);
         drop((two, five));
         assert_eq!(open_on(&path), 0);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn descriptor_rejects_out_of_range_plane_object_index() {
+        let path = std::env::temp_dir().join(format!("pylon-media-descriptor-oob-{}", std::process::id()));
+        std::fs::write(&path, [0u8; 16]).unwrap();
+        let path = path.canonicalize().unwrap();
+        for bad_object in [1usize, 4usize] {
+            let frame = DmaBufFrame {
+                width: 16,
+                height: 16,
+                fourcc: u32::from_le_bytes(*b"XR24"),
+                objects: vec![super::super::DmaBufObject {
+                    fd: std::fs::File::open(&path).unwrap().into(),
+                    size: 16,
+                    modifier: 0,
+                }],
+                planes: vec![super::super::DmaBufPlane { object: bad_object, offset: 0, pitch: 64 }],
+                crop: None,
+                capture_time: Instant::now(),
+            };
+            assert_eq!(open_on(&path), 1);
+            assert!(
+                descriptor_for(&frame).is_err(),
+                "plane.object = {bad_object} must be rejected for {} objects",
+                frame.objects.len()
+            );
+            assert_eq!(open_on(&path), 1, "rejected descriptor must not duplicate fds");
+            drop(frame);
+            assert_eq!(open_on(&path), 0);
+        }
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -771,5 +872,39 @@ mod tests {
     fn formats() {
         assert_eq!(sw_format(u32::from_le_bytes(*b"XR24")), Some(ff::AVPixelFormat::AV_PIX_FMT_BGR0));
         assert_eq!(sw_format(u32::from_le_bytes(*b"YUYV")), None);
+    }
+
+    #[test]
+    fn bitrate_clamping_bounds_to_encoder_range() {
+        assert_eq!(clamp_bitrate(0), 10_000);
+        assert_eq!(clamp_bitrate(9_999), 10_000);
+        assert_eq!(clamp_bitrate(10_000), 10_000);
+        assert_eq!(clamp_bitrate(4_000_000), 4_000_000);
+        assert_eq!(clamp_bitrate(160_000_000), 160_000_000);
+        assert_eq!(clamp_bitrate(u64::MAX), 160_000_000);
+    }
+
+    #[test]
+    fn nv12_input_colour_uses_bt709_limited_range() {
+        assert_eq!(
+            input_colour(u32::from_le_bytes(*b"NV12")),
+            (ff::AVColorRange::AVCOL_RANGE_MPEG, ff::AVColorSpace::AVCOL_SPC_BT709)
+        );
+        for fourcc in [b"XR24", b"AR24", b"XB24", b"AB24"] {
+            assert_eq!(
+                input_colour(u32::from_le_bytes(*fourcc)),
+                (ff::AVColorRange::AVCOL_RANGE_JPEG, ff::AVColorSpace::AVCOL_SPC_RGB)
+            );
+        }
+    }
+
+    #[test]
+    fn finish_import_probe_clears_kept_and_import_on_ok_and_err() {
+        let (mut kept, mut import) = (Some(1u8), Some(2u8));
+        assert!(finish_import_probe(&mut kept, &mut import, Ok(())).is_ok());
+        assert!(kept.is_none() && import.is_none());
+        let (mut kept, mut import) = (Some(1u8), Some(2u8));
+        assert!(finish_import_probe(&mut kept, &mut import, Err(Error::Media("probe failed".into()))).is_err());
+        assert!(kept.is_none() && import.is_none());
     }
 }

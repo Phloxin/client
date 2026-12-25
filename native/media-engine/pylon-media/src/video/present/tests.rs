@@ -2841,6 +2841,126 @@ fn abandoned_presenter_tells_output_nothing_after_stop_times_out_and_drops_remai
     assert_eq!(live.load(Ordering::Acquire), 0, "abandoned presenter leaked payload leases");
 }
 
+#[test]
+fn abandoned_presenter_releases_audio_holds_without_calling_output() {
+    use std::sync::{
+        Condvar,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use super::{FramePayload, PayloadOutput, PresenterLoop};
+
+    struct DropGate {
+        state: Mutex<(bool, bool)>,
+        cond: Condvar,
+    }
+    impl DropGate {
+        fn new() -> Arc<Self> {
+            Arc::new(DropGate { state: Mutex::new((false, false)), cond: Condvar::new() })
+        }
+        fn wait_entered(&self, timeout: Duration) -> bool {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self.cond.wait_timeout_while(guard, timeout, |s| !s.0).unwrap_or_else(|e| e.into_inner());
+            guard.0
+        }
+        fn release(&self) {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.1 = true;
+            self.cond.notify_all();
+        }
+    }
+    struct ReleaseOnDrop(Arc<DropGate>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    struct BlockedPayload {
+        meta: FrameMeta,
+        gate: Option<Arc<DropGate>>,
+    }
+    impl FramePayload for BlockedPayload {
+        fn meta(&self) -> FrameMeta {
+            self.meta
+        }
+    }
+    impl Drop for BlockedPayload {
+        fn drop(&mut self) {
+            if let Some(gate) = &self.gate {
+                let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.0 = true;
+                gate.cond.notify_all();
+                let _ = gate.cond.wait_timeout_while(guard, Duration::from_secs(15), |s| !s.1);
+            }
+        }
+    }
+
+    struct SilentOutput {
+        presented: Arc<AtomicUsize>,
+        removed: Arc<AtomicUsize>,
+        _exited: mpsc::Sender<()>,
+    }
+    impl PayloadOutput<BlockedPayload> for SilentOutput {
+        fn present(&mut self, _handout: Handout<BlockedPayload>) {
+            self.presented.fetch_add(1, Ordering::AcqRel);
+        }
+        fn sink_removed(&mut self, _sink: SinkId) {
+            self.removed.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let gate = DropGate::new();
+    let _release_guard = ReleaseOnDrop(gate.clone());
+    let presented = Arc::new(AtomicUsize::new(0));
+    let removed = Arc::new(AtomicUsize::new(0));
+    let (exited_tx, exited_rx) = mpsc::channel();
+
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let (audio_sink, video_sink) = (SinkId(711), SinkId(712));
+    let clocks = PlayedClocks::new(1);
+    let reports = SenderReports::default();
+    let output = SilentOutput { presented: presented.clone(), removed: removed.clone(), _exited: exited_tx };
+    let presenter = PresenterLoop::start(
+        Box::new(output),
+        SyncInputs { played: clocks.clone(), reports: reports.clone() },
+        epoch,
+    )
+    .unwrap();
+    let (tx, wake) = presenter.add_sink(video_sink, Follow::Sound { audio: audio_sink });
+    let now = Instant::now();
+    clocks.publish(0, audio_sink.0, Some(Played { rtp_time: 48_000, plays_at: now, delay: Duration::from_millis(40) }));
+    reports.set(audio_sink, SenderReport { rtp_time: 48_000, ntp_time: origin, clock_rate: 48_000, received: now });
+    let meta = |rtp_time: u32, ago_ms: u64, key: bool| FrameMeta {
+        key,
+        rtp_time,
+        capture_time: Some(origin - Duration::from_millis(80)),
+        arrival: now.checked_sub(Duration::from_millis(ago_ms)).unwrap_or(epoch),
+        decoded: now.checked_sub(Duration::from_millis(ago_ms)).unwrap_or(epoch),
+        decode_time: Duration::from_millis(1),
+        width: 320,
+        height: 180,
+    };
+    tx.try_send(BlockedPayload { meta: meta(90_000, 50, true), gate: Some(gate.clone()) }).unwrap();
+    tx.try_send(BlockedPayload { meta: meta(91_800, 30, false), gate: None }).unwrap();
+    wake.wake();
+    assert!(gate.wait_entered(Duration::from_secs(5)), "presenter thread never entered blocking drop");
+    assert!(clocks.held(0) > Duration::ZERO, "expected active audio hold before stop: {:?}", clocks.held(0));
+
+    presenter.stop();
+    let presented_at_stop = presented.load(Ordering::Acquire);
+    let removed_at_stop = removed.load(Ordering::Acquire);
+
+    gate.release();
+    assert!(
+        matches!(exited_rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected)),
+        "abandoned presenter thread never exited"
+    );
+    assert_eq!(clocks.held(0), Duration::ZERO, "abandoned presenter stranded audio hold");
+    assert_eq!(presented.load(Ordering::Acquire), presented_at_stop);
+    assert_eq!(removed.load(Ordering::Acquire), removed_at_stop);
+}
+
 // ---- Repairs: pictures held behind a repaired one, and a blackout's catch-up -----------------
 
 /// A picture `late_ms` late after a repair, with the pictures behind it waiting for it in the
@@ -3348,6 +3468,54 @@ fn glass_latency_defaults_to_33_ms_uses_30_sample_median_clamps_and_ignores_disc
 }
 
 #[test]
+fn glass_latency_rejects_non_positive_samples_clamps_refresh_and_tracks_per_sink() {
+    use pylon_video_output::{DisplaySample, PresentationFeedback, PresentationFlags};
+
+    let epoch = Instant::now();
+    let glass = super::core::GlassLatency::new();
+    let sample = |sink: SinkId, handout: Instant, presented: Instant, refresh_period: Option<Duration>| DisplaySample {
+        sink,
+        frame: 1,
+        handout,
+        presented,
+        refresh_period,
+        discarded: false,
+        flags: PresentationFlags::default(),
+    };
+
+    // Samples where presented <= handout must be rejected (must not collapse allowance to 0 ms).
+    glass.report(sample(SinkId(1), epoch + Duration::from_millis(10), epoch + Duration::from_millis(10), None));
+    glass.report(sample(SinkId(1), epoch + Duration::from_millis(20), epoch + Duration::from_millis(5), None));
+    assert_eq!(glass.allowance(), DISPLAY_ALLOWANCE);
+
+    // Out-of-range refresh periods (below 1 ms or above 100 ms) must be ignored.
+    glass.report(sample(SinkId(1), epoch, epoch + Duration::from_millis(15), Some(Duration::from_nanos(1))));
+    assert_eq!(glass.refresh_period(), None);
+    glass.report(sample(SinkId(1), epoch, epoch + Duration::from_millis(15), Some(Duration::from_millis(250))));
+    assert_eq!(glass.refresh_period(), None);
+    glass.report(sample(SinkId(1), epoch, epoch + Duration::from_millis(15), Some(Duration::from_micros(6_944))));
+    assert_eq!(glass.refresh_period(), Some(Duration::from_micros(6_944)));
+
+    // Per-sink tracking on mixed-Hz displays: SinkId(1) on 144 Hz / 15 ms and SinkId(2) on 60 Hz / 40 ms.
+    glass.report(sample(SinkId(2), epoch, epoch + Duration::from_millis(40), Some(Duration::from_micros(16_667))));
+    let mut core: Core<u64> = Core::with_glass(epoch, MAX_QUEUED, glass.clone());
+    core.add_sink(SinkId(1), Follow::Own, epoch);
+    core.add_sink(SinkId(2), Follow::Own, epoch);
+    core.add_sink(SinkId(3), Follow::Own, epoch);
+    assert_eq!(glass.allowance_for(SinkId(1)), Duration::from_millis(15));
+    assert_eq!(glass.refresh_period_for(SinkId(1)), Some(Duration::from_micros(6_944)));
+    assert_eq!(glass.allowance_for(SinkId(2)), Duration::from_millis(40));
+    assert_eq!(glass.refresh_period_for(SinkId(2)), Some(Duration::from_micros(16_667)));
+    // Sink without its own samples falls back to global.
+    assert_eq!(glass.refresh_period_for(SinkId(3)), Some(Duration::from_micros(16_667)));
+
+    // Removing a sink cleans up its per-sink entry.
+    let mut clocks = SimClocks::new(epoch);
+    assert!(core.remove_sink(SinkId(1), &mut clocks));
+    assert_eq!(glass.refresh_period_for(SinkId(1)), Some(Duration::from_micros(16_667)));
+}
+
+#[test]
 fn follow_voice_uses_measured_glass_allowance_and_ruling_72_caps_spacing_to_refresh() {
     use pylon_video_output::{DisplaySample, PresentationFeedback, PresentationFlags};
 
@@ -3663,4 +3831,256 @@ fn the_timing_core_drives_the_counting_output_to_the_presenters_own_counts_and_s
     assert_eq!(c.stay_longest_us, gaps.iter().copied().max().unwrap());
     assert_eq!(c.long_stays, gaps.iter().filter(|&&g| g > pylon_video_count::LONG_STAY_US).count() as u64);
     assert_eq!(c.first_handout_us, Some(handed_out[0].duration_since(epoch).as_micros() as u64));
+}
+
+#[test]
+fn own_timing_solo_report_step_does_not_shift_queued_due_times_earlier() {
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut clocks = SimClocks::new(epoch);
+    let mut core = Core::new(epoch, MAX_QUEUED);
+    let sink = SinkId(401);
+    core.add_sink(sink, Follow::Own, epoch);
+
+    let mut out = Vec::new();
+    let first = FrameMeta {
+        key: true,
+        rtp_time: 0,
+        capture_time: Some(origin),
+        arrival: at_ms(epoch, 0.0),
+        decoded: at_ms(epoch, 0.0),
+        decode_time: Duration::ZERO,
+        width: 640,
+        height: 360,
+    };
+    core.push(sink, first, 0, &mut clocks, at_ms(epoch, 0.0), &mut out);
+    core.poll(&mut clocks, at_ms(epoch, 0.0), &mut out);
+
+    // Feed a consistent -200 ms capture-time step from t = 150 ms through t = 9_900 ms,
+    // alternating 0 ms and 120 ms arrival delay every 150 ms (< GAP_THRESHOLD_US) so
+    // `VideoJitter` builds ~120 ms own delay.
+    for step in 1..=66u64 {
+        let now_ms = step * 150;
+        let rtp_ms = now_ms - if step % 2 == 1 { 120 } else { 0 };
+        let now = at_ms(epoch, now_ms as f64);
+        let meta = FrameMeta {
+            key: false,
+            rtp_time: (rtp_ms * 90) as u32,
+            capture_time: Some(shift_ms(origin, rtp_ms as f64 - 200.0)),
+            arrival: now,
+            decoded: now,
+            decode_time: Duration::ZERO,
+            width: 640,
+            height: 360,
+        };
+        out.clear();
+        core.push(sink, meta, step, &mut clocks, now, &mut out);
+        core.poll(&mut clocks, now, &mut out);
+    }
+
+    // Drain frame 66 once its due time passes, then at t = 10_050 ms (9.9 s after the step began,
+    // not adopted yet) queue an on-time frame whose due time is ~120 ms in the future.
+    core.poll(&mut clocks, at_ms(epoch, 10_040.0), &mut out);
+    let t_queued = at_ms(epoch, 10_050.0);
+    let queued_meta = FrameMeta {
+        key: false,
+        rtp_time: 10_050 * 90,
+        capture_time: Some(shift_ms(origin, 10_050.0 - 200.0)),
+        arrival: t_queued,
+        decoded: t_queued,
+        decode_time: Duration::ZERO,
+        width: 640,
+        height: 360,
+    };
+    out.clear();
+    core.push(sink, queued_meta, 500, &mut clocks, t_queued, &mut out);
+    let deadline_before = core.next_deadline().expect("queued frame deadline");
+    assert!(
+        deadline_before >= t_queued + Duration::from_millis(80),
+        "expected frame queued >= 80 ms out, got {deadline_before:?} (now={t_queued:?})"
+    );
+
+    // 100 ms later (at t = 10_150 ms, exact 10 s after the -200 ms step began), trigger solo
+    // adoption while frame 500 is still queued. Frame 500's due time must remain unchanged and
+    // must NOT emit.
+    let t_adopt = at_ms(epoch, 10_150.0);
+    let adopt_meta = FrameMeta {
+        key: false,
+        rtp_time: 10_150 * 90,
+        capture_time: Some(shift_ms(origin, 10_150.0 - 200.0)),
+        arrival: t_adopt,
+        decoded: t_adopt,
+        decode_time: Duration::ZERO,
+        width: 640,
+        height: 360,
+    };
+    core.push(sink, adopt_meta, 501, &mut clocks, t_adopt, &mut out);
+    let deadline_after = core.next_deadline().expect("queued frame deadline after adopt");
+    core.poll(&mut clocks, t_adopt, &mut out);
+    assert!(
+        out.is_empty(),
+        "Follow::Own solo negative report step emitted queued frame prematurely: {:?}",
+        out.iter().map(|h| h.payload).collect::<Vec<_>>()
+    );
+    assert_eq!(deadline_after, deadline_before, "Follow::Own solo report step altered queued due time");
+}
+
+#[test]
+fn queue_overflow_drops_superseded_due_frames_before_emitting() {
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut clocks = SimClocks::new(epoch);
+    let mut core = Core::new(epoch, 2);
+    let sink = SinkId(402);
+    core.add_sink(sink, Follow::Own, epoch);
+
+    // Establish a 60 fps RTP step (16.67 ms -> 11.67 ms handout spacing) and emit frame 0 at t=0.
+    let mut out = Vec::new();
+    let make_meta = |id_ms: u64| {
+        let at = at_ms(epoch, id_ms as f64);
+        FrameMeta {
+            key: id_ms == 0,
+            rtp_time: (id_ms * 90) as u32,
+            capture_time: Some(shift_ms(origin, id_ms as f64)),
+            arrival: at,
+            decoded: at,
+            decode_time: Duration::ZERO,
+            width: 640,
+            height: 360,
+        }
+    };
+    core.push(sink, make_meta(0), 0, &mut clocks, at_ms(epoch, 0.0), &mut out);
+    core.poll(&mut clocks, at_ms(epoch, 0.0), &mut out);
+    core.push(sink, make_meta(16), 1, &mut clocks, at_ms(epoch, 16.0), &mut out);
+    core.poll(&mut clocks, at_ms(epoch, 16.0), &mut out);
+    out.clear();
+
+    // Now at t = 20 ms (inside the ~11.2 ms handout spacing after t = 16 ms), three frames
+    // arrive whose due times are all <= 20 ms (frames 2, 3 are superseded by 4).
+    // With max_queued = 2, pushing the 3rd overflows: superseded frames 2 & 3 must be dropped
+    // as late, NOT emitted ahead of frame 4.
+    let now = at_ms(epoch, 20.0);
+    for (payload, rtp_ms) in [(2u64, 17u32), (3, 18), (4, 19)] {
+        let meta = FrameMeta {
+            key: false,
+            rtp_time: rtp_ms * 90,
+            capture_time: Some(shift_ms(origin, rtp_ms as f64)),
+            arrival: now,
+            decoded: now,
+            decode_time: Duration::ZERO,
+            width: 640,
+            height: 360,
+        };
+        core.push(sink, meta, payload, &mut clocks, now, &mut out);
+    }
+    let stats = core.stats(now);
+    assert!(
+        out.is_empty(),
+        "overflow emitted already-superseded frame(s) {:?} instead of dropping them",
+        out.iter().map(|h| h.payload).collect::<Vec<_>>()
+    );
+    assert_eq!(stats[0].frames_dropped_late, 2, "frames 2 and 3 should be dropped as superseded");
+}
+
+#[test]
+fn follow_voice_with_queued_frame_caps_next_deadline_at_poll_interval() {
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mic = SinkId(403);
+    let cam = SinkId(404);
+    let mut clocks = SimClocks::new(epoch);
+    clocks.add_audio(SimAudio::microphone(mic, origin));
+    clocks.advance(100.0);
+
+    let mut core = Core::new(epoch, MAX_QUEUED);
+    core.add_sink(cam, Follow::Voice { mic }, epoch);
+    let mut out = Vec::new();
+    core.poll(&mut clocks, at_ms(epoch, 100.0), &mut out);
+
+    // Queue a camera frame captured 150 ms in the future relative to current voice playout
+    // so its due time is far beyond 8 ms.
+    let now = at_ms(epoch, 100.0);
+    let meta = FrameMeta {
+        key: true,
+        rtp_time: 100 * 90,
+        capture_time: Some(shift_ms(origin, 250.0)),
+        arrival: now,
+        decoded: now,
+        decode_time: Duration::ZERO,
+        width: 640,
+        height: 360,
+    };
+    core.push(cam, meta, 1, &mut clocks, now, &mut out);
+    let deadline = core.next_deadline().expect("deadline while Follow::Voice frame is queued");
+    assert!(
+        deadline <= now + Duration::from_millis(8),
+        "Follow::Voice deadline {:?} exceeded 8 ms poll cap (now={:?})",
+        deadline.duration_since(now),
+        Duration::ZERO
+    );
+}
+
+#[test]
+fn isolated_sub_2ms_rtp_step_does_not_collapse_handout_spacing() {
+    let epoch = Instant::now();
+    let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut clocks = SimClocks::new(epoch);
+    let mut core = Core::new(epoch, MAX_QUEUED);
+    let sink = SinkId(405);
+    core.add_sink(sink, Follow::Own, epoch);
+    let mut out = Vec::new();
+
+    // 10 normal 60 fps frames (16.67 ms apart).
+    let mut rtp_us = 0u64;
+    for i in 0..10u64 {
+        let now = at_ms(epoch, rtp_us as f64 / 1000.0);
+        let meta = FrameMeta {
+            key: i == 0,
+            rtp_time: (rtp_us * 90 / 1000) as u32,
+            capture_time: Some(shift_ms(origin, rtp_us as f64 / 1000.0)),
+            arrival: now,
+            decoded: now,
+            decode_time: Duration::ZERO,
+            width: 640,
+            height: 360,
+        };
+        core.push(sink, meta, i, &mut clocks, now, &mut out);
+        core.poll(&mut clocks, now, &mut out);
+        rtp_us += 16_667;
+    }
+    // Single urgent keyframe 1 ms after the last frame.
+    let urgent_us = rtp_us - 16_667 + 1_000;
+    let urgent_at = at_ms(epoch, urgent_us as f64 / 1000.0);
+    let urgent_meta = FrameMeta {
+        key: true,
+        rtp_time: (urgent_us * 90 / 1000) as u32,
+        capture_time: Some(shift_ms(origin, urgent_us as f64 / 1000.0)),
+        arrival: urgent_at,
+        decoded: urgent_at,
+        decode_time: Duration::ZERO,
+        width: 640,
+        height: 360,
+    };
+    core.push(sink, urgent_meta, 100, &mut clocks, urgent_at, &mut out);
+    core.poll(&mut clocks, urgent_at, &mut out);
+
+    // Queue a normal next frame right after the urgent keyframe: handout spacing must remain
+    // ~11.6 ms (0.7 * 16.67 ms), NOT collapse to ~0.7 ms!
+    let next_meta = FrameMeta {
+        key: false,
+        rtp_time: ((urgent_us + 16_667) * 90 / 1000) as u32,
+        capture_time: Some(shift_ms(origin, (urgent_us + 16_667) as f64 / 1000.0)),
+        arrival: urgent_at,
+        decoded: urgent_at,
+        decode_time: Duration::ZERO,
+        width: 640,
+        height: 360,
+    };
+    core.push(sink, next_meta, 101, &mut clocks, urgent_at, &mut out);
+    let deadline = core.next_deadline().expect("next handout deadline");
+    let wait = deadline.duration_since(urgent_at);
+    assert!(
+        wait >= Duration::from_millis(10),
+        "single 1 ms RTP step collapsed handout spacing to {wait:?}"
+    );
 }

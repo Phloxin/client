@@ -422,6 +422,7 @@ mod tests {
                 fourcc: u32::from_le_bytes(*b"XR24"),
                 objects: vec![DmaBufObject { fd, size: 1, modifier: 7 }],
                 planes: vec![],
+                crop: None,
                 capture_time: Instant::now(),
             };
             self.offer("dmabuf", Raw::DmaBuf(frame))
@@ -788,7 +789,7 @@ mod tests {
         assert!(share.set_codec(VideoCodec::Av1).is_err());
         share.set_codec(VideoCodec::H264High).unwrap();
         assert_eq!(share.running_size(), None);
-        let dmabuf = DmaBufFrame { width: 16, height: 16, fourcc: 0, objects: vec![], planes: vec![], capture_time: Instant::now() };
+        let dmabuf = DmaBufFrame { width: 16, height: 16, fourcc: 0, objects: vec![], planes: vec![], crop: None, capture_time: Instant::now() };
         assert!(share.encode(&ShareFrame::DmaBuf(dmabuf), 1_000_000, 1, true).is_err());
     }
 
@@ -815,7 +816,7 @@ mod nvenc_share_tests {
         assert!(share.encode_kept(8_000_000, 1, true).unwrap().is_none());
         assert!(share.set_codec(VideoCodec::Av1).is_err());
         share.set_codec(VideoCodec::H264).unwrap();
-        let dmabuf = DmaBufFrame { width: 16, height: 16, fourcc: 0, objects: vec![], planes: vec![], capture_time: Instant::now() };
+        let dmabuf = DmaBufFrame { width: 16, height: 16, fourcc: 0, objects: vec![], planes: vec![], crop: None, capture_time: Instant::now() };
         let err = share.encode(&ShareFrame::DmaBuf(dmabuf), 8_000_000, 1, true).unwrap_err();
         assert!(err.to_string().contains("DMA-BUF"), "{err}");
     }

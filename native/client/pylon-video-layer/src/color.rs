@@ -5,6 +5,7 @@ use pylon_video_output::ColorDescription;
 pub enum ColorMatrix {
     Bt709,
     Bt601,
+    Bt2020,
 }
 
 /// Quantization range resolved from `ColorDescription::full_range`.
@@ -21,15 +22,17 @@ pub struct ResolvedColor {
     pub range: ColorRange,
 }
 
-/// Maps H.273 `ColorDescription` plus coded height to concrete BT.709 / BT.601 limited / full
-/// parameters. Unspecified matrix (2) defaults to BT.709 for HD (`coded_height >= 720`) and
+/// Maps H.273 `ColorDescription` plus coded dimensions to concrete BT.709 / BT.601 / BT.2020
+/// limited / full parameters. Unspecified matrix (2) defaults to BT.709 for HD
+/// (`coded_width >= 1280 || coded_height >= 720`) so wide cropped window shares get BT.709, and
 /// BT.601 for SD.
-pub fn resolve_color(desc: ColorDescription, coded_height: u32) -> ResolvedColor {
+pub fn resolve_color(desc: ColorDescription, coded_width: u32, coded_height: u32) -> ResolvedColor {
     let matrix = match desc.matrix {
         1 => ColorMatrix::Bt709,
         5 | 6 => ColorMatrix::Bt601,
+        9 | 10 => ColorMatrix::Bt2020,
         _ => {
-            if coded_height >= 720 {
+            if coded_width >= 1280 || coded_height >= 720 {
                 ColorMatrix::Bt709
             } else {
                 ColorMatrix::Bt601
@@ -50,6 +53,7 @@ pub fn yuv_to_rgb_rows(color: ResolvedColor) -> [[f32; 4]; 3] {
     let (kr, kb) = match color.matrix {
         ColorMatrix::Bt709 => (0.2126_f32, 0.0722_f32),
         ColorMatrix::Bt601 => (0.2990_f32, 0.1140_f32),
+        ColorMatrix::Bt2020 => (0.2627_f32, 0.0593_f32),
     };
     let kg = 1.0 - kr - kb;
 
@@ -124,25 +128,58 @@ pub fn nv12_to_xrgb8888(
     color: ResolvedColor,
     dst: &mut [u8],
 ) {
+    nv12_to_xrgb8888_strided(
+        y_plane,
+        y_stride,
+        uv_plane,
+        uv_stride,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        color,
+        dst,
+        crop_w * 4,
+    );
+}
+
+/// Same as `nv12_to_xrgb8888`, writing into a destination buffer whose row stride in bytes may be
+/// wider than `crop_w * 4` (for high-water `wl_shm` backing reuse).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nv12_to_xrgb8888_strided(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    color: ResolvedColor,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the function's one requirement is a processor with AVX2, which was just
         // detected. It indexes the slices it is given with bounds checks.
         unsafe {
-            avx2::nv12_to_xrgb8888(
+            avx2::nv12_to_xrgb8888_strided(
                 y_plane, y_stride, uv_plane, uv_stride, crop_x, crop_y, crop_w, crop_h, color, dst,
+                dst_stride,
             )
         };
         return;
     }
-    nv12_to_xrgb8888_scalar(
+    nv12_to_xrgb8888_scalar_strided(
         y_plane, y_stride, uv_plane, uv_stride, crop_x, crop_y, crop_w, crop_h, color, dst,
+        dst_stride,
     );
 }
 
 /// The conversion one pixel at a time: what `nv12_to_xrgb8888` runs without AVX2, and the
 /// reference that the vector code must equal.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn nv12_to_xrgb8888_scalar(
     y_plane: &[u8],
     y_stride: usize,
@@ -155,6 +192,35 @@ pub(crate) fn nv12_to_xrgb8888_scalar(
     color: ResolvedColor,
     dst: &mut [u8],
 ) {
+    nv12_to_xrgb8888_scalar_strided(
+        y_plane,
+        y_stride,
+        uv_plane,
+        uv_stride,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        color,
+        dst,
+        crop_w * 4,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nv12_to_xrgb8888_scalar_strided(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    color: ResolvedColor,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
     let FixedPoint {
         y_off,
         y_k,
@@ -164,8 +230,9 @@ pub(crate) fn nv12_to_xrgb8888_scalar(
         bu_k,
     } = FixedPoint::new(color);
 
-    let dst_stride = crop_w * 4;
-    debug_assert!(dst.len() >= dst_stride * crop_h);
+    let row_bytes = crop_w * 4;
+    debug_assert!(dst_stride >= row_bytes);
+    debug_assert!(crop_h == 0 || dst.len() >= (crop_h - 1) * dst_stride + row_bytes);
 
     for row in 0..crop_h {
         let sy = crop_y + row;
@@ -180,7 +247,7 @@ pub(crate) fn nv12_to_xrgb8888_scalar(
         }
         let y_line = &y_plane[y_row_off..];
         let uv_line = &uv_plane[uv_row_off..];
-        let out_line = &mut dst[row * dst_stride..(row + 1) * dst_stride];
+        let out_line = &mut dst[row * dst_stride..row * dst_stride + row_bytes];
 
         for col in 0..crop_w {
             let sx = crop_x + col;
@@ -212,61 +279,107 @@ mod avx2 {
     /// Pixels converted at a time: one register of Y bytes.
     const PIXELS: usize = 32;
 
-    /// A coefficient `k` as `high * 65536 + low` with both parts in 16 bits. `k * x` then is
-    /// `high * x` whole units plus `low * x` of fraction, so 16-bit multiplications give the
-    /// result of the 32-bit fixed-point sum exactly.
-    fn split(k: i32) -> (i16, i16) {
-        let low = k as i16;
-        let high = (k - i32::from(low)) >> SHIFT;
-        (high as i16, low)
-    }
-
     struct Coefficients {
         y_off: __m256i,
-        y_high: __m256i,
-        rv_high: __m256i,
-        gu_high: __m256i,
-        gv_high: __m256i,
-        bu_high: __m256i,
-        /// Pairs of low parts for `_mm256_madd_epi16`, the first of each pair for Y.
-        y_rv_low: __m256i,
-        y_gu_low: __m256i,
-        y_bu_low: __m256i,
-        /// The low part for V, and the 16384 that makes a 2 beside V the rounding term 32768.
-        gv_low_round: __m256i,
+        y_k: __m256i,
+        rv_k: __m256i,
+        gu_k: __m256i,
+        gv_k: __m256i,
+        bu_k: __m256i,
+        round: __m256i,
+        c_mid: __m256i,
+        byte_mask: __m256i,
     }
 
     impl Coefficients {
         #[target_feature(enable = "avx2")]
         fn new(color: ResolvedColor) -> Self {
             let k = FixedPoint::new(color);
-            let (y_high, y_low) = split(k.y_k);
-            let (rv_high, rv_low) = split(k.rv_k);
-            let (gu_high, gu_low) = split(k.gu_k);
-            let (gv_high, gv_low) = split(k.gv_k);
-            let (bu_high, bu_low) = split(k.bu_k);
             Self {
-                y_off: _mm256_set1_epi16(k.y_off as i16),
-                y_high: _mm256_set1_epi16(y_high),
-                rv_high: _mm256_set1_epi16(rv_high),
-                gu_high: _mm256_set1_epi16(gu_high),
-                gv_high: _mm256_set1_epi16(gv_high),
-                bu_high: _mm256_set1_epi16(bu_high),
-                y_rv_low: pair(y_low, rv_low),
-                y_gu_low: pair(y_low, gu_low),
-                y_bu_low: pair(y_low, bu_low),
-                gv_low_round: pair(gv_low, 1 << 14),
+                y_off: _mm256_set1_epi32(k.y_off),
+                y_k: _mm256_set1_epi32(k.y_k),
+                rv_k: _mm256_set1_epi32(k.rv_k),
+                gu_k: _mm256_set1_epi32(k.gu_k),
+                gv_k: _mm256_set1_epi32(k.gv_k),
+                bu_k: _mm256_set1_epi32(k.bu_k),
+                round: _mm256_set1_epi32(1 << (SHIFT - 1)),
+                c_mid: _mm256_set1_epi16(128),
+                byte_mask: _mm256_set1_epi16(0xFF),
             }
         }
     }
 
-    /// `first` and `second` alternating in the 16-bit lanes, `first` in the even ones.
-    #[target_feature(enable = "avx2")]
-    fn pair(first: i16, second: i16) -> __m256i {
-        _mm256_unpacklo_epi16(_mm256_set1_epi16(first), _mm256_set1_epi16(second))
+    /// Precomputed 32-bit chroma contributions for 16 chroma samples (32 pixels wide), shared
+    /// across both vertical luma rows of a 4:2:0 pair.
+    struct ChromaPair {
+        r0: __m256i,
+        r1: __m256i,
+        r2: __m256i,
+        r3: __m256i,
+        g0: __m256i,
+        g1: __m256i,
+        g2: __m256i,
+        g3: __m256i,
+        b0: __m256i,
+        b1: __m256i,
+        b2: __m256i,
+        b3: __m256i,
+    }
+
+    impl ChromaPair {
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        fn from_uv(uv: &[u8; PIXELS], k: &Coefficients) -> Self {
+            // SAFETY: `uv` is 32 readable bytes and unaligned load accepts any alignment.
+            let uv_vec = unsafe { _mm256_loadu_si256(uv.as_ptr().cast()) };
+            let u16_v = _mm256_sub_epi16(_mm256_and_si256(uv_vec, k.byte_mask), k.c_mid);
+            let v16_v = _mm256_sub_epi16(_mm256_srli_epi16::<8>(uv_vec), k.c_mid);
+            let u_sign = _mm256_srai_epi16::<15>(u16_v);
+            let v_sign = _mm256_srai_epi16::<15>(v16_v);
+
+            let u_lo = _mm256_unpacklo_epi16(u16_v, u_sign);
+            let u_hi = _mm256_unpackhi_epi16(u16_v, u_sign);
+            let v_lo = _mm256_unpacklo_epi16(v16_v, v_sign);
+            let v_hi = _mm256_unpackhi_epi16(v16_v, v_sign);
+
+            let r_lo = _mm256_add_epi32(_mm256_mullo_epi32(v_lo, k.rv_k), k.round);
+            let r_hi = _mm256_add_epi32(_mm256_mullo_epi32(v_hi, k.rv_k), k.round);
+            let g_lo = _mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(u_lo, k.gu_k),
+                    _mm256_mullo_epi32(v_lo, k.gv_k),
+                ),
+                k.round,
+            );
+            let g_hi = _mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(u_hi, k.gu_k),
+                    _mm256_mullo_epi32(v_hi, k.gv_k),
+                ),
+                k.round,
+            );
+            let b_lo = _mm256_add_epi32(_mm256_mullo_epi32(u_lo, k.bu_k), k.round);
+            let b_hi = _mm256_add_epi32(_mm256_mullo_epi32(u_hi, k.bu_k), k.round);
+
+            Self {
+                r0: _mm256_unpacklo_epi32(r_lo, r_lo),
+                r1: _mm256_unpackhi_epi32(r_lo, r_lo),
+                r2: _mm256_unpacklo_epi32(r_hi, r_hi),
+                r3: _mm256_unpackhi_epi32(r_hi, r_hi),
+                g0: _mm256_unpacklo_epi32(g_lo, g_lo),
+                g1: _mm256_unpackhi_epi32(g_lo, g_lo),
+                g2: _mm256_unpacklo_epi32(g_hi, g_hi),
+                g3: _mm256_unpackhi_epi32(g_hi, g_hi),
+                b0: _mm256_unpacklo_epi32(b_lo, b_lo),
+                b1: _mm256_unpackhi_epi32(b_lo, b_lo),
+                b2: _mm256_unpacklo_epi32(b_hi, b_hi),
+                b3: _mm256_unpackhi_epi32(b_hi, b_hi),
+            }
+        }
     }
 
     /// Same contract and same output bytes as `nv12_to_xrgb8888_scalar`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2")]
     pub(super) fn nv12_to_xrgb8888(
@@ -281,44 +394,132 @@ mod avx2 {
         color: ResolvedColor,
         dst: &mut [u8],
     ) {
+        nv12_to_xrgb8888_strided(
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            color,
+            dst,
+            crop_w * 4,
+        );
+    }
+
+    /// Strided 2-row shared-chroma AVX2 converter using non-temporal streaming stores on
+    /// 32-byte-aligned destination rows.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn nv12_to_xrgb8888_strided(
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        crop_x: usize,
+        crop_y: usize,
+        crop_w: usize,
+        crop_h: usize,
+        color: ResolvedColor,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) {
         let k = Coefficients::new(color);
-        let dst_stride = crop_w * 4;
-        debug_assert!(dst.len() >= dst_stride * crop_h);
+        let row_bytes = crop_w * 4;
+        debug_assert!(dst_stride >= row_bytes);
+        debug_assert!(crop_h == 0 || dst.len() >= (crop_h - 1) * dst_stride + row_bytes);
         // An odd left edge starts on the second pixel of a chroma pair: that pixel is converted
         // alone, so that the blocks after it start on a pair.
         let lead = (crop_x & 1).min(crop_w);
         let blocks = (crop_w - lead) / PIXELS * PIXELS;
+        let mut streamed = false;
 
-        for row in 0..crop_h {
+        let mut row = 0;
+        while row < crop_h {
             let sy = crop_y + row;
-            let y_start = sy * y_stride + crop_x;
+            let y0_start = sy * y_stride + crop_x;
             let uv_row_off = (sy / 2) * uv_stride;
             let uv_end = uv_row_off + ((crop_x + crop_w + 1) & !1);
-            if y_start + crop_w > y_plane.len() || uv_end > uv_plane.len() {
+            if y0_start + crop_w > y_plane.len() || uv_end > uv_plane.len() {
                 break;
             }
-            let y_line = &y_plane[y_start..y_start + crop_w];
             let uv_line = &uv_plane[uv_row_off + (crop_x & !1)..uv_end];
-            let out_line = &mut dst[row * dst_stride..(row + 1) * dst_stride];
+            let y0_line = &y_plane[y0_start..y0_start + crop_w];
 
-            let (y_lead, y_line) = y_line.split_at(lead);
-            let (uv_lead, uv_line) = uv_line.split_at(lead * 2);
-            let (out_lead, out_line) = out_line.split_at_mut(lead * 4);
-            convert_short(y_lead, uv_lead, out_lead, &k);
+            // Pair two consecutive luma rows whenever they share the same 4:2:0 chroma row.
+            let can_pair = (sy & 1) == 0
+                && row + 1 < crop_h
+                && (y0_start + y_stride + crop_w) <= y_plane.len();
+            if can_pair {
+                let y1_start = y0_start + y_stride;
+                let y1_line = &y_plane[y1_start..y1_start + crop_w];
+                let (out0_all, rest) = dst[row * dst_stride..].split_at_mut(dst_stride);
+                let out0_line = &mut out0_all[..row_bytes];
+                let out1_line = &mut rest[..row_bytes];
 
-            let (y_blocks, y_tail) = y_line.split_at(blocks);
-            let (uv_blocks, uv_tail) = uv_line.split_at(blocks);
-            let (out_blocks, out_tail) = out_line.split_at_mut(blocks * 4);
-            for ((y, uv), out) in y_blocks
-                .as_chunks()
-                .0
-                .iter()
-                .zip(uv_blocks.as_chunks().0)
-                .zip(out_blocks.as_chunks_mut().0)
-            {
-                convert_block(y, uv, out, &k);
+                let (y0_lead, y0_line) = y0_line.split_at(lead);
+                let (y1_lead, y1_line) = y1_line.split_at(lead);
+                let (uv_lead, uv_line) = uv_line.split_at(lead * 2);
+                let (out0_lead, out0_line) = out0_line.split_at_mut(lead * 4);
+                let (out1_lead, out1_line) = out1_line.split_at_mut(lead * 4);
+                convert_short_pair(y0_lead, y1_lead, uv_lead, out0_lead, out1_lead, &k);
+
+                let (y0_blocks, y0_tail) = y0_line.split_at(blocks);
+                let (y1_blocks, y1_tail) = y1_line.split_at(blocks);
+                let (uv_blocks, uv_tail) = uv_line.split_at(blocks);
+                let (out0_blocks, out0_tail) = out0_line.split_at_mut(blocks * 4);
+                let (out1_blocks, out1_tail) = out1_line.split_at_mut(blocks * 4);
+
+                let stream0 = (out0_blocks.as_ptr() as usize & 31) == 0;
+                let stream1 = (out1_blocks.as_ptr() as usize & 31) == 0;
+                streamed |= (stream0 || stream1) && blocks > 0;
+
+                for ((((y0, y1), uv), out0), out1) in y0_blocks
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .zip(y1_blocks.as_chunks().0)
+                    .zip(uv_blocks.as_chunks().0)
+                    .zip(out0_blocks.as_chunks_mut().0)
+                    .zip(out1_blocks.as_chunks_mut().0)
+                {
+                    let chroma = ChromaPair::from_uv(uv, &k);
+                    convert_luma_block(y0, &chroma, out0, &k, stream0);
+                    convert_luma_block(y1, &chroma, out1, &k, stream1);
+                }
+                convert_short_pair(y0_tail, y1_tail, uv_tail, out0_tail, out1_tail, &k);
+                row += 2;
+            } else {
+                let out_line = &mut dst[row * dst_stride..row * dst_stride + row_bytes];
+                let (y_lead, y_line) = y0_line.split_at(lead);
+                let (uv_lead, uv_line) = uv_line.split_at(lead * 2);
+                let (out_lead, out_line) = out_line.split_at_mut(lead * 4);
+                convert_short(y_lead, uv_lead, out_lead, &k);
+
+                let (y_blocks, y_tail) = y_line.split_at(blocks);
+                let (uv_blocks, uv_tail) = uv_line.split_at(blocks);
+                let (out_blocks, out_tail) = out_line.split_at_mut(blocks * 4);
+                let stream = (out_blocks.as_ptr() as usize & 31) == 0;
+                streamed |= stream && blocks > 0;
+                for ((y, uv), out) in y_blocks
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .zip(uv_blocks.as_chunks().0)
+                    .zip(out_blocks.as_chunks_mut().0)
+                {
+                    let chroma = ChromaPair::from_uv(uv, &k);
+                    convert_luma_block(y, &chroma, out, &k, stream);
+                }
+                convert_short(y_tail, uv_tail, out_tail, &k);
+                row += 1;
             }
-            convert_short(y_tail, uv_tail, out_tail, &k);
+        }
+        if streamed {
+            // Non-temporal stores bypass cache coherence ordering until fenced.
+            _mm_sfence();
         }
     }
 
@@ -334,54 +535,100 @@ mod avx2 {
         let mut out_block = [0; PIXELS * 4];
         y_block[..y.len()].copy_from_slice(y);
         uv_block[..uv.len()].copy_from_slice(uv);
-        convert_block(&y_block, &uv_block, &mut out_block, k);
+        let chroma = ChromaPair::from_uv(&uv_block, k);
+        convert_luma_block(&y_block, &chroma, &mut out_block, k, false);
         out.copy_from_slice(&out_block[..out.len()]);
     }
 
-    /// Converts `PIXELS` pixels of one line; `uv` holds the pairs of their chroma.
-    ///
-    /// The unpack and pack instructions work within each 128-bit half of a register, so between
-    /// loading and storing the pixels are in two halves, 0..16 and 16..32; the last step puts
-    /// them in order.
     #[target_feature(enable = "avx2")]
-    #[inline]
-    fn convert_block(
-        y: &[u8; PIXELS],
-        uv: &[u8; PIXELS],
-        out: &mut [u8; PIXELS * 4],
+    fn convert_short_pair(
+        y0: &[u8],
+        y1: &[u8],
+        uv: &[u8],
+        out0: &mut [u8],
+        out1: &mut [u8],
         k: &Coefficients,
     ) {
-        // SAFETY: each reference is to 32 readable bytes, what the load reads, and the load asks
-        // for no alignment.
-        let (y, uv) = unsafe {
-            (
-                _mm256_loadu_si256(y.as_ptr().cast()),
-                _mm256_loadu_si256(uv.as_ptr().cast()),
-            )
-        };
+        if y0.is_empty() {
+            return;
+        }
+        let mut y0_block = [0; PIXELS];
+        let mut y1_block = [0; PIXELS];
+        let mut uv_block = [0; PIXELS];
+        let mut out0_block = [0; PIXELS * 4];
+        let mut out1_block = [0; PIXELS * 4];
+        y0_block[..y0.len()].copy_from_slice(y0);
+        y1_block[..y1.len()].copy_from_slice(y1);
+        uv_block[..uv.len()].copy_from_slice(uv);
+        let chroma = ChromaPair::from_uv(&uv_block, k);
+        convert_luma_block(&y0_block, &chroma, &mut out0_block, k, false);
+        convert_luma_block(&y1_block, &chroma, &mut out1_block, k, false);
+        out0.copy_from_slice(&out0_block[..out0.len()]);
+        out1.copy_from_slice(&out1_block[..out1.len()]);
+    }
 
-        let c_mid = _mm256_set1_epi16(128);
-        let u = _mm256_sub_epi16(_mm256_and_si256(uv, _mm256_set1_epi16(0xFF)), c_mid);
-        let v = _mm256_sub_epi16(_mm256_srli_epi16::<8>(uv), c_mid);
+    /// Converts `PIXELS` luma pixels against precomputed shared chroma sums.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn convert_luma_block(
+        y: &[u8; PIXELS],
+        c: &ChromaPair,
+        out: &mut [u8; PIXELS * 4],
+        k: &Coefficients,
+        stream: bool,
+    ) {
+        // SAFETY: `y` is 32 readable bytes and unaligned load accepts any alignment.
+        let y_vec = unsafe { _mm256_loadu_si256(y.as_ptr().cast()) };
         let zero = _mm256_setzero_si256();
-        // Every chroma sample twice, for the two pixels it covers.
-        let (r0, g0, b0) = convert_16(
-            _mm256_unpacklo_epi8(y, zero),
-            _mm256_unpacklo_epi16(u, u),
-            _mm256_unpacklo_epi16(v, v),
-            k,
+        let y_lo = _mm256_unpacklo_epi8(y_vec, zero);
+        let y_hi = _mm256_unpackhi_epi8(y_vec, zero);
+
+        let y0 = _mm256_mullo_epi32(
+            _mm256_sub_epi32(_mm256_unpacklo_epi16(y_lo, zero), k.y_off),
+            k.y_k,
         );
-        let (r1, g1, b1) = convert_16(
-            _mm256_unpackhi_epi8(y, zero),
-            _mm256_unpackhi_epi16(u, u),
-            _mm256_unpackhi_epi16(v, v),
-            k,
+        let y1 = _mm256_mullo_epi32(
+            _mm256_sub_epi32(_mm256_unpackhi_epi16(y_lo, zero), k.y_off),
+            k.y_k,
+        );
+        let y2 = _mm256_mullo_epi32(
+            _mm256_sub_epi32(_mm256_unpacklo_epi16(y_hi, zero), k.y_off),
+            k.y_k,
+        );
+        let y3 = _mm256_mullo_epi32(
+            _mm256_sub_epi32(_mm256_unpackhi_epi16(y_hi, zero), k.y_off),
+            k.y_k,
+        );
+
+        let r_lo = _mm256_packs_epi32(
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y0, c.r0)),
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y1, c.r1)),
+        );
+        let r_hi = _mm256_packs_epi32(
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y2, c.r2)),
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y3, c.r3)),
+        );
+        let g_lo = _mm256_packs_epi32(
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y0, c.g0)),
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y1, c.g1)),
+        );
+        let g_hi = _mm256_packs_epi32(
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y2, c.g2)),
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y3, c.g3)),
+        );
+        let b_lo = _mm256_packs_epi32(
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y0, c.b0)),
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y1, c.b1)),
+        );
+        let b_hi = _mm256_packs_epi32(
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y2, c.b2)),
+            _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(y3, c.b3)),
         );
 
         // Packing to unsigned bytes clamps to 0..=255.
-        let r = _mm256_packus_epi16(r0, r1);
-        let g = _mm256_packus_epi16(g0, g1);
-        let b = _mm256_packus_epi16(b0, b1);
+        let r = _mm256_packus_epi16(r_lo, r_hi);
+        let g = _mm256_packus_epi16(g_lo, g_hi);
+        let b = _mm256_packus_epi16(b_lo, b_hi);
         let x = _mm256_set1_epi8(-1);
 
         let bg0 = _mm256_unpacklo_epi8(b, g);
@@ -399,62 +646,17 @@ mod avx2 {
             _mm256_permute2x128_si256::<0x31>(p0, p1),
             _mm256_permute2x128_si256::<0x31>(p2, p3),
         ];
-        for (to, pixels) in out.as_chunks_mut::<32>().0.iter_mut().zip(ordered) {
-            // SAFETY: `to` is 32 writable bytes, what the store writes, and the store asks for
-            // no alignment.
-            unsafe { _mm256_storeu_si256(to.as_mut_ptr().cast(), pixels) };
+        if stream {
+            for (to, pixels) in out.as_chunks_mut::<32>().0.iter_mut().zip(ordered) {
+                // SAFETY: caller verified `out` is 32-byte aligned and each chunk is 32 bytes.
+                unsafe { _mm256_stream_si256(to.as_mut_ptr().cast(), pixels) };
+            }
+        } else {
+            for (to, pixels) in out.as_chunks_mut::<32>().0.iter_mut().zip(ordered) {
+                // SAFETY: `to` is 32 writable bytes and unaligned store accepts any alignment.
+                unsafe { _mm256_storeu_si256(to.as_mut_ptr().cast(), pixels) };
+            }
         }
-    }
-
-    /// R, G and B of 16 pixels in 16-bit lanes, not yet clamped, from Y as it is stored and U
-    /// and V with 128 taken off. No lane overflows: every coefficient is below 2.2 in size, so
-    /// each result and each part of it stays within -600..=600.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    fn convert_16(
-        y: __m256i,
-        u: __m256i,
-        v: __m256i,
-        k: &Coefficients,
-    ) -> (__m256i, __m256i, __m256i) {
-        let y = _mm256_sub_epi16(y, k.y_off);
-        let y_whole = _mm256_mullo_epi16(y, k.y_high);
-        let round = _mm256_set1_epi32(1 << (SHIFT - 1));
-
-        // The fractions of Y and of one chroma sample, rounded together as the scalar code does,
-        // plus the whole units of both.
-        let y_and_one = |c: __m256i, low: __m256i, high: __m256i| {
-            let f0 = _mm256_madd_epi16(_mm256_unpacklo_epi16(y, c), low);
-            let f1 = _mm256_madd_epi16(_mm256_unpackhi_epi16(y, c), low);
-            let carry = _mm256_packs_epi32(
-                _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(f0, round)),
-                _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(f1, round)),
-            );
-            let whole = _mm256_add_epi16(y_whole, _mm256_mullo_epi16(c, high));
-            _mm256_add_epi16(whole, carry)
-        };
-        let r = y_and_one(v, k.y_rv_low, k.rv_high);
-        let b = y_and_one(u, k.y_bu_low, k.bu_high);
-
-        let two = _mm256_set1_epi16(2);
-        let f0 = _mm256_add_epi32(
-            _mm256_madd_epi16(_mm256_unpacklo_epi16(y, u), k.y_gu_low),
-            _mm256_madd_epi16(_mm256_unpacklo_epi16(v, two), k.gv_low_round),
-        );
-        let f1 = _mm256_add_epi32(
-            _mm256_madd_epi16(_mm256_unpackhi_epi16(y, u), k.y_gu_low),
-            _mm256_madd_epi16(_mm256_unpackhi_epi16(v, two), k.gv_low_round),
-        );
-        let carry = _mm256_packs_epi32(
-            _mm256_srai_epi32::<SHIFT>(f0),
-            _mm256_srai_epi32::<SHIFT>(f1),
-        );
-        let chroma_whole = _mm256_add_epi16(
-            _mm256_mullo_epi16(u, k.gu_high),
-            _mm256_mullo_epi16(v, k.gv_high),
-        );
-        let g = _mm256_add_epi16(_mm256_add_epi16(y_whole, chroma_whole), carry);
-        (r, g, b)
     }
 }
 
@@ -463,7 +665,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_color_handles_bt709_bt601_and_unspecified_height_heuristic() {
+    fn resolve_color_handles_bt709_bt601_bt2020_and_unspecified_hd_heuristic() {
         let bt709 = ColorDescription {
             primaries: 1,
             transfer: 1,
@@ -471,7 +673,7 @@ mod tests {
             full_range: false,
         };
         assert_eq!(
-            resolve_color(bt709, 360),
+            resolve_color(bt709, 640, 360),
             ResolvedColor {
                 matrix: ColorMatrix::Bt709,
                 range: ColorRange::Limited
@@ -485,12 +687,28 @@ mod tests {
             full_range: true,
         };
         assert_eq!(
-            resolve_color(bt601_full, 1080),
+            resolve_color(bt601_full, 1920, 1080),
             ResolvedColor {
                 matrix: ColorMatrix::Bt601,
                 range: ColorRange::Full
             }
         );
+
+        for matrix in [9, 10] {
+            let bt2020 = ColorDescription {
+                primaries: 9,
+                transfer: 16,
+                matrix,
+                full_range: false,
+            };
+            assert_eq!(
+                resolve_color(bt2020, 3840, 2160),
+                ResolvedColor {
+                    matrix: ColorMatrix::Bt2020,
+                    range: ColorRange::Limited
+                }
+            );
+        }
 
         let unspec = ColorDescription {
             primaries: 2,
@@ -498,8 +716,44 @@ mod tests {
             matrix: 2,
             full_range: false,
         };
-        assert_eq!(resolve_color(unspec, 720).matrix, ColorMatrix::Bt709);
-        assert_eq!(resolve_color(unspec, 480).matrix, ColorMatrix::Bt601);
+        assert_eq!(resolve_color(unspec, 1280, 720).matrix, ColorMatrix::Bt709);
+        assert_eq!(resolve_color(unspec, 1920, 600).matrix, ColorMatrix::Bt709);
+        assert_eq!(resolve_color(unspec, 854, 480).matrix, ColorMatrix::Bt601);
+        assert_eq!(resolve_color(unspec, 1279, 719).matrix, ColorMatrix::Bt601);
+    }
+
+    #[test]
+    fn bt2020_limited_bars_match_reference_coefficients() {
+        let color = ResolvedColor {
+            matrix: ColorMatrix::Bt2020,
+            range: ColorRange::Limited,
+        };
+        let rows = yuv_to_rgb_rows(color);
+        // Limited-range BT.2020 black and white.
+        let cases = [
+            ((16u8, 128u8, 128u8), (0i32, 0i32, 0i32)),
+            ((235, 128, 128), (255, 255, 255)),
+        ];
+        for ((yv, uv, vv), (er, eg, eb)) in cases {
+            let yf = yv as f32 / 255.0;
+            let uf = uv as f32 / 255.0;
+            let vf = vv as f32 / 255.0;
+            let eval = |row: [f32; 4]| {
+                ((row[0] * yf + row[1] * uf + row[2] * vf + row[3]).clamp(0.0, 1.0) * 255.0).round()
+                    as i32
+            };
+            assert!((eval(rows[0]) - er).abs() <= 1);
+            assert!((eval(rows[1]) - eg).abs() <= 1);
+            assert!((eval(rows[2]) - eb).abs() <= 1);
+        }
+        // Check pure saturated primaries stay within sane range and match integer conversion.
+        let y_plane = [128u8; 4];
+        let uv_plane = [64u8, 220u8];
+        let mut out = [0u8; 16];
+        nv12_to_xrgb8888(&y_plane, 2, &uv_plane, 2, 0, 0, 2, 2, color, &mut out);
+        let mut scalar = [0u8; 16];
+        nv12_to_xrgb8888_scalar(&y_plane, 2, &uv_plane, 2, 0, 0, 2, 2, color, &mut scalar);
+        assert_eq!(out, scalar);
     }
 
     #[test]
@@ -555,7 +809,7 @@ mod tests {
 mod avx2_tests {
     use super::*;
 
-    const COLORS: [ResolvedColor; 4] = [
+    const COLORS: [ResolvedColor; 6] = [
         ResolvedColor {
             matrix: ColorMatrix::Bt709,
             range: ColorRange::Limited,
@@ -570,6 +824,14 @@ mod avx2_tests {
         },
         ResolvedColor {
             matrix: ColorMatrix::Bt601,
+            range: ColorRange::Full,
+        },
+        ResolvedColor {
+            matrix: ColorMatrix::Bt2020,
+            range: ColorRange::Limited,
+        },
+        ResolvedColor {
+            matrix: ColorMatrix::Bt2020,
             range: ColorRange::Full,
         },
     ];

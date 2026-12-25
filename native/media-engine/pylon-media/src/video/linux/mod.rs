@@ -49,6 +49,15 @@ pub struct DmaBufPlane {
     pub pitch: usize,
 }
 
+/// Optional crop region inside a DMA-BUF frame (e.g., from `SPA_META_VideoCrop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// A raw frame on the GPU, as a capture would hand it over.
 #[derive(Debug)]
 pub struct DmaBufFrame {
@@ -58,6 +67,7 @@ pub struct DmaBufFrame {
     pub fourcc: u32,
     pub objects: Vec<DmaBufObject>,
     pub planes: Vec<DmaBufPlane>,
+    pub crop: Option<DmaBufCrop>,
     pub capture_time: Instant,
 }
 
@@ -81,6 +91,26 @@ pub fn pattern_source(
     codec: VideoCodec,
     flash: Option<Instant>,
 ) -> Result<Box<dyn Source>, Error> {
+    if nvenc::is_nvidia_gpu() {
+        if !nvenc::encode_available(codec) {
+            return Err(Error::Media(format!("no encoder for {} on this NVIDIA GPU", codec.name())));
+        }
+        let mut producer = crate::video::software::MemoryPattern::new(width, height, fps, still, kind)?;
+        if let Some(epoch) = flash {
+            producer.flash_from(epoch);
+        }
+        let encoder = NvencEncoder::new(
+            EncoderConfig {
+                width,
+                height,
+                fps,
+                start_bitrate: max_bitrate,
+                filler: false,
+            },
+            codec,
+        )?;
+        return Ok(Box::new(VideoPipeline::new(producer, encoder)));
+    }
     let mut producer = PatternProducer::new(width, height, fps, still, kind)?;
     if let Some(epoch) = flash {
         producer.flash_from(epoch);

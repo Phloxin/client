@@ -15,8 +15,9 @@ use reqwest::Method;
 
 use crate::auth::{AccountSession, AuthError};
 
-/// Maximum size accepted for a fetched or inline avatar payload (2 MiB).
-pub const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum size accepted for a fetched or inline avatar payload (5 MiB, matching the server's
+/// `MAX_IMAGE_BYTES`).
+pub const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
 
 impl AccountSession {
     /// Fetches server metadata (`GET /server`), including the server display name.
@@ -37,7 +38,7 @@ impl AccountSession {
 
     /// Fetches an avatar payload from a server-relative `/files/...` path (using Bearer
     /// authentication against this session's host) or decodes an inline `data:` URL.
-    /// Enforces `MAX_AVATAR_BYTES` (2 MiB).
+    /// Enforces `MAX_AVATAR_BYTES` (5 MiB).
     pub async fn fetch_avatar(&self, source: &str) -> Result<Vec<u8>, AuthError> {
         let trimmed = source.trim();
         if trimmed.is_empty() {
@@ -525,7 +526,7 @@ mod tests {
             Err(AuthError::Protocol(_))
         ));
 
-        // Oversized inline base64 data URL rejected without accepting > 2 MiB.
+        // Oversized inline base64 data URL rejected without accepting > 5 MiB.
         let oversized_b64 = "A".repeat(((MAX_AVATAR_BYTES + 3) / 3) * 4 + 4);
         assert!(matches!(
             session

@@ -1121,7 +1121,7 @@ fn start_capture(screen: protocol::ScreenCapture, inputs: Sender<Input>) -> Resu
         protocol::CaptureTarget::Monitor { x, y } => CaptureTarget::Monitor { x, y },
     });
     let send = callback_sender(inputs);
-    ScreenCapture::start(target, screen.max_fps, move |event| {
+    ScreenCapture::start_on_any_adapter(target, screen.max_fps, move |event| {
         let news = match event {
             CaptureEvent::Ready(info) => CaptureNews::Ready(Reply::CaptureReady {
                 width: info.width,
@@ -1149,10 +1149,25 @@ fn start_capture(_screen: protocol::ScreenCapture, _inputs: Sender<Input>) -> Re
 }
 
 /// The screen source over a ready capture.
-#[cfg(all(feature = "capture", any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(feature = "capture", target_os = "linux"))]
 fn screen_source(capture: &ScreenCapture, screen: &protocol::Screen, max_bitrate: u64, codec: VideoCodec) -> Result<Box<dyn Source>, String> {
     pylon_media::video::capture::capture_source(capture, screen.fps, screen.max_width, screen.max_height, max_bitrate, codec)
         .map_err(|e| e.to_string())
+}
+
+/// The screen source over a ready capture, falling back to software encoding on GPUs without a
+/// hardware encoder.
+#[cfg(all(feature = "capture", target_os = "windows"))]
+fn screen_source(capture: &ScreenCapture, screen: &protocol::Screen, max_bitrate: u64, codec: VideoCodec) -> Result<Box<dyn Source>, String> {
+    use pylon_media::video::{EncoderChoice, share_source};
+    match share_source(capture, screen.fps, screen.max_width, screen.max_height, max_bitrate, codec, EncoderChoice::Hardware) {
+        Ok(source) => Ok(source),
+        Err(error) => {
+            tracing::warn!(%error, codec = codec.name(), "no hardware encoder for screen share, falling back to software");
+            share_source(capture, screen.fps, screen.max_width, screen.max_height, max_bitrate, codec, EncoderChoice::Software)
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 #[cfg(not(all(feature = "capture", any(target_os = "linux", target_os = "windows"))))]

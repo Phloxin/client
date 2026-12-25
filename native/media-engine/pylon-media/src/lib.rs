@@ -17,6 +17,8 @@ pub mod audio;
 pub mod av1;
 mod engine;
 mod error;
+#[cfg(feature = "files")]
+pub mod file;
 pub mod h264;
 mod link;
 pub mod memory;

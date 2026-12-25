@@ -109,12 +109,17 @@ pub struct TileRenderSpec<'a> {
 /// Renders one circular avatar on a placeholder tile: decoded image via `Avatar` when present, or
 /// an uppercase initial disc on `theme::tile_avatar()` (`#483212`) otherwise.
 fn render_placeholder_avatar(
+    client: &pylon_call_api::ClientId,
     name: &str,
     avatar: Option<Arc<RenderImage>>,
     diameter: f32,
 ) -> impl IntoElement {
     if avatar.is_some() {
         return Avatar::new(name.to_string())
+            .id(SharedString::from(format!(
+                "tile-avatar-{}",
+                client.as_str()
+            )))
             .image(avatar)
             .size(AvatarSize::Custom(diameter))
             .into_any_element();
@@ -315,6 +320,7 @@ pub fn render_tile(
                             .items_center()
                             .justify_center()
                             .child(render_placeholder_avatar(
+                                &tile.key.client,
                                 &tile.name,
                                 avatar.clone(),
                                 avatar_size,
@@ -331,6 +337,7 @@ pub fn render_tile(
                 .justify_center()
                 .gap(px(theme::SPACE_2))
                 .child(render_placeholder_avatar(
+                    &tile.key.client,
                     &tile.name,
                     avatar.clone(),
                     avatar_size,
@@ -364,7 +371,12 @@ pub fn render_tile(
                         theme::SPACE_2
                     }))
                     .when(!is_strip, |el| {
-                        el.child(render_placeholder_avatar(&tile.name, avatar.clone(), 44.0))
+                        el.child(render_placeholder_avatar(
+                            &tile.key.client,
+                            &tile.name,
+                            avatar.clone(),
+                            44.0,
+                        ))
                     })
                     .child(
                         div()
@@ -406,6 +418,7 @@ pub fn render_tile(
                 .justify_center()
                 .gap(px(theme::SPACE_2))
                 .child(render_placeholder_avatar(
+                    &tile.key.client,
                     &tile.name,
                     avatar.clone(),
                     avatar_size,
@@ -464,6 +477,7 @@ pub fn render_tile(
             .items_center()
             .gap(px(theme::SPACE_1))
             .child(render_placeholder_avatar(
+                &tile.key.client,
                 &tile.name,
                 avatar,
                 if is_top_plate { 20.0 } else { 14.0 },

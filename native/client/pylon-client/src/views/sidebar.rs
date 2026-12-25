@@ -513,6 +513,11 @@ impl SidebarView {
                             .border_color(theme::background())
                             .child(
                                 Avatar::new(member.name.clone())
+                                    .id(gpui::SharedString::from(format!(
+                                        "channel-avatar-{}-{}",
+                                        ch.id.as_str(),
+                                        member.id.as_str()
+                                    )))
                                     .image(avatar_img)
                                     .size(AvatarSize::Custom(20.0))
                                     .opaque_stack(true),
@@ -562,11 +567,18 @@ impl SidebarView {
                 .child(self.drag.place_of(ch.id.clone()))
                 .children(mark.line.map(landing_line))
                 .when(ch.joined, |el| {
-                    el.pb(px(4.0))
+                    let t = self.motion.joined_channel(&ch.id, now);
+                    let mut bg = theme::row_joined();
+                    let mut border = theme::hairline();
+                    if t < 1.0 {
+                        bg.a *= t;
+                        border.a *= t;
+                    }
+                    el.pb(px(4.0 * t))
                         .rounded(px(theme::RADIUS_LG))
-                        .bg(theme::row_joined())
+                        .bg(bg)
                         .border_1()
-                        .border_color(theme::hairline())
+                        .border_color(border)
                 })
                 .child(
                     div()
@@ -660,6 +672,10 @@ impl SidebarView {
                                         .justify_center()
                                         .child(match self.app.channel_icon(&ch.id, cx) {
                                             Some(image) => img(image)
+                                                .id(gpui::SharedString::from(format!(
+                                                    "channel-icon-{}",
+                                                    ch.id.as_str()
+                                                )))
                                                 .size(px(theme::CHANNEL_ICON_SIZE))
                                                 .rounded_full()
                                                 .object_fit(gpui::ObjectFit::Cover)
@@ -904,6 +920,10 @@ impl SidebarView {
                                         )
                                         .child(
                                             Avatar::new(member.name.clone())
+                                                .id(gpui::SharedString::from(format!(
+                                                    "member-avatar-img-{}",
+                                                    member.id.as_str()
+                                                )))
                                                 .image(avatar_img)
                                                 .size(AvatarSize::Xs)
                                                 .presence(dot),
@@ -1019,18 +1039,27 @@ impl SidebarView {
                     if let Some(tooltip) = member.connecting_tooltip {
                         row = row.pylon_tooltip(tooltip);
                     }
-                    let share = self.motion.person(&ch.id, &member.id, now);
+                    let join = self.motion.person(&ch.id, &member.id, now);
                     let id = format!("member-room-{}-{}", ch.id.as_str(), member.id.as_str());
+                    let inner = if join.offset_x != 0.0 {
+                        div().child(shifted(
+                            div().child(row),
+                            point(px(join.offset_x), px(0.0)),
+                            1.0,
+                        ))
+                    } else {
+                        div().child(row)
+                    };
                     let row = room(
-                        div().child(row),
+                        inner,
                         ElementId::Name(id.into()),
-                        share,
-                        share,
+                        join.share,
+                        join.opacity,
                         window,
                         cx,
                     );
                     // The gap before it comes with it.
-                    people = people.child(row.mt(px(share - 1.0)));
+                    people = people.child(row.mt(px(join.share - 1.0)));
                 }
                 if ch.collapsed {
                     // Its people are on their way out, and what is under the pointer is not theirs.
@@ -1284,6 +1313,7 @@ impl SidebarView {
                                 .when_some(status_says, |el, says| el.pylon_tooltip(says))
                                 .child(
                                     Avatar::new(person.name.clone())
+                                        .id(("person-avatar-img", idx))
                                         .image(avatar_img)
                                         .size(AvatarSize::Xs)
                                         .presence(presence),

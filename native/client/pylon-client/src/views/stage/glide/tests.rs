@@ -30,6 +30,8 @@ impl Pictures for StandIn {
     fn size_of(&self, _: TileId) -> Option<(u32, u32)> {
         Some((1920, 1080))
     }
+
+    fn commit_deferred(&self) {}
 }
 
 struct Stage {
@@ -56,6 +58,7 @@ impl Render for Stage {
         }
         let snap = snapshot_from_model(
             &self.model.borrow(),
+            false,
             false,
             std::time::Instant::now(),
             |tile| tile.client.as_str().parse().ok().map(TileId),

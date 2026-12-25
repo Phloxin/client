@@ -1633,9 +1633,17 @@ impl Voice {
         }
         // The video rows first: they ask the decoders and the presenter, which take no lock of
         // the playout's.
+        let mut steps = Vec::new();
         let video_rows = self.call.as_mut().filter(|call| call.recv_connected).map(|call| {
             let received = call.recv_stats.as_ref();
-            call.video.as_mut().map(|video| video.rows(received)).unwrap_or_default()
+            if let Some(video) = call.video.as_mut() {
+                for message in video.check_presenter(&mut call.recv, received) {
+                    steps.push(Step::Say(Box::new(message)));
+                }
+                video.rows(received)
+            } else {
+                Vec::new()
+            }
         });
         let Some(sound) = self.sound.as_ref() else {
             return Vec::new();
@@ -1700,7 +1708,8 @@ impl Voice {
             speaker,
         };
         drop(figures);
-        say(Message::Stats(stats))
+        steps.push(Step::Say(Box::new(Message::Stats(stats))));
+        steps
     }
 
     /// Stops everything: the sessions first, so nothing more is sent, then the audio.

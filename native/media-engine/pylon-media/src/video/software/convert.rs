@@ -126,9 +126,10 @@ fn convert_scalar(from: &Packed, [to_y, to_u, to_v]: &mut [PlaneMut; 3], halve: 
     let scale = if halve { 2 } else { 1 };
     let width = to_y.width;
     let weigh = |sums: [i32; 3], weights: [i16; 3]| -> i32 { sums.iter().zip(weights).map(|(sum, weight)| sum * i32::from(weight)).sum() };
+    // Reused across rows: the first three bytes of the four pixels under each chroma sample, added up.
+    let mut sums = vec![[0i32; 3]; to_u.width];
     for chroma_y in 0..to_u.height {
-        // The first three bytes of the four pixels under each chroma sample, added up.
-        let mut sums = vec![[0i32; 3]; to_u.width];
+        sums.fill([0; 3]);
         for (row, y_line) in to_y.two_lines(2 * chroma_y).into_iter().enumerate() {
             let from_y = scale * (2 * chroma_y + row);
             let upper = from.line(from_y, scale * width);
@@ -149,7 +150,7 @@ fn convert_scalar(from: &Packed, [to_y, to_u, to_v]: &mut [PlaneMut; 3], halve: 
             }
         }
         let chroma = to_u.line(chroma_y).iter_mut().zip(to_v.line(chroma_y));
-        for ((u, v), sums) in chroma.zip(sums) {
+        for ((u, v), &sums) in chroma.zip(&sums) {
             *u = ((weigh(sums, weights.u) + CHROMA_BIAS) >> CHROMA_SHIFT) as u8;
             *v = ((weigh(sums, weights.v) + CHROMA_BIAS) >> CHROMA_SHIFT) as u8;
         }

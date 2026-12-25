@@ -67,8 +67,24 @@ pub(super) fn list_cameras() -> Result<Vec<CameraInfo>, Error> {
     let Some(way) = way()? else { return Ok(Vec::new()) };
     let connection = Connection::open(way).map_err(error)?;
     connection.answered(ANSWER).map_err(error)?;
-    let nodes = connection.nodes.borrow();
-    Ok(in_order(nodes.iter().map(|node| (node.info.clone(), node.is_camera)).collect()))
+    let nodes = connection.nodes.take();
+    let found = nodes
+        .into_iter()
+        .filter(|node| match connection.modes(&node.global) {
+            Ok(modes) => usable_camera_modes(&modes),
+            Err(reason) => {
+                tracing::debug!(camera = %node.info.id, %reason, "skipping video source whose cached formats cannot be queried");
+                false
+            }
+        })
+        .map(|node| (node.info, node.is_camera))
+        .collect();
+    Ok(in_order(found))
+}
+
+/// Whether a video source's cached `EnumFormat` modes include a decodable camera mode.
+fn usable_camera_modes(modes: &[Mode]) -> bool {
+    choose(modes).is_some()
 }
 
 /// The cameras in the order they are offered in, the first being the one opened when none is chosen:
@@ -259,6 +275,31 @@ fn whole_rate(rate: Fraction) -> Option<u32> {
     (rate.num > 0 && rate.denom > 0).then(|| (f64::from(rate.num) / f64::from(rate.denom)).round() as u32)
 }
 
+fn stepped_rate(min: Fraction, max: Fraction, step: Fraction, target: u32) -> Option<Fraction> {
+    if min.denom == 0 || max.denom == 0 || step.denom == 0 || step.num == 0 {
+        return None;
+    }
+    let gcd = |mut a: u128, mut b: u128| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.max(1)
+    };
+    let lcm = |a: u128, b: u128| (a / gcd(a, b)).checked_mul(b);
+    let common = lcm(lcm(u128::from(min.denom), u128::from(max.denom))?, u128::from(step.denom))?;
+    let min_v = u128::from(min.num).checked_mul(common / u128::from(min.denom))?;
+    let max_v = u128::from(max.num).checked_mul(common / u128::from(max.denom))?;
+    let step_v = u128::from(step.num).checked_mul(common / u128::from(step.denom))?;
+    if min_v > max_v {
+        return Some(min);
+    }
+    let target_v = u128::from(target).checked_mul(common)?;
+    let clamped = target_v.clamp(min_v, max_v);
+    let picked_v = min_v + (clamped - min_v) / step_v * step_v;
+    let g = gcd(picked_v, common);
+    Some(Fraction { num: u32::try_from(picked_v / g).ok()?, denom: u32::try_from(common / g).ok()? })
+}
+
 fn rates(value: Option<&Value>) -> Vec<(Option<Fraction>, u32)> {
     let ranged = |min: Fraction, max: Fraction| {
         let is_over = |rate: Fraction| rate.denom > 0 && u64::from(rate.num) > u64::from(FPS) * u64::from(rate.denom);
@@ -270,7 +311,10 @@ fn rates(value: Option<&Value>) -> Vec<(Option<Fraction>, u32)> {
         Some(Value::Choice(ChoiceValue::Fraction(Choice(_, choice)))) => match choice {
             ChoiceEnum::None(rate) => vec![*rate],
             ChoiceEnum::Enum { alternatives, .. } => alternatives.clone(),
-            ChoiceEnum::Range { min, max, .. } | ChoiceEnum::Step { min, max, .. } => ranged(*min, *max),
+            ChoiceEnum::Range { min, max, .. } => ranged(*min, *max),
+            ChoiceEnum::Step { min, max, step, .. } => {
+                stepped_rate(*min, *max, *step, FPS).map(|rate| vec![rate]).unwrap_or_else(|| ranged(*min, *max))
+            }
             ChoiceEnum::Flags { .. } => Vec::new(),
         },
         _ => return vec![(None, FPS)],
@@ -386,20 +430,24 @@ impl Picture {
     fn plane(&self, n: usize, width: usize, height: usize) -> Result<Plane<'_>, Error> {
         let lines = self.size.height as usize;
         let short = || error("a camera's picture is shorter than its size");
-        let (begin, stride) = match (self.blocks.as_slice(), n) {
+        let (begin, end, stride) = match (self.blocks.as_slice(), n) {
             ([], _) => return Err(short()),
-            (&[(begin, stride)], 0) => (begin, stride.max(width)),
+            (&[(begin, stride)], 0) => (begin, self.bytes.len(), stride.max(width)),
             (&[(begin, stride)], n) => {
                 // All in one block: chroma has the luma's lines, or half as long ones for I420.
                 let luma = stride.max(self.size.width as usize);
                 match self.format {
-                    Format::I420 => (begin + luma * lines + (n - 1) * luma.div_ceil(2) * height, luma.div_ceil(2)),
-                    _ => (begin + luma * lines, luma),
+                    Format::I420 => (begin + luma * lines + (n - 1) * luma.div_ceil(2) * height, self.bytes.len(), luma.div_ceil(2)),
+                    _ => (begin + luma * lines, self.bytes.len(), luma),
                 }
             }
-            (blocks, n) => blocks.get(n).map(|&(begin, stride)| (begin, stride.max(width))).ok_or_else(short)?,
+            (blocks, n) => {
+                let &(begin, stride) = blocks.get(n).ok_or_else(short)?;
+                let end = blocks.get(n + 1).map_or(self.bytes.len(), |&(next, _)| next);
+                (begin, end, stride.max(width))
+            }
         };
-        let bytes = self.bytes.get(begin..).ok_or_else(short)?;
+        let bytes = self.bytes.get(begin..end).ok_or_else(short)?;
         Ok(Plane { width, height, stride, bytes })
     }
 }
@@ -554,6 +602,10 @@ fn node(global: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>) -> Opti
     Some(Node { info: CameraInfo { id, name }, is_camera: props.get(*pw::keys::MEDIA_ROLE) == Some("Camera"), global: global.to_owned() })
 }
 
+fn answered_at_least(answered: Option<i32>, asked: i32) -> bool {
+    answered.is_some_and(|seq| seq.wrapping_sub(asked) >= 0)
+}
+
 /// A connection to PipeWire, used on one thread, with the video sources it has.
 struct Connection {
     // In the order they are dropped in: what listens before what it listens to.
@@ -653,7 +705,7 @@ impl Connection {
             move |_| mainloop.quit()
         });
         timer.update_timer(Some(limit), Some(LOOK)).into_result().map_err(|e| format!("PipeWire timer: {e}"))?;
-        while self.answered.get() != Some(asked) {
+        while !answered_at_least(self.answered.get(), asked) {
             self.end.check()?;
             if Instant::now() >= deadline {
                 return Err("PipeWire does not answer".into());
@@ -843,7 +895,7 @@ fn capture(id: &str, way: Way, slot: &Arc<Slot>, events: Rc<dyn Fn(CameraEvent)>
     let ended = end.over.take();
     let is_lost = ended == Some(Over::Failed(LOST.into()));
     // What follows is our own doing, and no news of the camera.
-    drop((stream_listener, gone));
+    drop((watch, stream_listener, gone));
     let _ = stream.disconnect();
     // Until PipeWire has taken the stream away the camera is still in use.
     if !is_lost && let Err(reason) = connection.answered(LAST_ANSWER) {
@@ -1054,6 +1106,21 @@ mod tests {
     }
 
     #[test]
+    fn stepped_framerate_range_stays_on_the_cameras_step_grid() {
+        let stepped = |min: Fraction, max: Fraction, step: Fraction| {
+            let size = Value::Rectangle(rectangle(HD));
+            let rate = Value::Choice(ChoiceValue::Fraction(Choice(ChoiceFlags::empty(), ChoiceEnum::Step { default: min, min, max, step })));
+            let pod = listed(MediaSubtype::Raw, Some(VideoFormat::NV12), vec![(spa_sys::SPA_FORMAT_VIDEO_size, size), (spa_sys::SPA_FORMAT_VIDEO_framerate, rate)]);
+            let mode = choose(&all_modes(&[pod])).unwrap();
+            (mode.rate.unwrap(), mode.fps)
+        };
+        assert_eq!(stepped(per_second(5), per_second(50), per_second(10)), (per_second(25), 25));
+        assert_eq!(stepped(per_second(10), per_second(60), per_second(10)), (per_second(30), 30));
+        assert_eq!(stepped(per_second(0), per_second(60), per_second(12)), (per_second(24), 24));
+        assert_eq!(stepped(per_second(5), per_second(20), per_second(10)), (per_second(15), 15));
+    }
+
+    #[test]
     fn a_rate_is_told_to_the_nearest_whole_and_asked_for_as_the_camera_states_it() {
         let ntsc = Fraction { num: 30000, denom: 1001 };
         let size = || (spa_sys::SPA_FORMAT_VIDEO_size, Value::Rectangle(rectangle(HD)));
@@ -1078,6 +1145,8 @@ mod tests {
             buffers().unwrap()[0].clone(),
         ];
         assert_eq!(all_modes(&none), []);
+        assert!(!usable_camera_modes(&all_modes(&none)));
+        assert!(usable_camera_modes(&all_modes(&[mjpg(HD, &[30])])));
     }
 
     /// As a plain number it would have to be the very kinds the camera has: one with a single kind of
@@ -1287,5 +1356,31 @@ mod tests {
             ((*spa).metas, (*spa).datas) = (std::ptr::null_mut(), std::ptr::null_mut());
             assert!(!holds_picture(buffer) && header(buffer).is_none());
         }
+    }
+
+    #[test]
+    fn multi_block_plane_does_not_read_past_its_own_block() {
+        // Two blocks: plane 0 only holds 4 bytes (too short for a 4x2 luma plane),
+        // followed by plane 1 holding 8 bytes. Plane 0 must NOT read into plane 1.
+        let picture = Picture {
+            bytes: vec![50, 50, 50, 50, 100, 150, 100, 150, 1, 2, 3, 4],
+            blocks: vec![(0, 4), (4, 4)],
+            size: Rectangle { width: 4, height: 2 },
+            format: Format::Nv12,
+            colour: SENT,
+            at: Instant::now(),
+        };
+        let y = picture.plane(0, 4, 2).unwrap();
+        assert_eq!(y.bytes.len(), 4, "plane 0 must stop at blocks[1].0 and not bleed into plane 1");
+    }
+
+    #[test]
+    fn coalesced_and_wrapped_core_done_sequences_satisfy_wait() {
+        assert!(!answered_at_least(None, 10));
+        assert!(answered_at_least(Some(10), 10));
+        assert!(answered_at_least(Some(11), 10));
+        assert!(!answered_at_least(Some(9), 10));
+        assert!(answered_at_least(Some(i32::MIN), i32::MAX));
+        assert!(!answered_at_least(Some(i32::MAX), i32::MIN));
     }
 }

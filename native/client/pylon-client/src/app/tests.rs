@@ -2622,3 +2622,405 @@ fn a_link_previews_picture_goes_with_the_preview(cx: &mut TestAppContext) {
     program.hear(shows(Vec::new()), cx);
     assert_eq!(held(cx), 0);
 }
+
+#[derive(Default)]
+struct RecordingTileLayer {
+    placed: Mutex<Vec<(TileId, TilePlacement)>>,
+    unbound: Mutex<Vec<TileId>>,
+}
+
+impl TileLayerOps for RecordingTileLayer {
+    fn bind_sink(&self, _tile: TileId, _sink: SinkId) {}
+
+    fn unbind_tile(&self, tile: TileId) {
+        self.unbound.lock().unwrap().push(tile);
+    }
+
+    fn place(&self, tile: TileId, placement: TilePlacement) {
+        self.placed.lock().unwrap().push((tile, placement));
+    }
+}
+
+#[gpui::test]
+fn toggling_self_preview_off_hides_self_tile_while_it_stays_in_strip(cx: &mut TestAppContext) {
+    use pylon_call_api::{
+        ChannelInfo, ChannelKind, ClientInfo, Directory, Presence, RemoteVideo, StreamInfo,
+        StreamKey, WatchState,
+    };
+    use pylon_client_state::TileVisualState;
+
+    let now = Instant::now();
+    let me: ClientId = 1.into();
+    let mia: ClientId = MIA.into();
+    let ch: ChannelId = GENERAL.into();
+    let mia_screen = TileKey {
+        client: mia.clone(),
+        source: VideoSource::Screen,
+    };
+    let my_screen = TileKey {
+        client: me.clone(),
+        source: VideoSource::Screen,
+    };
+    let stream_key: StreamKey =
+        serde_json::from_value(Value::String("stream-mia".into())).expect("stream key");
+
+    let mut model = ClientModel::new_at(now, START_MS);
+    let _ = model.event(
+        ClientEvent::Account(AccountState::Online {
+            me: me.clone(),
+            server: "pylon.example:8443".into(),
+            link: EventLink::Connected,
+        }),
+        now,
+    );
+    let mut clients = BTreeMap::new();
+    for (id, name) in [(me.clone(), "chris"), (mia.clone(), "mia")] {
+        clients.insert(
+            id,
+            ClientInfo {
+                name: name.into(),
+                presence: Presence::Online,
+                avatar: None,
+            },
+        );
+    }
+    let _ = model.event(
+        ClientEvent::Directory(Arc::new(Directory {
+            server_name: "Pylon HQ".into(),
+            channels: vec![ChannelInfo {
+                id: ch.clone(),
+                name: "General".into(),
+                kind: ChannelKind::Voice,
+                participants: Vec::new(),
+                icon: None,
+            }],
+            clients,
+            voice: BTreeMap::new(),
+            streams: vec![StreamInfo {
+                key: stream_key.clone(),
+                owner: mia.clone(),
+                channel: ch.clone(),
+                viewers: vec![me.clone()],
+            }],
+        })),
+        now,
+    );
+    let _ = model.event(
+        ClientEvent::Call(CallState {
+            phase: CallPhase::Connected { channel: ch },
+            ..Default::default()
+        }),
+        now,
+    );
+    let _ = model.event(
+        ClientEvent::Video(vec![RemoteVideo {
+            tile: mia_screen.clone(),
+            stream: Some(stream_key),
+            paused: false,
+            watch: WatchState::Yes,
+            sink: Some(SinkId(2)),
+            codec: Some("H264".into()),
+        }]),
+        now,
+    );
+    let _ = model.event(
+        ClientEvent::Share(ShareState::Live {
+            paused: false,
+            options: None,
+            preview: Some(SinkId(1)),
+            codec: "H264".into(),
+            hardware: false,
+            width: 1280,
+            height: 720,
+        }),
+        now,
+    );
+    let _ = model.host(
+        HostChange::PictureSize(mia_screen.clone(), (1920, 1080)),
+        now,
+    );
+    let _ = model.host(HostChange::PictureSize(my_screen.clone(), (1280, 720)), now);
+    let _ = model.act(Action::SelectStage, now);
+    let _ = model.act(Action::FocusTile(mia_screen.clone()), now);
+    assert!(!model.ui.strip_collapsed);
+    assert!(model.laid_out().contains(&my_screen));
+
+    let app = cx.new(|cx| ClientApp::new_for_test(model, cx));
+    let layer = RecordingTileLayer::default();
+
+    let self_tile_id = app.update(cx, |app, _| {
+        let _ = app.sync_tiles_with(Some(&layer));
+        assert!(app.bound_sinks.contains_key(&my_screen));
+        *app.tile_ids.get(&my_screen).expect("self tile id")
+    });
+
+    layer.placed.lock().unwrap().clear();
+    layer.unbound.lock().unwrap().clear();
+
+    let touched = app.update(cx, |app, _| {
+        let _ = app.model.act(
+            Action::WatchTile {
+                tile: my_screen.clone(),
+                on: false,
+            },
+            Instant::now(),
+        );
+        assert!(app.model.laid_out().contains(&my_screen));
+        let self_visual = app
+            .model
+            .stage_tiles(Instant::now())
+            .into_iter()
+            .find(|t| t.key == my_screen)
+            .map(|t| t.visual);
+        assert_eq!(self_visual, Some(TileVisualState::Unwatched));
+        app.sync_tiles_with(Some(&layer))
+    });
+
+    assert!(touched, "hiding self preview must mark the layer touched");
+    assert!(
+        layer.unbound.lock().unwrap().is_empty(),
+        "self preview sink stays bound while sharing"
+    );
+    let placed = layer.placed.lock().unwrap();
+    assert!(
+        placed
+            .iter()
+            .any(|(id, p)| *id == self_tile_id && !p.visible),
+        "self tile must be placed visible=false when its hole stops mounting, got {placed:?}"
+    );
+    assert!(
+        !placed
+            .iter()
+            .any(|(id, p)| *id == self_tile_id && p.visible),
+        "self tile must not be placed visible=true after preview is hidden, got {placed:?}"
+    );
+}
+
+#[test]
+fn startup_video_output_survives_initial_layer_failure_unless_no_video() {
+    use pylon_call_core::{DecodeProbe, DecodedFrame, FrameOutput, SurfaceLayout};
+
+    fn output_of(layout: SurfaceLayout) -> CustomVideoOutput {
+        struct Nothing;
+        impl FrameOutput<DecodedFrame> for Nothing {
+            fn present(&mut self, _frame: pylon_media::video::present::PresentedFrame) {}
+            fn sink_removed(&mut self, _sink: SinkId) {}
+        }
+        CustomVideoOutput {
+            output: Box::new(Nothing),
+            device: None,
+            layout,
+            on_feedback: None,
+        }
+    }
+
+    let probe = DecodeProbe {
+        decode: Vec::new(),
+        surfaces: true,
+    };
+
+    // Transient startup layer failure without --no-video still wires the builder so recovery works.
+    let current = CurrentLayer::<SurfaceLayout>::new(None);
+    let mut builder = startup_video_output(false, current.clone(), output_of)
+        .expect("video_output builder must stay wired when initial open_layer fails");
+    assert!(builder(&probe, &DecodeAdapter::System).is_err());
+
+    current.set(Some(SurfaceLayout::Linear));
+    assert_eq!(
+        builder(&probe, &DecodeAdapter::System).map(|out| out.layout),
+        Ok(SurfaceLayout::Linear)
+    );
+
+    // Explicit --no-video stays audio-only even if a layer were present.
+    assert!(startup_video_output(true, current, output_of).is_none());
+}
+
+#[gpui::test]
+fn begin_quit_closes_recovery_so_scheduled_open_never_runs(cx: &mut TestAppContext) {
+    let program = Program::on_its_own_cores("in-call", cx);
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_in_driver = Arc::clone(&opened);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    program.app.update(cx, |app, _cx| {
+        app.exit_ready = false;
+        app.recovery = RecoveryDriver::new(
+            move |_| {
+                opened_in_driver.store(true, Ordering::Release);
+                Err("should not open while quitting".into())
+            },
+            move |attempted| {
+                let _ = done_tx.send(attempted);
+            },
+        );
+        assert!(
+            app.recovery
+                .trigger(Instant::now(), "lost", || {})
+                .is_some(),
+            "recovery attempt should start"
+        );
+    });
+
+    assert!(!program.app.update(cx, |app, cx| app.begin_quit(cx)));
+    assert!(program.app.read_with(cx, |app, _| app.is_leaving_to_quit()));
+    // Wait long enough for the 250 ms retry settle delay to pass.
+    let _ = done_rx.recv_timeout(Duration::from_secs(2));
+    assert!(
+        !opened.load(Ordering::Acquire),
+        "begin_quit must close recovery before the scheduled open runs"
+    );
+    program
+        .app
+        .update(cx, |app, _| app.recovery.stop(GPU_OPEN_DEADLINE));
+}
+
+#[test]
+fn finish_layer_attempt_while_quitting_shuts_down_layer_instead_of_returning_it() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone)]
+    struct TrackLayer(Arc<AtomicUsize>);
+
+    impl LayerShutdown for TrackLayer {
+        fn shutdown(&self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let shutdowns_open = Arc::clone(&shutdowns);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut driver = RecoveryDriver::new(
+        move |_| Ok(TrackLayer(Arc::clone(&shutdowns_open))),
+        move |attempted| {
+            let _ = done_tx.send(attempted);
+        },
+    );
+
+    driver.trigger(Instant::now(), "lost", || {}).unwrap();
+    let attempted = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(driver.unfinished());
+    assert!(finish_layer_attempt(true, &mut driver, attempted, Instant::now()).is_none());
+    assert_eq!(shutdowns.load(Ordering::Acquire), 1);
+    assert!(!driver.unfinished());
+
+    driver.trigger(Instant::now(), "lost again", || {}).unwrap();
+    let attempted = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        finish_layer_attempt(false, &mut driver, attempted, Instant::now()),
+        Some(Recovered::Layer { .. })
+    ));
+    assert_eq!(shutdowns.load(Ordering::Acquire), 1);
+    driver.stop(GPU_OPEN_DEADLINE);
+}
+
+#[test]
+fn startup_video_device_reports_active_layer_device_unless_no_video() {
+    let adapter = DecodeAdapter::Named("/dev/dri/renderD129".into());
+    let current = CurrentLayer::<VideoDevice>::new(None);
+    let source = startup_video_device(false, current.clone(), Clone::clone)
+        .expect("video device source must be wired when video is enabled");
+    assert_eq!(source(), None);
+
+    current.set(Some(VideoDevice::Adapter(adapter.clone())));
+    assert_eq!(source(), Some(VideoDevice::Adapter(adapter)));
+
+    current.set(Some(VideoDevice::SoftwareOnly));
+    assert_eq!(source(), Some(VideoDevice::SoftwareOnly));
+
+    assert!(startup_video_device(true, current, Clone::clone).is_none());
+}
+
+#[gpui::test]
+fn pop_out_stage_opens_window_and_closes_on_dock_call_end_and_quit(cx: &mut TestAppContext) {
+    let mut model = ClientModel::new_at(Instant::now(), START_MS);
+    apply_fixture(&mut model, "in-call", Instant::now(), START_MS).expect("in-call fixture");
+    let app = cx.new(|cx| ClientApp::new_for_test(model, cx));
+
+    app.update(cx, |app, cx| app.act(Action::PopOutStage, cx));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.model().ui.popped_out);
+        assert!(app.has_pop_out_window());
+        assert_eq!(app.live_stats_json()["popped_out"], true);
+        assert_eq!(app.live_stats_json()["pop_out_window_open"], true);
+    });
+
+    // Docking back closes the pop-out window and restores main-window stage ownership.
+    app.update(cx, |app, cx| app.act(Action::DockStage, cx));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(!app.model().ui.popped_out);
+        assert!(!app.has_pop_out_window());
+    });
+
+    // Ending the call while popped out docks back and closes the pop-out window.
+    app.update(cx, |app, cx| app.act(Action::PopOutStage, cx));
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| app.has_pop_out_window()));
+    app.update(cx, |app, cx| {
+        app.hear_core_for_test(
+            ClientEvent::Call(CallState {
+                phase: CallPhase::None,
+                ..Default::default()
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(!app.model().ui.popped_out);
+        assert!(!app.has_pop_out_window());
+    });
+
+    // Quitting closes the pop-out window cleanly.
+    let mut model2 = ClientModel::new_at(Instant::now(), START_MS);
+    apply_fixture(&mut model2, "in-call", Instant::now(), START_MS).expect("in-call fixture");
+    let app2 = cx.new(|cx| ClientApp::new_for_test(model2, cx));
+    app2.update(cx, |app, cx| app.act(Action::PopOutStage, cx));
+    cx.run_until_parked();
+    assert!(app2.read_with(cx, |app, _| app.has_pop_out_window()));
+    let _ = app2.update(cx, |app, cx| app.begin_quit(cx));
+    cx.run_until_parked();
+    app2.read_with(cx, |app, _| {
+        assert!(!app.model().ui.popped_out);
+        assert!(!app.has_pop_out_window());
+    });
+}
+
+#[gpui::test]
+fn hide_bound_tiles_hides_every_placed_and_bound_tile_on_outgoing_layer(cx: &mut TestAppContext) {
+    let mut model = ClientModel::new_at(Instant::now(), START_MS);
+    apply_fixture(&mut model, "in-call", Instant::now(), START_MS).expect("in-call fixture");
+    let app = cx.new(|cx| ClientApp::new_for_test(model, cx));
+    let recorder = RecordingTileLayer::default();
+    app.update(cx, |app, _| {
+        app.sync_tiles_with(Some(&recorder));
+        let bound_count = app.bound_sinks.len();
+        assert!(bound_count > 0);
+        assert!(app.hide_bound_tiles_with(&recorder));
+        let hidden: Vec<_> = recorder
+            .placed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| !p.visible)
+            .map(|(id, _)| *id)
+            .collect();
+        for tile_id in app.bound_sinks.keys().filter_map(|k| app.tile_id_for(k)) {
+            assert!(
+                hidden.contains(&tile_id),
+                "tile {tile_id:?} was not hidden on outgoing layer"
+            );
+        }
+    });
+}
+
+#[test]
+fn control_pipe_parses_pop_out_and_dock_back_commands() {
+    let pop_out: ControlCommand = serde_json::from_str(r#"{"cmd":"pop_out"}"#).unwrap();
+    assert_eq!(pop_out, ControlCommand::PopOut);
+    let dock_back: ControlCommand = serde_json::from_str(r#"{"cmd":"dock_back"}"#).unwrap();
+    assert_eq!(dock_back, ControlCommand::DockBack);
+    let focus: ControlCommand = serde_json::from_str(r#"{"cmd":"focus_pop_out"}"#).unwrap();
+    assert_eq!(focus, ControlCommand::FocusPopOut);
+}

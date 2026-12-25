@@ -23,5 +23,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 
+[features]
+default = ["files"]
+files = ["pylon-media/files"]
+
 [dev-dependencies]
 gpui = { path = "../vendor/gpui/crates/gpui", default-features = false, features = ["font-kit", "wayland", "test-support"] }

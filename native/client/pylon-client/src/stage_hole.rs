@@ -8,7 +8,9 @@ use std::{
 };
 
 use gpui::{App, Bounds, IntoElement, Pixels, Rgba, canvas, fill, prelude::*, px, rgba};
-use pylon_client_host::layer_glue::{Holes, complement_rects, keep_holes_of, tile_bands};
+use pylon_client_host::layer_glue::{
+    CurrentLayer, Holes, complement_rects, keep_holes_of, tile_bands,
+};
 use pylon_video_layer::{LogicalRect, Part, ScaleFit, TileId, TilePlacement, VideoLayerHandle};
 
 /// What the holes need of the video layer.
@@ -17,6 +19,8 @@ pub trait Pictures {
     fn place(&self, tile: TileId, placement: TilePlacement);
     /// The size of the picture `tile` shows, if it shows one.
     fn size_of(&self, tile: TileId) -> Option<(u32, u32)>;
+    /// Commits tile placement changes deferred until after GPUI presents the frame.
+    fn commit_deferred(&self);
 }
 
 impl Pictures for VideoLayerHandle {
@@ -26,6 +30,28 @@ impl Pictures for VideoLayerHandle {
 
     fn size_of(&self, tile: TileId) -> Option<(u32, u32)> {
         self.tile_content_size(tile)
+    }
+
+    fn commit_deferred(&self) {
+        VideoLayerHandle::commit_deferred(self);
+    }
+}
+
+impl Pictures for CurrentLayer<VideoLayerHandle> {
+    fn place(&self, tile: TileId, placement: TilePlacement) {
+        if let Some(layer) = self.get() {
+            VideoLayerHandle::place(&layer, tile, placement);
+        }
+    }
+
+    fn size_of(&self, tile: TileId) -> Option<(u32, u32)> {
+        self.get().and_then(|layer| layer.tile_content_size(tile))
+    }
+
+    fn commit_deferred(&self) {
+        if let Some(layer) = self.get() {
+            VideoLayerHandle::commit_deferred(&layer);
+        }
     }
 }
 
@@ -83,8 +109,9 @@ impl StageHoles {
     ) -> impl IntoElement {
         let area_bounds = Rc::clone(&self.area_bounds);
         let holes = Rc::clone(&self.holes);
+        let on_resize = Rc::new(on_resize);
         canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 let prev = *area_bounds.borrow();
                 *area_bounds.borrow_mut() = Some(bounds);
                 let size_changed = match prev {
@@ -96,7 +123,12 @@ impl StageHoles {
                     }
                 };
                 if size_changed {
-                    on_resize(bounds, cx);
+                    // Defer out of prepaint so a view notify inside `on_resize` marks the window
+                    // dirty instead of being dropped during layout.
+                    let on_resize = Rc::clone(&on_resize);
+                    window.defer(cx, move |_, cx| {
+                        on_resize(bounds, cx);
+                    });
                 }
                 bounds
             },
@@ -142,7 +174,7 @@ impl StageHoles {
                 measured.holes.borrow_mut().insert(tile_id, bounds);
                 measured.order.borrow_mut().insert(tile_id, z_order);
             },
-            move |bounds, (), window, _| {
+            move |bounds, (), window, cx| {
                 let scale = window.scale_factor();
                 let rect = LogicalRect {
                     x: f32::from(bounds.origin.x),
@@ -162,6 +194,11 @@ impl StageHoles {
                             part,
                         },
                     );
+                    // Flush deferred placements even when a view-local redraw skips `RootView`.
+                    let commit_layer = Rc::clone(layer);
+                    cx.defer(move |_| {
+                        commit_layer.commit_deferred();
+                    });
                 }
                 // Only a picture the layer shows leaves a part of the tile unpainted.
                 let picture = layer.as_ref().and_then(|layer| layer.size_of(tile_id));
@@ -246,5 +283,162 @@ mod tests {
         let expected = sample_bounds(240.0, 0.0, 1040.0, 800.0);
         *holes.area_bounds.borrow_mut() = Some(expected);
         assert_eq!(holes.area(), Some(expected));
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingLayer {
+        placed: Rc<RefCell<Vec<(TileId, TilePlacement)>>>,
+        commits: Rc<Cell<usize>>,
+    }
+
+    impl Pictures for RecordingLayer {
+        fn place(&self, tile: TileId, placement: TilePlacement) {
+            self.placed.borrow_mut().push((tile, placement));
+        }
+
+        fn size_of(&self, _: TileId) -> Option<(u32, u32)> {
+            Some((1280, 720))
+        }
+
+        fn commit_deferred(&self) {
+            self.commits.set(self.commits.get() + 1);
+        }
+    }
+
+    impl pylon_client_host::layer_glue::HoleLayer for RecordingLayer {
+        fn place(&self, tile: TileId, placement: TilePlacement) {
+            self.placed.borrow_mut().push((tile, placement));
+        }
+
+        fn tile_content_size(&self, _: TileId) -> Option<(u32, u32)> {
+            Some((1280, 720))
+        }
+
+        fn commit_deferred(&self) {
+            self.commits.set(self.commits.get() + 1);
+        }
+    }
+
+    struct HoleView {
+        holes: StageHoles,
+        layer: RecordingLayer,
+        use_layer_glue: bool,
+    }
+
+    impl gpui::Render for HoleView {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let child = if self.use_layer_glue {
+                pylon_client_host::layer_glue::hole_element_of_part_with(
+                    TileId(1),
+                    0,
+                    ScaleFit::Contain,
+                    Part::WHOLE,
+                    Some(self.layer.clone()),
+                    Rc::clone(&self.holes.holes),
+                )
+                .into_any_element()
+            } else {
+                self.holes
+                    .tile_hole(
+                        TileId(1),
+                        0,
+                        ScaleFit::Contain,
+                        Some(Rc::new(self.layer.clone()) as Rc<dyn Pictures>),
+                    )
+                    .into_any_element()
+            };
+            gpui::div().relative().size_full().child(child)
+        }
+    }
+
+    #[gpui::test]
+    fn tile_hole_schedules_commit_deferred_on_view_local_redraw(cx: &mut gpui::TestAppContext) {
+        let layer = RecordingLayer::default();
+        let layer_for_view = layer.clone();
+        let (_view, cx) = cx.add_window_view(|window, _| {
+            window.resize(size(px(800.0), px(600.0)));
+            HoleView {
+                holes: StageHoles::new(),
+                layer: layer_for_view,
+                use_layer_glue: false,
+            }
+        });
+        cx.run_until_parked();
+        assert!(!layer.placed.borrow().is_empty());
+        assert_eq!(layer.commits.get(), 1);
+    }
+
+    #[gpui::test]
+    fn hole_element_of_part_schedules_commit_deferred_on_view_local_redraw(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let layer = RecordingLayer::default();
+        let layer_for_view = layer.clone();
+        let (_view, cx) = cx.add_window_view(|window, _| {
+            window.resize(size(px(800.0), px(600.0)));
+            HoleView {
+                holes: StageHoles::new(),
+                layer: layer_for_view,
+                use_layer_glue: true,
+            }
+        });
+        cx.run_until_parked();
+        assert!(!layer.placed.borrow().is_empty());
+        assert_eq!(layer.commits.get(), 1);
+    }
+
+    struct ResizeNotifyView {
+        holes: StageHoles,
+        renders: Rc<Cell<usize>>,
+        resize_calls: Rc<Cell<usize>>,
+    }
+
+    impl gpui::Render for ResizeNotifyView {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let weak = cx.weak_entity();
+            let resize_calls = Rc::clone(&self.resize_calls);
+            gpui::div()
+                .relative()
+                .size_full()
+                .child(
+                    self.holes
+                        .background_canvas_on_resize(rgba(0x111111ff), move |_, cx| {
+                            resize_calls.set(resize_calls.get() + 1);
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        }),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn resize_callback_is_deferred_so_view_notify_triggers_redraw(cx: &mut gpui::TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let resize_calls = Rc::new(Cell::new(0));
+        let renders_view = Rc::clone(&renders);
+        let resize_calls_view = Rc::clone(&resize_calls);
+        let (_view, cx) = cx.add_window_view(|window, _| {
+            window.resize(size(px(800.0), px(600.0)));
+            ResizeNotifyView {
+                holes: StageHoles::new(),
+                renders: renders_view,
+                resize_calls: resize_calls_view,
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(resize_calls.get(), 1);
+        assert!(
+            renders.get() >= 2,
+            "notify inside on_resize must trigger a follow-up render, got {}",
+            renders.get()
+        );
     }
 }

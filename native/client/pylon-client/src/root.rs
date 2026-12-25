@@ -43,6 +43,7 @@ use crate::{
         emoji_popover::EmojiPopoverView,
         header::HeaderView,
         incoming::IncomingCallView,
+        media::{self, full_view::FullMediaView},
         member_menu::MemberMenuView,
         menus::{
             attach::AttachMenuView, avatar::AvatarMenuView, channel::ChannelMenuView,
@@ -125,6 +126,7 @@ struct Overlays {
     emoji: Entity<EmojiPopoverView>,
     bell_inbox: Entity<BellInboxView>,
     viewers: Entity<ViewersView>,
+    full_media: Entity<FullMediaView>,
     share_picker: Entity<SharePickerView>,
     stream_settings: Entity<StreamSettingsView>,
     server_dialog: Entity<ServerDialogView>,
@@ -162,6 +164,7 @@ impl Overlays {
             emoji: cx.new(|cx| EmojiPopoverView::new(view(), cx)),
             bell_inbox: cx.new(|cx| BellInboxView::new(view(), buttons, cx)),
             viewers: cx.new(|cx| ViewersView::new(view(), cx)),
+            full_media: cx.new(|cx| FullMediaView::new(view(), cx)),
             share_picker: cx.new(|cx| SharePickerView::new(app.clone(), cx)),
             stream_settings: cx.new(|cx| StreamSettingsView::new(app.clone(), cx)),
             server_dialog: cx.new(|cx| ServerDialogView::new(view(), window, cx)),
@@ -176,13 +179,18 @@ impl Overlays {
         }
     }
 
-    /// All of them over the panes.
-    fn over_panes(&self) -> [AnyElement; 25] {
-        [
+    /// All of them over the panes. While the stage is popped out, its tile menu renders in the
+    /// pop-out window instead of duplicating here.
+    fn over_panes(&self, popped_out: bool) -> Vec<AnyElement> {
+        let mut out = vec![
             self.notices.clone().into_any_element(),
             self.member_menu.clone().into_any_element(),
             self.connection.clone().into_any_element(),
-            self.tile_menu.clone().into_any_element(),
+        ];
+        if !popped_out {
+            out.push(self.tile_menu.clone().into_any_element());
+        }
+        out.extend([
             self.tab_menu.clone().into_any_element(),
             self.channel_menu.clone().into_any_element(),
             self.message_menu.clone().into_any_element(),
@@ -193,6 +201,7 @@ impl Overlays {
             self.emoji.clone().into_any_element(),
             self.bell_inbox.clone().into_any_element(),
             self.viewers.clone().into_any_element(),
+            self.full_media.clone().into_any_element(),
             self.share_picker.clone().into_any_element(),
             self.stream_settings.clone().into_any_element(),
             self.server_dialog.clone().into_any_element(),
@@ -205,7 +214,8 @@ impl Overlays {
             self.incoming.clone().into_any_element(),
             self.confirm.clone().into_any_element(),
             self.reconnecting.clone().into_any_element(),
-        ]
+        ]);
+        out
     }
 
     /// Those that belong to a call, over the stage alone.
@@ -391,6 +401,13 @@ impl RootView {
         }
 
         if key_str == "escape" && no_mods {
+            if let Some(player) = media::try_player(cx)
+                && player.read(cx).is_fullscreen()
+            {
+                player.update(cx, |p, cx| p.set_fullscreen(false, cx));
+                cx.stop_propagation();
+                return;
+            }
             self.app.update(cx, |app, cx| app.act(Action::Escape, cx));
             return;
         }
@@ -497,7 +514,7 @@ impl RootView {
             (
                 m.ui.page.clone(),
                 m.server_host().is_some(),
-                m.stage_owner().is_some(),
+                matches!(m.stage_owner(), Some(owner) if owner != StageOwner::PoppedOut),
                 m.core
                     .settings
                     .interface
@@ -630,6 +647,7 @@ impl RootView {
                     .h(px(10.0))
                     .bg(theme::ground(Ground::Window)),
             );
+        let popped_out = self.app.read(cx).model().stage_owner() == Some(StageOwner::PoppedOut);
         div()
             .relative()
             .flex_1()
@@ -639,7 +657,7 @@ impl RootView {
             // another.
             .when(!has_stage && !see_through, |el| el.bg(theme::background()))
             .child(shell_frame)
-            .children(self.overlays.over_panes())
+            .children(self.overlays.over_panes(popped_out))
             .into_any_element()
     }
 }
@@ -667,12 +685,13 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
 
-        let (layer, stage_alone, titled, wants_fullscreen, leaving) = {
+        let (layer, stage_alone, popped_out, titled, wants_fullscreen, leaving) = {
             let app = self.app.read(cx);
             let m = app.model();
             (
                 app.layer(),
                 m.ui.page == Page::Stage && m.stage_owner() == Some(StageOwner::StageOnly),
+                m.stage_owner() == Some(StageOwner::PoppedOut),
                 // In theatre mode the window is still a window, held by its title.
                 !m.ui.stage_only,
                 m.wants_fullscreen(),
@@ -681,14 +700,16 @@ impl Render for RootView {
         };
 
         self.app.update(cx, |app, cx| app.begin_frame(window, cx));
+        media::drain_dropped_images(window, cx);
 
         // Reconcile model-requested fullscreen transitions with the OS window.
         if wants_fullscreen != window.is_fullscreen() {
             window.toggle_fullscreen();
         }
 
-        // Flush deferred layer commits right after GPUI presents this frame.
-        if let Some(layer_commit) = layer {
+        // Flush deferred layer commits right after GPUI presents this frame when the main window
+        // owns the stage; while popped out, `PopOutView` commits on its own frames.
+        if !popped_out && let Some(layer_commit) = layer {
             cx.defer(move |_| {
                 layer_commit.commit_deferred();
             });
@@ -730,7 +751,7 @@ impl Render for RootView {
                 )
                 .map(|el| {
                     if titled {
-                        el.children(self.overlays.over_panes())
+                        el.children(self.overlays.over_panes(popped_out))
                     } else {
                         el.children(self.overlays.over_stage())
                     }
@@ -757,6 +778,7 @@ impl Render for RootView {
         let frame_end = canvas(
             |_, _, _| {},
             move |_, _, window, cx| {
+                media::end_frame(cx);
                 let elapsed_us = render_started.elapsed().as_micros() as u64;
                 if tracing::enabled!(target: "pylon_client::frame", tracing::Level::TRACE) {
                     trace_frame(app.read(cx), elapsed_us);

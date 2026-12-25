@@ -575,6 +575,10 @@ impl ChannelDetailsView {
             Some(image) => div()
                 .child(
                     img(image)
+                        .id(SharedString::from(format!(
+                            "channel-details-icon-{}",
+                            self.channel.as_str()
+                        )))
                         .size(px(HEAD_SIGN))
                         .rounded_full()
                         .object_fit(ObjectFit::Cover),

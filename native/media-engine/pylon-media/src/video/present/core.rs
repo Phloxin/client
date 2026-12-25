@@ -25,7 +25,7 @@
 // picture arriving after a gap is shown at once when not waiting for sound.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -472,11 +472,18 @@ impl VideoJitter {
 }
 
 /// Sliding-window measurement of display presentation latency (`presented - handout`) and latest
-/// refresh period reported by a video layer. Falls back to `DISPLAY_ALLOWANCE` (33 ms) before the
-/// first non-discarded sample so tests without display feedback keep their exact baseline.
+/// refresh period reported by a video layer, tracked per sink with a global fallback. Falls back to
+/// `DISPLAY_ALLOWANCE` (33 ms) before the first valid non-discarded sample so tests without display
+/// feedback keep their exact baseline.
 #[derive(Default)]
 pub(crate) struct GlassLatency {
-    state: Mutex<GlassState>,
+    state: Mutex<GlassMap>,
+}
+
+#[derive(Default)]
+struct GlassMap {
+    global: GlassState,
+    sinks: HashMap<SinkId, GlassState>,
 }
 
 #[derive(Default)]
@@ -487,44 +494,84 @@ struct GlassState {
 
 const GLASS_SAMPLES_KEPT: usize = 30;
 const GLASS_MAX_ALLOWANCE: Duration = Duration::from_millis(120);
+const GLASS_MIN_REFRESH_PERIOD: Duration = Duration::from_millis(1);
+const GLASS_MAX_REFRESH_PERIOD: Duration = Duration::from_millis(100);
+
+impl GlassState {
+    fn allowance(&self) -> Option<Duration> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<Duration> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        let med = sorted[sorted.len() / 2];
+        Some(med.min(GLASS_MAX_ALLOWANCE))
+    }
+
+    fn record_refresh(&mut self, period: Duration) {
+        self.refresh_period = Some(period);
+    }
+
+    fn record_latency(&mut self, latency: Duration) {
+        if self.samples.len() == GLASS_SAMPLES_KEPT {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(latency);
+    }
+}
 
 impl GlassLatency {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn allowance(&self) -> Duration {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.samples.is_empty() {
-            return DISPLAY_ALLOWANCE;
-        }
-        let mut sorted: Vec<Duration> = state.samples.iter().copied().collect();
-        sorted.sort_unstable();
-        let med = sorted[sorted.len() / 2];
-        med.min(GLASS_MAX_ALLOWANCE)
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).global.allowance().unwrap_or(DISPLAY_ALLOWANCE)
     }
 
+    #[cfg(test)]
     pub(crate) fn refresh_period(&self) -> Option<Duration> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).refresh_period
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).global.refresh_period
+    }
+
+    pub(crate) fn allowance_for(&self, sink: SinkId) -> Duration {
+        let map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        map.sinks
+            .get(&sink)
+            .and_then(GlassState::allowance)
+            .or_else(|| map.global.allowance())
+            .unwrap_or(DISPLAY_ALLOWANCE)
+    }
+
+    pub(crate) fn refresh_period_for(&self, sink: SinkId) -> Option<Duration> {
+        let map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        map.sinks
+            .get(&sink)
+            .and_then(|s| s.refresh_period)
+            .or(map.global.refresh_period)
+    }
+
+    pub(crate) fn remove_sink(&self, sink: SinkId) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).sinks.remove(&sink);
     }
 }
 
 impl PresentationFeedback for GlassLatency {
     fn report(&self, sample: DisplaySample) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(period) = sample.refresh_period
-            && !period.is_zero()
+            && (GLASS_MIN_REFRESH_PERIOD..=GLASS_MAX_REFRESH_PERIOD).contains(&period)
         {
-            state.refresh_period = Some(period);
+            map.global.record_refresh(period);
+            map.sinks.entry(sample.sink).or_default().record_refresh(period);
         }
-        if sample.discarded {
+        if sample.discarded || sample.presented <= sample.handout {
             return;
         }
-        let latency = sample.presented.saturating_duration_since(sample.handout);
-        if state.samples.len() == GLASS_SAMPLES_KEPT {
-            state.samples.pop_front();
-        }
-        state.samples.push_back(latency);
+        let latency = sample.presented.duration_since(sample.handout);
+        map.global.record_latency(latency);
+        map.sinks.entry(sample.sink).or_default().record_latency(latency);
     }
 }
 
@@ -672,12 +719,21 @@ impl<P> SinkState<P> {
 
     /// The least time between two hand-outs (see `HANDOUT_SPACING_MAX_US`, Ruling 72: bounded by
     /// 12 ms, `0.7 * T_refresh` when known, and `0.7 * stream_interval`); none before the
-    /// stream's picture interval is known.
+    /// stream's picture interval is known. Isolated sub-2 ms RTP steps (e.g. an urgent keyframe)
+    /// are ignored when normal steps exist so burst spacing does not collapse.
     fn handout_spacing(&self, refresh_period: Option<Duration>) -> Duration {
-        let Some(interval) = self.rtp_steps.iter().min() else {
+        const MIN_NORMAL_RTP_STEP_US: i64 = 2_000;
+        let interval = self
+            .rtp_steps
+            .iter()
+            .copied()
+            .filter(|&step| step >= MIN_NORMAL_RTP_STEP_US)
+            .min()
+            .or_else(|| self.rtp_steps.iter().copied().min());
+        let Some(interval) = interval else {
             return Duration::ZERO;
         };
-        let mut limit_us = ((*interval as f64) * HANDOUT_SPACING_OF_INTERVAL) as i64;
+        let mut limit_us = ((interval as f64) * HANDOUT_SPACING_OF_INTERVAL) as i64;
         if let Some(period) = refresh_period
             && !period.is_zero()
         {
@@ -799,7 +855,7 @@ impl<P> SinkState<P> {
             && let Some(step_v) = self.video_guard.adopt_candidate()
         {
             self.shift_waiting_capture(step_v);
-            if step_v < 0 {
+            if paired && step_v < 0 {
                 self.shift_waiting_due_earlier(epoch, step_v.unsigned_abs());
             }
         }
@@ -823,7 +879,8 @@ impl<P> SinkState<P> {
     fn shift_waiting_due_earlier(&mut self, epoch: Instant, by_us: u64) {
         let by = Duration::from_micros(by_us);
         for q in &mut self.waiting {
-            q.due = q.due.checked_sub(by).unwrap_or(epoch);
+            let floor = q.meta.decoded.max(q.own_due.min(q.due)).max(epoch);
+            q.due = q.due.checked_sub(by).unwrap_or(floor).max(floor);
         }
     }
 
@@ -987,6 +1044,7 @@ impl<P> Core<P> {
         let mut state = self.sinks.remove(pos);
         state.release_hold(clocks);
         state.waiting.clear();
+        self.glass.remove_sink(sink);
         true
     }
 
@@ -1001,19 +1059,19 @@ impl<P> Core<P> {
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         let epoch = self.epoch;
         let poll_cap = self.last_poll_at.map(|at| at + Duration::from_millis(SOUND_DRAIN_POLL_MS));
-        let refresh = self.glass.refresh_period();
         // A sink's earliest picture waits for the spacing after its last hand-out; waiting
-        // `Follow::Sound` sinks wake at least every 8 ms to track draining audio.
+        // `Follow::Sound` and `Follow::Voice` sinks wake at least every 8 ms to track draining audio.
         let earliest_picture = self
             .sinks
             .iter()
             .filter_map(|s| {
                 let mut due = s.waiting.iter().map(|q| q.due).min()?;
-                if matches!(s.follow, Follow::Sound { .. })
+                if matches!(s.follow, Follow::Sound { .. } | Follow::Voice { .. })
                     && let Some(cap) = poll_cap
                 {
                     due = due.min(cap);
                 }
+                let refresh = self.glass.refresh_period_for(s.id);
                 Some(s.next_handout_at(refresh).map_or(due, |at| due.max(at)))
             })
             .min();
@@ -1122,7 +1180,7 @@ impl<P> Core<P> {
                 let synced = capture_time.zip(audio_observed).and_then(|(cap, (plays_at, audio_rtp_us, _))| {
                     state.audio_play_us_at(plays_at, audio_rtp_us, cap, epoch)
                 });
-                let allowance_us = self.glass.allowance().as_micros() as i64;
+                let allowance_us = self.glass.allowance_for(sink).as_micros() as i64;
                 if let Some(audio_due_us) = synced
                     && let voice_handout_us = audio_due_us - allowance_us
                     && (voice_handout_us - own_due_us).abs() <= MAX_SYNC_OFFSET_US
@@ -1149,8 +1207,8 @@ impl<P> Core<P> {
         state.waiting.push_back(Queued { meta, capture_time, own_due, due, payload });
 
         if state.waiting.len() > max_queued {
-            let allowance = self.glass.allowance();
-            let refresh = self.glass.refresh_period();
+            let allowance = self.glass.allowance_for(sink);
+            let refresh = self.glass.refresh_period_for(sink);
             Self::drain_sink(&mut self.sinks[idx], epoch, max_queued, clocks, now, allowance, refresh, out);
         }
     }
@@ -1160,10 +1218,10 @@ impl<P> Core<P> {
         let epoch = self.epoch;
         let max_queued = self.max_queued;
         let now_us = instant_us(epoch, now);
-        let allowance = self.glass.allowance();
-        let refresh = self.glass.refresh_period();
         self.last_poll_at = Some(now);
         for state in &mut self.sinks {
+            let allowance = self.glass.allowance_for(state.id);
+            let refresh = self.glass.refresh_period_for(state.id);
             state.refresh_hold_if_due(now_us, clocks);
             state.refresh_waiting_dues(clocks, epoch, now, allowance);
             Self::drain_sink(state, epoch, max_queued, clocks, now, allowance, refresh, out);
@@ -1185,15 +1243,16 @@ impl<P> Core<P> {
         out: &mut Vec<Handout<P>>,
     ) {
         // Find the newest picture already due at `now`. Every picture before it is superseded and
-        // dropped as late so output order is always preserved.
-        if let Some(latest_due) = state.waiting.iter().rposition(|q| q.due <= now)
-            && state.next_handout_at(refresh).is_none_or(|at| now >= at)
-        {
+        // dropped as late first so output order is preserved and overflow never emits a superseded
+        // frame while waiting for handout spacing.
+        if let Some(latest_due) = state.waiting.iter().rposition(|q| q.due <= now) {
             for _ in 0..latest_due {
                 state.waiting.pop_front();
                 state.frames_dropped_late += 1;
             }
-            if let Some(item) = state.waiting.pop_front() {
+            if state.next_handout_at(refresh).is_none_or(|at| now >= at)
+                && let Some(item) = state.waiting.pop_front()
+            {
                 Self::emit(state, epoch, clocks, now, allowance, item, out);
             }
         }

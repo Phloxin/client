@@ -188,6 +188,10 @@ impl MentionPopup {
             ),
             MentionMatch::Person { client, name } => (
                 Avatar::new(name.clone())
+                    .id(SharedString::from(format!(
+                        "mention-avatar-{}",
+                        client.as_str()
+                    )))
                     .image(self.app.avatar_for_client(client, cx))
                     .size(AvatarSize::Xs)
                     .into_any_element(),

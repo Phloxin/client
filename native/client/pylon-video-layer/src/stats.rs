@@ -173,4 +173,8 @@ impl AtomicStats {
             .unwrap_or_else(|e| e.into_inner())
             .last_error = Some(err.into());
     }
+
+    pub(crate) fn record_recovered(&self) {
+        self.recovery_count.fetch_add(1, Ordering::Relaxed);
+    }
 }

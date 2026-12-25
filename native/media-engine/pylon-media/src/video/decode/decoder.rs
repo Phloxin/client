@@ -240,16 +240,18 @@ impl<'a> Bits<'a> {
         let mut zeros = 0usize;
         while self.read(1)? == 0 {
             zeros += 1;
-            if zeros >= 32 {
-                return Some(());
-            }
+        }
+        if zeros >= 32 {
+            return Some(());
         }
         self.skip(zeros)
     }
 }
 
-/// `(max_frame_width, max_frame_height)` from the first AV1 `OBU_SEQUENCE_HEADER` in `data`.
+/// `(max_frame_width, max_frame_height)` from the last AV1 `OBU_SEQUENCE_HEADER` before the first
+/// frame or frame-header OBU in `data`.
 fn av1_sequence_size(mut data: &[u8]) -> Option<(u32, u32)> {
+    let mut found = None;
     while let Some(&header) = data.first() {
         if header & 0x80 != 0 {
             return None;
@@ -287,6 +289,9 @@ fn av1_sequence_size(mut data: &[u8]) -> Option<(u32, u32)> {
             data = &[];
             payload
         };
+        if matches!(obu_type, 3 | 6 | 7) {
+            break;
+        }
         if obu_type != 1 {
             continue;
         }
@@ -332,9 +337,9 @@ fn av1_sequence_size(mut data: &[u8]) -> Option<(u32, u32)> {
         let h_bits = b.read(4)? as usize + 1;
         let width = b.read(w_bits)? + 1;
         let height = b.read(h_bits)? + 1;
-        return Some((width, height));
+        found = Some((width, height));
     }
-    None
+    found
 }
 
 /// `(width, height)` from a VP9 key frame's uncompressed header.
@@ -601,15 +606,16 @@ fn check_context_size(context: &ff::AVCodecContext) -> Result<(), String> {
     MAX_PICTURE_SIZE.check(width, height)
 }
 
-/// Checks that a hardware picture of `width` by `height` fits within `MAX_PICTURE_SIZE` and within
-/// the frames context's surfaces (`surface_width` by `surface_height`).
+/// Checks that a hardware picture of `width` by `height` fits within `MAX_PICTURE_SIZE`
+/// (`DecodeError::Stream`, fatal) and within the frames context's surfaces (`DecodeError::Refused`,
+/// allowing fallback to software).
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
-fn check_hardware_buffer_size(width: u32, height: u32, surface_width: u32, surface_height: u32) -> Result<(), String> {
-    MAX_PICTURE_SIZE.check(width, height)?;
+fn check_hardware_buffer_size(width: u32, height: u32, surface_width: u32, surface_height: u32) -> Result<(), DecodeError> {
+    MAX_PICTURE_SIZE.check(width, height).map_err(DecodeError::Stream)?;
     if width > surface_width || height > surface_height {
-        return Err(format!(
+        return Err(DecodeError::Refused(format!(
             "a {width}x{height} picture exceeds the hardware frames context's surfaces ({surface_width}x{surface_height})"
-        ));
+        )));
     }
     Ok(())
 }
@@ -621,7 +627,7 @@ fn check_hardware_buffer_size(width: u32, height: u32, surface_width: u32, surfa
 /// `context` with the frame header's upscaled `frame_width_minus_1 + 1` and
 /// `frame_height_minus_1 + 1`).
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
-fn check_hardware_frame_buffer(context: &ff::AVCodecContext, frame: &ff::AVFrame) -> Result<(), String> {
+fn check_hardware_frame_buffer(context: &ff::AVCodecContext, frame: &ff::AVFrame) -> Result<(), DecodeError> {
     let width = context.width.max(context.coded_width).max(frame.width).max(0) as u32;
     let height = context.height.max(context.coded_height).max(frame.height).max(0) as u32;
     if !context.hw_frames_ctx.is_null() {
@@ -634,7 +640,7 @@ fn check_hardware_frame_buffer(context: &ff::AVCodecContext, frame: &ff::AVFrame
             return check_hardware_buffer_size(width, height, surface_width, surface_height);
         }
     }
-    MAX_PICTURE_SIZE.check(width, height)
+    MAX_PICTURE_SIZE.check(width, height).map_err(DecodeError::Stream)
 }
 
 /// Gives the frames context `frames` its pool generation, which `frames_generation` reads from each
@@ -804,10 +810,11 @@ impl Context {
                 Some(err) => err,
                 None => DecodeError::Picture(format!("{what}: {} ({code})", av_error(code))),
             };
+            let len = packet_len(data.len())?;
             // SAFETY: the packet is allocated with room for `data` and its padding, copied into,
             // sent and released; the frames are the decoder's own.
             unsafe {
-                check(ff::av_new_packet(self.packet.0, data.len() as i32), "packet").map_err(|e| DecodeError::Picture(e.to_string()))?;
+                check(ff::av_new_packet(self.packet.0, len), "packet").map_err(|e| DecodeError::Picture(e.to_string()))?;
                 std::slice::from_raw_parts_mut((*self.packet.0).data, data.len()).copy_from_slice(data);
                 let code = ff::avcodec_send_packet(self.codec.0, self.packet.0);
                 ff::av_packet_unref(self.packet.0);
@@ -853,6 +860,11 @@ impl Context {
         // SAFETY: the frame is the decoder's own and holds a picture while `has_picture` is set.
         self.has_picture.then(|| unsafe { &*self.picture.0 })
     }
+}
+
+/// Converts a packet byte length to FFmpeg's signed `i32` packet size without truncation.
+fn packet_len(len: usize) -> Result<i32, DecodeError> {
+    i32::try_from(len).map_err(|_| DecodeError::Stream(format!("packet of {len} bytes exceeds i32::MAX")))
 }
 
 /// Only 8-bit 4:2:0 pictures, limited or full range, go into a surface.
@@ -964,9 +976,8 @@ pub(crate) fn picture_info(frame: &ff::AVFrame) -> PictureInfo {
     }
 }
 
-/// The part of a hardware frame's surface that is the picture. FFmpeg crops a hardware frame on
-/// the right and at the bottom only, by its size, and leaves the left and top in `crop_*`.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// The part of a frame's surface that is the picture. FFmpeg crops a hardware frame on the right
+/// and at the bottom only, by its size, and leaves the left and top in `crop_*`.
 pub(crate) fn visible_part(frame: &ff::AVFrame) -> Rect {
     let (left, top) = (frame.crop_left as u32, frame.crop_top as u32);
     Rect { x: left, y: top, width: (frame.width as u32).saturating_sub(left), height: (frame.height as u32).saturating_sub(top) }
@@ -1242,12 +1253,19 @@ unsafe extern "C" fn vaapi_get_buffer2(
     // SAFETY: FFmpeg calls this on the decoding thread with its context, whose opaque is the
     // decoder's `FormatSetup`, and the frame it is about to take a buffer for.
     unsafe {
-        if let Err(why) = check_hardware_frame_buffer(&*context, &*frame) {
-            let setup = &mut *((*context).opaque as *mut FormatSetup);
-            setup.oversized = Some(format!("{why} (at buffer setup)"));
-            return ff::AVERROR_INVALIDDATA;
+        match check_hardware_frame_buffer(&*context, &*frame) {
+            Ok(()) => ff::avcodec_default_get_buffer2(context, frame, flags),
+            Err(DecodeError::Stream(why)) => {
+                let setup = &mut *((*context).opaque as *mut FormatSetup);
+                setup.oversized = Some(format!("{why} (at buffer setup)"));
+                ff::AVERROR_INVALIDDATA
+            }
+            Err(DecodeError::Refused(why) | DecodeError::Picture(why)) => {
+                let setup = &mut *((*context).opaque as *mut FormatSetup);
+                setup.refused = Some(format!("{why} (at buffer setup)"));
+                ff::AVERROR_INVALIDDATA
+            }
         }
-        ff::avcodec_default_get_buffer2(context, frame, flags)
     }
 }
 
@@ -1430,12 +1448,19 @@ unsafe extern "C" fn nvdec_get_buffer2(
     // SAFETY: FFmpeg calls this on the decoding thread with its context, whose opaque is the
     // decoder's `NvdecSetup`, and the frame it is about to take a buffer for.
     unsafe {
-        if let Err(why) = check_hardware_frame_buffer(&*context, &*frame) {
-            let setup = &mut *((*context).opaque as *mut NvdecSetup);
-            setup.oversized = Some(format!("{why} (at buffer setup)"));
-            return ff::AVERROR_INVALIDDATA;
+        match check_hardware_frame_buffer(&*context, &*frame) {
+            Ok(()) => ff::avcodec_default_get_buffer2(context, frame, flags),
+            Err(DecodeError::Stream(why)) => {
+                let setup = &mut *((*context).opaque as *mut NvdecSetup);
+                setup.oversized = Some(format!("{why} (at buffer setup)"));
+                ff::AVERROR_INVALIDDATA
+            }
+            Err(DecodeError::Refused(why) | DecodeError::Picture(why)) => {
+                let setup = &mut *((*context).opaque as *mut NvdecSetup);
+                setup.refused = Some(format!("{why} (at buffer setup)"));
+                ff::AVERROR_INVALIDDATA
+            }
         }
-        ff::avcodec_default_get_buffer2(context, frame, flags)
     }
 }
 
@@ -1651,12 +1676,19 @@ unsafe extern "C" fn d3d11_get_buffer2(
     // SAFETY: FFmpeg calls this on the decoding thread with its context, whose opaque is the
     // decoder's `D3d11Setup`, and the frame it is about to take a buffer for.
     unsafe {
-        if let Err(why) = check_hardware_frame_buffer(&*context, &*frame) {
-            let setup = &mut *((*context).opaque as *mut D3d11Setup);
-            setup.oversized = Some(format!("{why} (at buffer setup)"));
-            return ff::AVERROR_INVALIDDATA;
+        match check_hardware_frame_buffer(&*context, &*frame) {
+            Ok(()) => ff::avcodec_default_get_buffer2(context, frame, flags),
+            Err(DecodeError::Stream(why)) => {
+                let setup = &mut *((*context).opaque as *mut D3d11Setup);
+                setup.oversized = Some(format!("{why} (at buffer setup)"));
+                ff::AVERROR_INVALIDDATA
+            }
+            Err(DecodeError::Refused(why) | DecodeError::Picture(why)) => {
+                let setup = &mut *((*context).opaque as *mut D3d11Setup);
+                setup.refused = Some(format!("{why} (at buffer setup)"));
+                ff::AVERROR_INVALIDDATA
+            }
         }
-        ff::avcodec_default_get_buffer2(context, frame, flags)
     }
 }
 
@@ -1932,7 +1964,7 @@ impl Fake {
             self.test.surfaces_made.fetch_add(1, Ordering::AcqRel);
         }
         if let (Some(picture), Some((width, height))) = (self.software.picture(), self.kept) {
-            check_hardware_buffer_size(picture.width as u32, picture.height as u32, width, height).map_err(DecodeError::Stream)?;
+            check_hardware_buffer_size(picture.width as u32, picture.height as u32, width, height)?;
         }
         Ok(decoded)
     }
@@ -2369,15 +2401,15 @@ mod tests {
         assert!(check_hardware_buffer_size(63, 64, 64, 64).is_ok());
         assert!(check_hardware_buffer_size(64, 63, 64, 64).is_ok());
 
-        // One pixel wider or taller than the surfaces is refused.
-        assert!(check_hardware_buffer_size(1921, 1080, 1920, 1080).is_err());
-        assert!(check_hardware_buffer_size(1920, 1081, 1920, 1080).is_err());
-        assert!(check_hardware_buffer_size(65, 64, 64, 64).is_err());
-        assert!(check_hardware_buffer_size(64, 65, 64, 64).is_err());
+        // One pixel wider or taller than the surfaces is refused (hardware fallback, not fatal).
+        assert!(matches!(check_hardware_buffer_size(1921, 1080, 1920, 1080), Err(DecodeError::Refused(_))));
+        assert!(matches!(check_hardware_buffer_size(1920, 1081, 1920, 1080), Err(DecodeError::Refused(_))));
+        assert!(matches!(check_hardware_buffer_size(65, 64, 64, 64), Err(DecodeError::Refused(_))));
+        assert!(matches!(check_hardware_buffer_size(64, 65, 64, 64), Err(DecodeError::Refused(_))));
 
-        // Over MAX_PICTURE_SIZE is refused even when surfaces would hold it.
-        assert!(check_hardware_buffer_size(8193, 64, 8193, 64).is_err());
-        assert!(check_hardware_buffer_size(8192, 4321, 8192, 4321).is_err());
+        // Over MAX_PICTURE_SIZE is fatal (`DecodeError::Stream`) even when surfaces would hold it.
+        assert!(matches!(check_hardware_buffer_size(8193, 64, 8193, 64), Err(DecodeError::Stream(_))));
+        assert!(matches!(check_hardware_buffer_size(8192, 4321, 8192, 4321), Err(DecodeError::Stream(_))));
 
         // Through AVCodecContext + AVHWFramesContext + AVFrame (as FFmpeg passes to get_buffer2).
         // SAFETY: zero-initialized FFmpeg structs are valid for reading dimension fields and
@@ -2454,5 +2486,50 @@ mod tests {
         frame.width = 8208;
         frame.height = 64;
         assert!(check_hardware_frame_buffer(&ctx, &frame).is_err());
+    }
+
+    #[test]
+    fn skip_uvlc_consumes_terminating_one_bit_after_32_zeros() {
+        // 32 zero bits, terminating 1 bit, then a trailing 1 bit as sentinel (byte 4 = 0b1100_0000).
+        let bytes = [0x00, 0x00, 0x00, 0x00, 0xc0];
+        let mut bits = Bits::new(&bytes);
+        assert_eq!(bits.skip_uvlc(), Some(()));
+        assert_eq!(bits.bit, 33, "terminating 1 bit must be consumed after 32 leading zeros");
+        // Next bit is the sentinel bit at index 33.
+        assert_eq!(bits.read(1), Some(1));
+        // Missing terminating 1 bit after 32 zeros returns None.
+        let truncated = [0x00, 0x00, 0x00, 0x00];
+        assert_eq!(Bits::new(&truncated).skip_uvlc(), None);
+    }
+
+    #[test]
+    fn av1_sequence_size_returns_last_sequence_header_before_first_frame_header() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&av1_reduced_still_seq_obu(640, 360));
+        data.extend_from_slice(&av1_reduced_still_seq_obu(1280, 720));
+        // OBU_FRAME_HEADER (type=3, has_size=1, size=0) stops scanning.
+        data.extend_from_slice(&[0x1a, 0x00]);
+        // A sequence header after the frame header must be ignored.
+        data.extend_from_slice(&av1_reduced_still_seq_obu(1920, 1080));
+        assert_eq!(av1_sequence_size(&data), Some((1280, 720)));
+    }
+
+    #[test]
+    fn packet_len_rejects_lengths_overflowing_i32() {
+        assert_eq!(packet_len(0).unwrap(), 0);
+        assert_eq!(packet_len(i32::MAX as usize).unwrap(), i32::MAX);
+        assert!(matches!(packet_len(i32::MAX as usize + 1), Err(DecodeError::Stream(_))));
+        assert!(matches!(packet_len(usize::MAX), Err(DecodeError::Stream(_))));
+    }
+
+    #[test]
+    fn visible_part_preserves_crop_left_and_crop_top() {
+        // SAFETY: zero-initialized frame is valid for reading crop and dimension fields.
+        let mut frame: ff::AVFrame = unsafe { std::mem::zeroed() };
+        frame.width = 640;
+        frame.height = 360;
+        frame.crop_left = 12;
+        frame.crop_top = 8;
+        assert_eq!(visible_part(&frame), Rect { x: 12, y: 8, width: 628, height: 352 });
     }
 }

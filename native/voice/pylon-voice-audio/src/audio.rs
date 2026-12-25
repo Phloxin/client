@@ -52,7 +52,8 @@ use crate::{
         Speaking,
     },
     cue::{CueClip, CueSender},
-    playback::{AudioSide, Feeder, MonitorSwitch, OutputState, playback},
+    playback::{AudioSide, Feeder, MonitorSwitch, OutputState, ProgramControl, playback},
+    program::ProgramTap,
     reference::{
         DeviceChanges, EchoReference, ReferenceBlock, ReferenceDrops, ReferenceTap, reference_ring,
     },
@@ -521,6 +522,7 @@ struct Inner {
     output_state: OutputState,
     monitor: MonitorSwitch,
     cues: Arc<Mutex<CueSender>>,
+    program_ctrl: Arc<Mutex<ProgramControl>>,
     loopback: Option<Loopback>,
     chain: Option<ChainHandle>,
     settings: Settings,
@@ -554,6 +556,8 @@ pub struct VoiceAudio {
     /// Not under the lock of `inner`, which is held while a device stops: a cue never waits for
     /// one.
     cues: Arc<Mutex<CueSender>>,
+    /// Lock order: if both `inner` and `program_ctrl` are needed, always lock `inner` first.
+    program_ctrl: Arc<Mutex<ProgramControl>>,
 }
 
 /// Opens the microphone on `device` with `channels`, its blocks into the raw producer lent from
@@ -745,6 +749,10 @@ impl VoiceAudio {
         let monitor = side.monitor_switch();
         let cues = side.take_cue_sender().ok_or("the cues are taken")?;
         let cues = Arc::new(Mutex::new(cues));
+        let program_ctrl = side
+            .take_program_control()
+            .ok_or("the program control is taken")?;
+        let program_ctrl = Arc::new(Mutex::new(program_ctrl));
 
         let mut chain = None;
         let mut loopback = None;
@@ -811,6 +819,7 @@ impl VoiceAudio {
             output_state,
             monitor,
             cues: cues.clone(),
+            program_ctrl: program_ctrl.clone(),
             loopback,
             chain,
             settings,
@@ -852,6 +861,7 @@ impl VoiceAudio {
                 notes,
                 worker: Some(worker),
                 cues,
+                program_ctrl,
             },
             feeder,
             events_rx,
@@ -1057,6 +1067,75 @@ impl VoiceAudio {
     /// False when so many wait already that this one was not taken, or the clip is empty.
     pub fn play_cue(&self, clip: CueClip, gain: f32) -> bool {
         lock(&self.cues).play(clip, gain, Instant::now())
+    }
+
+    /// Installs the file player's speaker tap (`ProgramTap`) on this output. Works whether the
+    /// output stream is closed or already running, without blocking or allocating in the callback.
+    pub fn set_program(&self, tap: ProgramTap) {
+        let retry = {
+            let mut ctrl = lock(&self.program_ctrl);
+            while ctrl.rx.pop().is_ok() {}
+            ctrl.take_requested.store(false, Ordering::Release);
+            ctrl.tx.push(tap).err()
+        };
+        if let Some(rtrb::PushError::Full(tap)) = retry {
+            let inner = self.inner();
+            let mut side_guard = lock(&inner.side);
+            let mut ctrl = lock(&self.program_ctrl);
+            if let Some(side) = side_guard.as_mut() {
+                side.set_program_local(tap, &mut ctrl);
+            } else {
+                // Output is active and the previous tap has not been pulled yet; retry after
+                // dropping `side_guard`/`inner`.
+                drop(ctrl);
+                drop(side_guard);
+                drop(inner);
+                let deadline = Instant::now() + Duration::from_millis(50);
+                let mut pending = Some(tap);
+                while let Some(tap) = pending.take() {
+                    let mut ctrl = lock(&self.program_ctrl);
+                    while ctrl.rx.pop().is_ok() {}
+                    match ctrl.tx.push(tap) {
+                        Ok(()) => break,
+                        Err(rtrb::PushError::Full(tap)) => {
+                            drop(ctrl);
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            pending = Some(tap);
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reclaims the installed `ProgramTap`. Immediate when the output is closed or after `stop()`;
+    /// if the output stream is running, signals the callback and waits briefly for return.
+    pub fn take_program(&self) -> Option<ProgramTap> {
+        {
+            let inner = self.inner();
+            let mut side_guard = lock(&inner.side);
+            if let Some(side) = side_guard.as_mut() {
+                let mut ctrl = lock(&self.program_ctrl);
+                return side.take_program_local(&mut ctrl);
+            }
+        }
+        {
+            let ctrl = lock(&self.program_ctrl);
+            ctrl.take_requested.store(true, Ordering::Release);
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            if let Ok(tap) = lock(&self.program_ctrl).rx.pop() {
+                return Some(tap);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Whether an output stream is open now.
@@ -1927,6 +2006,8 @@ impl Inner {
         self.follow_output();
         // The clips that have played are let go of here, off the audio thread.
         lock(&self.cues).collect();
+        // Replaced program taps are freed here, off the audio thread.
+        while lock(&self.program_ctrl).rx.pop().is_ok() {}
         if now < self.next_report {
             return;
         }
@@ -2549,5 +2630,48 @@ mod test_device_tests {
             matches!(&told[..], [AudioEvent::DeviceList(list)] if *list == test_devices::test_device_list())
         );
         audio.stop();
+    }
+
+    #[test]
+    fn program_tap_survives_close_reopen_and_handoff_between_voice_audio_instances() {
+        let (mut feed, tap) = crate::program::program();
+        feed.set_running(true);
+        let chunk = vec![0.2_f32; 480 * 2 * 10];
+        assert_eq!(feed.push(&chunk), chunk.len());
+
+        let (mut first, _feeder1, _events1) =
+            VoiceAudio::open_with(AudioConfig::default(), Devices::Test).unwrap();
+        first.set_program(tap);
+        first.open_output();
+        assert!(soon(|| first.output_open()));
+        assert!(soon(|| feed.heard() > 0));
+
+        // Closing and reopening output preserves the tap and advances heard monotonically.
+        first.close_output();
+        let at_close = feed.heard();
+        assert!(at_close > 0);
+        first.open_output();
+        assert!(soon(|| first.output_open()));
+        std::thread::sleep(Duration::from_millis(20));
+        first.stop();
+
+        let after_first = feed.heard();
+        assert!(after_first >= at_close);
+        let tap = first.take_program().expect("tap returned after stop");
+
+        // While no VoiceAudio owns the tap, heard stands still.
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(feed.heard(), after_first);
+
+        // Push more samples and hand the same tap to a second VoiceAudio.
+        assert_eq!(feed.push(&chunk), chunk.len());
+        let (mut second, _feeder2, _events2) =
+            VoiceAudio::open_with(AudioConfig::default(), Devices::Test).unwrap();
+        second.set_program(tap);
+        second.open_output();
+        assert!(soon(|| second.output_open()));
+        assert!(soon(|| feed.heard() > after_first));
+        second.stop();
+        assert!(second.take_program().is_some());
     }
 }

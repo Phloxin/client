@@ -744,6 +744,10 @@ impl Card<'_> {
                     })
                     .child(
                         Avatar::new(name)
+                            .id(gpui::SharedString::from(format!(
+                                "poll-voter-avatar-{}",
+                                client.as_str()
+                            )))
                             .image(self.app.avatar_for_client(client, cx))
                             .size(AvatarSize::Custom(PICTURE))
                             .opaque_stack(true),
@@ -1114,7 +1118,7 @@ pub(crate) fn render_voters(
             .text_color(theme::text_3())
     };
     let nobody = !list.loading && !list.failed && list.people.is_empty();
-    let rows = list.people.into_iter().map(|person| {
+    let rows = list.people.into_iter().enumerate().map(|(ix, person)| {
         let name = if person.is_us {
             format!("{} (you)", person.name)
         } else {
@@ -1134,6 +1138,7 @@ pub(crate) fn render_voters(
             .text_color(theme::text_2())
             .child(
                 Avatar::new(person.name)
+                    .id(("poll-voter-list-avatar", ix))
                     .image(person.picture)
                     .size(AvatarSize::Xs),
             )

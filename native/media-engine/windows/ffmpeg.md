@@ -51,9 +51,9 @@ installed does no harm: the script's own build comes first on the search path.
    connection does not end it. On the test laptop (4 cores) the whole run, dav1d and OpenH264
    included, took about 9 minutes with `JOBS=4` (the number of compilers at once; without it, one
    per logical core); the work directory keeps the downloaded tarballs, so a second run does not
-   fetch them again. The test laptop's prefix is `C:\Users\Chris\pylon\ffmpeg-9.0.2-n5`,
+   fetch them again. The test laptop's prefix is `C:\Users\Chris\pylon\ffmpeg-9.0.2-files`,
    the default of `-FfmpegDir` in `native/check.ps1`, which links and loads it for the `decode`
-   feature. A MSYS2 without meson, ninja and the AMF headers gets them with
+   and `files` features. A MSYS2 without meson, ninja and the AMF headers gets them with
    `pacman -S --needed mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-amf-headers`.
 4. Build the sidecar against it, from `native/media-engine` in an MSVC developer environment:
    ```
@@ -82,3 +82,20 @@ installed does no harm: the script's own build comes first on the search path.
    npm run build:win
    ```
    Without it the installer is built without a sidecar, and the setting's row stays hidden.
+
+## File playback support (`PYLON_FFMPEG_FILES`, enabled by default)
+
+The `files` feature of `pylon-media` (enabled by default in `pylon-client`) reads chat audio and
+video attachments through `libavformat` (custom I/O only, with `--disable-protocols` and
+`--disable-network`) and `libswresample`. `ffmpeg-build.sh` builds these by default
+(`PYLON_FFMPEG_FILES=1`). To build a lean call-only prefix without them, set `PYLON_FFMPEG_FILES=0`:
+
+```
+set PYLON_FFMPEG_FILES=0
+<msys64>\usr\bin\bash.exe -l <path>/windows/ffmpeg-build.sh /c/pylon/ffbuild-engine /c/pylon/ffmpeg-9.0.2-engine
+```
+
+In addition to the call-only codecs, the default build enables the `mov`, `matroska`, `ogg`, `mp3`,
+`flac`, `wav` and `aac` demuxers; the `aac`, `mp3`, `flac`, `vorbis`, `opus`, `vp8`, `pcm_s16le`,
+`pcm_s24le` and `pcm_f32le` decoders; and the `aac`, `mpegaudio`, `flac`, `vorbis`, `opus` and
+`vp8` parsers.

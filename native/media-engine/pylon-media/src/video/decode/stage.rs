@@ -194,6 +194,22 @@ impl DecodeStage {
         pictures: PictureSender,
         notices: Sender<DecodeNotice>,
     ) -> Result<DecodeStage, DecodeFailure> {
+        Self::start_with_notice_cb(sink, codec, policy, device, frames, pictures, move |notice| {
+            let _ = notices.send(notice);
+        })
+    }
+
+    /// Starts decoding `frames`, delivering notices directly via `on_notice` without a forwarding
+    /// thread.
+    pub(crate) fn start_with_notice_cb(
+        sink: SinkId,
+        codec: RecvCodec,
+        policy: DecodePolicy,
+        device: GpuDevice,
+        frames: Receiver<ReceivedFrame>,
+        pictures: PictureSender,
+        on_notice: impl Fn(DecodeNotice) + Send + 'static,
+    ) -> Result<DecodeStage, DecodeFailure> {
         if software_decoder(codec).is_none() {
             return Err(DecodeFailure::Decoder(format!("no decoder for {} here", codec.name())));
         }
@@ -212,7 +228,7 @@ impl DecodeStage {
             device,
             frames,
             pictures,
-            notices,
+            notices: Box::new(on_notice),
             shared: shared.clone(),
             worker: None,
             hardware,
@@ -288,7 +304,7 @@ struct Run {
     device: GpuDevice,
     frames: Receiver<ReceivedFrame>,
     pictures: PictureSender,
-    notices: Sender<DecodeNotice>,
+    notices: Box<dyn Fn(DecodeNotice) + Send + 'static>,
     shared: Arc<Shared>,
     worker: Option<Worker>,
     /// Hardware may still be tried: the policy allows it and no hardware decoder gave way.
@@ -321,7 +337,7 @@ impl Run {
         let end = self.pump();
         if let End::Failed(failure) = end {
             tracing::warn!(sink = self.sink.0, ?failure, "decoding failed");
-            let _ = self.notices.send(DecodeNotice::Failed { sink: self.sink, failure });
+            (self.notices)(DecodeNotice::Failed { sink: self.sink, failure });
         }
         if let Some(worker) = self.worker.take() {
             worker.finish();
@@ -363,7 +379,7 @@ impl Run {
 
     fn wish(&mut self) {
         self.wished = Some(Instant::now());
-        let _ = self.notices.send(DecodeNotice::KeyFrameWanted(self.sink));
+        (self.notices)(DecodeNotice::KeyFrameWanted(self.sink));
     }
 
     /// Hardware gives way to software from the next key picture.
@@ -555,7 +571,7 @@ impl Run {
         if let Some(decoder) = opened {
             tracing::info!(sink = self.sink.0, decoder = decoder.name, hardware = decoder.hardware, "decoding");
             self.shared.tally().decoder = Some(decoder.clone());
-            let _ = self.notices.send(DecodeNotice::Opened { sink: self.sink, decoder });
+            (self.notices)(DecodeNotice::Opened { sink: self.sink, decoder });
         }
     }
 }
@@ -673,6 +689,8 @@ impl Worker {
             gave_way: None,
             pool: None,
             nv12: None,
+            #[cfg(target_os = "linux")]
+            va_exports: VaExportCache::default(),
         };
         let thread = std::thread::Builder::new()
             .name(format!("pylon-media decoder {}", sink.0))
@@ -762,6 +780,47 @@ const NO_GENERATION: &str = "the picture's frames context has no generation";
 #[cfg(target_os = "windows")]
 const DIRECT_SLICE_LEASES: usize = 4;
 
+/// Caches exported VA-API DMA-BUF descriptors per `(pool_generation, surface_id)` so repeated
+/// decoded frames sync with `vaSyncSurface` instead of re-exporting and dup/closing descriptors.
+/// Cleared automatically whenever `pool_generation` changes.
+#[cfg(any(target_os = "linux", test))]
+struct VaExportCache<T> {
+    generation: Option<u64>,
+    entries: std::collections::HashMap<u32, Arc<T>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<T> Default for VaExportCache<T> {
+    fn default() -> Self {
+        VaExportCache { generation: None, entries: std::collections::HashMap::new() }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<T> VaExportCache<T> {
+    fn get(&mut self, generation: u64, surface_id: u32) -> Option<Arc<T>> {
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.entries.clear();
+            return None;
+        }
+        self.entries.get(&surface_id).cloned()
+    }
+
+    fn insert(&mut self, generation: u64, surface_id: u32, value: Arc<T>) {
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.entries.clear();
+        }
+        self.entries.insert(surface_id, value);
+    }
+
+    fn clear(&mut self) {
+        self.generation = None;
+        self.entries.clear();
+    }
+}
+
 /// The worker thread's own: the device, the decoder, and the pool and picture of the size in force.
 struct Decoding {
     /// Where it tells that software decodes from here on.
@@ -785,6 +844,8 @@ struct Decoding {
     pool: Option<UploadPool>,
     /// The NV12 picture a decoded one is converted into before its upload, of the pool's size.
     nv12: Option<Nv12Picture>,
+    #[cfg(target_os = "linux")]
+    va_exports: VaExportCache<super::surface::Exported>,
 }
 
 impl Decoding {
@@ -798,6 +859,8 @@ impl Decoding {
     fn open_software(&mut self, why: Option<String>) -> Result<(), DecodeFailure> {
         self.hardware = false;
         self.engine = None;
+        #[cfg(target_os = "linux")]
+        self.va_exports.clear();
         if let Some(why) = why {
             self.gave_way = Some(why);
         }
@@ -936,26 +999,44 @@ impl Decoding {
                         Err(e) => return Done::Failed(DecodeFailure::Surfaces(e.to_string())),
                     }
                 }
-                if self.nv12.is_none() {
-                    match Nv12Picture::new(size.0, size.1) {
-                        Ok(picture) => self.nv12 = Some(picture),
-                        Err(e) => return Done::Failed(DecodeFailure::Surfaces(e.to_string())),
-                    }
-                }
-                let (Some(pool), Some(nv12)) = (&self.pool, self.nv12.as_mut()) else {
+                let Some(pool) = &self.pool else {
                     return Done::Failed(DecodeFailure::Internal("no pool".into()));
                 };
-                if let Err(e) = planar_to_nv12(frame, nv12) {
-                    return Done::Failed(DecodeFailure::Decoder(e.to_string()));
-                }
                 #[cfg(test)]
                 if super::decoder::test_surface_fails(&self.device) {
                     return surface_failed("the fake surface fails as told".into());
                 }
-                let surface = match pool.place(nv12) {
-                    Ok(Some(surface)) => surface,
-                    Ok(None) => return Done::NoSurface { opened: self.untold.take() },
-                    Err(e) => return place_failed(e),
+                let surface = if pool.is_cpu() {
+                    let mut convert_err = None;
+                    let placed = pool.place_in_memory(|dst| {
+                        planar_to_nv12(frame, dst).inspect_err(|e| convert_err = Some(e.to_string()))
+                    });
+                    if let Some(why) = convert_err {
+                        return Done::Failed(DecodeFailure::Decoder(why));
+                    }
+                    match placed {
+                        Ok(Some(surface)) => surface,
+                        Ok(None) => return Done::NoSurface { opened: self.untold.take() },
+                        Err(e) => return place_failed(e),
+                    }
+                } else {
+                    if self.nv12.is_none() {
+                        match Nv12Picture::new(size.0, size.1) {
+                            Ok(picture) => self.nv12 = Some(picture),
+                            Err(e) => return Done::Failed(DecodeFailure::Surfaces(e.to_string())),
+                        }
+                    }
+                    let Some(nv12) = self.nv12.as_mut() else {
+                        return Done::Failed(DecodeFailure::Internal("no pool".into()));
+                    };
+                    if let Err(e) = planar_to_nv12(frame, nv12) {
+                        return Done::Failed(DecodeFailure::Decoder(e.to_string()));
+                    }
+                    match pool.place(nv12) {
+                        Ok(Some(surface)) => surface,
+                        Ok(None) => return Done::NoSurface { opened: self.untold.take() },
+                        Err(e) => return place_failed(e),
+                    }
                 };
                 // A fake hardware picture that refers to a frames context is told apart by it, as a
                 // hardware picture is.
@@ -967,7 +1048,7 @@ impl Decoding {
                 let decoded = Instant::now();
                 Done::Picture(Picture {
                     surface,
-                    visible: Rect { x: 0, y: 0, width: info.width, height: info.height },
+                    visible: super::decoder::visible_part(frame),
                     color: info.color,
                     decoded,
                     decode_time: decoded - began,
@@ -993,12 +1074,23 @@ impl Decoding {
                 if let Err(e) = crate::video::ffi::check(unsafe { ffmpeg_sys_next::av_frame_ref(leased.0, frame) }, "lease the picture") {
                     return Done::Failed(DecodeFailure::Surfaces(e.to_string()));
                 }
-                // The export in `from_va` waits for the decode to finish on the GPU: `decoded` is
-                // when the surface is ready to be shown.
-                let surface = match Surface::from_va(leased, generation, counted, self.device.layout()) {
-                    Ok(surface) => surface,
-                    Err(VaSurfaceError::WrongLayout(why)) => return self.wrong_hardware_layout(job, began, why),
-                    Err(VaSurfaceError::Export(e)) => return surface_failed(format!("the picture's surface: {e}")),
+                // Reuse exported DMA-BUF descriptors per `(pool_generation, surface_id)`, syncing
+                // on cache hits so `decoded` still reflects completed GPU work.
+                let (surface_id, _, _) = Surface::va_frame_info(&leased);
+                let surface = if let Some(exported) = self.va_exports.get(generation, surface_id) {
+                    if let Err(e) = crate::video::linux::va::sync_surface(&leased) {
+                        return surface_failed(format!("the picture's surface: {e}"));
+                    }
+                    Surface::from_va_cached(leased, generation, counted, exported)
+                } else {
+                    match Surface::export_va(&leased, self.device.layout()) {
+                        Ok(exported) => {
+                            self.va_exports.insert(generation, surface_id, exported.clone());
+                            Surface::from_va_cached(leased, generation, counted, exported)
+                        }
+                        Err(VaSurfaceError::WrongLayout(why)) => return self.wrong_hardware_layout(job, began, why),
+                        Err(VaSurfaceError::Export(e)) => return surface_failed(format!("the picture's surface: {e}")),
+                    }
                 };
                 let decoded = Instant::now();
                 tracing::trace!(
@@ -1086,7 +1178,7 @@ impl Decoding {
                         return Done::Failed(DecodeFailure::Surfaces(e.to_string()));
                     }
                     let device_id = d3d11.device_id;
-                    let size = surface_size(frame.width as u32, frame.height as u32);
+                    let size = hw_frame_coded_size(frame);
                     let surface = match Surface::from_d3d11_slice(leased, slice_counted, counted, device_id, generation, size.0, size.1) {
                         Ok(surface) => surface,
                         Err(e) => return surface_failed(e.to_string()),
@@ -1132,6 +1224,25 @@ impl Decoding {
             }
         }
     }
+}
+
+/// Coded dimensions of a hardware picture: the `AVHWFramesContext` pool dimensions when present
+/// and positive, falling back to `surface_size` of the frame's visible dimensions.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn hw_frame_coded_size(frame: &ffmpeg_sys_next::AVFrame) -> (u32, u32) {
+    if !frame.hw_frames_ctx.is_null() {
+        // SAFETY: `hw_frames_ctx` is a valid buffer reference owned by `frame`; when `data` is
+        // non-null it points to an initialized `AVHWFramesContext`.
+        let data = unsafe { (*frame.hw_frames_ctx).data };
+        if !data.is_null() {
+            // SAFETY: checked non-null above.
+            let frames = unsafe { &*(data as *const ffmpeg_sys_next::AVHWFramesContext) };
+            if frames.width > 0 && frames.height > 0 {
+                return (frames.width as u32, frames.height as u32);
+            }
+        }
+    }
+    surface_size(frame.width.max(0) as u32, frame.height.max(0) as u32)
 }
 
 /// How long the next direct hardware picture finds the device's context lock held by another thread,
@@ -1251,7 +1362,9 @@ mod tests {
             device: GpuDevice::memory(SurfaceLayout::Linear),
             frames,
             pictures,
-            notices,
+            notices: Box::new(move |notice| {
+                let _ = notices.send(notice);
+            }),
             shared: shared.clone(),
             worker: Some(Worker { sink: SINK, jobs, said, thread: None }),
             hardware: true,
@@ -1285,5 +1398,52 @@ mod tests {
         assert_eq!(tally.times.len(), TIMES_KEPT);
         assert_eq!(tally.times.front().copied(), Some(100.0));
         assert_eq!(tally.times.back().copied(), Some((TIMES_KEPT as u64 + 99) as f64));
+    }
+
+    #[test]
+    fn va_export_cache_reuses_same_generation_and_clears_on_generation_change() {
+        let mut cache = VaExportCache::default();
+        assert!(cache.get(1, 10).is_none());
+        let first = Arc::new("gen1-surf10");
+        cache.insert(1, 10, first.clone());
+        assert!(Arc::ptr_eq(&cache.get(1, 10).unwrap(), &first));
+        assert!(cache.get(1, 11).is_none());
+
+        // Switching pool_generation invalidates prior entries.
+        assert!(cache.get(2, 10).is_none());
+        assert!(cache.entries.is_empty());
+        let second = Arc::new("gen2-surf10");
+        cache.insert(2, 10, second.clone());
+        assert!(Arc::ptr_eq(&cache.get(2, 10).unwrap(), &second));
+
+        cache.clear();
+        assert!(cache.get(2, 10).is_none());
+    }
+
+    #[test]
+    fn direct_cpu_pool_planar_to_nv12_matches_scratch_upload() {
+        use ffmpeg_sys_next as ff;
+        let frame = crate::video::ffi::Frame::alloc().unwrap();
+        unsafe {
+            (*frame.0).format = ff::AVPixelFormat::AV_PIX_FMT_YUV420P as i32;
+            (*frame.0).width = 64;
+            (*frame.0).height = 36;
+            crate::video::ffi::check(ff::av_frame_get_buffer(frame.0, 0), "alloc").unwrap();
+            let f = &*frame.0;
+            for y in 0..36usize {
+                std::slice::from_raw_parts_mut(f.data[0].add(y * f.linesize[0] as usize), 64).fill((y & 0xff) as u8);
+            }
+            for y in 0..18usize {
+                std::slice::from_raw_parts_mut(f.data[1].add(y * f.linesize[1] as usize), 32).fill((y.wrapping_mul(3) & 0xff) as u8);
+                std::slice::from_raw_parts_mut(f.data[2].add(y * f.linesize[2] as usize), 32).fill((y.wrapping_mul(5) & 0xff) as u8);
+            }
+        }
+        let device = GpuDevice::memory(SurfaceLayout::Linear);
+        let pool = UploadPool::new(&device, 64, 36, 2).unwrap();
+        let mut scratch = Nv12Picture::new(64, 36).unwrap();
+        planar_to_nv12(unsafe { &*frame.0 }, &mut scratch).unwrap();
+        let old_bytes = pool.place(&scratch).map_err(crate::Error::from).unwrap().unwrap().download().unwrap().packed();
+        let new_bytes = pool.place_in_memory(|dst| planar_to_nv12(unsafe { &*frame.0 }, dst)).map_err(crate::Error::from).unwrap().unwrap().download().unwrap().packed();
+        assert_eq!(old_bytes, new_bytes);
     }
 }

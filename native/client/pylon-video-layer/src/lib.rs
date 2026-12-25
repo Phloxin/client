@@ -11,9 +11,9 @@ mod wayland;
 mod windows;
 
 #[cfg(any(target_os = "windows", test))]
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::hash_map::Entry;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     sync::{Arc, Mutex},
     time::Instant,
@@ -106,6 +106,7 @@ pub(crate) trait PlatformLayer: Send + Sync {
     fn gpu_device(&self) -> Option<GpuDevice>;
     fn adapter(&self) -> DecodeAdapter;
     fn surface_layout(&self) -> SurfaceLayout;
+    fn record_recovered(&self);
     fn stats(&self) -> VideoLayerStats;
     fn shutdown(&self);
 }
@@ -259,6 +260,7 @@ impl VideoLayerHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .on_recovered();
+        self.inner.record_recovered();
     }
 
     /// Creates a `FrameOutput<DecodedFrame>` adapter for `pylon-media`'s `Presenter`.
@@ -291,11 +293,19 @@ impl FrameOutput<DecodedFrame> for VideoLayerOutput {
     }
 }
 
-/// Helper checking whether a Linux environment has a Wayland display available.
+#[cfg(any(target_os = "linux", test))]
+fn has_wayland_env(display: Option<&std::ffi::OsStr>, socket: Option<&std::ffi::OsStr>) -> bool {
+    display.is_some_and(|v| !v.is_empty()) || socket.is_some_and(|v| !v.is_empty())
+}
+
+/// Helper checking whether a Linux environment has a Wayland display or socket available.
 pub fn check_wayland_env() -> Result<(), VideoLayerError> {
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()) {
+        if !has_wayland_env(
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("WAYLAND_SOCKET").as_deref(),
+        ) {
             return Err(VideoLayerError::UnsupportedPlatform(
                 "Wayland session required; X11 video layer is not yet supported".into(),
             ));
@@ -449,6 +459,134 @@ impl<P> NewestPictures<P> {
     }
 }
 
+/// Inserts `(tile, sink)` into `tile_to_sink` and `sink_to_tile` while preserving a strict
+/// 1-to-1 bijection. Returns the previous tile when `sink` moved from another tile.
+pub(crate) fn bind_bijection(
+    tile_to_sink: &mut HashMap<TileId, SinkId>,
+    sink_to_tile: &mut HashMap<SinkId, TileId>,
+    tile: TileId,
+    sink: SinkId,
+) -> Option<TileId> {
+    let moved_from = match sink_to_tile.insert(sink, tile) {
+        Some(old_tile) if old_tile != tile => {
+            if tile_to_sink.get(&old_tile) == Some(&sink) {
+                tile_to_sink.remove(&old_tile);
+            }
+            Some(old_tile)
+        }
+        _ => None,
+    };
+    if let Some(old_sink) = tile_to_sink.insert(tile, sink)
+        && old_sink != sink
+        && sink_to_tile.get(&old_sink) == Some(&tile)
+    {
+        sink_to_tile.remove(&old_sink);
+    }
+    moved_from
+}
+
+/// Capacity of the per-swap-chain ring matching DXGI `PresentCount` to submitted frames.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const DXGI_PRESENT_RING_CAP: usize = 16;
+
+/// One submitted DXGI `Present()` tracked until `GetFrameStatistics` retires its `PresentCount`.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DxgiPresentEntry {
+    pub present_count: u32,
+    pub frame: u64,
+    pub handout: Instant,
+}
+
+/// Ring buffer matching retired `DXGI_FRAME_STATISTICS::PresentCount` values to the exact
+/// submitted `(frame, handout)` entry so presentation latency never pairs a new frame with a
+/// retired frame's QPC timestamp.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DxgiPresentRing {
+    entries: std::collections::VecDeque<DxgiPresentEntry>,
+    last_stat_present_count: u32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl DxgiPresentRing {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn last_stat_present_count(&self) -> u32 {
+        self.last_stat_present_count
+    }
+
+    /// Records a newly presented frame identified by `GetLastPresentCount()`.
+    /// Clears stale history if DXGI's counter resets or wraps backwards.
+    pub(crate) fn record(&mut self, present_count: u32, frame: u64, handout: Instant) {
+        if present_count == 0 {
+            return;
+        }
+        let reset = self
+            .entries
+            .back()
+            .is_some_and(|back| present_count < back.present_count)
+            || (self.entries.is_empty() && present_count < self.last_stat_present_count);
+        if reset {
+            self.entries.clear();
+            self.last_stat_present_count = 0;
+        }
+        if self
+            .entries
+            .back()
+            .is_some_and(|back| back.present_count == present_count)
+        {
+            return;
+        }
+        if self.entries.len() == DXGI_PRESENT_RING_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(DxgiPresentEntry {
+            present_count,
+            frame,
+            handout,
+        });
+    }
+
+    /// Matches a retired `PresentCount` from `GetFrameStatistics` to its recorded entry.
+    /// Discards older entries, rejects zero/duplicate/out-of-order counts, and only returns a
+    /// sample when `presented > entry.handout`.
+    pub(crate) fn match_retired(
+        &mut self,
+        stat_present_count: u32,
+        presented: Instant,
+    ) -> Option<DxgiPresentEntry> {
+        if stat_present_count == 0 || stat_present_count <= self.last_stat_present_count {
+            return None;
+        }
+        while let Some(front) = self.entries.front() {
+            if front.present_count < stat_present_count {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        let matched = match self.entries.front() {
+            Some(front) if front.present_count == stat_present_count => self.entries.pop_front(),
+            _ => None,
+        };
+        self.last_stat_present_count = stat_present_count;
+        matched.filter(|entry| presented > entry.handout)
+    }
+}
+
+/// Returns whether a Tier 2 video processor input-view failure should retry on Tier 3.
+/// When Tier 2 is explicitly forced, retrying would recreate Tier 2 in a busy loop.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn should_retry_after_vpiv_fallback(
+    has_hlsl: bool,
+    forced_tier: Option<PresentTier>,
+) -> bool {
+    has_hlsl && forced_tier != Some(PresentTier::WindowsTier2BgraVp)
+}
+
 /// What the presentation thread has made for the tiles, by the number of the content it is: a tile
 /// whose content is replaced, or that is made again under its id, never gets what was made before,
 /// which may still be on the screen.
@@ -554,6 +692,7 @@ mod tests {
         deferred: AtomicUsize,
         removed: Mutex<Vec<SinkId>>,
         bindings: Mutex<Vec<(TileId, SinkId)>>,
+        stats: stats::AtomicStats,
     }
 
     impl FakePlatform {
@@ -562,6 +701,7 @@ mod tests {
                 deferred: AtomicUsize::new(0),
                 removed: Mutex::new(Vec::new()),
                 bindings: Mutex::new(Vec::new()),
+                stats: stats::AtomicStats::default(),
             })
         }
     }
@@ -597,8 +737,11 @@ mod tests {
         fn surface_layout(&self) -> SurfaceLayout {
             SurfaceLayout::DriverDefault
         }
+        fn record_recovered(&self) {
+            self.stats.record_recovered();
+        }
         fn stats(&self) -> VideoLayerStats {
-            VideoLayerStats::default()
+            self.stats.snapshot()
         }
         fn shutdown(&self) {}
     }
@@ -619,6 +762,29 @@ mod tests {
         assert_eq!(fake.deferred.load(Ordering::Acquire), 1);
         assert_eq!(*fake.removed.lock().unwrap(), vec![SinkId(42)]);
         assert!(!handle.is_unusable());
+    }
+
+    #[test]
+    fn record_recovered_increments_stats_recovery_count() {
+        let fake = FakePlatform::new();
+        let handle = VideoLayerHandle::from_platform(fake);
+        assert_eq!(handle.stats().recovery_count, 0);
+        handle.record_recovered();
+        handle.record_recovered();
+        assert_eq!(handle.stats().recovery_count, 2);
+    }
+
+    #[test]
+    fn has_wayland_env_accepts_display_or_socket_and_rejects_empty() {
+        use std::ffi::OsStr;
+        assert!(!has_wayland_env(None, None));
+        assert!(!has_wayland_env(Some(OsStr::new("")), Some(OsStr::new(""))));
+        assert!(has_wayland_env(Some(OsStr::new("wayland-0")), None));
+        assert!(has_wayland_env(None, Some(OsStr::new("12"))));
+        assert!(has_wayland_env(
+            Some(OsStr::new("")),
+            Some(OsStr::new("12"))
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -820,5 +986,119 @@ mod tests {
         let mut views = ViewCache::new();
         assert_eq!(views.of_picture(texture(1, 0), || Err("no")), Err("no"));
         assert_eq!(views.of_picture(texture(1, 0), || Ok::<_, &str>(5)), Ok(&5));
+    }
+
+    #[test]
+    fn bind_bijection_keeps_one_to_one_mapping_when_reusing_sink_and_tile() {
+        let mut tile_to_sink = HashMap::new();
+        let mut sink_to_tile = HashMap::new();
+        let (t1, t2) = (TileId(1), TileId(2));
+        let (s7, s8) = (SinkId(7), SinkId(8));
+
+        assert_eq!(
+            bind_bijection(&mut tile_to_sink, &mut sink_to_tile, t1, s7),
+            None
+        );
+        assert_eq!(
+            bind_bijection(&mut tile_to_sink, &mut sink_to_tile, t2, s7),
+            Some(t1)
+        );
+        assert_eq!(tile_to_sink.get(&t1), None);
+        assert_eq!(tile_to_sink.get(&t2), Some(&s7));
+        assert_eq!(sink_to_tile.get(&s7), Some(&t2));
+
+        assert_eq!(
+            bind_bijection(&mut tile_to_sink, &mut sink_to_tile, t1, s8),
+            None
+        );
+        assert_eq!(sink_to_tile.get(&s7), Some(&t2));
+        assert_eq!(tile_to_sink.get(&t2), Some(&s7));
+        assert_eq!(sink_to_tile.get(&s8), Some(&t1));
+        assert_eq!(tile_to_sink.get(&t1), Some(&s8));
+    }
+
+    #[test]
+    fn dxgi_present_ring_matches_normal_and_multi_frame_lag() {
+        let t0 = Instant::now();
+        let mut ring = DxgiPresentRing::new();
+        // Normal 1-frame lag: frame 1 submitted, frame 2 submitted, stats retire frame 1.
+        ring.record(10, 1, t0);
+        ring.record(11, 2, t0 + Duration::from_millis(16));
+        let retired1 = ring.match_retired(10, t0 + Duration::from_millis(20));
+        assert_eq!(
+            retired1,
+            Some(DxgiPresentEntry {
+                present_count: 10,
+                frame: 1,
+                handout: t0,
+            })
+        );
+        // Multi-frame lag: frames 3 and 4 submitted before stats jump to 13 (discarding 11, 12).
+        ring.record(12, 3, t0 + Duration::from_millis(32));
+        ring.record(13, 4, t0 + Duration::from_millis(48));
+        let retired4 = ring.match_retired(13, t0 + Duration::from_millis(60));
+        assert_eq!(
+            retired4,
+            Some(DxgiPresentEntry {
+                present_count: 13,
+                frame: 4,
+                handout: t0 + Duration::from_millis(48),
+            })
+        );
+    }
+
+    #[test]
+    fn dxgi_present_ring_handles_reset_gap_duplicate_out_of_order_and_non_positive_latency() {
+        let t0 = Instant::now();
+        let mut ring = DxgiPresentRing::new();
+        ring.record(5, 1, t0);
+        ring.record(7, 2, t0 + Duration::from_millis(16));
+        // Gap: present_count 6 was never recorded.
+        assert_eq!(ring.match_retired(6, t0 + Duration::from_millis(25)), None);
+        // Out-of-order: older count 5 after 6 is rejected.
+        assert_eq!(ring.match_retired(5, t0 + Duration::from_millis(30)), None);
+        // Duplicate: 6 again is rejected.
+        assert_eq!(ring.match_retired(6, t0 + Duration::from_millis(30)), None);
+        // Non-positive latency (presented <= handout) is rejected even on exact match.
+        assert_eq!(ring.match_retired(7, t0 + Duration::from_millis(16)), None);
+        // Counter reset clears stale history and accepts fresh counts.
+        assert_eq!(ring.last_stat_present_count(), 7);
+        ring.record(1, 3, t0 + Duration::from_millis(40));
+        assert_eq!(ring.last_stat_present_count(), 0);
+        assert_eq!(
+            ring.match_retired(1, t0 + Duration::from_millis(55)),
+            Some(DxgiPresentEntry {
+                present_count: 1,
+                frame: 3,
+                handout: t0 + Duration::from_millis(40),
+            })
+        );
+        // Capacity is bounded to DXGI_PRESENT_RING_CAP.
+        for i in 0..(DXGI_PRESENT_RING_CAP as u32 + 4) {
+            ring.record(10 + i, 100 + i as u64, t0 + Duration::from_millis(100));
+        }
+        assert_eq!(
+            ring.match_retired(10, t0 + Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(
+            ring.match_retired(14, t0 + Duration::from_millis(200))
+                .map(|e| e.frame),
+            Some(104)
+        );
+    }
+
+    #[test]
+    fn vpiv_fallback_does_not_retry_when_tier2_is_forced() {
+        assert!(should_retry_after_vpiv_fallback(true, None));
+        assert!(should_retry_after_vpiv_fallback(
+            true,
+            Some(PresentTier::WindowsTier1Nv12)
+        ));
+        assert!(!should_retry_after_vpiv_fallback(
+            true,
+            Some(PresentTier::WindowsTier2BgraVp)
+        ));
+        assert!(!should_retry_after_vpiv_fallback(false, None));
     }
 }

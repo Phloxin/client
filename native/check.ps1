@@ -20,7 +20,7 @@
 #                 target folders are kept.
 #   -FfmpegDir    the install prefix of native/media-engine/windows/ffmpeg-build.sh (FFmpeg with the
 #                 decoders: pylon-media's `decode` feature links it and its tests load its DLLs),
-#                 default C:\Users\Chris\pylon\ffmpeg-9.0.2-n5. Its bin folder goes on PATH
+#                 default C:\Users\Chris\pylon\ffmpeg-9.0.2-files. Its bin folder goes on PATH
 #                 for every step. LIBCLANG_PATH defaults to C:\Program Files\LLVM\bin when unset.
 #
 # The media engine is built as it is shipped, like check.sh builds it: pylon-media with `audio`,
@@ -44,7 +44,7 @@ param(
   [ValidateSet('quick', 'full')][string]$Mode = 'quick',
   [string]$Root = 'C:\Users\Chris\pylon\client-native-voice',
   [string]$Archive = '',
-  [string]$FfmpegDir = 'C:\Users\Chris\pylon\ffmpeg-9.0.2-n5',
+  [string]$FfmpegDir = 'C:\Users\Chris\pylon\ffmpeg-9.0.2-files',
   [string]$Select = 'all'
 )
 $ErrorActionPreference = 'Continue'
@@ -363,7 +363,7 @@ function Clippy([string]$Name, [string]$Ws, [string]$CargoArgs, [string]$Targets
   }
 }
 
-$engine = '-p pylon-media --features audio,decode,encode,capture -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count'
+$engine = '-p pylon-media --features audio,decode,encode,capture,files -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count'
 # Every target: the examples that are for Linux alone compile to an empty main here.
 $engineTargets = '--all-targets'
 

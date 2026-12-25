@@ -115,6 +115,10 @@ impl TheatreView {
                     .flex_none()
                     .child(
                         Avatar::new(person.name.clone())
+                            .id(gpui::SharedString::from(format!(
+                                "theatre-avatar-{}",
+                                person.id.as_str()
+                            )))
                             .image(self.app.avatar_for_client(&person.id, cx))
                             .size(AvatarSize::Custom(AVATAR))
                             // The stream would show through it.

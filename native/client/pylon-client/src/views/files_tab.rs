@@ -38,6 +38,7 @@ use crate::{
         attachment_inline::attachments::{self, calls},
         chat_feed::KeyboardCall,
         connection::ViewApp,
+        media,
     },
 };
 
@@ -407,7 +408,38 @@ impl FilesTabView {
         let file = &row.entry.file;
         let id = file.id.as_str();
         let of = |what: &str| format!("file-{what}-{id}");
-        let open = if attachments::has_viewer(file) {
+        let open = if media::file_player_available()
+            && matches!(file.kind, AttachmentKind::Audio | AttachmentKind::Video)
+        {
+            let file = file.clone();
+            let app = self.app.clone();
+            let channel = self.channel.clone();
+            let kind = if file.kind == AttachmentKind::Video {
+                media::MediaKind::Film
+            } else {
+                media::MediaKind::Sound
+            };
+            action(of("open"), Icon::PlayerPlayFilled, "Play", false, false)
+                .on_click(move |_, _, cx| {
+                    let key = media::MediaKey::new(channel.clone(), file.url.clone());
+                    let entity = media::player(cx);
+                    entity.update(cx, |p, cx| {
+                        p.open_and_play(
+                            &app,
+                            key,
+                            kind,
+                            file.filename.clone(),
+                            Some(file.size),
+                            None,
+                            cx,
+                        );
+                        if kind == media::MediaKind::Film {
+                            p.set_fullscreen(true, cx);
+                        }
+                    });
+                })
+                .into_any_element()
+        } else if attachments::has_viewer(file) {
             let file = file.clone();
             action(of("open"), Icon::Eye, "Open", false, false)
                 .on_click(cx.listener(move |view, _, _, cx| {

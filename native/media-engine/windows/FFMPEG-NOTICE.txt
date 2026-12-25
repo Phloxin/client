@@ -1,7 +1,8 @@
 FFmpeg in Pylon's media engine (Windows)
 
-The DLLs in this folder (avcodec, avfilter, avutil) are FFmpeg 9.0.2, licensed under the
-GNU Lesser General Public License version 2.1 or later (COPYING.LGPLv2.1 in licenses\).
+The DLLs in this folder (avcodec, avfilter, avutil, avformat and swresample) are FFmpeg 9.0.2,
+licensed under the GNU Lesser General Public License version 2.1 or later (COPYING.LGPLv2.1 in
+licenses\).
 They were built without --enable-gpl and without --enable-nonfree. pylon-media-host.exe links
 them dynamically and loads them from this folder; they may be replaced by a compatible build.
 

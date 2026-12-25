@@ -73,6 +73,7 @@ struct StageSnapshot {
     camera_starting: bool,
     is_fullscreen: bool,
     theatre: bool,
+    in_pop_out: bool,
     /// How far the focused stream is zoomed in; none where it cannot be.
     zoom: Option<Zoom>,
     tiles: Vec<StageTile>,
@@ -139,6 +140,7 @@ fn resolve_viewers(
 fn snapshot_from_model(
     model: &ClientModel,
     is_fullscreen: bool,
+    in_pop_out: bool,
     now: Instant,
     tile_id_lookup: impl Fn(&TileKey) -> Option<TileId>,
     avatar_lookup: impl Fn(&ClientId) -> Option<ArcImage>,
@@ -194,6 +196,7 @@ fn snapshot_from_model(
         camera_starting: matches!(model.core.camera, ShareState::Starting),
         is_fullscreen,
         theatre: model.ui.theatre,
+        in_pop_out,
         zoom: model.can_zoom().then(|| model.stage_zoom()),
         tiles,
         focus,
@@ -220,6 +223,7 @@ struct StageInner {
     chevron_focus: FocusHandle,
     fullscreen_focus: FocusHandle,
     theatre_focus: FocusHandle,
+    pop_out_focus: FocusHandle,
     viewer_badge_focus: FocusHandle,
     zoom_input: ZoomInput,
     volume_slider: Entity<Slider>,
@@ -300,6 +304,7 @@ impl StageInner {
             chevron_focus: cx.focus_handle(),
             fullscreen_focus: cx.focus_handle(),
             theatre_focus: cx.focus_handle(),
+            pop_out_focus: cx.focus_handle(),
             viewer_badge_focus: cx.focus_handle(),
             zoom_input: ZoomInput::default(),
             volume_slider,
@@ -349,6 +354,7 @@ impl StageInner {
             || self.chevron_focus.is_focused(window)
             || self.fullscreen_focus.is_focused(window)
             || self.theatre_focus.is_focused(window)
+            || self.pop_out_focus.is_focused(window)
             || self.viewer_badge_focus.is_focused(window);
         if any_focused != self.controls_focused {
             self.controls_focused = any_focused;
@@ -923,6 +929,10 @@ impl StageInner {
                         .py(px(4.0))
                         .child(
                             Avatar::new(v.name.clone())
+                                .id(SharedString::from(format!(
+                                    "stage-viewer-avatar-{}",
+                                    v.id.as_str()
+                                )))
                                 .image(v.avatar.clone())
                                 .size(AvatarSize::Xs),
                         )
@@ -1159,7 +1169,7 @@ impl StageInner {
                 )
         });
 
-        let theatre_el = show_right_controls.then(|| {
+        let theatre_el = (show_right_controls && !snap.in_pop_out).then(|| {
             let act_theatre = Rc::clone(&self.on_action);
             div()
                 .id("stage-theatre-wrap")
@@ -1185,6 +1195,46 @@ impl StageInner {
                         .focus_handle(self.theatre_focus.clone())
                         .on_click(move |_, cx| {
                             act_theatre(Action::ToggleTheatre, cx);
+                        }),
+                )
+        });
+
+        let pop_out_el = show_right_controls.then(|| {
+            let act_pop = Rc::clone(&self.on_action);
+            let (btn_id, btn_icon, tip, action) = if snap.in_pop_out {
+                (
+                    "stage-dock-back-btn",
+                    Icon::ArrowBackUp,
+                    "Dock back",
+                    Action::DockStage,
+                )
+            } else {
+                (
+                    "stage-pop-out-btn",
+                    Icon::ExternalLink,
+                    "Pop out to window",
+                    Action::PopOutStage,
+                )
+            };
+            div()
+                .id(SharedString::from(format!("{btn_id}-wrap")))
+                .debug_selector(move || btn_id.to_string())
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::plate())
+                .border_1()
+                .border_color(theme::hairline())
+                .pylon_tooltip(tip)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    IconButton::new(btn_id, btn_icon)
+                        .variant(ButtonVariant::Ghost)
+                        .size(px(theme::STAGE_BUTTON_SIZE))
+                        .icon_size(px(16.0))
+                        .focus_handle(self.pop_out_focus.clone())
+                        .on_click(move |_, cx| {
+                            act_pop(action.clone(), cx);
                         }),
                 )
         });
@@ -1254,6 +1304,7 @@ impl StageInner {
                         .opacity(chrome.unwrap_or_default())
                         .children(volume_el)
                         .children(theatre_el)
+                        .children(pop_out_el)
                         .children(fullscreen_el),
                 )
                 .into_any_element(),
@@ -1289,10 +1340,50 @@ pub struct StageView {
     inner: StageInner,
     theatre: Entity<TheatreView>,
     last_open_menu: Option<OpenMenu>,
+    in_pop_out: bool,
 }
 
 impl StageView {
     pub fn new(app: Entity<ClientApp>, cx: &mut Context<Self>) -> Self {
+        let app_act = app.clone();
+        let on_action: ActionSink = Rc::new(move |action, cx| {
+            app_act.update(cx, |app, cx| app.act(action, cx));
+        });
+        Self::build(app, on_action, false, cx)
+    }
+
+    /// Creates a stage view mounted inside the popped-out window. Fullscreen toggles route to
+    /// `fullscreen_toggle` so only the pop-out window changes fullscreen state.
+    pub fn new_pop_out(
+        app: Entity<ClientApp>,
+        fullscreen_toggle: Rc<Cell<bool>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let app_act = app.clone();
+        let view = cx.weak_entity();
+        let on_action: ActionSink = Rc::new(move |action, cx| match action {
+            Action::ToggleFullscreen => {
+                fullscreen_toggle.set(true);
+                let _ = view.update(cx, |_, cx| cx.notify());
+            }
+            Action::DoubleClickTile(tile) => {
+                fullscreen_toggle.set(true);
+                app_act.update(cx, |app, cx| app.act(Action::DoubleClickTile(tile), cx));
+                let _ = view.update(cx, |_, cx| cx.notify());
+            }
+            other => {
+                app_act.update(cx, |app, cx| app.act(other, cx));
+            }
+        });
+        Self::build(app, on_action, true, cx)
+    }
+
+    fn build(
+        app: Entity<ClientApp>,
+        on_action: ActionSink,
+        in_pop_out: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_menu = app.read(cx).model().ui.open_menu.clone();
         cx.subscribe(&app, |this, app, ev: &ModelChanged, cx| {
             let next_menu = app.read(cx).model().ui.open_menu.clone();
@@ -1306,10 +1397,6 @@ impl StageView {
         })
         .detach();
 
-        let app_act = app.clone();
-        let on_action: ActionSink = Rc::new(move |action, cx| {
-            app_act.update(cx, |app, cx| app.act(action, cx));
-        });
         let inner = StageInner::new(on_action, cx);
         let theatre = cx.new(|cx| TheatreView::new(ViewApp::live(app.clone()), cx));
         Self {
@@ -1317,6 +1404,7 @@ impl StageView {
             inner,
             theatre,
             last_open_menu: initial_menu,
+            in_pop_out,
         }
     }
 }
@@ -1334,10 +1422,15 @@ impl Render for StageView {
             let app = self.app.read(cx);
             let m = app.model();
             // Among panes a fullscreen window still shows the panes; only alone does the stage fill it.
-            let is_fullscreen = m.ui.stage_only;
+            let is_fullscreen = if self.in_pop_out {
+                window.is_fullscreen()
+            } else {
+                m.ui.stage_only
+            };
             snapshot_from_model(
                 m,
                 is_fullscreen,
+                self.in_pop_out,
                 now,
                 |k| app.tile_id_for(k),
                 |c| app.avatar_for_client(c),
@@ -1558,6 +1651,7 @@ mod tests {
             let snap = snapshot_from_model(
                 &m,
                 is_fs,
+                false,
                 self.now.get(),
                 |k| Some(TileId(k.client.as_str().parse().unwrap_or(1))),
                 |_| None,

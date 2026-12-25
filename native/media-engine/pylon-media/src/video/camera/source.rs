@@ -60,6 +60,12 @@ pub struct CameraSource {
     sent_last: Option<Instant>,
 }
 
+/// Quarter-resolution simulcast layer size, clamped to libopenh264's 16x16 minimum.
+fn small_size(width: u32, height: u32) -> (u32, u32) {
+    let (w, h) = quarter_size(width, height);
+    (w.max(16), h.max(16))
+}
+
 impl CameraSource {
     /// Over `camera`, which gives `fps` pictures a second (`CameraEvent::Ready`). An error when the
     /// encoder is not there.
@@ -83,28 +89,38 @@ impl CameraSource {
 
     /// One picture, if one comes within the time between two. `Ok(false)` once the source should end.
     fn step(&mut self, sink: &FrameSink, control: &SourceControl) -> Result<bool, Error> {
+        let (active, skipped_backlog) = self.active_layers(control);
+        if active.iter().all(Option::is_none) {
+            if skipped_backlog {
+                control.update_report(|r| r.frames_skipped_backlog += 1);
+            }
+            // Wait without pulling or decoding frames when paused or completely backlogged.
+            return Ok(!self.pictures.wait_ended(self.interval())?);
+        }
         let picture = match self.pictures.next(Instant::now() + self.interval())? {
             Produced::Frame(picture) => picture,
             Produced::Idle => return Ok(true),
             Produced::End => return Ok(false),
         };
+        if skipped_backlog {
+            control.update_report(|r| r.frames_skipped_backlog += 1);
+        }
         if control.take_key_frame_wanted() {
             self.keys.request();
         }
-        self.encode(sink, control, picture)
+        self.encode(sink, control, picture, active)
     }
 
-    /// Encodes `picture` for each layer that has a rate and is not backlogged, and hands the
-    /// frames on. Layer 0 is isolated from layer 1's send-queue backlog so congestion on the large
-    /// layer never stalls the small layer.
-    fn encode(&mut self, sink: &FrameSink, control: &SourceControl, picture: Arc<I420Frame>) -> Result<bool, Error> {
+    /// Computes active layer bitrates before fetching a frame so paused/backlogged sources skip
+    /// MJPEG decode and YUV conversion as well as encoding.
+    fn active_layers(&mut self, control: &SourceControl) -> ([Option<u64>; 2], bool) {
         let rates = control.layer_bitrates();
         let target = control.target_bitrate();
         let total_backlogged = backlogged(control.queued_bytes(), target);
         let mut active = [None; 2];
         let mut skipped_backlog = false;
         for (n, rate) in rates.into_iter().enumerate() {
-            let Some(rate) = rate else {
+            let Some(rate) = rate.filter(|&bps| bps > 0) else {
                 self.layers[n].running = false;
                 continue;
             };
@@ -116,13 +132,13 @@ impl CameraSource {
             }
             active[n] = Some(rate);
         }
-        if skipped_backlog {
-            control.update_report(|r| r.frames_skipped_backlog += 1);
-        }
-        if active.iter().all(Option::is_none) {
-            return Ok(true);
-        }
+        (active, skipped_backlog)
+    }
 
+    /// Encodes `picture` for each layer that has a rate and is not backlogged, and hands the
+    /// frames on. Layer 0 is isolated from layer 1's send-queue backlog so congestion on the large
+    /// layer never stalls the small layer.
+    fn encode(&mut self, sink: &FrameSink, control: &SourceControl, picture: Arc<I420Frame>, active: [Option<u64>; 2]) -> Result<bool, Error> {
         let size = (picture.picture.width(), picture.picture.height());
         if self.size.is_some_and(|before| before != size) {
             tracing::info!(from = ?self.size, to = ?size, "the camera's pictures have another size");
@@ -150,7 +166,7 @@ impl CameraSource {
         // Capture times never go back; both layers have the same one.
         let capture_time = self.sent_last.map_or(picture.capture_time, |last| picture.capture_time.max(last + SENT_STEP));
 
-        let small = quarter_size(size.0, size.1);
+        let small = small_size(size.0, size.1);
         let mut whole = Some(picture);
         let (mut asked, mut full, mut pushed) = (0, false, false);
         for (n, rate) in active.into_iter().enumerate() {
@@ -220,7 +236,7 @@ impl CameraSource {
             r.encoder_bitrate_bps = Some(asked);
             r.encoder_output_bps = output;
             r.frame_rate_divisor = Some(1);
-            r.encoded_size = Some(if rates[LARGE].is_some() { size } else { quarter_size(size.0, size.1) });
+            r.encoded_size = Some(if rates[LARGE].is_some() { size } else { small_size(size.0, size.1) });
             r.key_frames_forced += u64::from(forced);
             r.encode_ms.push(took.as_secs_f64() * 1000.0);
             r.encoder = info.map(|info| info.name);
@@ -395,6 +411,26 @@ mod tests {
         let mut bench = Bench::new(LayerSplit::LargeAlone, 8);
         bench.step((32, 24));
         assert_eq!(bench.made(), [(1, true)]);
+    }
+
+    #[test]
+    fn a_camera_smaller_than_64x64_clamps_its_small_layer_to_16x16() {
+        let mut bench = Bench::new(SHED, 8);
+        bench.step((32, 24));
+        assert_eq!(bench.made(), [(0, true)]);
+        assert_eq!(bench.report().encoded_size, Some((16, 16)));
+    }
+
+    #[test]
+    fn a_paused_camera_source_does_not_fetch_or_decode_frames() {
+        let mut bench = Bench::new(BOTH, 8);
+        bench.control.set_target_bitrate(0);
+        let before = bench.feeder.asked.load(std::sync::atomic::Ordering::SeqCst);
+        bench.feeder.give(grey((640, 360), 80));
+        assert!(bench.source.step(&bench.sink, &bench.control).unwrap());
+        let after = bench.feeder.asked.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(after, before, "paused source must not pull from the camera device");
+        assert_eq!(bench.made(), []);
     }
 
     #[test]

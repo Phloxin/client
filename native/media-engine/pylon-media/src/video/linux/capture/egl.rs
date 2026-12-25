@@ -16,8 +16,38 @@ use crate::video::linux::va::RENDER_NODE;
 type Display = *mut c_void;
 type Device = *mut c_void;
 
+const EGL_FALSE: u32 = 0;
+const EGL_TRUE: u32 = 1;
 const EGL_NONE: i32 = 0x3038;
+const EGL_TRACK_REFERENCES_KHR: i32 = 0x3352;
 const EGL_EXTENSIONS: i32 = 0x3055;
+const EGL_NO_DISPLAY: Display = ptr::null_mut();
+
+fn platform_display_attribs(client_extensions: &str) -> (&'static [i32], bool) {
+    if client_extensions.split_whitespace().any(|e| e == "EGL_KHR_display_reference") {
+        (&[EGL_TRACK_REFERENCES_KHR, EGL_TRUE as i32, EGL_NONE], true)
+    } else {
+        (&[EGL_NONE], false)
+    }
+}
+
+fn query_one_format_modifiers(mut call: impl FnMut(i32, *mut u64, *mut u32, *mut i32) -> u32) -> Option<Vec<u64>> {
+    let mut count = 0i32;
+    if call(0, ptr::null_mut(), ptr::null_mut(), &mut count) == EGL_FALSE || count < 0 {
+        return None;
+    }
+    let mut found = vec![0u64; count as usize];
+    let mut external = vec![0u32; found.len()];
+    if !found.is_empty() {
+        if call(count, found.as_mut_ptr(), external.as_mut_ptr(), &mut count) == EGL_FALSE || count < 0 {
+            return None;
+        }
+        found.truncate((count as usize).min(found.len()));
+    }
+    found.retain(|&m| m != DRM_FORMAT_MOD_INVALID);
+    found.push(DRM_FORMAT_MOD_INVALID);
+    Some(found)
+}
 const EGL_PLATFORM_DEVICE_EXT: u32 = 0x313F;
 const EGL_DRM_RENDER_NODE_FILE_EXT: i32 = 0x3377;
 /// The implicit modifier: the buffer's layout is known to the driver alone.
@@ -143,7 +173,12 @@ fn modifiers_from(egl: &Egl, fourccs: &[u32]) -> Result<Vec<(u32, Vec<u64>)>, St
         })
         .ok_or_else(|| format!("no EGL device on {}", RENDER_NODE.to_string_lossy()))?;
 
-    let attributes = [EGL_NONE];
+    // SAFETY: client extension query uses EGL_NO_DISPLAY.
+    let client_exts = unsafe {
+        let raw = (egl.query_string)(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+        if raw.is_null() { String::new() } else { CStr::from_ptr(raw).to_string_lossy().into_owned() }
+    };
+    let (attributes, should_terminate) = platform_display_attribs(&client_exts);
     // SAFETY: a device from the list and a terminated attribute list.
     let display = unsafe { platform_display(EGL_PLATFORM_DEVICE_EXT, device, attributes.as_ptr()) };
     if display.is_null() {
@@ -162,24 +197,22 @@ fn modifiers_from(egl: &Egl, fourccs: &[u32]) -> Result<Vec<(u32, Vec<u64>)>, St
         }
         let mut lists = Vec::new();
         for &fourcc in fourccs {
-            let mut count = 0;
-            // SAFETY: asking for the count only.
-            unsafe { query_modifiers(display, fourcc as i32, 0, ptr::null_mut(), ptr::null_mut(), &mut count) };
-            let mut found = vec![0u64; count.max(0) as usize];
-            let mut external = vec![0u32; found.len()];
-            if !found.is_empty() {
-                // SAFETY: both arrays hold `count` entries.
-                unsafe { query_modifiers(display, fourcc as i32, count, found.as_mut_ptr(), external.as_mut_ptr(), &mut count) };
-                found.truncate(count.max(0) as usize);
+            let found = query_one_format_modifiers(|max, mods, ext, count| {
+                // SAFETY: caller sizes both arrays to `max` when `max > 0`.
+                unsafe { query_modifiers(display, fourcc as i32, max, mods, ext, count) }
+            });
+            match found {
+                Some(mods) => lists.push((fourcc, mods)),
+                None => tracing::warn!(format = %super::fourcc_text(fourcc), "eglQueryDmaBufModifiersEXT returned EGL_FALSE; skipping format"),
             }
-            found.retain(|&m| m != DRM_FORMAT_MOD_INVALID);
-            found.push(DRM_FORMAT_MOD_INVALID);
-            lists.push((fourcc, found));
         }
         Ok(lists)
     })();
-    // SAFETY: the display was initialized above.
-    unsafe { (egl.terminate)(display) };
+    if should_terminate {
+        // SAFETY: EGL_KHR_display_reference is enabled with EGL_TRACK_REFERENCES_KHR=EGL_TRUE, so
+        // terminating decrements our own reference instead of tearing down a shared display.
+        unsafe { (egl.terminate)(display) };
+    }
     result
 }
 
@@ -202,5 +235,49 @@ pub(super) mod tests {
     fn a_library_that_is_not_there_is_an_error_that_names_it() {
         let error = modifiers_without_the_library(&[]).unwrap_err();
         assert!(error.contains("libEGL-of-no-machine.so.1"), "{error}");
+    }
+
+    #[test]
+    fn query_one_format_modifiers_rejects_egl_false_on_count_and_fill() {
+        // EGL_FALSE on first (count) call must return None rather than [DRM_FORMAT_MOD_INVALID].
+        assert_eq!(query_one_format_modifiers(|_, _, _, _| 0), None);
+        // EGL_FALSE on second (fill) call must also return None.
+        let mut call = 0;
+        let got = query_one_format_modifiers(|max, _mods, _ext, count| {
+            call += 1;
+            unsafe {
+                if max == 0 {
+                    *count = 1;
+                    1
+                } else {
+                    0
+                }
+            }
+        });
+        assert_eq!(got, None);
+        assert_eq!(call, 2);
+        // Success appends DRM_FORMAT_MOD_INVALID once after concrete modifiers.
+        let got = query_one_format_modifiers(|max, mods, _ext, count| unsafe {
+            if max == 0 {
+                *count = 2;
+            } else {
+                *mods.add(0) = 7;
+                *mods.add(1) = DRM_FORMAT_MOD_INVALID;
+                *count = 2;
+            }
+            1
+        });
+        assert_eq!(got, Some(vec![7, DRM_FORMAT_MOD_INVALID]));
+    }
+
+    #[test]
+    fn platform_display_attribs_only_terminate_when_ref_tracking_supported() {
+        let (attribs, should_terminate) = platform_display_attribs("EGL_EXT_platform_base EGL_EXT_device_query");
+        assert_eq!(attribs, &[EGL_NONE]);
+        assert!(!should_terminate);
+
+        let (attribs, should_terminate) = platform_display_attribs("EGL_EXT_platform_base EGL_KHR_display_reference");
+        assert_eq!(attribs, &[EGL_TRACK_REFERENCES_KHR, EGL_TRUE as i32, EGL_NONE]);
+        assert!(should_terminate);
     }
 }

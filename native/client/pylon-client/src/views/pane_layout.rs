@@ -27,10 +27,12 @@ use pylon_client_state::{
     },
 };
 use pylon_ui::{
-    Icon,
+    Icon, icon,
     motion::{EASE, EASE_OUT, Enter, Moves, Pace, appears, down, moves, shifted},
     theme::{self, Ground},
-    widgets::{TabCall, TabIcon, TabItem, TabStrip, TabStripEvent},
+    widgets::{
+        Button, ButtonSize, ButtonVariant, TabCall, TabIcon, TabItem, TabStrip, TabStripEvent,
+    },
 };
 
 use crate::{
@@ -557,6 +559,8 @@ impl PaneLayoutView {
                         .w_full()
                         .child(self.stage.clone())
                         .into_any_element()
+                } else if owner == Some(StageOwner::PoppedOut) {
+                    popped_out_placeholder(self.app.clone())
                 } else {
                     no_stage(&m.core.call.phase)
                 };
@@ -856,6 +860,68 @@ pub(crate) fn channel_picture(
         [one] => app.avatar_for_client(one),
         _ => None,
     }
+}
+
+/// What the Streams tab shows while the stage is open in its own pop-out window.
+fn popped_out_placeholder(app: Entity<ClientApp>) -> AnyElement {
+    let app_focus = app.clone();
+    let app_dock = app;
+    div()
+        .id("stage-popped-out-placeholder")
+        .debug_selector(|| "stage-popped-out-placeholder".to_string())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .bg(theme::gradient_surface())
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(theme::SPACE_3))
+        .child(icon(Icon::ExternalLink, px(40.0), theme::text_3()))
+        .child(
+            div()
+                .text_size(px(theme::TEXT_MD))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_2())
+                .child("Video is open in a separate window"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .child(
+                    div()
+                        .id("stage-focus-pop-out-wrap")
+                        .debug_selector(|| "stage-focus-pop-out-btn".to_string())
+                        .child(
+                            Button::new("stage-focus-pop-out-btn", "Focus window")
+                                .icon(Icon::ExternalLink)
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Md)
+                                .on_click(move |_, cx| {
+                                    app_focus
+                                        .update(cx, |app, cx| app.act(Action::FocusPopOut, cx));
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("stage-dock-back-wrap")
+                        .debug_selector(|| "stage-dock-back-btn".to_string())
+                        .child(
+                            Button::new("stage-dock-back-btn", "Dock back")
+                                .icon(Icon::ArrowBackUp)
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Md)
+                                .on_click(move |_, cx| {
+                                    app_dock.update(cx, |app, cx| app.act(Action::DockStage, cx));
+                                }),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 /// What the stage's tab shows while the call is only on its way.
@@ -1354,7 +1420,17 @@ mod tests {
 
     #[gpui::test]
     fn a_previewed_chat_that_becomes_the_calls_chat_does_not_fade(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| set_motion(MotionSwitches::ALL_ON, cx));
+        // Leave user-join off so the sidebar's 200 ms joined-channel highlight does not overlap
+        // the 200 ms view-fade window we are testing against the 180 ms dock voice strip.
+        cx.update(|cx| {
+            set_motion(
+                MotionSwitches {
+                    user_join: false,
+                    ..MotionSwitches::ALL_ON
+                },
+                cx,
+            )
+        });
         let mut w = open(connected(), cx);
         w.tab(TabAction::OpenChat(id_of(GENERAL)));
         fades(&mut w);
@@ -1565,5 +1641,54 @@ mod tests {
         assert!(w.model(|m| m.laid_out().is_empty()));
         assert!(!w.shows("stage-in-pane"));
         assert!(!w.shows(&format!("stage-tile-{MIA}-screen")));
+    }
+
+    #[gpui::test]
+    fn popped_out_streams_tab_shows_placeholder_with_focus_and_dock_buttons(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut model = connected();
+        join(&mut model, GENERAL);
+        watch(&mut model, &[MIA]);
+        let mut w = open(model, cx);
+        w.act(Action::SelectStage);
+        assert!(w.shows("stage-in-pane"));
+
+        w.act(Action::PopOutStage);
+        assert_eq!(w.model(|m| m.stage_owner()), Some(StageOwner::PoppedOut));
+        assert!(w.shows("stage-popped-out-placeholder"));
+        assert!(w.shows("stage-focus-pop-out-btn"));
+        assert!(w.shows("stage-dock-back-btn"));
+        assert!(!w.shows("stage-in-pane"));
+        assert!(!w.shows(&format!("stage-tile-{MIA}-screen")));
+
+        w.click("stage-dock-back-btn");
+        assert!(!w.model(|m| m.ui.popped_out));
+        assert!(!w.shows("stage-popped-out-placeholder"));
+        assert!(w.shows("stage-in-pane"));
+    }
+
+    #[gpui::test]
+    fn streams_tab_menu_offers_pop_out_and_dock_back(cx: &mut gpui::TestAppContext) {
+        let mut model = connected();
+        join(&mut model, GENERAL);
+        watch(&mut model, &[MIA]);
+        let mut w = open(model, cx);
+        w.act(Action::SelectStage);
+        let tab_label = w.tab_name(&streams(GENERAL));
+
+        w.right_click(&tab_label);
+        assert!(w.shows("pop-out"));
+        assert!(!w.shows("dock-back"));
+        w.click("pop-out");
+        assert!(w.model(|m| m.ui.popped_out));
+        assert!(w.shows("stage-popped-out-placeholder"));
+
+        w.right_click(&tab_label);
+        assert!(w.shows("dock-back"));
+        assert!(!w.shows("pop-out"));
+        w.click("dock-back");
+        assert!(!w.model(|m| m.ui.popped_out));
+        assert!(w.shows("stage-in-pane"));
     }
 }

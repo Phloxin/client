@@ -321,14 +321,23 @@ pub fn fit_part(
     (dst, crop)
 }
 
+/// Exclusive upper bound for dimensions representable in Wayland signed 24.8 fixed-point.
+const WL_FIXED_MAX_INT: u32 = 1 << 23;
+const WL_FIXED_SCALE: f64 = 256.0;
+
 /// Validates and clamps a source crop strictly inside `(coded_width, coded_height)` so Wayland
-/// `wp_viewport.set_source` and D3D11 source rects never receive out-of-bounds or zero dimensions.
+/// `wp_viewport.set_source` and D3D11 source rects never receive out-of-bounds, zero, or
+/// signed 24.8 fixed-point overflowing dimensions.
 pub fn clamp_source_crop(
     crop: SourceCrop,
     coded_width: u32,
     coded_height: u32,
 ) -> Option<SourceCrop> {
-    if coded_width == 0 || coded_height == 0 {
+    if coded_width == 0
+        || coded_height == 0
+        || coded_width >= WL_FIXED_MAX_INT
+        || coded_height >= WL_FIXED_MAX_INT
+    {
         return None;
     }
     let max_w = coded_width as f64;
@@ -345,6 +354,16 @@ pub fn clamp_source_crop(
     let w = crop.width.min(max_w - x);
     let h = crop.height.min(max_h - y);
     if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let x_fixed = (x * WL_FIXED_SCALE) as i32;
+    let y_fixed = (y * WL_FIXED_SCALE) as i32;
+    let w_fixed = (w * WL_FIXED_SCALE) as i32;
+    let h_fixed = (h * WL_FIXED_SCALE) as i32;
+    if x_fixed < 0 || y_fixed < 0 || w_fixed <= 0 || h_fixed <= 0 {
+        return None;
+    }
+    if x_fixed.checked_add(w_fixed).is_none() || y_fixed.checked_add(h_fixed).is_none() {
         return None;
     }
     Some(SourceCrop {
@@ -460,8 +479,8 @@ fn over_hole(hole: LogicalRect, inset: (f32, f32), underlap_logical: i32) -> Phy
     // An edge on a whole pixel but for the rounding of `f32` is on it.
     const ROUNDING: f32 = 1.0 / 256.0;
     let (x, y) = (hole.x + inset.0, hole.y + inset.1);
-    let x0 = (x + ROUNDING).floor() as i32 - underlap_logical;
-    let y0 = (y + ROUNDING).floor() as i32 - underlap_logical;
+    let x0 = ((x + ROUNDING).floor() as i32 - underlap_logical).max(0);
+    let y0 = ((y + ROUNDING).floor() as i32 - underlap_logical).max(0);
     let x1 = (x + hole.width - ROUNDING).ceil() as i32 + underlap_logical;
     let y1 = (y + hole.height - ROUNDING).ceil() as i32 + underlap_logical;
     PhysicalRect {
@@ -470,6 +489,120 @@ fn over_hole(hole: LogicalRect, inset: (f32, f32), underlap_logical: i32) -> Phy
         width: (x1 - x0).max(0),
         height: (y1 - y0).max(0),
     }
+}
+
+/// Even-aligned NV12 copy region and swap-chain dimensions for a coded surface and visible rect.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Nv12CopyLayout {
+    pub src_left: u32,
+    pub src_top: u32,
+    pub src_right: u32,
+    pub src_bottom: u32,
+    pub chain_size: (u32, u32),
+    pub visible_in_chain: Rect,
+}
+
+/// Computes the even-aligned Tier 1 NV12 copy box, swap-chain size, and chain-local visible rect.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn nv12_copy_layout(vis: Rect, coded_w: u32, coded_h: u32) -> Option<Nv12CopyLayout> {
+    if coded_w == 0
+        || coded_h == 0
+        || vis.width == 0
+        || vis.height == 0
+        || vis.x >= coded_w
+        || vis.y >= coded_h
+    {
+        return None;
+    }
+    let vis_w = vis.width.min(coded_w - vis.x);
+    let vis_h = vis.height.min(coded_h - vis.y);
+    let src_left = vis.x & !1;
+    let src_top = vis.y & !1;
+    let vis_right = vis.x.saturating_add(vis_w);
+    let vis_bottom = vis.y.saturating_add(vis_h);
+    let src_right = (vis_right.saturating_add(1) & !1).min(coded_w);
+    let src_bottom = (vis_bottom.saturating_add(1) & !1).min(coded_h);
+    let copy_w = src_right.saturating_sub(src_left);
+    let copy_h = src_bottom.saturating_sub(src_top);
+    if copy_w == 0 || copy_h == 0 {
+        return None;
+    }
+    let chain_w = copy_w.saturating_add(1) & !1;
+    let chain_h = copy_h.saturating_add(1) & !1;
+    Some(Nv12CopyLayout {
+        src_left,
+        src_top,
+        src_right,
+        src_bottom,
+        chain_size: (chain_w, chain_h),
+        visible_in_chain: Rect {
+            x: vis.x - src_left,
+            y: vis.y - src_top,
+            width: vis_w,
+            height: vis_h,
+        },
+    })
+}
+
+/// Normalized UV crop, luma/chroma texel-center clamps, and horizontal `LEFT` chroma siting shift
+/// for the Tier 3 HLSL NV12-to-BGRA conversion shader.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HlslUvParams {
+    pub uv_rect: [f32; 4],
+    pub y_clamp: [f32; 4],
+    pub uv_clamp: [f32; 4],
+    pub chroma_shift_x: f32,
+}
+
+/// Computes Tier 3 HLSL UV sampling bounds for `vis` inside an NV12 texture of `tex_size`.
+///
+/// Shifts horizontal chroma sampling by `+0.5 / tex_width` to match DXGI `LEFT` chroma siting
+/// (where chroma texel `c` at `(2c + 1) / tex_width` is co-sited with luma column `2c` at
+/// `(2c + 0.5) / tex_width`) and clamps both luma and chroma coordinates strictly to visible texel
+/// centers so linear filtering never bleeds padding rows or columns.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn hlsl_uv_params(vis: Rect, tex_size: (u32, u32)) -> Option<HlslUvParams> {
+    let (tex_w, tex_h) = tex_size;
+    if tex_w == 0
+        || tex_h == 0
+        || vis.width == 0
+        || vis.height == 0
+        || vis.x >= tex_w
+        || vis.y >= tex_h
+    {
+        return None;
+    }
+    let vis_w = vis.width.min(tex_w - vis.x);
+    let vis_h = vis.height.min(tex_h - vis.y);
+    let tw = tex_w as f32;
+    let th = tex_h as f32;
+    let vx = vis.x as f32;
+    let vy = vis.y as f32;
+    let vw = vis_w as f32;
+    let vh = vis_h as f32;
+
+    let uv_rect = [vx / tw, vy / th, vw / tw, vh / th];
+
+    let y_min_x = (vx + 0.5) / tw;
+    let y_min_y = (vy + 0.5) / th;
+    let y_max_x = ((vx + vw - 0.5) / tw).max(y_min_x);
+    let y_max_y = ((vy + vh - 0.5) / th).max(y_min_y);
+
+    let max_chroma_x = (tw - 1.0).max(0.0);
+    let max_chroma_y = (th - 1.0).max(0.0);
+    let uv_min_x = (vx + 1.0).min(max_chroma_x) / tw;
+    let uv_min_y = (vy + 1.0).min(max_chroma_y) / th;
+    let uv_max_x = ((vx + vw - 1.0) / tw).max(uv_min_x);
+    let uv_max_y = ((vy + vh - 1.0) / th).max(uv_min_y);
+
+    Some(HlslUvParams {
+        uv_rect,
+        y_clamp: [y_min_x, y_min_y, y_max_x, y_max_y],
+        uv_clamp: [uv_min_x, uv_min_y, uv_max_x, uv_max_y],
+        chroma_shift_x: 0.5 / tw,
+    })
 }
 
 /// Returns true when a visible tile that goes from `prev` to `next` leaves a part of `prev`
@@ -1025,10 +1158,26 @@ mod tests {
                 let physical = fit_part(container, visible, fit, part);
                 let logical =
                     video_destination_of_part(tile, scale, (12.0, 24.0), visible, fit, 1, part);
-                for (dst, crop) in [physical, logical] {
+                for (is_logical, (dst, crop)) in [(false, physical), (true, logical)] {
                     let case = format!("{step}: {tile:?} at {scale}, {visible:?}, {part:?}");
                     if dst.width <= 0 || dst.height <= 0 {
-                        assert!(container.width <= 0 || container.height <= 0, "{case}");
+                        let clipped_off_origin = is_logical && {
+                            let x_end = (physical.0.x as f32 / scale
+                                + 12.0
+                                + physical.0.width as f32 / scale)
+                                .ceil() as i32
+                                + 1;
+                            let y_end = (physical.0.y as f32 / scale
+                                + 24.0
+                                + physical.0.height as f32 / scale)
+                                .ceil() as i32
+                                + 1;
+                            x_end <= 0 || y_end <= 0
+                        };
+                        assert!(
+                            container.width <= 0 || container.height <= 0 || clipped_off_origin,
+                            "{case}"
+                        );
                         continue;
                     }
                     const ROUNDING: f64 = 1e-6;
@@ -1120,5 +1269,329 @@ mod tests {
             );
             assert_eq!(snap_physical(hole, scale), physical);
         }
+    }
+
+    #[test]
+    fn nv12_copy_layout_excludes_padding_rows_and_aligns_odd_visible_offsets() {
+        // AV1 1080p in a 1920x1152 coded surface has zero padding rows in the swap chain.
+        let vis = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            nv12_copy_layout(vis, 1920, 1152),
+            Some(Nv12CopyLayout {
+                src_left: 0,
+                src_top: 0,
+                src_right: 1920,
+                src_bottom: 1080,
+                chain_size: (1920, 1080),
+                visible_in_chain: vis,
+            })
+        );
+
+        // H.264 1080p in 1920x1088 excludes the 8 padding rows.
+        assert_eq!(
+            nv12_copy_layout(vis, 1920, 1088).unwrap().chain_size,
+            (1920, 1080)
+        );
+
+        // 720p visible picture inside a 1920x1088 surface crops tightly to 1280x720.
+        let vis_720 = Rect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(
+            nv12_copy_layout(vis_720, 1920, 1088),
+            Some(Nv12CopyLayout {
+                src_left: 0,
+                src_top: 0,
+                src_right: 1280,
+                src_bottom: 720,
+                chain_size: (1280, 720),
+                visible_in_chain: vis_720,
+            })
+        );
+
+        // Odd origin and dimensions expand outward to even NV12 boundaries and shift visible rect.
+        let odd_vis = Rect {
+            x: 3,
+            y: 5,
+            width: 1278,
+            height: 718,
+        };
+        assert_eq!(
+            nv12_copy_layout(odd_vis, 1920, 1088),
+            Some(Nv12CopyLayout {
+                src_left: 2,
+                src_top: 4,
+                src_right: 1282,
+                src_bottom: 724,
+                chain_size: (1280, 720),
+                visible_in_chain: Rect {
+                    x: 1,
+                    y: 1,
+                    width: 1278,
+                    height: 718,
+                },
+            })
+        );
+
+        // Odd coded dimensions clamp the copy box to coded bounds while keeping chain size even.
+        let odd_coded = Rect {
+            x: 0,
+            y: 0,
+            width: 101,
+            height: 51,
+        };
+        assert_eq!(
+            nv12_copy_layout(odd_coded, 101, 51),
+            Some(Nv12CopyLayout {
+                src_left: 0,
+                src_top: 0,
+                src_right: 101,
+                src_bottom: 51,
+                chain_size: (102, 52),
+                visible_in_chain: odd_coded,
+            })
+        );
+
+        // Out-of-bounds origins are rejected.
+        assert_eq!(
+            nv12_copy_layout(
+                Rect {
+                    x: 1920,
+                    y: 0,
+                    width: 16,
+                    height: 16,
+                },
+                1920,
+                1080
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn hlsl_uv_params_clamp_inside_visible_texel_centers_and_shift_left_chroma_siting() {
+        // Padded 1920x1152 texture with 1920x1080 visible picture: chroma row 540 starts at
+        // (2 * 540 + 1) / 1152 = 1081 / 1152; clamping to 1079 / 1152 keeps sampling strictly on
+        // visible chroma row 539 with zero bleed from padding row 540.
+        let vis = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let p = hlsl_uv_params(vis, (1920, 1152)).unwrap();
+        let (tw, th) = (1920.0_f32, 1152.0_f32);
+        assert_eq!(p.uv_rect, [0.0, 0.0, 1.0, 1080.0 / th]);
+        assert_eq!(p.y_clamp, [0.5 / tw, 0.5 / th, 1919.5 / tw, 1079.5 / th]);
+        assert_eq!(p.uv_clamp, [1.0 / tw, 1.0 / th, 1919.0 / tw, 1079.0 / th]);
+        assert_eq!(p.chroma_shift_x, 0.5 / tw);
+
+        // At the last visible luma row (1079) and column (1919), shifted and clamped chroma UV
+        // lands exactly on chroma sample (959, 539) rather than bleeding into row 540 or col 960.
+        let last_u = (1919.5 / tw + p.chroma_shift_x).clamp(p.uv_clamp[0], p.uv_clamp[2]);
+        let last_v = (1079.5 / th).clamp(p.uv_clamp[1], p.uv_clamp[3]);
+        assert_eq!(last_u, (2.0 * 959.0 + 1.0) / tw);
+        assert_eq!(last_v, (2.0 * 539.0 + 1.0) / th);
+        assert!(last_v < (2.0 * 540.0 + 1.0) / th);
+
+        // At even luma column 2*c, LEFT siting shift lands on exact chroma sample c center.
+        let luma_c0 = 0.5 / tw;
+        assert_eq!(
+            (luma_c0 + p.chroma_shift_x).clamp(p.uv_clamp[0], p.uv_clamp[2]),
+            (2.0 * 0.0 + 1.0) / tw
+        );
+        // At odd luma column 2*c+1, shifted UV lands halfway between chroma samples c and c+1.
+        let luma_c1 = 1.5 / tw;
+        assert_eq!(
+            (luma_c1 + p.chroma_shift_x).clamp(p.uv_clamp[0], p.uv_clamp[2]),
+            0.5 * ((2.0 * 0.0 + 1.0) / tw + (2.0 * 1.0 + 1.0) / tw)
+        );
+
+        // 720p visible inside 1920x1088 clamps strictly before chroma col 640 and chroma row 360.
+        let vis_720 = Rect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let p720 = hlsl_uv_params(vis_720, (1920, 1088)).unwrap();
+        assert_eq!(p720.uv_rect, [0.0, 0.0, 1280.0 / 1920.0, 720.0 / 1088.0]);
+        assert_eq!(p720.uv_clamp[2], 1279.0 / 1920.0);
+        assert_eq!(p720.uv_clamp[3], 719.0 / 1088.0);
+        assert!(p720.uv_clamp[2] < 1281.0 / 1920.0);
+        assert!(p720.uv_clamp[3] < 721.0 / 1088.0);
+
+        // Tiny visible rects (width/height <= 2) keep min <= max without inversion.
+        for size in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+            let tiny = hlsl_uv_params(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: size.0,
+                    height: size.1,
+                },
+                (16, 16),
+            )
+            .unwrap();
+            assert!(tiny.y_clamp[0] <= tiny.y_clamp[2]);
+            assert!(tiny.y_clamp[1] <= tiny.y_clamp[3]);
+            assert!(tiny.uv_clamp[0] <= tiny.uv_clamp[2]);
+            assert!(tiny.uv_clamp[1] <= tiny.uv_clamp[3]);
+        }
+
+        // Tiny visible rect at the right/bottom edge stays at a valid chroma texel center.
+        let edge = hlsl_uv_params(
+            Rect {
+                x: 3,
+                y: 3,
+                width: 1,
+                height: 1,
+            },
+            (4, 4),
+        )
+        .unwrap();
+        assert!(edge.uv_clamp[0] <= 3.0 / 4.0);
+        assert!(edge.uv_clamp[1] <= 3.0 / 4.0);
+        assert!(edge.uv_clamp[0] <= edge.uv_clamp[2]);
+        assert!(edge.uv_clamp[1] <= edge.uv_clamp[3]);
+    }
+
+    #[test]
+    fn clamp_source_crop_rejects_sub_fixed_point_sizes_and_24_8_overflow_dimensions() {
+        // Smaller than 1/256 pixel truncates to 0 in Wayland signed 24.8 fixed-point.
+        assert_eq!(
+            clamp_source_crop(
+                SourceCrop {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0 / 512.0,
+                    height: 10.0,
+                },
+                1920,
+                1080,
+            ),
+            None
+        );
+        assert_eq!(
+            clamp_source_crop(
+                SourceCrop {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 0.002,
+                },
+                1920,
+                1080,
+            ),
+            None
+        );
+        // Exact smallest positive 24.8 fixed-point value (1/256) is accepted.
+        assert!(
+            clamp_source_crop(
+                SourceCrop {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0 / 256.0,
+                    height: 1.0 / 256.0,
+                },
+                1920,
+                1080,
+            )
+            .is_some()
+        );
+
+        // Coded dimensions >= 1 << 23 overflow signed 24.8 fixed-point i32.
+        assert_eq!(
+            clamp_source_crop(
+                SourceCrop {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                },
+                1 << 23,
+                1080,
+            ),
+            None
+        );
+        assert_eq!(
+            clamp_source_crop(
+                SourceCrop {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                },
+                1920,
+                1 << 23,
+            ),
+            None
+        );
+        // Largest integer strictly below 1 << 23 fits in signed 24.8 fixed-point.
+        let max_dim = (1 << 23) - 1;
+        let accepted = clamp_source_crop(
+            SourceCrop {
+                x: 0.0,
+                y: 0.0,
+                width: max_dim as f64,
+                height: 1.0,
+            },
+            max_dim,
+            1080,
+        )
+        .unwrap();
+        assert_eq!(accepted.width, max_dim as f64);
+    }
+
+    #[test]
+    fn over_hole_clamps_origin_to_window_edge_while_keeping_interior_underlap() {
+        let at_origin = LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for fit in [ScaleFit::Contain, ScaleFit::Cover] {
+                let (dst, _) =
+                    video_destination(at_origin, scale, (0.0, 0.0), whole(640, 480), fit, 1);
+                assert!(
+                    dst.x >= 0 && dst.y >= 0,
+                    "origin tile protruded past window edge at scale {scale} ({fit:?}): {dst:?}"
+                );
+            }
+        }
+        // Interior tile still underlaps by 1 logical pixel on all four sides.
+        let interior = LogicalRect {
+            x: 100.0,
+            y: 50.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let (dst, _) = video_destination(
+            interior,
+            1.0,
+            (0.0, 0.0),
+            whole(640, 480),
+            ScaleFit::Contain,
+            1,
+        );
+        assert_eq!(
+            dst,
+            PhysicalRect {
+                x: 99,
+                y: 49,
+                width: 402,
+                height: 302,
+            }
+        );
     }
 }

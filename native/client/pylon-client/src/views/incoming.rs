@@ -161,6 +161,10 @@ fn render_incoming_overlay(
                 })
                 .child(
                     Avatar::new(card.caller_name.clone())
+                        .id(SharedString::from(format!(
+                            "incoming-avatar-{}",
+                            card.caller.as_str()
+                        )))
                         .image(avatar)
                         .size(AvatarSize::Lg),
                 )

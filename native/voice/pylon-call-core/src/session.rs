@@ -700,6 +700,10 @@ pub struct CallSetup {
     pub decodes_probed: bool,
     /// Decoded cue clips shared with the persistent client loop for in-call `PlayCue`.
     pub cue_clips: Option<CueClips>,
+    /// File player's speaker tap handed in from `IdleAudio` and returned on teardown.
+    pub program: Option<pylon_voice_audio::ProgramTap>,
+    /// Return slot populated when the call's `VoiceAudio` stops or drops.
+    pub(crate) program_home: Option<Arc<std::sync::Mutex<Option<pylon_voice_audio::ProgramTap>>>>,
     pub events: Option<CallEventSink>,
     pub(crate) session_events: Option<SessionEventSink>,
     /// Whether test patterns and the drawn camera are accepted by share/camera setup.
@@ -773,6 +777,8 @@ impl CallSetup {
             decodes: None,
             decodes_probed: false,
             cue_clips: None,
+            program: None,
+            program_home: None,
             events: None,
             session_events: None,
             test_sources: false,
@@ -875,6 +881,8 @@ impl CallSetup {
             decodes: None,
             decodes_probed: false,
             cue_clips: None,
+            program: None,
+            program_home: None,
             events,
             session_events: None,
             test_sources: args.sends.test_sources,
@@ -1205,6 +1213,8 @@ pub(crate) async fn enter_call(
         decodes: pre_decodes,
         decodes_probed,
         cue_clips,
+        mut program,
+        program_home,
         events: ui_events,
         session_events,
         test_sources,
@@ -1254,6 +1264,9 @@ pub(crate) async fn enter_call(
     link.commands
         .take_initial_mute_deafen(&mut muted, &mut deafened);
     if link.commands.leave || *link.interrupt.borrow() {
+        if let (Some(home), Some(tap)) = (&program_home, program.take()) {
+            *home.lock().unwrap_or_else(|e| e.into_inner()) = Some(tap);
+        }
         info!("stopped before opening audio devices");
         return Ok(None);
     }
@@ -1274,16 +1287,26 @@ pub(crate) async fn enter_call(
         reference: echo_reference,
     });
     // Waits for no device: each is opened on a thread of its own.
-    let opened = audio::open_on(
+    let opened = match audio::open_on(
         machine.audio,
         mic_setup,
         mic_muted,
         speaker_device.as_deref(),
         master_volume,
         initial_gains,
-    )
-    .map_err(CallEnd::Failed)?;
-    let (mut audio, feeder) = (Devices(Some(opened.audio)), opened.feeder);
+    ) {
+        Ok(opened) => opened,
+        Err(err) => {
+            if let (Some(home), Some(tap)) = (&program_home, program.take()) {
+                *home.lock().unwrap_or_else(|e| e.into_inner()) = Some(tap);
+            }
+            return Err(CallEnd::Failed(err));
+        }
+    };
+    if let Some(tap) = program.take() {
+        opened.audio.set_program(tap);
+    }
+    let (mut audio, feeder) = (Devices::new(opened.audio, program_home), opened.feeder);
     audio.set_input_mode(input_mode);
     link.device = Some(opened.notes);
     let decodes = if decodes_probed {
@@ -1583,15 +1606,32 @@ fn silences_microphone(muted: bool, deafened: bool, server_mute: bool, server_de
 
 /// The devices of a call. Stopped on a worker thread so closing OS audio streams never stalls the
 /// async runtime or delays heartbeats.
-struct Devices(Option<VoiceAudio>);
+struct Devices {
+    audio: Option<VoiceAudio>,
+    program_home: Option<Arc<std::sync::Mutex<Option<pylon_voice_audio::ProgramTap>>>>,
+}
 
 impl Devices {
+    fn new(
+        audio: VoiceAudio,
+        program_home: Option<Arc<std::sync::Mutex<Option<pylon_voice_audio::ProgramTap>>>>,
+    ) -> Self {
+        Self {
+            audio: Some(audio),
+            program_home,
+        }
+    }
+
     async fn stop_off_task(&mut self, deadline: Option<Instant>) {
-        let Some(mut audio) = self.0.take() else {
+        let Some(mut audio) = self.audio.take() else {
             return;
         };
+        let program_home = self.program_home.take();
         let work = off_task("pylon-voice audio stop", move || {
             audio.stop();
+            if let (Some(home), Some(tap)) = (program_home, audio.take_program()) {
+                *home.lock().unwrap_or_else(|e| e.into_inner()) = Some(tap);
+            }
             drop(audio);
         });
         match deadline {
@@ -1611,7 +1651,7 @@ impl std::ops::Deref for Devices {
     type Target = VoiceAudio;
 
     fn deref(&self) -> &VoiceAudio {
-        self.0
+        self.audio
             .as_ref()
             .expect("the devices are there until stopped")
     }
@@ -1619,10 +1659,17 @@ impl std::ops::Deref for Devices {
 
 impl Drop for Devices {
     fn drop(&mut self) {
-        if let Some(audio) = self.0.take() {
+        if let Some(mut audio) = self.audio.take() {
+            let program_home = self.program_home.take();
             let closing = std::thread::Builder::new().name("pylon-voice audio close".into());
             // Without a thread the closure is dropped here, and the devices with it.
-            let _ = closing.spawn(move || drop(audio));
+            let _ = closing.spawn(move || {
+                audio.stop();
+                if let (Some(home), Some(tap)) = (program_home, audio.take_program()) {
+                    *home.lock().unwrap_or_else(|e| e.into_inner()) = Some(tap);
+                }
+                drop(audio);
+            });
         }
     }
 }
@@ -5662,7 +5709,7 @@ mod tests {
             sending: Sending::new(Setup::for_tests()),
             microphone: None,
             mic_profile: Profile::Speech,
-            audio: Devices(Some(audio)),
+            audio: Devices::new(audio, None),
             echo_reference: EchoReference::Own,
             input_mode: InputMode::VoiceActivity,
             ptt_active: false,
@@ -6786,7 +6833,7 @@ mod tests {
         )
         .unwrap();
         let pcm_src = audio_with_mic.encoder_source(1).unwrap();
-        voice.audio = Devices(Some(audio_no_mic));
+        voice.audio = Devices::new(audio_no_mic, None);
         voice.microphone = Some(MicInput::Captured {
             source: SharedSource::new(pcm_src),
             speaking: pylon_voice_audio::Speaking::default(),

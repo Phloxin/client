@@ -21,8 +21,11 @@ encode = ["ffmpeg", "dep:windows"]
 # on Linux libva too, which it asks what the driver decodes. On Windows also the D3D11 device
 # pictures are decoded on (the `windows` crate). No capture.
 decode = ["ffmpeg", "dep:windows"]
-# The raw FFmpeg bindings and the owners around them (video/ffi.rs), shared by encode and decode.
+# The raw FFmpeg bindings and the owners around them (video/ffi.rs), shared by encode, decode and files.
 ffmpeg = ["dep:ffmpeg-sys-next"]
+# In-process playback of untrusted audio and video files in software through libavformat (custom
+# reader only, no file or network protocols) and libswresample.
+files = ["ffmpeg", "ffmpeg-sys-next/avformat", "ffmpeg-sys-next/swresample"]
 # Screen capture: on Linux through the desktop portal's ScreenCast and PipeWire, frames handed
 # to the encoder as the compositor's DMA-BUFs. Needs PipeWire's development files and libEGL
 # (shell.nix) besides what encode needs. On Windows through Windows Graphics Capture of the window
