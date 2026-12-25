@@ -83,6 +83,8 @@ function createSurface() {
   let audible = false
   let player = initialPlayer()
   let mounted = false
+  // False once the room is over.
+  let active = true
   // The video the last load asked for.
   let loadedVideo = null
   let waiting = []
@@ -156,6 +158,9 @@ function createSurface() {
       view = next
     },
     command(op) {
+      // Once the room is over nothing starts playing: a bundle still settling a load would bring
+      // the video back, hidden and with sound.
+      if (!active && (op.op === 'load' || op.op === 'play' || op.op === 'seek')) return
       switch (op.op) {
         case 'place':
           view.place(op.rect)
@@ -203,6 +208,11 @@ function createSurface() {
       unload()
     },
     unload,
+    // Whether the room is still on. Over, the video is unloaded and stays so.
+    setActive(on) {
+      active = on
+      if (!on) unload()
+    },
     // The embed's messages, already checked to be from its frame and origin.
     message: (message) => update({ type: 'embed', message }),
     // A new embed document: nothing it was told before stands.
@@ -244,9 +254,9 @@ function ActivityPlayer({ ref, active, onEvent, onAudible }) {
 
   useImperativeHandle(ref, () => surface, [surface])
 
-  // Unloaded once the room is over (and hidden, below).
+  // Unloaded once the room is over (and hidden, below), and not loaded again.
   useEffect(() => {
-    if (!active) surface.unload()
+    surface.setActive(active)
   }, [active, surface])
 
   useEffect(() => () => surface.dispose(), [surface])
