@@ -6,6 +6,7 @@ mod common;
 mod support;
 
 mod access;
+mod activities;
 mod admin;
 mod changed;
 mod composer;

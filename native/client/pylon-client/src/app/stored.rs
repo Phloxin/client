@@ -17,6 +17,7 @@ use crate::call_file::ClientActiveCall;
 const DRAFTS: &str = "drafts.json";
 const BOOKMARKS: &str = "bookmarks.json";
 const TAB_LAYOUTS: &str = "tab-layout.json";
+const ACTIVITY_PLAYER: &str = "activity-player.json";
 
 /// What the files hold. One that is missing or cannot be read is as if it were empty.
 pub(crate) fn read_stored(data_dir: &Path) -> StoredFiles {
@@ -24,6 +25,7 @@ pub(crate) fn read_stored(data_dir: &Path) -> StoredFiles {
         drafts: read_one(data_dir, DRAFTS),
         bookmarks: read_one(data_dir, BOOKMARKS),
         layouts: read_one(data_dir, TAB_LAYOUTS),
+        activity_player: read_one(data_dir, ACTIVITY_PLAYER),
     }
 }
 
@@ -199,6 +201,7 @@ fn write_one(data_dir: &Path, file: &FileWrite) -> io::Result<()> {
         FileWrite::Drafts(drafts) => replace(data_dir, file.name(), drafts),
         FileWrite::Bookmarks(bookmarks) => replace(data_dir, file.name(), bookmarks),
         FileWrite::TabLayouts(layouts) => replace(data_dir, file.name(), layouts),
+        FileWrite::ActivityPlayer(player) => replace(data_dir, file.name(), player),
     }
 }
 

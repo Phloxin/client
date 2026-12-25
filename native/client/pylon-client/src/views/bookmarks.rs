@@ -467,52 +467,59 @@ impl Render for IdleCanvasView {
                     .inset_0()
                     .bg(theme::canvas().opacity(0.002)),
             )
-            // Dims the rings behind the words, without an edge.
-            .child(
-                div().relative().w(px(300.0)).h_0().child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(30.0))
-                        .h(px(90.0))
-                        .rounded(px(45.0))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: gpui::Hsla::from(theme::canvas()).opacity(0.6),
-                            offset: gpui::point(px(0.0), px(0.0)),
-                            blur_radius: px(24.0),
-                            spread_radius: px(10.0),
-                            inset: false,
-                        }]),
-                ),
-            )
-            .child(
-                drawing(&wordmark, 10.0, 10.0, cx)
-                    .mt(px(theme::SPACE_4))
-                    .mb(px(theme::SPACE_2))
-                    .opacity(0.85),
-            )
+            // Softens moving rings behind the wordmark and status lines.
             .child(
                 div()
-                    .text_size(px(theme::TEXT_LG + 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(title),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "idle-line".to_string())
-                    .when(!crashed, |el| el.mb(px(-3.0)))
-                    .text_size(px(theme::TEXT_SM + 2.0))
-                    .text_color(theme::text_2())
-                    .child(line),
-            )
-            .children(logs.map(|logs| {
-                div()
-                    .text_size(px(theme::TEXT_XS))
-                    .text_color(theme::text_muted())
-                    .child(logs)
-            }));
+                    .relative()
+                    .mt(px(theme::SPACE_4 + theme::SPACE_2))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(theme::SPACE_2))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(4.0))
+                            .bottom(px(4.0))
+                            .left(px(4.0))
+                            .right(px(4.0))
+                            .rounded(px(48.0))
+                            .bg(gpui::Hsla::from(theme::canvas()).opacity(0.92))
+                            .shadow(vec![gpui::BoxShadow {
+                                color: gpui::Hsla::from(theme::canvas()).opacity(0.92),
+                                offset: gpui::point(px(0.0), px(0.0)),
+                                blur_radius: px(28.0),
+                                spread_radius: px(16.0),
+                                inset: false,
+                            }]),
+                    )
+                    .child(
+                        drawing(&wordmark, 10.0, 10.0, cx)
+                            .mb(px(theme::SPACE_2))
+                            .opacity(0.85),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_LG + 1.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "idle-line".to_string())
+                            .when(!crashed, |el| el.mb(px(-3.0)))
+                            .text_size(px(theme::TEXT_SM + 2.0))
+                            .text_color(theme::text_2())
+                            .child(line),
+                    )
+                    .children(logs.map(|logs| {
+                        div()
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::text_muted())
+                            .child(logs)
+                    })),
+            );
         div()
             .debug_selector(|| "idle-canvas".to_string())
             .size_full()

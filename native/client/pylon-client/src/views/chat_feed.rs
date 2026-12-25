@@ -13,6 +13,7 @@
 // the folder here. The bar over a message, the search, the scrollbar and the editor inside a message
 // are parts of this view, one file each.
 
+mod activities;
 mod editor;
 mod handover;
 mod hover_bar;
@@ -62,6 +63,7 @@ use crate::{
     app::{FeedScroll, ScrollTo},
     views::{attachment_inline, connection::ViewApp, embed_card, menus, message_row},
 };
+use activities::ActivityCards;
 use editor::Editing;
 use hover_bar::{Lit, Pointer};
 use place::{FeedList, Keeper, LinePlace, Place, Reach, Target};
@@ -181,6 +183,7 @@ pub struct ChatFeedView {
     painter: EntityId,
     first_load: Option<FirstLoad>,
     cards: Cards,
+    activities: ActivityCards,
     /// The messages with files, and what the heights of their files were when they were measured.
     files: Vec<(MessageId, Vec<Attachment>)>,
     /// The same of the messages with link previews.
@@ -219,7 +222,8 @@ impl ChatFeedView {
                 cx.notify();
             }
             // A menu that opens or closes takes the bar over a message away or gives it back.
-            let watched = Changed::CHAT_FEED | Changed::TYPING | Changed::OVERLAY;
+            let watched =
+                Changed::CHAT_FEED | Changed::TYPING | Changed::OVERLAY | Changed::ACTIVITIES;
             if changed.intersects(watched) {
                 cx.notify();
             }
@@ -264,6 +268,7 @@ impl ChatFeedView {
             painter: cx.entity_id(),
             first_load: None,
             cards: Cards::default(),
+            activities: ActivityCards::default(),
             files: Vec::new(),
             embeds: Vec::new(),
             stamps: HashMap::new(),
@@ -316,7 +321,7 @@ impl ChatFeedView {
         let edited = matches!(&change, RowsChange::Edit(edit) if !edit.is_empty());
         let had_line = self.place.index_of(&RowId::New).is_some();
         if refill || edited {
-            let (ids, files, embeds) = self.app.read_model(cx, |m| {
+            let (ids, files, embeds, activities) = self.app.read_model(cx, |m| {
                 let rows = m.rows(self.pane, &self.channel);
                 let held = m.chat.messages.window(&self.channel).rows();
                 let with_files = held.iter().filter(|held| !held.attachments.is_empty());
@@ -333,10 +338,15 @@ impl ChatFeedView {
                     with_embeds
                         .map(|row| (row.id.clone(), row.embeds.clone()))
                         .collect(),
+                    held.iter()
+                        .filter(|held| held.activity.is_some())
+                        .map(|held| held.id.clone())
+                        .collect(),
                 )
             });
             self.files = files;
             self.embeds = embeds;
+            self.activities.messages = activities;
             match change {
                 RowsChange::Edit(edit) if !refill => self.place.edit(&edit, ids),
                 _ => {
@@ -550,8 +560,15 @@ impl ChatFeedView {
         let mut of_embeds = HashMap::with_capacity(self.embeds.len());
         for (message, embeds) in &self.embeds {
             let mut stamp = DefaultHasher::new();
+            let place = embed_card::Place {
+                app: &self.app,
+                pane: self.pane,
+                view: self.painter,
+                channel: &self.channel,
+                message,
+            };
             for embed in embeds {
-                embed_card::height_stamp(&self.app, embed, cx).hash(&mut stamp);
+                embed_card::height_stamp(&place, embed, cx).hash(&mut stamp);
             }
             of_embeds.insert(message.clone(), stamp.finish());
         }
@@ -686,9 +703,16 @@ impl ChatFeedView {
         let with_files = !files.is_empty();
         let poll = (row.message().filter(|row| row.poll.is_some()))
             .map(|row| self.held_for_card(&row.id, message_row::beside_the_text(row, compact)));
+        let activity = match row.message() {
+            Some(message) if matches!(message.body, MessageBody::Activity { .. }) => {
+                self.activity_of(&message.id, window, cx)
+            }
+            _ => None,
+        };
         let draw = message_row::Draw {
             app: &self.app,
             feed: cx.entity(),
+            pane: self.pane,
             channel: &self.channel,
             compact,
             files,
@@ -700,6 +724,7 @@ impl ChatFeedView {
             chips,
             new_line,
             poll,
+            activity,
         };
         let drawn = message_row::render_row(draw, &row, window, cx);
         let mut drawn = self.washed(index, &row, with_files, compact, drawn);
@@ -927,6 +952,7 @@ impl Render for ChatFeedView {
         self.take_picked(cx);
         let chips_move = self.take_chips();
         self.take_heights(cx);
+        self.take_activities(cx);
         let typeface = theme::look().typeface;
         if std::mem::replace(&mut self.typeface, typeface) != typeface {
             self.place.remeasure_all();

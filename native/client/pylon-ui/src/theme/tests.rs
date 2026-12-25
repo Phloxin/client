@@ -295,3 +295,12 @@ fn another_thread_has_the_first_theme_whatever_the_window_has() {
     assert_eq!(there, STUDIO);
     assert_eq!(look().theme, Theme::Dracula);
 }
+
+#[test]
+fn only_light_themes_report_is_light() {
+    let _before = with(STUDIO);
+    for theme in Theme::ALL {
+        set_look(Look { theme, ..STUDIO });
+        assert_eq!(is_light(), theme == Theme::Daylight, "{theme:?}");
+    }
+}

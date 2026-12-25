@@ -1,4 +1,5 @@
-//! Pictures of somebody else's server, such as those of link previews.
+//! Pictures of somebody else's server, such as those of link previews, and what YouTube says of a
+//! video.
 //!
 //! Whoever writes a message chooses the address, so the request has a client of its own that holds
 //! no token and no cookie, and it goes to the public internet only: an address of this machine or
@@ -13,10 +14,11 @@ use std::{
     time::Duration,
 };
 
+use pylon_activities_api::youtube::described_from;
 use pylon_call_core::auth::default_tls_config;
-use pylon_chat_api::RequestError;
+use pylon_chat_api::{Described, RequestError};
 use reqwest::{
-    Url,
+    Response, Url,
     dns::{Addrs, Name, Resolve, Resolving},
     header::CONTENT_TYPE,
     redirect::Policy,
@@ -29,6 +31,12 @@ const REDIRECTS: usize = 5;
 /// How long one picture may take, from asking for it to its last byte. A server that trickles must
 /// not keep one of the few places for fetches.
 const TIME: Duration = Duration::from_secs(30);
+
+/// How long asking about a video may take altogether.
+const LOOKUP_TIME: Duration = Duration::from_secs(5);
+
+/// The longest answer about a video that is read. A real one has less than 1 KiB.
+const MAX_LOOKUP: usize = 64 * 1024;
 
 const CONNECT_TIME: Duration = Duration::from_secs(10);
 
@@ -124,18 +132,39 @@ impl Foreign {
         Self { client, allowed }
     }
 
-    /// A whole picture of at most `max_bytes`.
-    pub async fn fetch(&self, url: &str, max_bytes: usize) -> Result<Arc<[u8]>, RequestError> {
+    /// What the oEmbed answer at `url` says of a video. No answer in time is one that says nothing, and
+    /// so is a refusal for having asked too often.
+    pub async fn describe(&self, url: &str) -> Described {
+        let ask = async {
+            let response = self.ask(url).await.ok()?;
+            let status = response.status().as_u16();
+            let body = match status {
+                200 => whole(response, MAX_LOOKUP).await.ok(),
+                _ => None,
+            };
+            Some((status, body.and_then(|it| serde_json::from_slice(&it).ok())))
+        };
+        let (status, body) = match tokio::time::timeout(LOOKUP_TIME, ask).await {
+            // We asked too often, which says nothing of the video.
+            Ok(Some((429, _))) => (None, None),
+            Ok(Some((status, body))) => (Some(status), body),
+            Ok(None) | Err(_) => (None, None),
+        };
+        described_from(status, body.as_ref())
+    }
+
+    /// The answer to a `GET`, whatever its status.
+    async fn ask(&self, url: &str) -> Result<Response, RequestError> {
         let not_public = || RequestError::Local(NotPublic.to_string());
-        let url = Url::parse(url)
-            .map_err(|_| RequestError::Local("the picture's address does not read".into()))?;
+        let url =
+            Url::parse(url).map_err(|_| RequestError::Local("the address does not read".into()))?;
         if !may_ask(&url, self.allowed) {
             return Err(not_public());
         }
         let Some(client) = &self.client else {
             return Err(RequestError::Local("no request can be made".into()));
         };
-        let response = client.get(url).send().await.map_err(|error| {
+        client.get(url).send().await.map_err(|error| {
             let mut source: Option<&dyn Error> = Some(&error);
             while let Some(cause) = source {
                 if cause.is::<NotPublic>() {
@@ -144,7 +173,12 @@ impl Foreign {
                 source = cause.source();
             }
             no_answer()
-        })?;
+        })
+    }
+
+    /// A whole picture of at most `max_bytes`.
+    pub async fn fetch(&self, url: &str, max_bytes: usize) -> Result<Arc<[u8]>, RequestError> {
+        let response = self.ask(url).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(RequestError::Refused {

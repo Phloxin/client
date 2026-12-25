@@ -320,7 +320,7 @@ fn an_edit_is_marked_on_every_row_with_an_author() {
         (row.edited, row.header)
     };
     assert_eq!(edited(MessageKind::Default), (true, Header::Shown));
-    assert_eq!(edited(MessageKind::Activity), (false, Header::Without));
+    assert_eq!(edited(MessageKind::CallEnded), (false, Header::Without));
     assert!(!only(msg(1, AT)).edited);
 }
 

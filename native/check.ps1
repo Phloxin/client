@@ -1,5 +1,5 @@
 # One command that says whether the native code is green on Windows: format, clippy and every
-# test suite of the four native workspaces. Needs no nix and no git.
+# test suite of the native workspaces. Needs no nix and no git.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File check.ps1 [-Mode quick|full] [-Root <dir>] [-Archive <tgz>] [-Select <all|csv>]
 #
@@ -7,14 +7,17 @@
 #                 this script.
 #   -Mode full    runs everything.
 #   -Select       'all' (default) or a comma-separated list of tokens from:
-#                 fmt:voice, fmt:client, voice, media-engine, audio-capture-core, client.
+#                 fmt:voice, fmt:client, fmt:activities, fmt:web, voice, media-engine,
+#                 audio-capture-core, client, activities (its JS tests included), web (the
+#                 tests with the browser engine included).
 #                 Untouched steps are marked SKIP (matching native/check.sh quick).
 #   -Root         the source copy, default C:\Users\Chris\pylon\client-native-voice. Cargo's
 #                 target directory is <Root>\target for the tests and <Root>\target-clippy for
 #                 clippy, so the two do not invalidate each other's builds.
 #   -Archive      a tgz of native/media-engine, native/voice, native/audio-capture-core,
-#                 native/client, pylon-e2ee, src/renderer/src/assets/soundpacks/tts and resources/tray. Unpacked
-#                 to a temp staging folder and synced incrementally by exact byte comparison so
+#                 native/client, native/activities, native/web, pylon-e2ee, resources/tray and the
+#                 folders of src/renderer/src that tests read ($syncRoots below). Unpacked to a
+#                 temp staging folder and synced incrementally by exact byte comparison so
 #                 unchanged files keep their mtimes (Cargo skips re-fingerprinting them),
 #                 changed files get a fresh UTC timestamp, and removed files are deleted. The
 #                 target folders are kept.
@@ -22,6 +25,13 @@
 #                 decoders: pylon-media's `decode` feature links it and its tests load its DLLs),
 #                 default C:\Users\Chris\pylon\ffmpeg-9.0.2-files. Its bin folder goes on PATH
 #                 for every step. LIBCLANG_PATH defaults to C:\Program Files\LLVM\bin when unset.
+#
+#   -CefDir       where cef-dll-sys finds the browser engine's files for native/web's helper, as
+#                 <CefDir>\<version>\cef_windows_x86_64, default C:\Users\Chris\pylon\cef. Without
+#                 them clippy:web:helper and test:web:engine are SKIP and say "skipped:". It
+#                 fetches them itself (180 MB), checked against the published sum, when
+#                 pylon-web-helper is built with CEF_PATH set to that folder. No test there opens
+#                 a window or an output for sound.
 #
 # The media engine is built as it is shipped, like check.sh builds it: pylon-media with `audio`,
 # `decode`, `encode` and `capture`, the sidecar with `capture`, `voice` and `video`. FFmpeg's
@@ -32,7 +42,9 @@
 # second time without `encode` and `capture` (test:media-engine:bare-host): the refusals such a
 # build answers with exist only there.
 #
-# The js step does not exist here (the copy holds no renderer sources) and says so. Clippy runs
+# The js step does not exist here (the copy holds only the renderer files that Rust tests read)
+# and says so; js:activities does, when the machine has node. native/activities is built as its lock says (--locked) and
+# without its feature `live`, whose tests need a running server and an account. Clippy runs
 # only when the toolchain has it and is judged like on Linux: any warning not listed in
 # check-known-warnings.txt (platform "windows") fails, and so does a listed one that has gone.
 #
@@ -45,6 +57,7 @@ param(
   [string]$Root = 'C:\Users\Chris\pylon\client-native-voice',
   [string]$Archive = '',
   [string]$FfmpegDir = 'C:\Users\Chris\pylon\ffmpeg-9.0.2-files',
+  [string]$CefDir = 'C:\Users\Chris\pylon\cef',
   [string]$Select = 'all'
 )
 $ErrorActionPreference = 'Continue'
@@ -190,9 +203,16 @@ public static class PylonTreeSync {
     'native\media-engine',
     'native\audio-capture-core',
     'native\client',
+    'native\activities',
+    'native\web',
     'pylon-e2ee',
     'src\renderer\src\assets\soundpacks\tts',
-    'resources\tray'
+    'src\renderer\src\assets\soundpacks\default',
+    'src\renderer\src\activities\ui',
+    'src\renderer\src\lib\activities',
+    'src\renderer\src\styles',
+    'resources\tray',
+    'build'
   )
   $tSync = Get-Date
   try {
@@ -206,11 +226,15 @@ public static class PylonTreeSync {
   Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 }
 
-$skipArgs = ''
+# The slow tests by the workspace whose comment they stand under ("# native/voice: ..."). Each step
+# is given its own only: cmd takes a line of 8191 characters, and all the names together fill it.
+$skipsOf = @{}
 if ($Mode -eq 'quick' -and (Test-Path $slow)) {
+  $under = 'any'
   foreach ($line in Get-Content $slow) {
+    if ($line -match '^#\s*native/([a-z-]+)(:|\s*$)') { $under = $Matches[1] }
     $name = ($line -replace '#.*', '').Trim()
-    if ($name -ne '') { $skipArgs += " --skip $name" }
+    if ($name -ne '') { $skipsOf[$under] = "$($skipsOf[$under]) --skip $name" }
   }
 }
 
@@ -267,7 +291,7 @@ function Step([string]$Name, [bool]$Selected, [scriptblock]$Body) {
         Get-Content $log -Tail 25
       }
     }
-  } elseif ($status -eq 'PASS' -and $script:skippedLines.Count -gt 0) {
+  } elseif ($script:skippedLines.Count -gt 0) {
     Write-Host "---- $Name skipped:"
     foreach ($s in $script:skippedLines) { Write-Host "  $s" }
   }
@@ -299,17 +323,46 @@ Step 'fmt:client' (Is-Selected 'fmt:client') {
   return (Invoke-Logged "cd /d `"$native\client`" && cargo fmt --check" (Logfile 'fmt:client'))
 }
 
+Step 'fmt:activities' (Is-Selected 'fmt:activities') {
+  cmd /c "cargo fmt --version > nul 2>&1"
+  if ($LASTEXITCODE -ne 0) { $script:note = 'rustfmt is not installed on this machine'; return 2 }
+  return (Invoke-Logged "cd /d `"$native\activities`" && cargo fmt --check" (Logfile 'fmt:activities'))
+}
+
+Step 'fmt:web' (Is-Selected 'fmt:web') {
+  cmd /c "cargo fmt --version > nul 2>&1"
+  if ($LASTEXITCODE -ne 0) { $script:note = 'rustfmt is not installed on this machine'; return 2 }
+  return (Invoke-Logged "cd /d `"$native\web`" && cargo fmt --check" (Logfile 'fmt:web'))
+}
+
+# ---- the browser engine ----------------------------------------------------------------
+
+# Its folder, of the version the lock file names; nothing where it is not.
+$cef = $null
+$cefLock = Join-Path $native 'web\Cargo.lock'
+if (Test-Path $cefLock) {
+  $cefVersion = [regex]::Match((Get-Content $cefLock -Raw), 'name = "cef-dll-sys"\r?\nversion = "[^"+]*\+([^"]*)"').Groups[1].Value
+  $folder = Join-Path $CefDir "$cefVersion\cef_windows_x86_64"
+  if (Test-Path "$folder\libcef.dll") { $cef = $folder }
+}
+$cefMissing = "skipped: the browser engine $cefVersion is not in $CefDir"
+# Its wrapper is built with CMake and Ninja, which come with the build tools.
+$vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
+$cefTools = "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set `"PATH=$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;%PATH%`" && set CEF_PATH=$CefDir&& "
+
 # ---- clippy ----------------------------------------------------------------------------
 
 cmd /c "cargo clippy --version > nul 2>&1"
 $haveClippy = ($LASTEXITCODE -eq 0)
 
 # clippy <step name> <workspace dir name> <cargo arguments> [<cargo target selection>]
-function Clippy([string]$Name, [string]$Ws, [string]$CargoArgs, [string]$Targets = '--all-targets') {
+function Clippy([string]$Name, [string]$Ws, [string]$CargoArgs, [string]$Targets = '--all-targets', [bool]$Engine = $false) {
   Step $Name (Is-Selected $Ws) {
+    if ($Engine -and -not $cef) { $script:note = $cefMissing; $script:skippedLines = @($cefMissing); return 2 }
+    $tools = if ($Engine) { $cefTools } else { '' }
     if (-not $haveClippy) { $script:note = 'clippy is not installed on this machine'; return 2 }
     $json = Join-Path $logs "clippy-$Ws.json"
-    $line = "cd /d `"$native\$Ws`" && set CARGO_TARGET_DIR=$Root\target-clippy&& cargo clippy $CargoArgs $Targets --no-deps --message-format=json"
+    $line = "${tools}cd /d `"$native\$Ws`" && set CARGO_TARGET_DIR=$Root\target-clippy&& cargo clippy $CargoArgs $Targets --no-deps --message-format=json"
     $cargoRc = Invoke-Logged $line $json
     # Same judgement as on Linux: a warning is identified by file and lint, counted once per
     # source position because a library and its test build report the same one.
@@ -371,17 +424,25 @@ Clippy 'clippy:voice' 'voice' '--workspace'
 Clippy 'clippy:media-engine' 'media-engine' $engine $engineTargets
 Clippy 'clippy:audio-capture-core' 'audio-capture-core' ''
 Clippy 'clippy:client' 'client' '--workspace'
+Clippy 'clippy:activities' 'activities' '--workspace --locked'
+Clippy 'clippy:web' 'web' '-p pylon-web-ipc -p pylon-web-host --locked'
+Clippy 'clippy:web:helper' 'web' '-p pylon-web-helper --locked' '--all-targets' $true
 
 # ---- tests -----------------------------------------------------------------------------
 
 # Tests <step name> <workspace dir name> <cargo arguments>: sums the "test result" lines of
 # every test binary, doc tests included.
-function Tests([string]$Name, [string]$Ws, [string]$CargoArgs) {
+# <prepare> is run first, and is $true when the tests can be.
+function Tests([string]$Name, [string]$Ws, [string]$CargoArgs, [string]$Harness = '', [scriptblock]$Prepare = $null) {
   Step $Name (Is-Selected $Ws) {
     $log = Logfile $Name
+    if ($Prepare) {
+      $ready = & $Prepare $log
+      if ($ready -ne 0) { return $ready }
+    }
     # Without --no-fail-fast cargo stops at the first failing test binary: the ones after it do
     # not run, and the sums below miss them.
-    $rc = Invoke-Logged "cd /d `"$native\$Ws`" && cargo test --no-fail-fast $CargoArgs -- $skipArgs" $log
+    $rc = Invoke-Logged "cd /d `"$native\$Ws`" && cargo test --no-fail-fast $CargoArgs --$($skipsOf['any'])$($skipsOf[$Ws]) $Harness" $log
     $p = 0; $f = 0; $g = 0; $o = 0
     foreach ($m in Select-String -Path $log -Pattern '^test result: .*') {
       if ($m.Line -match '(\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out') {
@@ -405,12 +466,57 @@ Tests 'test:media-engine' 'media-engine' "$engine $engineTargets"
 Tests 'test:media-engine:bare-host' 'media-engine' '-p pylon-media-host --features pylon-media-host/video --bins'
 Tests 'test:audio-capture-core' 'audio-capture-core' ''
 Tests 'test:client' 'client' '--workspace'
+Tests 'test:activities' 'activities' '--workspace --locked'
+Tests 'test:web' 'web' '-p pylon-web-ipc -p pylon-web-host --locked --lib --bins --examples --test lifetime'
+
+# The helper as it is shipped: a library that the engine's own program loads, which has the library's
+# name and sets the sandbox up. Beside it the engine's files, the helper as a program of its own,
+# which has to refuse to run, and in a second folder the helper with its own check of who a page
+# is left out.
+$stage = Join-Path $Root 'target\web-helper'
+$stageOpen = Join-Path $Root 'target\web-helper-open'
+function Prepare-WebHelper([string]$Log) {
+  if (-not $cef) { $script:note = $cefMissing; $script:skippedLines = @($cefMissing); return 2 }
+  $build = 'cargo build --locked -p pylon-web-helper'
+  $rc = Invoke-Logged "${cefTools}cd /d `"$native\web`" && $build --lib --bin pylon-web-helper && $build --lib --features bridge-everywhere --target-dir `"$Root\target\bridge-everywhere`"" $Log
+  if ($rc -ne 0) { return $rc }
+  foreach ($to in $stage, $stageOpen) {
+    New-Item -ItemType Directory -Force "$to\locales" | Out-Null
+    foreach ($file in Get-ChildItem $cef -File | Where-Object { $_.Extension -in '.dll', '.pak', '.bin', '.dat', '.json' -and $_.Name -ne 'archive.json' }) {
+      if (-not (Test-Path "$to\$($file.Name)")) { Copy-Item $file.FullName $to }
+    }
+    if (-not (Test-Path "$to\locales\en-US.pak")) { Copy-Item "$cef\locales\*" "$to\locales" }
+    Copy-Item "$cef\bootstrap.exe" "$to\pylon_web_helper.exe" -Force
+  }
+  Copy-Item "$Root\target\debug\pylon_web_helper.dll" $stage -Force
+  Copy-Item "$Root\target\debug\pylon-web-helper.exe" $stage -Force
+  Copy-Item "$Root\target\bridge-everywhere\debug\pylon_web_helper.dll" $stageOpen -Force
+  $env:PYLON_WEB_HELPER = "$stage\pylon_web_helper.exe"
+  $env:PYLON_WEB_HELPER_OPEN = "$stageOpen\pylon_web_helper.exe"
+  return 0
+}
+Tests 'test:web:engine' 'web' '-p pylon-web-host --locked --test engine --test activities --test bridge --test sound --test input --test ending' '--test-threads=1' { param($log) Prepare-WebHelper $log }
 
 # ---- js --------------------------------------------------------------------------------
 
 Step 'js' $true {
   $script:note = 'the renderer sources are not on this machine'
   return 2
+}
+
+# The quotes keep the pattern for node, which exits 0 when it matches no file: no test is a failure.
+Step 'js:activities' (Is-Selected 'activities') {
+  cmd /c "node --version > nul 2>&1"
+  if ($LASTEXITCODE -ne 0) { $script:note = 'node is not installed on this machine'; return 2 }
+  $log = Logfile 'js:activities'
+  $rc = Invoke-Logged "cd /d `"$Root`" && node --test --test-reporter=tap `"native/activities/pylon-activities-bundles/js-tests/*.test.mjs`"" $log
+  $n = @{ pass = 0; fail = 0; skipped = 0 }
+  foreach ($m in Select-String -Path $log -Pattern '^# (pass|fail|skipped) (\d+)') {
+    $n[$m.Matches[0].Groups[1].Value] = [int]$m.Matches[0].Groups[2].Value
+  }
+  $script:note = "$($n.pass) passed, $($n.fail) failed, $($n.skipped) skipped"
+  if ($n.pass -eq 0) { return 1 }
+  return $rc
 }
 
 # ---- summary ---------------------------------------------------------------------------
@@ -421,7 +527,7 @@ Write-Host ('{0,-28} {1,-5} {2,7}  {3}' -f 'STEP', 'RESULT', 'TIME', 'DETAIL')
 $rows | ForEach-Object { Write-Host $_ }
 $wall = ((Get-Date) - $started).TotalSeconds
 $tail = ''
-if ($Mode -eq 'quick' -and $skipArgs -ne '') { $tail = ', slow tests skipped (check-slow-tests.txt; run full for them)' }
+if ($Mode -eq 'quick' -and $skipsOf.Count -gt 0) { $tail = ', slow tests skipped (check-slow-tests.txt; run full for them)' }
 Write-Host ("wall time {0:N0} s{1}" -f $wall, $tail)
 if ($failed) { Write-Host "RESULT: FAIL (logs in $logs)"; exit 1 }
 Write-Host 'RESULT: PASS'

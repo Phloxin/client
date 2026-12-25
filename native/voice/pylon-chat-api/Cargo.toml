@@ -9,6 +9,7 @@ publish = false
 # crate, so that an interface and a model can be written and tested without the chat core.
 
 [dependencies]
+pylon-activities-api = { path = "../../activities/pylon-activities-api" }
 pylon-voice-signal = { path = "../pylon-voice-signal" }
 serde = { version = "1", features = ["derive"] }
 

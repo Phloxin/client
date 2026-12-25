@@ -9,8 +9,12 @@ use gpui::{
     MouseButton, MouseDownEvent, Pixels, RenderImage, Subscription, Window, anchored, deferred,
     div, point, prelude::*, px,
 };
+use pylon_activities_api::RoomId;
 use pylon_call_api::{CallQuality, ChannelId, ClientId};
-use pylon_client_state::{Action, Changed, ClientModel, ConnectionQuality, DebugAction, OpenMenu};
+use pylon_client_state::{
+    Action, Changed, ClientModel, ConnectionQuality, DebugAction, OpenMenu,
+    activities::{HostWindow, PlayerId},
+};
 use pylon_ui::{
     Avatar, AvatarSize, Icon, code_font, emoji_text, icon,
     motion::{MENU, Moves, appears},
@@ -19,7 +23,7 @@ use pylon_ui::{
 };
 
 use crate::app::{ClientApp, ModelChanged};
-use crate::views::pane_layout::channel_picture;
+use crate::views::{pane_layout::channel_picture, web_surface::WebSurfaceView};
 
 /// Shared handle allowing views to run against the live `ClientApp` in production and an isolated
 /// in-memory `ClientModel` + command recorder in simulated-input tests.
@@ -97,11 +101,68 @@ impl ViewApp {
         }
     }
 
+    /// Asks whether to end a room, in the window that was pressed in.
+    pub(crate) fn ask_end(&self, room: RoomId, host: HostWindow, cx: &mut App) {
+        match self {
+            Self::Live(app) => app.update(cx, |app, cx| app.ask_end(room, host, cx)),
+            #[cfg(test)]
+            Self::Test(_) => {
+                let ask = pylon_client_state::ActivityAction::AskEnd(room);
+                self.act(Action::Activity(ask), cx);
+            }
+        }
+    }
+
+    /// Opens a page in the browser.
+    pub(crate) fn open_link(&self, url: &str, cx: &mut App) {
+        match self {
+            Self::Live(app) => app.update(cx, |app, cx| app.open_link(url, cx)),
+            #[cfg(test)]
+            Self::Test(_) => cx.open_url(url),
+        }
+    }
+
     pub(crate) fn act(&self, action: Action, cx: &mut App) {
         match self {
             Self::Live(app) => app.update(cx, |app, cx| app.act(action, cx)),
             #[cfg(test)]
             Self::Test(store) => store.update(cx, |store, cx| store.act(action, cx)),
+        }
+    }
+
+    /// Warms up the lazy web helper when a YouTube embed or live activity card first renders in
+    /// live mode; a no-op in fixture and unit-test contexts.
+    pub(crate) fn warm_up_web_for(&self, card_key: &str, cx: &mut App) {
+        match self {
+            Self::Live(app) => app.update(cx, |app, _| app.warm_up_web_for(card_key)),
+            #[cfg(test)]
+            Self::Test(_) => {}
+        }
+    }
+
+    /// Returns the live GPUI web surface view for an open activity room, if mounted in live mode.
+    pub(crate) fn activity_surface_view(
+        &self,
+        room: &RoomId,
+        cx: &App,
+    ) -> Option<Entity<WebSurfaceView>> {
+        match self {
+            Self::Live(app) => app.read(cx).activity_surface_view(room),
+            #[cfg(test)]
+            Self::Test(_) => None,
+        }
+    }
+
+    /// Returns the live GPUI web surface view for an active YouTube player, if mounted in live mode.
+    pub(crate) fn youtube_surface_view(
+        &self,
+        player: PlayerId,
+        cx: &App,
+    ) -> Option<Entity<WebSurfaceView>> {
+        match self {
+            Self::Live(app) => app.read(cx).youtube_surface_view(player),
+            #[cfg(test)]
+            Self::Test(_) => None,
         }
     }
 }

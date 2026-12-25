@@ -703,7 +703,7 @@ fn every_event_with_settings_is_in_one_section() {
     rows.dedup();
     assert_eq!(rows.len(), all, "none is there twice");
     // The cues run from the first to the last without a gap.
-    let cues = Cue::ChannelMoved as usize + 1;
+    let cues = Cue::ActivityCardPlace as usize + 1;
     assert_eq!(
         rows.len(),
         cues + 2,

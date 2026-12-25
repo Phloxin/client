@@ -3,6 +3,7 @@
 use std::fmt;
 
 use pylon_call_api::{ChannelId, ClientId, Snowflake};
+use pylon_chat_api::RoomId;
 use serde::de::{self, Deserializer};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
@@ -28,10 +29,11 @@ pub enum TabKind {
     Bans,
     ServerSettings,
     ConnectionInfo,
+    Activity,
 }
 
 impl TabKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Chat,
         Self::Streams,
         Self::Profile,
@@ -42,6 +44,7 @@ impl TabKind {
         Self::Bans,
         Self::ServerSettings,
         Self::ConnectionInfo,
+        Self::Activity,
     ];
 
     /// The name the saved layout writes.
@@ -57,6 +60,7 @@ impl TabKind {
             Self::Bans => "bans",
             Self::ServerSettings => "server-admin",
             Self::ConnectionInfo => "connection-info",
+            Self::Activity => "activity",
         }
     }
 
@@ -86,6 +90,9 @@ pub enum Content {
     ServerSettings,
     /// What the call's streams are doing.
     ConnectionInfo,
+    /// An activity room we are in. The tab is our place in it: a room has one tab at most, always
+    /// pinned, which is neither saved nor remembered once it is closed.
+    Activity(RoomId),
 }
 
 impl Content {
@@ -101,10 +108,12 @@ impl Content {
             Self::Bans => TabKind::Bans,
             Self::ServerSettings => TabKind::ServerSettings,
             Self::ConnectionInfo => TabKind::ConnectionInfo,
+            Self::Activity(_) => TabKind::Activity,
         }
     }
 
-    /// The channel or client the tab is about; a tab about the server or the call has none.
+    /// The channel or client the tab is about; a tab about the server, the
+    /// call or an activity has none.
     pub fn subject(&self) -> Option<&Snowflake> {
         match self {
             Self::Chat(id)
@@ -116,12 +125,14 @@ impl Content {
             | Self::ServerSummary
             | Self::Bans
             | Self::ServerSettings
-            | Self::ConnectionInfo => None,
+            | Self::ConnectionInfo
+            | Self::Activity(_) => None,
         }
     }
 
     /// Whether what the tab is about is still there: a channel that is neither deleted nor hidden
-    /// from us, a client who has not left.
+    /// from us, a client who has not left. An activity's tab goes with our place in its room, which
+    /// is not known here.
     pub fn subject_exists(
         &self,
         channel: impl Fn(&ChannelId) -> bool,
@@ -136,7 +147,16 @@ impl Content {
             | Self::ServerSummary
             | Self::Bans
             | Self::ServerSettings
-            | Self::ConnectionInfo => true,
+            | Self::ConnectionInfo
+            | Self::Activity(_) => true,
+        }
+    }
+
+    /// What sets it apart from others of its kind.
+    fn reference(&self) -> Option<&str> {
+        match self {
+            Self::Activity(room) => Some(room.as_str()),
+            other => other.subject().map(Snowflake::as_str),
         }
     }
 
@@ -152,6 +172,8 @@ impl Content {
             TabKind::Bans => Self::Bans,
             TabKind::ServerSettings => Self::ServerSettings,
             TabKind::ConnectionInfo => Self::ConnectionInfo,
+            // Reading one back would claim a place in a room that we do not have.
+            TabKind::Activity => return None,
         })
     }
 }
@@ -161,8 +183,8 @@ impl Content {
 impl fmt::Display for Content {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:", self.kind().name())?;
-        match self.subject() {
-            Some(subject) => write!(f, "{subject}"),
+        match self.reference() {
+            Some(reference) => f.write_str(reference),
             None => Ok(()),
         }
     }
@@ -172,7 +194,7 @@ impl Serialize for Content {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut tab = serializer.serialize_struct("Content", 2)?;
         tab.serialize_field("kind", self.kind().name())?;
-        tab.serialize_field("ref", &self.subject())?;
+        tab.serialize_field("ref", &self.reference())?;
         tab.end()
     }
 }

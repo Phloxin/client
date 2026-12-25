@@ -45,9 +45,9 @@ mod tests {
         }
         assert!(assets.load("icons/does-not-exist.svg").unwrap().is_none());
 
-        assert_eq!(assets.list("").unwrap().len(), 128);
-        assert_eq!(assets.list("icons").unwrap().len(), 128);
-        assert_eq!(assets.list("icons/outline").unwrap().len(), 110);
+        assert_eq!(assets.list("").unwrap().len(), 139);
+        assert_eq!(assets.list("icons").unwrap().len(), 139);
+        assert_eq!(assets.list("icons/outline").unwrap().len(), 121);
         assert_eq!(assets.list("icons/filled").unwrap().len(), 11);
     }
 }

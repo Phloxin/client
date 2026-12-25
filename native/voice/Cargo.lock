@@ -2632,6 +2632,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pylon-activities-api"
+version = "0.1.0"
+dependencies = [
+ "pylon-voice-signal",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pylon-call-api"
 version = "0.1.0"
 dependencies = [
@@ -2674,6 +2683,7 @@ dependencies = [
 name = "pylon-chat-api"
 version = "0.1.0"
 dependencies = [
+ "pylon-activities-api",
  "pylon-voice-signal",
  "serde",
  "serde_json",
@@ -2685,6 +2695,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "pylon-activities-api",
  "pylon-call-api",
  "pylon-call-core",
  "pylon-chat-api",

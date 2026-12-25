@@ -6,8 +6,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use pylon_activities_api::rooms::rooms_from_ready;
 use pylon_call_core::{AccountSession, BusEvent, BusSnapshot};
-use pylon_chat_api::{ChannelAdmin, ChannelId, ChatEvent, ClientId, ProfileExtra, Tags};
+use pylon_chat_api::{
+    ActivityRoomClosed, ActivityRoomUpdate, ChannelAdmin, ChannelId, ChatEvent, ClientId,
+    ProfileExtra, Tags,
+};
 use pylon_voice_signal::events::{
     ChannelChat, Client, ClientBanned, ClientKicked, ClientProfile, ErrorData, EventFrame,
     PresenceUpdate, Ready, ReadyReadState, op,
@@ -22,7 +26,8 @@ use crate::{
     roster::{channel_admin, group, tags},
     wire::{
         WireBanLifted, WireChannelRef, WireEmoji, WireInteractableUpdate, WireMessage,
-        WireMessageDeleted, WireReactionChange, WireTyping, WireViewerState, WireViewerUpdate,
+        WireMessageDeleted, WireReactionChange, WireRoomOpened, WireTyping, WireViewerState,
+        WireViewerUpdate,
     },
 };
 
@@ -136,6 +141,7 @@ impl Intake {
                 .map(|it| (it.id.clone(), it.last_message_id.clone()))
                 .collect(),
             extras: self.everybodys(),
+            rooms: rooms_from_ready(&chat.rooms),
             server_clock_offset_ms: self.account.server_clock_offset_ms(),
         }
     }
@@ -342,6 +348,15 @@ impl Intake {
                     },
                     WireViewerState::Other => return Ok(Vec::new()),
                 }
+            }
+            "ActivityRoomOpened" => {
+                ChatEvent::ActivityRoomOpened(WireRoomOpened::deserialize(data)?.room)
+            }
+            "ActivityRoomUpdated" => {
+                ChatEvent::ActivityRoomUpdated(ActivityRoomUpdate::deserialize(data)?)
+            }
+            "ActivityRoomClosed" => {
+                ChatEvent::ActivityRoomClosed(ActivityRoomClosed::deserialize(data)?)
             }
             // Most are the call core's.
             _ => return Ok(Vec::new()),

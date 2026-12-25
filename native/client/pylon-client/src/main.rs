@@ -14,6 +14,7 @@ mod pop_out;
 mod root;
 mod stage_hole;
 mod views;
+mod window_shell;
 
 use std::{
     fs,

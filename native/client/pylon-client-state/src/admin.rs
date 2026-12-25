@@ -1224,6 +1224,7 @@ impl ClientModel {
         self.with_messages(now, |m| m.set_known_channels(seen));
         for channel in hidden.difference(&before) {
             self.leave_channel(channel);
+            self.drop_rooms_of(channel);
         }
         self.chat
             .mark(Changed::SIDEBAR | Changed::TABS | Changed::PROFILE);

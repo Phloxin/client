@@ -6,7 +6,8 @@
 //! Invariants of [`Layout`], kept by every operation: at most two panes; every pane has tabs and an
 //! active one (an empty pane shows the home tab, the server's traffic); a tab is unpinned exactly
 //! when it is its pane's preview; no pane holds the same content twice; the group tabs lead their
-//! pane, Chat before Streams, and only leaving the call removes them.
+//! pane, Chat before Streams, and only leaving the call removes them; an activity room has one tab at
+//! most, which is pinned.
 
 mod arrange;
 mod content;

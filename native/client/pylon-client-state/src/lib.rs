@@ -4,6 +4,7 @@
 pub mod access;
 pub mod action;
 mod actions;
+pub mod activities;
 pub mod admin;
 pub mod avatars;
 pub mod call;
@@ -41,11 +42,14 @@ use pylon_chat_api::{ChatCommand, ChatEvent, Epoch};
 
 pub use jiff::tz::TimeZone;
 
+use activities::HostWindow;
+
 pub use access::PersonRights;
 pub use action::{
     Action, ChannelError, KeySource, MissedCall, OpenMenu, Page, SettingsTab, SharePickerState,
     SharePickerTab, SidebarTab, TimedNotice, UiState,
 };
+pub use activities::{Activities, ActivityAction, ActivityEffect, ActivityEvent};
 pub use admin::{Admin, AdminAction};
 pub use avatars::AvatarStore;
 pub use call::{
@@ -57,7 +61,7 @@ pub use chat_actions::{ChatAction, DeskAction, TabAction};
 pub use chat_events::{ARRIVAL_HOLD, DM_WAIT};
 pub use chat_state::{APP_TITLE, ChatState, MENTION_MATCHES_MAX, MentionMatch};
 pub use debug::{DebugAction, DebugFigures};
-pub use desktop::{DesktopRequest, FileWrite, StoredFiles, TrayState, TrayVoice};
+pub use desktop::{ActivityPlayer, DesktopRequest, FileWrite, StoredFiles, TrayState, TrayVoice};
 pub use files::FileAction;
 pub use polls::{PollAccess, PollAction, Polls};
 pub use profile::MeAction;
@@ -129,6 +133,8 @@ impl Changed {
     pub const PLAYER: Self = Self(1 << 22);
     /// The figures of the call's streams.
     pub const DEBUG: Self = Self(1 << 23);
+    /// The activity rooms, those we are in, their windows, and the videos of the chat.
+    pub const ACTIVITIES: Self = Self(1 << 24);
     pub const ALL: Self = Self(
         Self::SIGN_IN.0
             | Self::SIDEBAR.0
@@ -153,7 +159,8 @@ impl Changed {
             | Self::ROSTER.0
             | Self::ADMIN.0
             | Self::PLAYER.0
-            | Self::DEBUG.0,
+            | Self::DEBUG.0
+            | Self::ACTIVITIES.0,
     );
 
     pub const fn bits(self) -> u32 {
@@ -208,6 +215,8 @@ pub struct Outcome {
     pub desktop: Vec<DesktopRequest>,
     /// To be written, each in the place of what the file held.
     pub files: Vec<FileWrite>,
+    /// For the activities, in order, each with the session it belongs to.
+    pub activities: Vec<(Epoch, ActivityEffect)>,
     pub wake_at: Option<Instant>,
 }
 
@@ -220,6 +229,7 @@ impl Outcome {
         self.chat.extend(later.chat);
         self.desktop.extend(later.desktop);
         self.files.extend(later.files);
+        self.activities.extend(later.activities);
         self.wake_at = later.wake_at;
     }
 }
@@ -386,6 +396,8 @@ pub struct ClientModel {
     pub chat: ChatState,
     /// Polls being made, voted on and looked into.
     pub polls: Polls,
+    /// The activity rooms, and the videos that play in the chat.
+    pub activities: Activities,
     /// Roles, groups, bans, invites and what is set of channels.
     pub admin: Admin,
     /// The figures of the call's streams.
@@ -421,6 +433,7 @@ impl ClientModel {
             ui: UiState::default(),
             chat: ChatState::default(),
             polls: Polls::default(),
+            activities: Activities::default(),
             admin: Admin::default(),
             debug: DebugFigures::default(),
             next_notice_id: 1,
@@ -454,6 +467,7 @@ impl ClientModel {
         self.chat.drafts = chat::desk::DraftStore::load(stored.drafts, at);
         self.chat.bookmarks = chat::desk::Bookmarks::new(stored.bookmarks.bookmarks);
         self.chat.layouts = stored.layouts;
+        self.activities.load(stored.activity_player);
         self.finish(Changed::BOOKMARKS, Vec::new(), now)
     }
 
@@ -491,6 +505,7 @@ impl ClientModel {
             chat: gathered.chat,
             desktop: gathered.desktop,
             files: gathered.files,
+            activities: self.activities.take_effects(),
             wake_at: self.compute_wake_at(now),
         }
     }
@@ -681,6 +696,9 @@ impl ClientModel {
                     self.ui.stage_only = false;
                     changed.insert(Changed::TABS);
                 }
+                if prev.fullscreen && !window.fullscreen {
+                    self.uncover_window(HostWindow::Main);
+                }
                 if !prev.focused && window.focused {
                     self.focus_gained();
                 }
@@ -851,9 +869,20 @@ impl ClientModel {
         out
     }
 
-    /// Returns whether the display should be kept awake: in a call, window not minimised, and at
-    /// least one received remote video picture is laid out and not paused.
+    /// Returns whether the display should be kept awake: either an active call has an unpaused
+    /// received remote video picture laid out in an unminimised (or popped-out) window, or an
+    /// activity or video is fullscreen in an unminimised main window or a pop-out window.
     pub fn keeps_display_awake(&self) -> bool {
+        let main_fullscreen =
+            !self.host.window.minimised && self.activities.fullscreen(HostWindow::Main).is_some();
+        let popout_fullscreen = self
+            .activities
+            .popouts()
+            .keys()
+            .any(|&id| self.activities.fullscreen(HostWindow::Popout(id)).is_some());
+        if main_fullscreen || popout_fullscreen {
+            return true;
+        }
         if !self.in_call() || (self.host.window.minimised && !self.ui.popped_out) {
             return false;
         }
@@ -1222,6 +1251,9 @@ impl ClientModel {
         if matches!(self.ui.page, Page::Settings | Page::SignIn) {
             return false;
         }
+        if self.activity_covers_window() {
+            return false;
+        }
         self.stage_owner().is_some()
     }
 
@@ -1343,6 +1375,9 @@ impl ClientModel {
             consider(due);
         }
         if let Some(due) = self.poll_wake_at(now) {
+            consider(due);
+        }
+        if let Some(due) = self.activity_wake_at() {
             consider(due);
         }
 

@@ -15,6 +15,7 @@ use gpui::{
 use pylon_call_api::TileKey;
 use pylon_client_state::stream_view::{GRID_GAP, layout_uniform_tiles};
 use pylon_ui::motion::{Moves, Pace, SPRING, Swing, moves};
+use pylon_video_layer::TileId;
 
 use crate::stage_hole::StageHoles;
 
@@ -155,9 +156,15 @@ impl TileGlide {
     }
 
     /// `child` as the tile `key`. It fills the element it is in, or is on its way there.
-    pub(super) fn tile(&self, key: &TileKey, child: impl IntoElement) -> GlidingTile {
+    pub(super) fn tile(
+        &self,
+        key: &TileKey,
+        tile_id: Option<TileId>,
+        child: impl IntoElement,
+    ) -> GlidingTile {
         GlidingTile {
             key: key.clone(),
+            tile_id,
             child: child.into_any_element(),
             glide: self.clone(),
             grid: None,
@@ -169,12 +176,13 @@ impl TileGlide {
     pub(super) fn tile_in_grid(
         &self,
         key: &TileKey,
+        tile_id: Option<TileId>,
         (index, count): (usize, usize),
         child: impl IntoElement,
     ) -> GlidingTile {
         GlidingTile {
             grid: Some((index, count)),
-            ..self.tile(key, child)
+            ..self.tile(key, tile_id, child)
         }
     }
 
@@ -202,6 +210,7 @@ impl TileGlide {
 /// A tile, laid out in the size it is drawn in.
 pub(super) struct GlidingTile {
     key: TileKey,
+    tile_id: Option<TileId>,
     child: AnyElement,
     glide: TileGlide,
     /// Which of how many share the element it is in.
@@ -253,6 +262,9 @@ impl Element for GlidingTile {
             None => bounds,
         };
         let (at, moving) = self.glide.place(&self.key, belongs, scale);
+        if let Some(id) = self.tile_id {
+            self.glide.holes.set_gliding(id, moving);
+        }
         if moving {
             window.request_animation_frame();
         }

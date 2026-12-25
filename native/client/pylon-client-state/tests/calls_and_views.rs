@@ -17,7 +17,7 @@ use pylon_client_state::{
     PeopleSection,
 };
 
-use common::{Harness, id, remote_video, sample_directory, voice_info};
+use common::{Harness, client_info, id, remote_video, sample_directory, voice_info};
 
 #[test]
 fn pending_or_active_join_to_same_channel_is_ignored() {
@@ -189,7 +189,7 @@ fn answering_incoming_ring_joins_immediately_without_confirmation() {
 }
 
 #[test]
-fn dm_call_button_covers_all_five_states_and_offline_start() {
+fn dm_call_button_covers_all_states_and_offline_start() {
     let mut h = Harness::new();
     h.sign_in_online(id(1), "example.com");
     let mut dir = (*sample_directory()).clone();
@@ -234,6 +234,19 @@ fn dm_call_button_covers_all_five_states_and_offline_start() {
     assert_eq!(btn, CallButtonState::Leave);
     assert_eq!(btn.label(), "Leave");
     assert!(btn.enabled());
+
+    // Leaving DM 200 -> Leaving… (disabled), never "Switching call…".
+    h.event(ClientEvent::Call(CallState {
+        phase: CallPhase::Leaving { channel: id(200) },
+        ..Default::default()
+    }));
+    for target in [id(200), id(201)] {
+        let btn = h.model.dm_call_button_state(&target);
+        assert_eq!(btn, CallButtonState::Leaving);
+        assert_eq!(btn.label(), "Leaving…");
+        assert_ne!(btn.label(), "Switching call…");
+        assert!(!btn.enabled());
+    }
 
     // Natural-language helper for 1, 2, and 3 names.
     assert_eq!(in_call_text(&["Alice".into()]), "Alice is in the call");
@@ -636,8 +649,8 @@ fn people_tab_groups_in_call_groups_online_offline_and_clears_missed_call_on_sel
     }));
 
     let rows = h.model.people_rows();
-    // Order: InCall (Mia), Groups (Mia, Ana), Online (Ana), Offline (Ben).
-    assert_eq!(rows.len(), 4);
+    // Order: InCall (Mia), Groups (Mia, Ana), Online (Ana, then us), Offline (Ben).
+    assert_eq!(rows.len(), 5);
     assert_eq!(rows[0].section, PeopleSection::InCall);
     assert_eq!(rows[0].name, "Mia");
     assert!(rows[0].in_call);
@@ -650,8 +663,11 @@ fn people_tab_groups_in_call_groups_online_offline_and_clears_missed_call_on_sel
     assert_eq!(rows[2].name, "Ana");
     assert_eq!(rows[2].presence, Presence::Away);
 
-    assert_eq!(rows[3].section, PeopleSection::Offline);
-    assert_eq!(rows[3].name, "Ben");
+    assert_eq!(rows[3].section, PeopleSection::Online);
+    assert_eq!(rows[3].name, "Chris");
+
+    assert_eq!(rows[4].section, PeopleSection::Offline);
+    assert_eq!(rows[4].name, "Ben");
 
     // Selecting DM 201 clears its missed call flag.
     h.act(Action::SelectDm(id(201)));
@@ -663,6 +679,36 @@ fn people_tab_groups_in_call_groups_online_offline_and_clears_missed_call_on_sel
     let rows = h.model.people_rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, "Ben");
+}
+
+#[test]
+fn we_are_among_the_people_alone_or_not_under_the_status_we_have() {
+    let mut h = Harness::new();
+    h.sign_in_online(id(1), "example.com");
+    let everybody = (*sample_directory()).clone();
+    let mut alone = everybody.clone();
+    alone.clients.retain(|client, _| *client == id(1));
+    alone.channels.clear();
+    for dir in [alone, everybody] {
+        for (presence, section) in [
+            (Presence::Online, PeopleSection::Online),
+            (Presence::Away, PeopleSection::Online),
+            (Presence::DoNotDisturb, PeopleSection::Online),
+            (Presence::Offline, PeopleSection::Offline),
+        ] {
+            let mut dir = dir.clone();
+            dir.clients.insert(id(1), client_info("Chris", presence));
+            let clients = dir.clients.len();
+            h.event(ClientEvent::Directory(Arc::new(dir)));
+            let rows = h.model.people_rows();
+            let people = rows.iter().filter(|r| r.client_id.is_some());
+            assert_eq!(people.count(), clients);
+            let ours: Vec<_> = rows.iter().filter(|r| r.is_self).collect();
+            assert_eq!(ours.len(), 1);
+            assert_eq!(ours[0].client_id, Some(id(1)));
+            assert_eq!((ours[0].section, ours[0].presence), (section, presence));
+        }
+    }
 }
 
 #[test]

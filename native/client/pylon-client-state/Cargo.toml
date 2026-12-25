@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 pylon-call-api = { path = "../../voice/pylon-call-api" }
 pylon-chat-api = { path = "../../voice/pylon-chat-api" }
+pylon-activities-api = { path = "../../activities/pylon-activities-api" }
 pylon-markdown = { path = "../pylon-markdown" }
 pylon-emoji = { path = "../pylon-emoji" }
 serde = { version = "1", features = ["derive"] }

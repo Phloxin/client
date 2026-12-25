@@ -5,6 +5,7 @@ use std::time::Instant;
 use pylon_chat_api::{ChannelId, ChatCommand, ClientId, MessageId};
 
 use crate::action::OpenMenu;
+use crate::activities::{HostWindow, TabClose};
 use crate::call::{ConfirmAction, ConfirmDialog};
 use crate::chat::desk::{
     EditCheck, GateContext, NewFile, SendCheck, TEST_NOTE_MS, click_destination, dm_with,
@@ -256,6 +257,9 @@ impl ClientModel {
             TabAction::Open(Content::ServerTraffic) => {
                 self.act_on_tabs(TabAction::OpenTraffic, now);
             }
+            TabAction::Open(Content::Activity(room)) => {
+                self.join_room(&room);
+            }
             TabAction::Open(content) => {
                 self.uncover_panes();
                 self.open_tab(content, false);
@@ -292,6 +296,11 @@ impl ClientModel {
             TabAction::Reopen | TabAction::Shortcut(AppShortcut::ReopenTab) => {
                 self.with_layout(|layout, exists| layout.reopen(exists));
             }
+            TabAction::Shortcut(AppShortcut::CloseTab) => {
+                if let Some(tab) = self.chat.layout.active_tab().map(|tab| tab.id) {
+                    self.close_tabs(TabClose::Tab(tab));
+                }
+            }
             TabAction::Shortcut(shortcut) => {
                 self.with_layout(|layout, exists| layout.run_shortcut(shortcut, exists));
             }
@@ -299,14 +308,10 @@ impl ClientModel {
             TabAction::FocusPane(pane) => self.with_layout(|layout, _| layout.focus_pane(pane)),
             TabAction::Pin(tab) => self.with_layout(|layout, _| layout.pin(tab)),
             TabAction::Unpin(tab) => self.with_layout(|layout, _| layout.unpin(tab)),
-            TabAction::Close(tab) => self.with_layout(|layout, _| layout.close(tab)),
-            TabAction::CloseOthers(tab) => {
-                self.with_layout(|layout, _| layout.close_others(tab));
-            }
-            TabAction::CloseToRight(tab) => {
-                self.with_layout(|layout, _| layout.close_to_right(tab));
-            }
-            TabAction::ClosePane(pane) => self.with_layout(|layout, _| layout.close_pane(pane)),
+            TabAction::Close(tab) => self.close_tabs(TabClose::Tab(tab)),
+            TabAction::CloseOthers(tab) => self.close_tabs(TabClose::Others(tab)),
+            TabAction::CloseToRight(tab) => self.close_tabs(TabClose::ToRight(tab)),
+            TabAction::ClosePane(pane) => self.close_tabs(TabClose::Pane(pane)),
             TabAction::Move { tab, pane, index } => {
                 self.ui.tab_drag = None;
                 self.with_layout(|layout, _| layout.move_tab(tab, pane, index));
@@ -816,11 +821,19 @@ impl ClientModel {
         self.ui.open_menu.is_some() || self.has_dialog()
     }
 
+    /// Whether a bare press of Escape currently exits fullscreen of an activity or chat video
+    /// (with no higher-priority layer such as key capture, a menu, a dialog, or an incoming call
+    /// above it).
+    pub fn escape_leaves_activity_fullscreen(&self) -> bool {
+        escape_step(&self.open_layers()) == Some(EscapeStep::ActivityFullscreen)
+    }
+
     /// What is open, for one press of Escape.
     fn open_layers(&self) -> OpenLayers {
         let chat = &self.chat;
         let active = self.active_chat();
         OpenLayers {
+            activity_fullscreen: self.activity_covers_window(),
             key_capture: self.ui.capturing_key.is_some() || self.ui.capturing_shortcut.is_some(),
             tab_drag: self.ui.tab_drag.is_some(),
             popup: self.ui.open_menu.is_some()
@@ -849,6 +862,7 @@ impl ClientModel {
             return;
         };
         match step {
+            EscapeStep::ActivityFullscreen => self.leave_activity_fullscreen(HostWindow::Main),
             EscapeStep::KeyCapture => {
                 self.ui.capturing_key = None;
                 self.ui.capturing_shortcut = None;

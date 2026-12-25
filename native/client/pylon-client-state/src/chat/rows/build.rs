@@ -123,7 +123,7 @@ pub enum Header {
     Shown,
     /// The message continues the group above it.
     Grouped,
-    /// A row without an author: a call or an activity.
+    /// A row without an author: a call.
     Without,
 }
 
@@ -377,17 +377,16 @@ fn beginning(context: &RowContext, empty: bool) -> Row {
     }
 }
 
-/// What the server writes about calls and activities has no author to show, so it neither joins a
-/// group nor starts one.
+/// What the server writes about calls has no author to show, so it neither joins a group nor starts
+/// one. An activity's message is headed by whoever started it.
 fn is_headless(kind: MessageKind) -> bool {
-    matches!(
-        kind,
-        MessageKind::CallStarted | MessageKind::CallEnded | MessageKind::Activity
-    )
+    matches!(kind, MessageKind::CallStarted | MessageKind::CallEnded)
 }
 
 fn joins(message: &Message, above: &Message) -> bool {
     !is_headless(above.kind)
+        && message.kind != MessageKind::Activity
+        && above.kind != MessageKind::Activity
         && above.author_id == message.author_id
         && message.timestamp_ms.saturating_sub(above.timestamp_ms) < GROUP_WINDOW_MS
 }
@@ -487,7 +486,11 @@ fn activity(author: &ClientId, me: Option<&ClientId>, name: Option<&str>) -> Lin
 
 /// Only text is enlarged: a row that is a line of its own has none, except a poke's note.
 fn emoji_size(message: &Message) -> EmojiSize {
-    if is_headless(message.kind) || message.kind == MessageKind::Interactable {
+    let is_card = matches!(
+        message.kind,
+        MessageKind::Interactable | MessageKind::Activity
+    );
+    if is_card || is_headless(message.kind) {
         return EmojiSize::Normal;
     }
     match pylon_emoji::emoji_only(&message.content) {
@@ -579,6 +582,7 @@ fn fingerprint(message: &Message) -> u64 {
         other_interactable,
         reply,
         call_duration_ms,
+        activity,
         label,
         missed_call,
     } = message;
@@ -628,6 +632,9 @@ fn fingerprint(message: &Message) -> u64 {
         std::mem::discriminant(kind).hash(&mut hash);
     }
     call_duration_ms.hash(&mut hash);
+    if let Some(card) = activity {
+        format!("{card:?}").hash(&mut hash);
+    }
     label.hash(&mut hash);
     missed_call.hash(&mut hash);
     hash.finish()

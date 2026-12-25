@@ -64,6 +64,7 @@ impl ClientModel {
                 self.with_messages(now, |m| m.handle(epoch, ChatEvent::SessionOpened { me }));
                 if self.chat.messages.epoch() == Some(epoch) {
                     self.clear_admin();
+                    self.end_activities();
                     self.chat.read_idle_at = Some(now);
                     self.chat.idle.reset();
                     if self.core.settings.interface.away_for_idle {
@@ -95,9 +96,12 @@ impl ClientModel {
                 read_states,
                 channel_last_message,
                 extras,
+                rooms,
                 server_clock_offset_ms,
             } => {
                 self.set_extras(extras);
+                self.set_rooms(rooms);
+                self.ask_missing_catalogue();
                 self.chat.server_offset_ms = server_clock_offset_ms.unwrap_or(0);
                 self.chat.seed_inbox = true;
                 self.with_messages(now, |m| {
@@ -108,6 +112,7 @@ impl ClientModel {
                             read_states,
                             channel_last_message,
                             extras: Default::default(),
+                            rooms: Vec::new(),
                             server_clock_offset_ms,
                         },
                     )
@@ -165,6 +170,7 @@ impl ClientModel {
             ChatEvent::MessageCreated(message) => self.on_message(epoch, message, now),
             ChatEvent::MessageUpdated { channel, message } => {
                 self.refresh_file_lists(Some(&channel));
+                self.inline_message_edited(&channel, &message.id, &message.embeds);
                 self.with_messages(now, |m| {
                     m.handle(epoch, ChatEvent::MessageUpdated { channel, message })
                 });
@@ -175,6 +181,7 @@ impl ClientModel {
                 last_message_id,
             } => {
                 self.chat.composer.message_deleted(&channel, &message_id);
+                self.inline_message_deleted(&channel, &message_id);
                 if self.drop_replies_to(&channel, &message_id, now) {
                     self.say("The message you were replying to was deleted.", now);
                 }
@@ -325,6 +332,11 @@ impl ClientModel {
             event @ (ChatEvent::PollDone { .. }
             | ChatEvent::PollChanged { .. }
             | ChatEvent::PollMine { .. }) => self.on_poll_event(event, now),
+
+            event @ (ChatEvent::ActivitySupport(_)
+            | ChatEvent::ActivityRoomOpened(_)
+            | ChatEvent::ActivityRoomUpdated(_)
+            | ChatEvent::ActivityRoomClosed(_)) => self.on_room_event(event),
 
             // Taken above.
             ChatEvent::SessionOpened { .. }
@@ -629,6 +641,7 @@ impl ClientModel {
         self.with_messages(now, |m| m.remove_channel(id));
         self.chat.rows.forget_channel(id);
         self.drop_polls_of(id);
+        self.drop_rooms_of(id);
         let chat = &mut self.chat;
         chat.composer.channel_deleted(&mut chat.drafts, id, at);
         chat.pending.remove(id);
@@ -776,6 +789,7 @@ impl ClientModel {
         if let Some(drafts) = self.chat.drafts.set_scope(None, at) {
             self.chat.write(crate::FileWrite::Drafts(drafts));
         }
+        self.end_activities();
         self.leave_layout();
 
         if let Some(epoch) = self.chat.messages.epoch() {

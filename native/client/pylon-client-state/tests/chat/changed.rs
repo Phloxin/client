@@ -21,7 +21,7 @@ use pylon_client_state::{
 
 use crate::support::*;
 
-const NAMES: [(C, &str); 20] = [
+const NAMES: [(C, &str); 21] = [
     (C::SIGN_IN, "SIGN_IN"),
     (C::SIDEBAR, "SIDEBAR"),
     (C::DOCK, "DOCK"),
@@ -42,6 +42,7 @@ const NAMES: [(C, &str); 20] = [
     (C::BOOKMARKS, "BOOKMARKS"),
     (C::DESKTOP, "DESKTOP"),
     (C::TYPING, "TYPING"),
+    (C::ACTIVITIES, "ACTIVITIES"),
 ];
 
 pub fn names(changed: C) -> Vec<&'static str> {

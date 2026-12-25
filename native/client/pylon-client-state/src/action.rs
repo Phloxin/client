@@ -9,6 +9,7 @@ use pylon_call_api::{
 };
 use pylon_chat_api::MessageId;
 
+use crate::activities::ActivityAction;
 use crate::admin::AdminAction;
 use crate::call::ConfirmDialog;
 use crate::chat::layout::{AppShortcut, TabId};
@@ -424,8 +425,9 @@ pub enum Action {
     Servers(ServerAction),
     Desk(DeskAction),
 
-    // The server's administration, polls, and the figures of the call
+    // The server's administration, polls, activities, and the figures of the call
     Admin(AdminAction),
+    Activity(ActivityAction),
     Poll(PollAction),
     Debug(DebugAction),
 }

@@ -646,15 +646,13 @@ fn a_title_leads_to_its_page_and_a_picture_to_the_viewer(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn a_video_and_a_film_elsewhere_open_in_the_browser_and_ours_in_a_program(cx: &mut TestAppContext) {
+fn a_film_elsewhere_opens_in_the_browser_and_ours_in_a_program(cx: &mut TestAppContext) {
     let mut feed = with_links(cx);
-    let watch = "https://youtu.be/aB3_xY-9kLm";
     let film = |url: &str| Embed {
         video: media(url, Some((1280, 720))),
         ..preview("https://example.org/film")
     };
     for (embed, expected) in [
-        (preview(watch), Some(format!("open_link {watch}"))),
         (
             film("https://example.org/a.mp4"),
             Some("open_link https://example.org/a.mp4".to_owned()),

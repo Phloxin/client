@@ -461,6 +461,9 @@ pub struct ReadyChat {
     pub channels: Vec<ChannelChat>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub clients: Vec<ClientProfile>,
+    /// The open activity rooms, as sent. Null from a server that has none.
+    #[serde(default)]
+    pub rooms: Value,
 }
 
 /// `ClientKicked` dispatch payload.
@@ -493,6 +496,9 @@ pub struct ServerInfo {
     /// The server's limits by name, as it sent them.
     #[serde(default)]
     pub limits: Option<Value>,
+    /// The versions the server speaks of each protocol, by the protocol's name, as it sent them.
+    #[serde(default)]
+    pub protocols: Option<Value>,
 }
 
 /// A live screen-share stream entry in `Ready.streams`.
@@ -976,7 +982,9 @@ mod tests {
             ],
             "streams": [],
             "rings": [],
-            "rooms": []
+            "rooms": [
+                { "id": "r1", "channel_id": "10", "activity_id": "chess", "creator": "1", "clients": [], "opened_at": 1_800_000_000_000u64 }
+            ]
         });
         let ready: Ready = serde_json::from_value(data.clone()).unwrap();
         let away = &ready.presences[0];
@@ -1009,6 +1017,7 @@ mod tests {
         assert_eq!(chat.channels[1].last_message_id, None);
         assert_eq!(chat.channels[1].channel_icon, "");
         assert_eq!(chat.clients[0].about.as_deref(), Some("hi"));
+        assert_eq!(chat.rooms[0]["id"], "r1");
         assert_eq!(chat.clients[1].about, None);
     }
 
@@ -1023,15 +1032,18 @@ mod tests {
         assert_eq!(chat, ReadyChat::default());
         let bare: ServerInfo = serde_json::from_value(json!({ "name": "Home" })).unwrap();
         assert_eq!((bare.registration, bare.limits), (None, None));
+        assert_eq!(bare.protocols, None);
         let whole: ServerInfo = serde_json::from_value(json!({
             "name": "Home",
             "version": "1.2.3",
             "registration": "invite",
-            "limits": { "attachment_bytes": 524_288_000 }
+            "limits": { "attachment_bytes": 524_288_000 },
+            "protocols": { "api": [1], "activities": [1] }
         }))
         .unwrap();
         assert_eq!(whole.registration.as_deref(), Some("invite"));
         assert_eq!(whole.limits.unwrap()["attachment_bytes"], 524_288_000);
+        assert_eq!(whole.protocols.unwrap()["activities"], json!([1]));
     }
 
     #[test]

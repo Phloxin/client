@@ -1427,6 +1427,7 @@ anything on the machine they run on.
 | `test-silence` | `Test silence` | an input: digital silence |
 | `test-slow-tone` | `Test slow tone` | an input: the tone of `test-tone`, which opens only 2.5 s after it is asked, as a device that keeps the OS busy |
 | `test-output` | `Test output` | an output, the default: takes what is played every 10 ms, as a device does, and throws it away |
+| `test-slow-output` | (not listed) | an output as `test-output`, which opens only 800 ms after it is asked, as a device that keeps the OS busy; it is in no device list and is opened by name |
 
 Each runs on a thread of its own, paced by the clock in 10 ms periods, and opens and is told as
 a device of the OS's is (`mic_device`, `speaker_device`). `devices` is answered with these lists

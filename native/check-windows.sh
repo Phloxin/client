@@ -47,13 +47,13 @@ cd "$ROOT" || exit 2
 # shellcheck source=native/check-select.sh
 source "$NATIVE/check-select.sh" || exit $?
 
-if [ "$((SEL_VOICE + SEL_ENGINE + SEL_CORE + SEL_CLIENT + SEL_FMT + SEL_FMT_CLIENT))" -eq 0 ]; then
+if [ "$((SEL_VOICE + SEL_ENGINE + SEL_CORE + SEL_CLIENT + SEL_ACTIVITIES + SEL_FMT + SEL_FMT_CLIENT + SEL_FMT_ACTIVITIES + SEL_WEB + SEL_FMT_WEB))" -eq 0 ]; then
   echo "nothing changed against $BASE in native paths: nothing to run on Windows"
   exit 0
 fi
 
 if [ "$PLAN" = 1 ]; then
-  echo "would run on Windows (base $BASE, $MODE): fmt=$SEL_FMT fmt:client=$SEL_FMT_CLIENT clippy+test voice=$SEL_VOICE media-engine=$SEL_ENGINE audio-capture-core=$SEL_CORE client=$SEL_CLIENT"
+  echo "would run on Windows (base $BASE, $MODE): fmt=$SEL_FMT fmt:client=$SEL_FMT_CLIENT fmt:activities=$SEL_FMT_ACTIVITIES fmt:web=$SEL_FMT_WEB clippy+test voice=$SEL_VOICE media-engine=$SEL_ENGINE audio-capture-core=$SEL_CORE client=$SEL_CLIENT activities=$SEL_ACTIVITIES (with js:activities) web=$SEL_WEB (with the engine)"
   exit 0
 fi
 
@@ -63,10 +63,14 @@ else
   TOKENS=()
   [ "$SEL_FMT" = 1 ] && TOKENS+=(fmt:voice)
   [ "$SEL_FMT_CLIENT" = 1 ] && TOKENS+=(fmt:client)
+  [ "$SEL_FMT_ACTIVITIES" = 1 ] && TOKENS+=(fmt:activities)
+  [ "$SEL_FMT_WEB" = 1 ] && TOKENS+=(fmt:web)
   [ "$SEL_VOICE" = 1 ] && TOKENS+=(voice)
   [ "$SEL_ENGINE" = 1 ] && TOKENS+=(media-engine)
   [ "$SEL_CORE" = 1 ] && TOKENS+=(audio-capture-core)
   [ "$SEL_CLIENT" = 1 ] && TOKENS+=(client)
+  [ "$SEL_ACTIVITIES" = 1 ] && TOKENS+=(activities)
+  [ "$SEL_WEB" = 1 ] && TOKENS+=(web)
   SELECT_ARG=$(IFS=,; echo "${TOKENS[*]}")
 fi
 
@@ -82,9 +86,11 @@ echo "laptop: $(tr -d '\r\n' < "$TMP/host")"
 # that would confuse the laptop's copy, hence the exclusion. Dereference (-h) turns in-tree
 # file symlinks (e.g. gpui's README.md / LICENSE-APACHE) into regular files on Windows while
 # skipping editor/agent metadata (.claude).
-tar -czhf "$TMP/native-src.tgz" -C "$ROOT" --exclude=.git --exclude=.claude --exclude=target --exclude-vcs-ignores \
-  native/media-engine native/voice native/audio-capture-core native/client pylon-e2ee \
-  src/renderer/src/assets/soundpacks/tts resources/tray || fail "packing the sources failed"
+tar -czhf "$TMP/native-src.tgz" -C "$ROOT" --exclude=.git --exclude=.claude --exclude=target --exclude=native/web/cef --exclude-vcs-ignores \
+  native/media-engine native/voice native/audio-capture-core native/client native/activities native/web pylon-e2ee \
+  src/renderer/src/assets/soundpacks/tts src/renderer/src/assets/soundpacks/default \
+  src/renderer/src/activities/ui src/renderer/src/lib/activities src/renderer/src/styles \
+  resources/tray build || fail "packing the sources failed"
 echo "packed $(du -h "$TMP/native-src.tgz" | cut -f1) of sources"
 
 for f in "$TMP/native-src.tgz" "$NATIVE/check.ps1" "$NATIVE/check-slow-tests.txt" "$NATIVE/check-known-warnings.txt"; do

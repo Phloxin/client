@@ -269,6 +269,7 @@ fn a_page_read_before_a_change_does_not_undo_it() {
         read_states: Default::default(),
         channel_last_message: Default::default(),
         extras: Default::default(),
+        rooms: Vec::new(),
         server_clock_offset_ms: None,
     });
     let stale = poll_message(GENERAL, 10, MIA, voted(7, &[], [2, 0]));

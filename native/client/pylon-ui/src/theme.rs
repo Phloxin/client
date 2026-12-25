@@ -84,6 +84,23 @@ pub fn see_through() -> bool {
     look().opacity.is_some()
 }
 
+/// Relative luminance of an sRGB colour per WCAG 2.1.
+fn relative_luminance(color: Rgba) -> f32 {
+    let channel = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+}
+
+/// Whether the current theme draws on a light canvas.
+pub fn is_light() -> bool {
+    relative_luminance(canvas()) > 0.5
+}
+
 fn now() -> &'static Palette {
     look().theme.palette()
 }

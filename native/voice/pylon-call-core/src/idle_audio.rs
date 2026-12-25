@@ -3,7 +3,8 @@
 //
 // One `VoiceAudio` without a microphone is there all the time. It follows the device lists and
 // opens the output only for a cue, and closes it `LINGER` after the last one has played, so that a
-// client nobody is calling holds no device. The meter and the test open a second one with the
+// client nobody is calling holds no device. The same goes for the sources that are not a call's: it
+// is open while one runs, and for what one that has stopped left to be played. The meter and the test open a second one with the
 // microphone, for as long as either is on; the test plays the processed microphone through it.
 //
 // All of it is on a thread of its own, so nothing here keeps its caller waiting while a device
@@ -99,15 +100,19 @@ impl IdleAudio {
         let (events, told) = unbounded_channel();
         let (commands, asked) = channel();
         let (ended, done) = oneshot::channel();
-        let mut idle = Idle::new(devices, audio.clone(), clips, events, program, &commands)?;
+        // The thread first, and then what it runs: one that cannot be had would keep the tap.
+        let (hand, handed) = channel::<Idle>();
         std::thread::Builder::new()
             .name("pylon idle audio".into())
             .spawn(move || {
+                let Ok(mut idle) = handed.recv() else { return };
                 run(&mut idle, &asked);
                 let tap = idle.stop_and_take_program();
                 let _ = ended.send(tap);
             })
             .map_err(|error| format!("no thread for the audio outside a call: {error}"))?;
+        let idle = Idle::new(devices, audio.clone(), clips, events, program, &commands)?;
+        let _ = hand.send(idle);
         Ok((IdleAudio { commands, done }, told))
     }
 
@@ -182,7 +187,7 @@ struct Idle {
     test: bool,
     /// When the cues' or program's output is closed.
     close_at: Option<Instant>,
-    /// Signal handle for observing whether the file player wants the output open.
+    /// Signal handle for observing whether any program source wants the output open.
     program: Option<ProgramSignal>,
     program_running: bool,
 }
@@ -231,13 +236,18 @@ impl Idle {
     }
 
     fn follow_program(&mut self, now: Instant) {
-        let running = self.program.as_ref().is_some_and(ProgramSignal::is_running);
-        if running == self.program_running {
+        let Some(program) = &self.program else { return };
+        let running = program.is_running();
+        // Started and stopped again before this was looked at: played like a cue, now or not at all.
+        let unfinished = !running && program.is_unfinished();
+        if running == self.program_running && !unfinished {
             return;
         }
         self.program_running = running;
-        if running {
+        if running || unfinished {
             self.base.audio.open_output();
+        }
+        if running {
             self.close_at = None;
         } else {
             self.close_at = self.close_at.max(Some(now + LINGER));
@@ -415,7 +425,9 @@ fn notice(event: AudioEvent) -> Option<DeviceNotice> {
 
 #[cfg(test)]
 mod tests {
-    use pylon_voice_audio::{DeviceState, TEST_OUTPUT, TEST_SILENCE, TEST_TONE, Way};
+    use pylon_voice_audio::{
+        DeviceState, TEST_OUTPUT, TEST_SILENCE, TEST_SLOW_OUTPUT, TEST_TONE, Way,
+    };
 
     use super::*;
 
@@ -488,6 +500,27 @@ mod tests {
         assert!(soon(|| idle.base.audio.output_open()));
         // None of this had a use for the microphone.
         assert!(idle.mic.is_none());
+    }
+
+    #[test]
+    fn the_card_sounds_of_an_activity_are_taken_by_the_output_and_played_out() {
+        let (mut idle, _told) = idle();
+        let clips = [
+            Cue::ActivityCardDeal,
+            Cue::ActivityCardSlide,
+            Cue::ActivityCardShuffle,
+            Cue::ActivityCardPlace,
+        ]
+        .map(|cue| {
+            idle.on(Command::Cue(cue, 0.5), Instant::now());
+            idle.clips.get(cue)
+        });
+        // This one, the set's, and the output's until it has been played.
+        assert!(clips.iter().all(|clip| Arc::strong_count(clip) == 3));
+        assert!(soon(|| idle.base.audio.output_open()));
+        assert!(soon(|| clips
+            .iter()
+            .all(|clip| Arc::strong_count(clip) == 2)));
     }
 
     #[test]
@@ -732,5 +765,146 @@ mod tests {
         idle.tick(close_at);
         assert!(!idle.base.audio.output_open());
         assert!(idle.stop_and_take_program().is_some());
+    }
+
+    #[test]
+    fn the_output_is_held_while_any_source_runs_and_let_go_of_5_s_after_the_last_one_stops() {
+        let (first, tap) = pylon_voice_audio::program();
+        let sources = tap.sources();
+        let (events, _told) = unbounded_channel();
+        let (commands, asked) = channel();
+        let mut program = Some(tap);
+        let mut idle = Idle::new(
+            Devices::Test,
+            AudioSettings::default(),
+            CueClips::load().unwrap(),
+            events,
+            &mut program,
+            &commands,
+        )
+        .unwrap();
+        // What the sources' starts and stops ask for, at `now`.
+        let follow = |idle: &mut Idle, now: Instant| {
+            let mut told = 0;
+            while let Ok(command) = asked.try_recv() {
+                idle.on(command, now);
+                told += 1;
+            }
+            idle.tick(now);
+            told
+        };
+        let start = Instant::now();
+        assert!(!idle.base.audio.output_open());
+
+        // One added after the audio started opens it as the first would.
+        let second = sources.add().unwrap();
+        second.set_running(true);
+        assert_eq!(follow(&mut idle, start), 1);
+        assert!(soon(|| idle.base.audio.output_open()));
+        first.set_running(true);
+        follow(&mut idle, start);
+
+        // The one that opened it goes, running as it is; the other holds it for as long as it runs.
+        drop(second);
+        assert_eq!(follow(&mut idle, start), 1);
+        assert_eq!(idle.due(start), None);
+        idle.tick(start + Duration::from_secs(600));
+        assert!(idle.base.audio.output_open());
+
+        let last = start + Duration::from_secs(600);
+        first.set_running(false);
+        follow(&mut idle, last);
+        assert_eq!(idle.due(last), Some(last + LINGER));
+        // One that starts within that time keeps it open.
+        let third = sources.add().unwrap();
+        third.set_running(true);
+        follow(&mut idle, last + LINGER - MS);
+        idle.tick(last + 2 * LINGER);
+        assert!(idle.base.audio.output_open());
+        let last = last + 2 * LINGER;
+        drop(third);
+        follow(&mut idle, last);
+        idle.tick(last + LINGER - MS);
+        assert!(idle.base.audio.output_open());
+        idle.tick(last + LINGER);
+        assert!(!idle.base.audio.output_open());
+        assert!(idle.stop_and_take_program().is_some());
+    }
+
+    /// Idle audio nobody runs, with `tap`, on the output `device`.
+    fn idle_with(tap: ProgramTap, device: &str) -> (Idle, Receiver<Command>) {
+        let (events, _told) = unbounded_channel();
+        let (commands, asked) = channel();
+        let settings = AudioSettings {
+            output_device: device.into(),
+            ..AudioSettings::default()
+        };
+        let clips = CueClips::load().unwrap();
+        let mut program = Some(tap);
+        let idle = Idle::new(
+            Devices::Test,
+            settings,
+            clips,
+            events,
+            &mut program,
+            &commands,
+        )
+        .unwrap();
+        (idle, asked)
+    }
+
+    #[tokio::test]
+    async fn stopped_while_the_os_still_opens_its_output_it_hands_the_tap_back() {
+        let (feed, tap) = pylon_voice_audio::program();
+        feed.set_running(true);
+        let settings = AudioSettings {
+            output_device: TEST_SLOW_OUTPUT.into(),
+            ..AudioSettings::default()
+        };
+        let clips = CueClips::load().unwrap();
+        let mut program = Some(tap);
+        let (idle, _told) =
+            IdleAudio::start_on_with_program(Devices::Test, &settings, clips, &mut program)
+                .unwrap();
+        tokio::time::sleep(100 * MS).await;
+        let tap = idle.stop().await;
+        assert!(tap.is_some_and(|tap| tap.is_running()));
+        assert_eq!(feed.heard(), 0, "the output had opened");
+    }
+
+    #[test]
+    fn a_sound_that_started_and_stopped_before_anybody_looked_is_played_then() {
+        for device in [TEST_OUTPUT, TEST_SLOW_OUTPUT] {
+            let (mut feed, tap) = pylon_voice_audio::program();
+            let (mut idle, asked) = idle_with(tap, device);
+            feed.set_running(true);
+            feed.push(&[0.25; 2 * 960]);
+            feed.set_running(false);
+            let start = Instant::now();
+            while let Ok(command) = asked.try_recv() {
+                idle.on(command, start);
+            }
+            // As after a cue: the output opens for it, and closes 5 s later.
+            assert_eq!(idle.due(start), Some(start + LINGER));
+            assert!(soon(|| feed.heard() == 960), "{device}");
+            idle.tick(start + LINGER);
+            assert!(!idle.base.audio.output_open());
+        }
+    }
+
+    #[test]
+    fn a_sound_that_stopped_as_the_tap_was_on_its_way_here_is_played_out() {
+        let (mut feed, tap) = pylon_voice_audio::program();
+        feed.set_running(true);
+        feed.push(&[0.25; 2 * 960]);
+        feed.set_running(false);
+        let (idle, _asked) = idle_with(tap, TEST_OUTPUT);
+        assert!(idle.close_at.is_some());
+        assert!(soon(|| feed.heard() == 960));
+        // One that never ran asks for nothing: its feeder has yet to say when it is heard.
+        let (mut feed, tap) = pylon_voice_audio::program();
+        feed.push(&[0.25; 2 * 960]);
+        let (idle, _asked) = idle_with(tap, TEST_OUTPUT);
+        assert!(idle.close_at.is_none() && !idle.base.audio.opening());
     }
 }

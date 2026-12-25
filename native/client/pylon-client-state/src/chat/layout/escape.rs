@@ -16,6 +16,8 @@ pub struct OpenLayers {
     pub dialog: bool,
     /// The incoming-call overlay is showing.
     pub incoming_call: bool,
+    /// An activity or a video of the chat fills the fullscreen window. The stage then does not.
+    pub activity_fullscreen: bool,
     /// The stage's own fullscreen: the window fullscreen and the stage alone in it.
     pub stage_only: bool,
     /// The stage alone in the window without fullscreen.
@@ -44,6 +46,7 @@ pub enum EscapeStep {
     Dialog,
     /// Hide the overlay; nothing is declined.
     IncomingCall,
+    ActivityFullscreen,
     StageOnly,
     Theatre,
     Settings,
@@ -63,6 +66,7 @@ pub fn escape_step(open: &OpenLayers) -> Option<EscapeStep> {
         (open.popup, EscapeStep::Popup),
         (open.dialog, EscapeStep::Dialog),
         (open.incoming_call, EscapeStep::IncomingCall),
+        (open.activity_fullscreen, EscapeStep::ActivityFullscreen),
         (open.stage_only, EscapeStep::StageOnly),
         (open.theatre, EscapeStep::Theatre),
         (open.settings, EscapeStep::Settings),

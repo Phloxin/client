@@ -3,6 +3,7 @@
 
 use pylon_call_api::Secret;
 use pylon_chat_api::{Bookmark, NotificationSpec};
+use serde::{Deserialize, Serialize};
 
 use crate::chat::desk::{AttentionEffect, BookmarkFile, DesktopEffect, DraftFile, NotifyEffect};
 use crate::chat::layout::SavedLayouts;
@@ -84,6 +85,35 @@ impl From<DesktopEffect> for DesktopRequest {
     }
 }
 
+/// What was last chosen in the players of videos, for the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivityPlayer {
+    /// 0 to 100
+    pub volume: u8,
+    pub muted: bool,
+    pub subtitles: bool,
+}
+
+impl Default for ActivityPlayer {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            muted: false,
+            subtitles: false,
+        }
+    }
+}
+
+impl ActivityPlayer {
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            volume: self.volume.min(100),
+            ..self
+        }
+    }
+}
+
 /// A file to write in the data folder, whole. The program turns it into JSON.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileWrite {
@@ -91,6 +121,7 @@ pub enum FileWrite {
     Bookmarks(BookmarkFile),
     /// Every server's tabs.
     TabLayouts(SavedLayouts),
+    ActivityPlayer(ActivityPlayer),
 }
 
 impl FileWrite {
@@ -99,6 +130,7 @@ impl FileWrite {
             Self::Drafts(_) => "drafts.json",
             Self::Bookmarks(_) => "bookmarks.json",
             Self::TabLayouts(_) => "tab-layout.json",
+            Self::ActivityPlayer(_) => "activity-player.json",
         }
     }
 }
@@ -110,4 +142,5 @@ pub struct StoredFiles {
     pub drafts: DraftFile,
     pub bookmarks: BookmarkFile,
     pub layouts: SavedLayouts,
+    pub activity_player: ActivityPlayer,
 }

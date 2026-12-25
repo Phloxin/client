@@ -1,0 +1,8 @@
+# Activities (the games and shared rooms of a channel): the types, the traits and the pure rules
+# (`pylon-activities-api`), and the room sessions over WebTransport (`pylon-activities-core`). Own
+# workspace and lock, apart from the voice crates': what the sessions depend on (QUIC, an async
+# runtime) stays out of theirs. Builds in the client's dev shell:
+#   nix develop ~/dev/pylon/client -c cargo build
+[workspace]
+resolver = "3"
+members = ["pylon-activities-api", "pylon-activities-bundles", "pylon-activities-core"]

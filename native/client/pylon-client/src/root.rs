@@ -2,7 +2,7 @@
 //
 // The header strip, the rail with the dock, and the canvas: the panes while connected, the settings
 // over them, the idle picture while not. The stage's own fullscreen puts the video stage alone in
-// the window. Over all of it lie the menus, viewers and dialogs, in the order of their priorities.
+// the window, and an activity or a video of the chat fills it the same way. Over all of it lie the menus, viewers and dialogs, in the order of their priorities.
 //
 // Owns every top-level view entity (each subscribed to its own `Changed` bits), calls
 // `VideoLayerHandle::commit_deferred` via `cx.defer` on every frame, reconciles window fullscreen /
@@ -15,12 +15,13 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, KeyUpEvent,
-    Keystroke, Window, canvas, deferred, div, prelude::*, px,
+    AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    KeyUpEvent, Keystroke, Window, canvas, deferred, div, prelude::*, px,
 };
 use pylon_call_api::{KeyCombo, KeyName, SidebarSide};
 use pylon_client_state::{
     Action, Changed, ChatAction, OpenMenu, Page, TabAction, WindowHost,
+    activities::{FullscreenTarget, HostWindow},
     chat::layout::{Focus, StageOwner},
 };
 use pylon_global_keys::Modifiers as KeyModifiers;
@@ -33,6 +34,7 @@ use pylon_ui::{
 use crate::{
     app::{ClientApp, ControlCommand, ModelChanged},
     views::{
+        activity_view::ActivityView,
         add_channel::ChannelDialogView,
         bell_inbox::{BellInboxView, HeaderButtons},
         bookmarks::{BookmarksView, IdleCanvasView},
@@ -51,6 +53,7 @@ use crate::{
         },
         notices::{BannerView, NoticesView},
         pane_layout::PaneLayoutView,
+        player::PlayerView,
         reconnecting::ReconnectingView,
         reset_code::ResetCodeView,
         roles_popup::RolesPopupView,
@@ -64,6 +67,7 @@ use crate::{
         tile_menu::TileMenuView,
         viewers::ViewersView,
     },
+    window_shell::{Follow, FollowsFullscreen},
 };
 
 /// Frame count and timing metrics accumulated by `RootView` for `--stats-file`. A frame's time is
@@ -108,11 +112,15 @@ pub struct RootView {
     /// Mounted by the panes where the model says, or here alone in the window.
     stage: Entity<StageMount>,
     overlays: Overlays,
+    /// The activity or the video that fills the window, with what it is.
+    cover: Option<(FullscreenTarget, AnyView)>,
+    fullscreen: FollowsFullscreen,
 }
 
 /// What lies over the panes. Each draws nothing while it is closed.
 struct Overlays {
     notices: Entity<NoticesView>,
+    notices_below_tabs: Entity<NoticesView>,
     member_menu: Entity<MemberMenuView>,
     connection: Entity<ConnectionPopoverView>,
     tile_menu: Entity<TileMenuView>,
@@ -151,6 +159,7 @@ impl Overlays {
         let view = || view_app.clone();
         Self {
             notices: cx.new(|cx| NoticesView::new(app.clone(), cx)),
+            notices_below_tabs: cx.new(|cx| NoticesView::below_tabs(app.clone(), cx)),
             member_menu: cx.new(|cx| MemberMenuView::new(app.clone(), cx)),
             connection: cx.new(|cx| ConnectionPopoverView::new(app.clone(), cx)),
             tile_menu: cx.new(|cx| TileMenuView::new(app.clone(), cx)),
@@ -181,9 +190,14 @@ impl Overlays {
 
     /// All of them over the panes. While the stage is popped out, its tile menu renders in the
     /// pop-out window instead of duplicating here.
-    fn over_panes(&self, popped_out: bool) -> Vec<AnyElement> {
+    fn over_panes(&self, popped_out: bool, below_tabs: bool) -> Vec<AnyElement> {
+        let notices = if below_tabs {
+            self.notices_below_tabs.clone()
+        } else {
+            self.notices.clone()
+        };
         let mut out = vec![
-            self.notices.clone().into_any_element(),
+            notices.into_any_element(),
             self.member_menu.clone().into_any_element(),
             self.connection.clone().into_any_element(),
         ];
@@ -270,37 +284,26 @@ impl RootView {
         .detach();
 
         // Observe OS window visibility (minimised), activation (focused), and bounds (fullscreen).
-        let app_vis = app.clone();
+        let weak_vis = cx.weak_entity();
         window
             .observe_window_visibility(move |visibility, window, cx| {
-                let host = WindowHost {
-                    minimised: !visibility.is_visible(),
-                    fullscreen: window.is_fullscreen(),
-                    focused: window.is_window_active(),
-                };
-                app_vis.update(cx, |app, cx| app.update_window_state(host, cx));
+                let _ = weak_vis.update(cx, |this, cx| {
+                    let hidden = !visibility.is_visible();
+                    this.sync_window_state(hidden, window, cx);
+                    if !hidden {
+                        cx.notify();
+                    }
+                });
             })
             .detach();
 
-        let app_act = app.clone();
-        cx.observe_window_activation(window, move |_this, window, cx| {
-            let host = WindowHost {
-                minimised: !window.is_visible(),
-                fullscreen: window.is_fullscreen(),
-                focused: window.is_window_active(),
-            };
-            app_act.update(cx, |app, cx| app.update_window_state(host, cx));
+        cx.observe_window_activation(window, move |this, window, cx| {
+            this.sync_window_state(!window.is_visible(), window, cx);
         })
         .detach();
 
-        let app_bounds = app.clone();
-        cx.observe_window_bounds(window, move |_this, window, cx| {
-            let host = WindowHost {
-                minimised: !window.is_visible(),
-                fullscreen: window.is_fullscreen(),
-                focused: window.is_window_active(),
-            };
-            app_bounds.update(cx, |app, cx| app.update_window_state(host, cx));
+        cx.observe_window_bounds(window, move |this, window, cx| {
+            this.sync_window_state(!window.is_visible(), window, cx);
         })
         .detach();
 
@@ -335,6 +338,8 @@ impl RootView {
             settings: cx.new(|cx| SettingsView::new(app.clone(), cx)),
             stage,
             overlays: Overlays::new(&app, buttons, window, cx),
+            cover: None,
+            fullscreen: FollowsFullscreen::with_initial(initial_host.fullscreen),
             app,
             focus_handle,
             stats,
@@ -412,21 +417,6 @@ impl RootView {
             return;
         }
 
-        // The tabs' shortcuts: the model says which one a press is, given what is typed into.
-        let focus = keyboard_focus(window);
-        let combo = keystroke_to_combo(&event.keystroke);
-        let shortcut = self
-            .app
-            .read(cx)
-            .model()
-            .app_shortcut(combo.as_ref(), focus);
-        if let Some(shortcut) = shortcut {
-            cx.stop_propagation();
-            self.app.update(cx, |app, cx| {
-                app.act(Action::Tabs(TabAction::Shortcut(shortcut)), cx);
-            });
-            return;
-        }
         let searches = key_str == "f" && mods.control;
         if searches && !mods.alt && !mods.shift && !mods.platform && !self.is_covered(cx) {
             cx.stop_propagation();
@@ -444,49 +434,128 @@ impl RootView {
             } else {
                 window.focus_next(cx);
             }
-            return;
-        }
-
-        // Skip focused-window shortcut matching while typing in a text field or inside a modal.
-        let modal_active = {
-            let m = self.app.read(cx).model();
-            m.ui.confirm.is_some()
-                || m.ui.share_picker.is_some()
-                || matches!(m.ui.open_menu, Some(OpenMenu::StreamSettings))
-                || m.chat.server_dialog.is_some()
-                || m.chat.ask_password.is_some()
-                || m.chat.file_edit.is_some()
-                || m.admin.roles_popup.is_some()
-                || m.admin.channel_dialog.is_some()
-                || m.admin.reset_code.is_some()
-        };
-        if focus.is_typing() || modal_active || self.overlays.crop.read(cx).is_open() {
-            return;
-        }
-
-        if let Some((key_name, key_mods)) = keystroke_to_key_input(&event.keystroke) {
-            self.app.update(cx, |app, cx| {
-                app.handle_focused_key_down(key_name, key_mods, event.is_held, cx);
-            });
         }
     }
 
-    /// F11 is the window's whatever has the focus, the stage and a dialog included.
+    /// Window-owned keys intercepted in capture phase so a focused surface that consumes normal
+    /// input cannot block fullscreen exit, tab shortcuts, or voice keybinds.
     fn on_key_capture(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.app.update(cx, |app, _| app.input_seen());
+        if self.is_capturing(cx) {
+            return;
+        }
         let key = &event.keystroke;
-        if key.key == "f11" && !key.modifiers.modified() && !self.is_capturing(cx) {
+        let no_mods = !key.modifiers.modified();
+        let key_str = key.key.as_str();
+
+        if key_str == "f11" && no_mods {
             cx.stop_propagation();
             if !event.is_held {
                 self.app
                     .update(cx, |app, cx| app.act(Action::ToggleWindowFullscreen, cx));
             }
+            return;
         }
+
+        let crop_open = self.overlays.crop.read(cx).is_open();
+
+        if key_str == "escape"
+            && no_mods
+            && !crop_open
+            && self
+                .app
+                .read(cx)
+                .model()
+                .escape_leaves_activity_fullscreen()
+        {
+            cx.stop_propagation();
+            self.app.update(cx, |app, cx| app.act(Action::Escape, cx));
+            return;
+        }
+
+        let focus = keyboard_focus(window);
+        let combo = keystroke_to_combo(key);
+        if !crop_open
+            && let Some(shortcut) = self
+                .app
+                .read(cx)
+                .model()
+                .app_shortcut(combo.as_ref(), focus)
+        {
+            cx.stop_propagation();
+            self.app.update(cx, |app, cx| {
+                app.act(Action::Tabs(TabAction::Shortcut(shortcut)), cx);
+            });
+            return;
+        }
+
+        if !focus.is_typing()
+            && !self.is_modal_active(cx)
+            && !crop_open
+            && let Some((key_name, key_mods)) = keystroke_to_key_input(key)
+        {
+            let matched = self.app.update(cx, |app, cx| {
+                app.handle_focused_key_down(key_name, key_mods, event.is_held, cx)
+            });
+            if matched {
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn is_modal_active(&self, cx: &App) -> bool {
+        let m = self.app.read(cx).model();
+        m.ui.confirm.is_some()
+            || m.ui.share_picker.is_some()
+            || matches!(m.ui.open_menu, Some(OpenMenu::StreamSettings))
+            || m.chat.server_dialog.is_some()
+            || m.chat.ask_password.is_some()
+            || m.chat.file_edit.is_some()
+            || m.admin.roles_popup.is_some()
+            || m.admin.channel_dialog.is_some()
+            || m.admin.reset_code.is_some()
+    }
+
+    /// Reconciles model-requested fullscreen transitions with the OS window and returns the
+    /// fullscreen state that should be reported to `HostChange::Window`.
+    ///
+    /// While a model-initiated toggle is in flight, a stale OS bounds notification for the
+    /// previous toggle must not overwrite `want_fullscreen`.
+    fn reconcile_fullscreen(&mut self, window: &mut Window, cx: &App) -> bool {
+        let (wanted, host_fullscreen) = {
+            let m = self.app.read(cx).model();
+            (m.wants_fullscreen(), m.host.window.fullscreen)
+        };
+        let is = window.is_fullscreen();
+        match self.fullscreen.step(wanted, is, Instant::now()) {
+            Follow::Toggle => {
+                window.toggle_fullscreen();
+                host_fullscreen
+            }
+            Follow::Tell(on) => on,
+            Follow::Nothing if is == wanted => is,
+            Follow::Nothing => host_fullscreen,
+        }
+    }
+
+    fn sync_window_state(&mut self, minimised: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let fullscreen = self.reconcile_fullscreen(window, cx);
+        let host = WindowHost {
+            minimised,
+            fullscreen,
+            focused: window.is_window_active(),
+        };
+        self.app.update(cx, |app, cx| {
+            if minimised {
+                app.web_window_hidden(window.window_handle());
+            }
+            app.update_window_state(host, cx);
+        });
     }
 
     /// Whether a dialog or a menu lies over the panes.
@@ -505,6 +574,28 @@ impl RootView {
             self.app
                 .update(cx, |app, cx| app.handle_focused_key_up(&key_name, cx));
         }
+    }
+
+    /// What fills the window beside the stage, if anything does.
+    fn cover(&mut self, cx: &mut Context<Self>) -> Option<AnyView> {
+        let m = self.app.read(cx).model();
+        let target = m.activities.fullscreen(HostWindow::Main);
+        let target = target.filter(|_| m.ui.page == Page::Stage).cloned();
+        if self.cover.as_ref().map(|(is, _)| is) != target.as_ref() {
+            let app = ViewApp::live(self.app.clone());
+            self.cover = target.map(|target| {
+                let host = HostWindow::Main;
+                let view = match &target {
+                    FullscreenTarget::Activity(room) => {
+                        let room = room.clone();
+                        cx.new(|cx| ActivityView::new(app, room, host, cx)).into()
+                    }
+                    _ => cx.new(|cx| PlayerView::new(app, host, cx)).into(),
+                };
+                (target, view)
+            });
+        }
+        self.cover.as_ref().map(|(_, view)| view.clone())
     }
 
     /// The rail and the canvas under the header, and everything over them.
@@ -657,7 +748,7 @@ impl RootView {
             // another.
             .when(!has_stage && !see_through, |el| el.bg(theme::background()))
             .child(shell_frame)
-            .children(self.overlays.over_panes(popped_out))
+            .children(self.overlays.over_panes(popped_out, true))
             .into_any_element()
     }
 }
@@ -685,7 +776,7 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
 
-        let (layer, stage_alone, popped_out, titled, wants_fullscreen, leaving) = {
+        let (layer, stage_alone, popped_out, titled, host_fullscreen, leaving) = {
             let app = self.app.read(cx);
             let m = app.model();
             (
@@ -694,17 +785,29 @@ impl Render for RootView {
                 m.stage_owner() == Some(StageOwner::PoppedOut),
                 // In theatre mode the window is still a window, held by its title.
                 !m.ui.stage_only,
-                m.wants_fullscreen(),
+                m.host.window.fullscreen,
                 app.is_leaving_to_quit(),
             )
         };
 
-        self.app.update(cx, |app, cx| app.begin_frame(window, cx));
+        self.app.update(cx, |app, cx| {
+            app.begin_frame(window, cx);
+            app.drain_web_dropped_images(window);
+            app.begin_web_window_frame(window.window_handle());
+        });
         media::drain_dropped_images(window, cx);
 
-        // Reconcile model-requested fullscreen transitions with the OS window.
-        if wants_fullscreen != window.is_fullscreen() {
-            window.toggle_fullscreen();
+        let reported_fullscreen = self.reconcile_fullscreen(window, cx);
+        if reported_fullscreen != host_fullscreen {
+            let app = self.app.clone();
+            let host = WindowHost {
+                minimised: !window.is_visible(),
+                fullscreen: reported_fullscreen,
+                focused: window.is_window_active(),
+            };
+            cx.defer(move |cx| {
+                app.update(cx, |app, cx| app.update_window_state(host, cx));
+            });
         }
 
         // Flush deferred layer commits right after GPUI presents this frame when the main window
@@ -715,6 +818,7 @@ impl Render for RootView {
             });
         }
 
+        let cover = self.cover(cx);
         let body = if leaving {
             div()
                 .flex_1()
@@ -730,6 +834,17 @@ impl Render for RootView {
                         .text_color(theme::text_2())
                         .child("Leaving…"),
                 )
+                .into_any_element()
+        } else if let Some(cover) = cover {
+            // In the place of the panes, which have the same activity: it is drawn once.
+            div()
+                .debug_selector(|| "activity-alone".to_string())
+                .relative()
+                .flex_1()
+                .size_full()
+                .bg(theme::canvas())
+                .child(cover)
+                .children(self.overlays.over_panes(popped_out, false))
                 .into_any_element()
         } else if stage_alone {
             div()
@@ -751,7 +866,7 @@ impl Render for RootView {
                 )
                 .map(|el| {
                     if titled {
-                        el.children(self.overlays.over_panes(popped_out))
+                        el.children(self.overlays.over_panes(popped_out, false))
                     } else {
                         el.children(self.overlays.over_stage())
                     }
@@ -779,6 +894,9 @@ impl Render for RootView {
             |_, _, _| {},
             move |_, _, window, cx| {
                 media::end_frame(cx);
+                app.update(cx, |app, _| {
+                    app.end_web_window_frame(window.window_handle());
+                });
                 let elapsed_us = render_started.elapsed().as_micros() as u64;
                 if tracing::enabled!(target: "pylon_client::frame", tracing::Level::TRACE) {
                     trace_frame(app.read(cx), elapsed_us);
@@ -809,7 +927,7 @@ impl Render for RootView {
                 this.app.update(cx, |app, _| app.input_seen());
             }))
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_key_up(cx.listener(Self::on_key_up))
+            .capture_key_up(cx.listener(Self::on_key_up))
             .font(ui_font())
             .text_color(theme::text())
             .text_size(px(theme::TEXT_BASE))
@@ -1878,6 +1996,7 @@ mod tests {
             reactions: Vec::new(),
             reply: None,
             call_duration_ms: None,
+            activity: None,
             label: None,
             missed_call: false,
         };
@@ -1957,5 +2076,188 @@ mod tests {
         w.act(Action::OpenSettings(SettingsTab::Audio));
         assert!(!w.shows("idle-canvas"));
         assert!(w.shows("bookmarks"));
+    }
+
+    /// A focused child that consumes every key press and release with `stop_propagation()`,
+    /// standing in for an embedded web surface.
+    struct ConsumingSurface {
+        focus_handle: FocusHandle,
+        seen_keys: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Focusable for ConsumingSurface {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for ConsumingSurface {
+        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let seen = Arc::clone(&self.seen_keys);
+            div()
+                .size_full()
+                .track_focus(&self.focus_handle)
+                .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                    seen.lock().unwrap().push(ev.keystroke.key.clone());
+                    cx.stop_propagation();
+                })
+                .on_key_up(|_: &KeyUpEvent, _, cx| {
+                    cx.stop_propagation();
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn window_shortcuts_and_activity_fullscreen_escape_reach_root_over_consuming_child(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let now = Instant::now();
+        let mut model = ClientModel::new_at(now, 1_700_000_000_000);
+        crate::fixture::apply_fixture(&mut model, "activity-tab-player", now, 1_700_000_000_000)
+            .unwrap();
+        let mut settings = NativeSettings::default();
+        settings.audio.input_mode = StoredInputMode::PushToTalk;
+        settings.keys = KeySettings {
+            mute: KeyCombo::parse("Ctrl+Shift+M"),
+            deafen: None,
+            talk: KeyCombo::parse("F9"),
+        };
+        let _ = model.event(ClientEvent::Settings(Arc::new(settings)), now);
+        let ch = ChannelId::from(10u64);
+        let _ = model.event(
+            ClientEvent::Call(CallState {
+                phase: CallPhase::Connected { channel: ch },
+                muted: false,
+                deafened: false,
+                ..CallState::default()
+            }),
+            now,
+        );
+        let room_id = model
+            .activities
+            .sessions()
+            .keys()
+            .next()
+            .cloned()
+            .expect("fixture has an open activity session");
+        let _ = model.act(
+            Action::Activity(pylon_client_state::ActivityAction::ToggleFullscreen(
+                FullscreenTarget::Activity(room_id),
+            )),
+            now,
+        );
+        assert!(model.activity_covers_window());
+
+        let seen_keys = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_surface = Arc::clone(&seen_keys);
+        let surface_holder: Arc<Mutex<Option<Entity<ConsumingSurface>>>> =
+            Arc::new(Mutex::new(None));
+        let surface_holder_init = Arc::clone(&surface_holder);
+
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let _ = pylon_ui::init(cx);
+            let app = cx.new(|cx| ClientApp::new_for_test(model, cx));
+            let mut root =
+                RootView::new(app, Arc::new(Mutex::new(FrameStats::default())), window, cx);
+            let surface = cx.new(|cx| ConsumingSurface {
+                focus_handle: cx.focus_handle(),
+                seen_keys: seen_for_surface,
+            });
+            *surface_holder_init.lock().unwrap() = Some(surface.clone());
+            // Mount the consuming surface as the fullscreen cover child.
+            let target = root
+                .app()
+                .read(cx)
+                .model()
+                .activities
+                .fullscreen(HostWindow::Main)
+                .cloned()
+                .unwrap();
+            root.cover = Some((target, surface.into()));
+            root
+        });
+        let app = root.read_with(cx, |r, _| r.app().clone());
+        let surface = surface_holder.lock().unwrap().clone().unwrap();
+        cx.update(|window, cx| {
+            let fh = surface.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.run_until_parked();
+
+        // 1. Plain key goes to the consuming child and is not swallowed by RootView.
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("a").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+        assert_eq!(seen_keys.lock().unwrap().as_slice(), ["a"]);
+
+        // 2. Focused voice mute shortcut bypasses the consuming child.
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("ctrl-shift-m").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.model().core.call.muted));
+        assert_eq!(seen_keys.lock().unwrap().as_slice(), ["a"]);
+
+        // 3. Focused PTT down + up both bypass the consuming child.
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("f9").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.model().ui.ptt_active));
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("f9").unwrap(),
+        });
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |a, _| a.model().ui.ptt_active));
+
+        // 4. Activity-fullscreen Escape bypasses the consuming child.
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("escape").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |a, _| a.model().activity_covers_window()));
+        assert_eq!(seen_keys.lock().unwrap().as_slice(), ["a"]);
+    }
+
+    #[gpui::test]
+    fn in_flight_fullscreen_cancel_is_not_clobbered_by_stale_os_transition(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let model = connected_in_call_model();
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let _ = pylon_ui::init(cx);
+            let app = cx.new(|cx| ClientApp::new_for_test(model, cx));
+            RootView::new(app, Arc::new(Mutex::new(FrameStats::default())), window, cx)
+        });
+        let app = root.read_with(cx, |r, _| r.app().clone());
+        cx.run_until_parked();
+
+        // Simulate an in-flight model-initiated enter-fullscreen request where the user cancels
+        // before the OS compositor reports fullscreen=true.
+        let t0 = Instant::now();
+        root.update(cx, |root, _| {
+            root.fullscreen = FollowsFullscreen::with_initial(false);
+            assert_eq!(root.fullscreen.step(true, false, t0), Follow::Toggle);
+        });
+        assert!(!app.read_with(cx, |a, _| a.model().wants_fullscreen()));
+
+        // When the stale OS transition (is = true) arrives while wanted = false, FollowsFullscreen
+        // treats it as the completion of the in-flight ask and returns Follow::Toggle (never
+        // Follow::Tell(true)), so want_fullscreen stays false and is not clobbered.
+        let step = root.update(cx, |root, _| {
+            root.fullscreen
+                .step(false, true, t0 + Duration::from_millis(20))
+        });
+        assert_eq!(step, Follow::Toggle);
+        assert!(!app.read_with(cx, |a, _| a.model().wants_fullscreen()));
     }
 }

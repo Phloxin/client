@@ -97,6 +97,7 @@ impl Rig {
             read_states: cursor_map(read),
             channel_last_message: cursor_map(last),
             extras: Default::default(),
+            rooms: Vec::new(),
             server_clock_offset_ms: None,
         })
     }
@@ -216,6 +217,7 @@ fn every_event(req_id: u64) -> Vec<ChatEvent> {
             read_states: cursor_map(&[(a(), Some(1))]),
             channel_last_message: cursor_map(&[(a(), Some(999))]),
             extras: Default::default(),
+            rooms: Vec::new(),
             server_clock_offset_ms: None,
         },
         ChatEvent::ChannelUpdated {

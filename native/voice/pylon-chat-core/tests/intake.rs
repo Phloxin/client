@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use common::{Chat, dispatch, id, logs, ready, serve, serve_ahead};
 use pylon_call_core::{BusEvent, SessionLifecycle};
 use pylon_chat_api::{
-    AttachmentKind, ChatEvent, Embed, Message, MessageKind, Poll, ProfileExtra, Reaction,
-    ReplyPreview,
+    ActivityCard, AttachmentKind, ChatEvent, Embed, Message, MessageKind, Poll, ProfileExtra,
+    Reaction, ReplyPreview, RoomId,
 };
 use pylon_voice_signal::events::EventFrame;
 use serde_json::{Value, json};
@@ -66,6 +66,7 @@ fn plain() -> Message {
         reactions: Vec::new(),
         reply: None,
         call_duration_ms: None,
+        activity: None,
         label: None,
         missed_call: false,
     }
@@ -130,12 +131,14 @@ async fn ready_gives_the_read_states_the_newest_messages_and_everybodys_extras()
             read_states,
             channel_last_message,
             extras,
+            rooms,
             server_clock_offset_ms,
         } = chat.next().await
         else {
             panic!("no Ready");
         };
         assert_eq!(was_resync, resync);
+        assert!(rooms.is_empty());
         // Behind by as long as the login's answer was on its way, which here is next to nothing.
         let offset = server_clock_offset_ms.unwrap();
         assert!((HOUR - 2_000..=HOUR).contains(&offset), "{offset}");
@@ -319,6 +322,12 @@ async fn every_kind_of_message_comes_with_its_label_or_length_and_a_new_kind_is_
                 kind,
                 call_duration_ms,
                 label,
+                activity: (kind == MessageKind::Activity).then(|| ActivityCard {
+                    room_id: RoomId::new("r").unwrap(),
+                    activity_id: "chess".into(),
+                    name: "Chess".into(),
+                    ended: None,
+                }),
                 // The one kind here that carries a poll.
                 poll: (kind == MessageKind::Interactable).then(|| {
                     Arc::new(Poll {

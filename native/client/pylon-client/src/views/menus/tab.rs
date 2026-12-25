@@ -1,9 +1,10 @@
 // A tab's menu: what the model offers for the tab on the canvas as large as it is now.
 
 use gpui::{App, Pixels, Size, Window};
+use pylon_activities_api::RoomId;
 use pylon_call_api::ChannelId;
 use pylon_client_state::{
-    Action, ClientModel, OpenMenu, TabAction,
+    Action, ActivityAction, ClientModel, OpenMenu, TabAction,
     chat::layout::{Content, TabId, TabMenuItem},
 };
 use pylon_ui::{Icon, widgets::MenuEntry};
@@ -43,6 +44,15 @@ const ITEMS: [(TabMenuItem, &str); 9] = [
 const DETAILS: &str = "channel-details";
 const POP_OUT: &str = "pop-out";
 const DOCK_BACK: &str = "dock-back";
+const END_ACTIVITY: &str = "end-activity";
+
+/// The room whose tab this is, where we may end it for everyone.
+fn room_to_end(m: &ClientModel, tab: TabId) -> Option<&RoomId> {
+    let Content::Activity(room) = &m.chat.layout.tab(tab)?.content else {
+        return None;
+    };
+    m.can_end_room(room).then_some(room)
+}
 
 /// The server channel whose details the menu of this tab offers: none on the tab of the details, and
 /// none before the roles are here, with which comes what is set on it.
@@ -103,6 +113,10 @@ fn entries(m: &ClientModel, open: &OpenMenu, cx: &App) -> Option<Vec<MenuEntry>>
             TabMenuItem::LeaveCall => danger(id, "Leave voice channel", Icon::DoorExit),
         });
     }
+    if room_to_end(m, *tab).is_some() {
+        entries.push(MenuEntry::Separator);
+        entries.push(danger(END_ACTIVITY, "End activity", Icon::PlayerStop));
+    }
     Some(entries)
 }
 
@@ -116,6 +130,12 @@ fn chosen(id: &str, of: &OpenMenu, app: &ViewApp, _: &mut Window, cx: &mut App) 
     }
     if id == DOCK_BACK {
         app.act(Action::DockStage, cx);
+        return;
+    }
+    if id == END_ACTIVITY {
+        if let Some(room) = app.read_model(cx, |m| room_to_end(m, *tab).cloned()) {
+            app.act(Action::Activity(ActivityAction::AskEnd(room)), cx);
+        }
         return;
     }
     if id == DETAILS {

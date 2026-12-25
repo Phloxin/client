@@ -80,15 +80,21 @@ icons! {
     BellRinging => "outline/bell-ringing",
     BreadOff => "outline/bread-off",
     Broadcast => "outline/broadcast",
+    Cards => "outline/cards",
+    Chalkboard => "outline/chalkboard",
     Checkbox => "outline/checkbox",
+    Chess => "outline/chess",
     ChevronLeft => "outline/chevron-left",
     CircleCheck => "outline/circle-check",
+    Circles => "outline/circles",
     Clock => "outline/clock",
     ClockStop => "outline/clock-stop",
+    Clover => "outline/clover",
     CornerDownLeft => "outline/corner-down-left",
     Copy => "outline/copy",
     DeviceDesktopOff => "outline/device-desktop-off",
     DeviceGamepad2 => "outline/device-gamepad-2",
+    DeviceTv => "outline/device-tv",
     Dots => "outline/dots",
     Download => "outline/download",
     ExternalLink => "outline/external-link",
@@ -125,16 +131,21 @@ icons! {
     PhotoX => "outline/photo-x",
     Pin => "outline/pin",
     PinnedOff => "outline/pinned-off",
+    PlayerPlay => "outline/player-play",
     PlayerStop => "outline/player-stop",
     PlugConnectedX => "outline/plug-connected-x",
     Plus => "outline/plus",
+    PokerChip => "outline/poker-chip",
     Refresh => "outline/refresh",
     Scale => "outline/scale",
     Server => "outline/server",
+    Spade => "outline/spade",
     Spy => "outline/spy",
     Square => "outline/square",
     SquareX => "outline/square-x",
+    TicTac => "outline/tic-tac",
     Trash => "outline/trash",
+    Trophy => "outline/trophy",
     User => "outline/user",
     UserCheck => "outline/user-check",
     UserShield => "outline/user-shield",
@@ -213,7 +224,7 @@ mod tests {
     #[test]
     fn all_icons_have_unique_paths_and_valid_svg_markup() {
         let mut seen = std::collections::BTreeSet::new();
-        assert_eq!(Icon::all().len(), 128);
+        assert_eq!(Icon::all().len(), 139);
         for &ic in Icon::all() {
             assert!(seen.insert(ic.path()), "duplicate path: {}", ic.path());
             assert_eq!(Icon::from_path(ic.path()), Some(ic));

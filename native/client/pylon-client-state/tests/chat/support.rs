@@ -114,6 +114,7 @@ impl Desk {
                 .map(|(channel, last, _)| (id(*channel), last.map(id)))
                 .collect(),
             extras: BTreeMap::new(),
+            rooms: Vec::new(),
             server_clock_offset_ms,
         })
     }
@@ -337,6 +338,7 @@ pub fn message(channel: u64, n: u64, author: u64) -> Message {
         reactions: Vec::new(),
         reply: None,
         call_duration_ms: None,
+        activity: None,
         label: None,
         missed_call: false,
     }

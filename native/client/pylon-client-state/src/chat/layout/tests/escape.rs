@@ -5,12 +5,13 @@ use super::*;
 
 const PREVIEW: TabId = TabId(7);
 
-const ORDER: [EscapeStep; 12] = [
+const ORDER: [EscapeStep; 13] = [
     EscapeStep::KeyCapture,
     EscapeStep::TabDrag,
     EscapeStep::Popup,
     EscapeStep::Dialog,
     EscapeStep::IncomingCall,
+    EscapeStep::ActivityFullscreen,
     EscapeStep::StageOnly,
     EscapeStep::Theatre,
     EscapeStep::Settings,
@@ -22,6 +23,7 @@ const ORDER: [EscapeStep; 12] = [
 
 fn set(open: &mut OpenLayers, step: EscapeStep) {
     match step {
+        EscapeStep::ActivityFullscreen => open.activity_fullscreen = true,
         EscapeStep::KeyCapture => open.key_capture = true,
         EscapeStep::TabDrag => open.tab_drag = true,
         EscapeStep::Popup => open.popup = true,
@@ -76,8 +78,13 @@ fn a_dialog_or_viewer_closes_before_the_incoming_call() {
 }
 
 #[test]
-fn the_incoming_call_overlay_hides_before_the_stage_leaves_fullscreen() {
+fn the_incoming_call_overlay_hides_before_anything_leaves_fullscreen() {
     closes_first(EscapeStep::IncomingCall);
+}
+
+#[test]
+fn an_activity_leaves_fullscreen_before_anything_behind_it() {
+    closes_first(EscapeStep::ActivityFullscreen);
 }
 
 #[test]

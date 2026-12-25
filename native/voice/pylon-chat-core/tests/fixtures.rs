@@ -58,6 +58,10 @@ async fn the_servers_answers_read_as_the_chat_cores_events() {
     assert_eq!(limits.attachments_per_message, Some(10));
     assert_eq!(limits.image_bytes, Some(5_242_880));
     assert_eq!(limits.about_chars, Some(500));
+    let ChatEvent::ActivitySupport(support) = chat.next().await else {
+        panic!("nothing on the activities");
+    };
+    assert!(support.supported());
 
     chat.send(ChatCommand::LoadLatest {
         req_id: 1,

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One command that says whether the native code is green: format, clippy, every test suite of
-# the three native workspaces and the JS tests of the voice protocol and of the voice process.
+# the native workspaces and the JS tests of the voice protocol, of the voice process and of the
+# activities' pages.
 #
 #   native/check.sh [quick|full] [--base <commit>] [--plan]
 #
@@ -23,14 +24,20 @@
 #                                 patches str0m from native/media-engine/vendor/str0m)
 #   native/voice (pylon-voice-audio, -capture, -playout) <- native/media-engine (pylon-media-host,
 #                                 feature voice)
+#   native/activities          <- native/voice (pylon-chat-api, pylon-chat-core), native/client
+#   native/voice (pylon-voice-signal) <- native/activities (pylon-activities-api)
+#   native/activities, native/voice (pylon-voice-audio) <- native/web (pylon-web-host)
 #   src/renderer/src/assets/soundpacks/tts is read by the voice playout tests.
+#   src/renderer/src/{activities/ui,lib/activities,styles,assets/soundpacks/default} are read by the
+#                                 tests of native/activities (they compare with Electron's files).
 #   resources/tray is read by a test of native/client (the tray icons are made from its pictures).
 # so a change in a dependency also runs its dependents.
 #
-# Steps: fmt (native/voice only: the other two workspaces are formatted by hand), clippy and
-# tests per workspace, js. Each is timed and ends PASS, FAIL or SKIP; all of them run even when
-# one fails, then one table is printed and the exit status is 1 if any step failed. Logs of the
-# steps are kept in a temporary folder whose path is printed (removed when everything passed).
+# Steps: fmt (native/voice, native/client, native/activities and native/web: the other two workspaces are
+# formatted by hand), clippy and tests per workspace, js. Each is timed and ends PASS, FAIL or
+# SKIP; all of them run even when one fails, then one table is printed and the exit status is 1
+# if any step failed. Logs of the steps are kept in a temporary folder whose path is printed
+# (removed when everything passed).
 #
 # The media engine is built as it is shipped: pylon-media with `audio`, `decode`, `encode` and
 # `capture`, the sidecar with `capture`, `voice` and `video`. FFmpeg, libva, PipeWire and libEGL come
@@ -40,6 +47,17 @@
 # with exist only there, and so does hello_first_and_protocol_checked here, whose last lines open
 # the GPU's VA-API driver in a build with an encoder. native/voice builds pylon-media with all four
 # features too: the call core watches video and sends a share and a camera.
+#
+# native/activities is built as its lock says (--locked) and without its feature `live`, whose tests
+# need a running server and an account.
+#
+# native/web needs the browser engine for its helper: 340 MB that cef-dll-sys fetches into
+# native/web/cef, checked against the published sum, when the helper is built. The gate does not
+# fetch them: without them, or without the rig that keeps the engine off the desktop
+# (native/web/in-rig.sh), the steps clippy:web:helper and test:web:engine are SKIP and say
+# "skipped:" with the reason. To have them: cargo build -p pylon-web-helper, in native/web. The
+# tests that play a YouTube video are never run here: they need the network and somebody else's
+# server.
 #
 # Re-enters the repository's nix dev shell when it is not in one, so it can be called from
 # anywhere. Never runs #[ignore] tests (those of native/media-engine touch the GPU).
@@ -92,14 +110,14 @@ STARTED=$(date +%s.%N)
 # shellcheck source=native/check-select.sh
 source "$NATIVE/check-select.sh" || exit $?
 
-if [ "$((SEL_VOICE + SEL_ENGINE + SEL_CORE + SEL_CLIENT + SEL_JS + SEL_FMT + SEL_FMT_CLIENT))" -eq 0 ]; then
+if [ "$((SEL_VOICE + SEL_ENGINE + SEL_CORE + SEL_CLIENT + SEL_ACTIVITIES + SEL_JS + SEL_FMT + SEL_FMT_CLIENT + SEL_FMT_ACTIVITIES + SEL_WEB + SEL_FMT_WEB))" -eq 0 ]; then
   echo "nothing changed against $BASE (neither committed since, nor modified, nor untracked in a checked path): nothing to run"
   rmdir "$LOGS"
   exit 0
 fi
 
 if [ "$PLAN" = 1 ]; then
-  echo "would run (base $BASE, $MODE): fmt=$SEL_FMT fmt:client=$SEL_FMT_CLIENT clippy+test voice=$SEL_VOICE media-engine=$SEL_ENGINE audio-capture-core=$SEL_CORE client=$SEL_CLIENT js=$SEL_JS"
+  echo "would run (base $BASE, $MODE): fmt=$SEL_FMT fmt:client=$SEL_FMT_CLIENT fmt:activities=$SEL_FMT_ACTIVITIES fmt:web=$SEL_FMT_WEB clippy+test voice=$SEL_VOICE media-engine=$SEL_ENGINE audio-capture-core=$SEL_CORE client=$SEL_CLIENT activities=$SEL_ACTIVITIES (with js:activities) web=$SEL_WEB (with the engine) js=$SEL_JS"
   rmdir "$LOGS"
   exit 0
 fi
@@ -162,7 +180,7 @@ step() {
       echo "---- $name, last lines of the log" >&2
       tail -n 25 "$log" >&2
     fi
-  elif [ "$status" = PASS ] && [ -n "$SKIPPED_LINES" ]; then
+  elif [ -n "$SKIPPED_LINES" ]; then
     echo "---- $name skipped:" >&2
     printf '%s\n' "$SKIPPED_LINES" >&2
   fi
@@ -172,13 +190,39 @@ step() {
 # ---- fmt ---------------------------------------------------------------------------------
 
 fmt_voice() {
-  # Without --all: that would also format the path dependencies (the other two workspaces and
+  # Without --all: that would also format the path dependencies (the hand-formatted workspaces and
   # the pylon-e2ee submodule), which are not formatted by rustfmt.
   (cd native/voice && cargo fmt --check)
 }
 
 fmt_client() {
   (cd native/client && cargo fmt --check)
+}
+
+fmt_activities() {
+  (cd native/activities && cargo fmt --check)
+}
+
+fmt_web() {
+  (cd native/web && cargo fmt --check)
+}
+
+# ---- the browser engine ------------------------------------------------------------------
+
+# Returns 2, a step's SKIP, and says why, unless the browser engine's files are there. The version is
+# the one the lock file names.
+engine_files() {
+  local version
+  version=$(sed -n '/^name = "cef-dll-sys"$/{n;s/^version = ".*+\(.*\)"$/\1/p}' "$NATIVE/web/Cargo.lock")
+  [ -f "$NATIVE/web/cef/$version/cef_linux_x86_64/libcef.so" ] && return 0
+  skip "the browser engine $version is not in native/web/cef"
+}
+
+skip() {
+  NOTE="skipped: $1"
+  SKIPPED_LINES="  $NOTE"
+  echo "$NOTE"
+  return 2
 }
 
 # ---- clippy ------------------------------------------------------------------------------
@@ -245,7 +289,7 @@ print(f"{sum(have.values())} diagnostics, {known_n} of them known")
 sys.exit(1 if bad else 0)
 PY
   local rc=$?
-  NOTE=$(tail -n 1 "$LOGS/clippy_$ws.log" 2> /dev/null)
+  NOTE=$(tail -n 1 "$log" 2> /dev/null)
   return $rc
 }
 
@@ -257,12 +301,20 @@ ENGINE_ARGS=(-p pylon-media --features audio,decode,encode,capture,files
 clippy_engine() { clippy_ws media-engine "${ENGINE_ARGS[@]}"; }
 clippy_core() { clippy_ws audio-capture-core; }
 clippy_client() { clippy_ws client --workspace; }
+clippy_activities() { clippy_ws activities --workspace --locked; }
+clippy_web() { clippy_ws web -p pylon-web-ipc -p pylon-web-host --locked; }
+clippy_web_helper() {
+  engine_files || return
+  clippy_ws web -p pylon-web-helper --locked
+}
 
 # ---- tests -------------------------------------------------------------------------------
 
 SKIPS=()
 # More arguments for the test programs of one step.
 HARNESS=()
+# What cargo is run with in one step.
+RUNNER=()
 if [ "$MODE" = quick ] && [ -f "$SLOW" ]; then
   while IFS= read -r name; do
     [ -n "$name" ] && SKIPS+=(--skip "$name")
@@ -276,7 +328,7 @@ tests_ws() {
   local log="$LOGS/test_$ws.raw"
   # Without --no-fail-fast cargo stops at the first failing test binary: the ones after it do
   # not run, and the sums below miss them.
-  (cd "$NATIVE/$ws" && cargo test --no-fail-fast "$@" -- "${SKIPS[@]}" "${HARNESS[@]}") > "$log" 2>&1
+  (cd "$NATIVE/$ws" && "${RUNNER[@]}" cargo test --no-fail-fast "$@" -- "${SKIPS[@]}" "${HARNESS[@]}") > "$log" 2>&1
   local rc=$?
   cat "$log"
   local sums skipped_n
@@ -309,6 +361,29 @@ tests_engine() {
 tests_engine_bare_host() { tests_ws media-engine -p pylon-media-host --features pylon-media-host/video --bins; }
 tests_core() { tests_ws audio-capture-core; }
 tests_client() { tests_ws client --workspace; }
+tests_activities() { tests_ws activities --workspace --locked; }
+# Without the engine: its tests are the next step's.
+tests_web() {
+  tests_ws web -p pylon-web-ipc -p pylon-web-host --locked --lib --bins --examples --test lifetime
+}
+
+# The helper as it is, and once more with its own check of who a page is left out, for the tests
+# that the client's side refuses such a page by itself. One test at a time: they measure time.
+tests_web_engine() {
+  engine_files || return
+  "$NATIVE/web/in-rig.sh" --check || { skip "no rig (e2e/rig) to keep the browser engine off the desktop"; return; }
+  (
+    cd "$NATIVE/web" || exit 1
+    cargo build --locked -p pylon-web-helper --bin pylon-web-helper \
+      && cargo build --locked -p pylon-web-helper --bin pylon-web-helper --features bridge-everywhere \
+        --target-dir target/bridge-everywhere
+  ) || return 1
+  local HARNESS=(--test-threads=1) RUNNER=("$NATIVE/web/in-rig.sh" env
+    PYLON_WEB_HELPER="$NATIVE/web/target/debug/pylon-web-helper"
+    PYLON_WEB_HELPER_OPEN="$NATIVE/web/target/bridge-everywhere/debug/pylon-web-helper")
+  tests_ws web -p pylon-web-helper -p pylon-web-host --locked --lib --test engine --test activities --test bridge \
+    --test sound --test input --test ending
+}
 
 # ---- js ----------------------------------------------------------------------------------
 
@@ -338,20 +413,41 @@ js_checks() {
   return $rc
 }
 
+# The quotes keep the pattern for node, which exits 0 when it matches no file: no test is a failure.
+js_activities() {
+  local log="$LOGS/js_activities.raw" rc
+  node --test --test-reporter=tap "native/activities/pylon-activities-bundles/js-tests/*.test.mjs" > "$log" 2>&1
+  rc=$?
+  cat "$log"
+  NOTE=$(awk '$1 == "#" && $2 == "pass" { p = $3 } $1 == "#" && $2 == "fail" { f = $3 }
+    $1 == "#" && $2 == "skipped" { s = $3 } END { printf "%d passed, %d failed, %d skipped", p, f, s }' "$log")
+  [[ $NOTE != "0 passed"* ]] || rc=1
+  return $rc
+}
+
 # ---- run ---------------------------------------------------------------------------------
 
 step "fmt:voice" $SEL_FMT fmt_voice
 step "fmt:client" $SEL_FMT_CLIENT fmt_client
+step "fmt:activities" $SEL_FMT_ACTIVITIES fmt_activities
+step "fmt:web" $SEL_FMT_WEB fmt_web
 step "clippy:voice" $SEL_VOICE clippy_voice
 step "clippy:media-engine" $SEL_ENGINE clippy_engine
 step "clippy:audio-capture-core" $SEL_CORE clippy_core
 step "clippy:client" $SEL_CLIENT clippy_client
+step "clippy:activities" $SEL_ACTIVITIES clippy_activities
+step "clippy:web" $SEL_WEB clippy_web
+step "clippy:web:helper" $SEL_WEB clippy_web_helper
 step "test:voice" $SEL_VOICE tests_voice
 step "test:media-engine" $SEL_ENGINE tests_engine
 step "test:media-engine:bare-host" $SEL_ENGINE tests_engine_bare_host
 step "test:audio-capture-core" $SEL_CORE tests_core
 step "test:client" $SEL_CLIENT tests_client
+step "test:activities" $SEL_ACTIVITIES tests_activities
+step "test:web" $SEL_WEB tests_web
+step "test:web:engine" $SEL_WEB tests_web_engine
 step "js" $SEL_JS js_checks
+step "js:activities" $SEL_ACTIVITIES js_activities
 
 WALL=$(awk "BEGIN{print $(date +%s.%N)-$STARTED}")
 echo

@@ -409,6 +409,7 @@ mod tests {
             reactions: Vec::new(),
             reply: None,
             call_duration_ms: None,
+            activity: None,
             label: None,
             missed_call: false,
         }

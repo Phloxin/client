@@ -1,5 +1,5 @@
 use jiff::tz::TimeZone;
-use pylon_chat_api::{ChatEvent, Message};
+use pylon_chat_api::{ActivityCard, ActivityCardEnded, ChatEvent, Message, MessageKind, RoomId};
 
 use super::support::*;
 use crate::chat::messages::ChatMessages;
@@ -119,6 +119,37 @@ fn an_edit_a_reaction_and_a_file_made_public_change_their_row_in_place() {
     let edit = update(&mut rows, &chat);
     assert!(edit.splices.is_empty());
     assert_eq!(changed(&edit), ["message-2"]);
+}
+
+#[test]
+fn an_activity_that_ends_changes_its_row_in_place() {
+    let card = |ended| {
+        let mut message = msg(1, AT);
+        message.kind = MessageKind::Activity;
+        message.activity = Some(ActivityCard {
+            room_id: RoomId::new("r").unwrap(),
+            activity_id: "chess".to_owned(),
+            name: "Chess".to_owned(),
+            ended,
+        });
+        message
+    };
+    let mut chat = chat(vec![card(None)]);
+    let mut rows = given(&chat);
+    let ended = ActivityCardEnded {
+        duration_ms: 1,
+        participants: Vec::new(),
+        results: None,
+        summary: None,
+    };
+    let event = ChatEvent::MessageUpdated {
+        channel: chan(),
+        message: card(Some(ended)),
+    };
+    chat.handle(EPOCH, event);
+    let edit = update(&mut rows, &chat);
+    assert!(edit.splices.is_empty());
+    assert_eq!(changed(&edit), ["message-1"]);
 }
 
 #[test]

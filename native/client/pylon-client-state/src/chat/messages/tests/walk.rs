@@ -269,6 +269,7 @@ impl Walk {
             read_states: cursor_map(&read),
             channel_last_message: cursor_map(&last),
             extras: Default::default(),
+            rooms: Vec::new(),
             server_clock_offset_ms: None,
         });
     }

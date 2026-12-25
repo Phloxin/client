@@ -1,0 +1,14 @@
+[package]
+name = "pylon-activities-bundles"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The activities drawn as web pages: the bundles themselves (`ui/`), the page that hosts one and
+# the page that plays a chat's YouTube video (`shell/`), and the checks on what a bundle asks for.
+# Everything is embedded; nothing here opens a window or a connection.
+
+[dependencies]
+pylon-activities-api = { path = "../pylon-activities-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

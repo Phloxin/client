@@ -728,11 +728,11 @@ fn losing_the_right_of_a_moderator_has_the_feed_drawn_anew() {
 
 // ── A channel that is hidden ───────────────────────────────────────────────
 
-fn hide(desk: &mut Desk, channel: u64) -> Outcome {
+pub fn hide(desk: &mut Desk, channel: u64) -> Outcome {
     set(desk, channel, vec![for_role(1, NONE, P::VIEW_CHANNEL)])
 }
 
-fn set(desk: &mut Desk, channel: u64, overwrites: Vec<Overwrite>) -> Outcome {
+pub fn set(desk: &mut Desk, channel: u64, overwrites: Vec<Overwrite>) -> Outcome {
     desk.chat(ChatEvent::ChannelAdminChanged {
         channel: id(channel),
         admin: ChannelAdmin {

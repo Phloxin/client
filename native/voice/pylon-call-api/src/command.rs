@@ -167,4 +167,11 @@ pub enum Cue {
     Error,
     InsufficientPermissions,
     ChannelMoved,
+    /// A card is dealt or turned over, in an activity that is on screen, as are the next three.
+    ActivityCardDeal,
+    /// One is passed on or thrown away.
+    ActivityCardSlide,
+    ActivityCardShuffle,
+    /// One is played onto the pile.
+    ActivityCardPlace,
 }

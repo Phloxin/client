@@ -345,6 +345,13 @@ impl ClientModel {
             || self.can_in(Permissions::CREATE_POLLS, channel)
     }
 
+    /// Whether we may start activities in a channel, as far as that is known.
+    pub(crate) fn may_start_activities(&self, channel: &ChannelId) -> bool {
+        !self.knows_rights()
+            || self.is_direct(channel)
+            || self.can_in(Permissions::CREATE_ACTIVITY, channel)
+    }
+
     /// Whether the list of bans is ours to see.
     pub fn can_see_bans(&self) -> bool {
         self.can(Permissions::BAN_MEMBERS)

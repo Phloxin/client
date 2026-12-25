@@ -727,6 +727,7 @@ impl Walk {
                     read_states: map(self),
                     channel_last_message: map(self),
                     extras: Default::default(),
+                    rooms: Vec::new(),
                     server_clock_offset_ms: Some(500),
                 }
             }

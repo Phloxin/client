@@ -6,12 +6,13 @@ use pylon_call_api::{
     InterfaceSettings, KeyAction, KeyCombo, Optimize, ShareSound, ShareState, TileKey, WatchState,
 };
 
+use crate::activities::HostWindow;
 use crate::chat::layout::{AppShortcut, GroupTab};
 use crate::chat_state::LandOn;
 use crate::profile::{JOIN_WATCH_WAIT, PendingWatch};
 use crate::{
-    Action, Changed, ClientModel, ConfirmAction, MoveTargetKind, Page, STAGE_CHROME_DURATION,
-    SettingsTab, SharePickerState, SharePickerTab, call, keys, stream_view,
+    Action, Changed, ClientModel, ConfirmAction, MoveTargetKind, OpenMenu, Page,
+    STAGE_CHROME_DURATION, SettingsTab, SharePickerState, SharePickerTab, call, keys, stream_view,
 };
 
 impl ClientModel {
@@ -48,6 +49,7 @@ impl ClientModel {
                     self.ui.open_menu = None;
                     changed.insert(Changed::OVERLAY);
                 } else if !matches!(self.core.account, AccountState::SignedOut(_)) {
+                    // A running round is deliberately not asked about: the user chose to leave it all.
                     self.ui.open_menu = None;
                     commands.push(ClientCommand::SignOut);
                     changed.insert(Changed::OVERLAY);
@@ -55,9 +57,12 @@ impl ClientModel {
             }
             Action::Quit => {
                 if !self.ui.quitting {
+                    // A running round is deliberately not asked about: the user chose to leave the
+                    // whole program.
                     self.ui.quitting = true;
                     self.keep_unsent(now);
                     self.flush_files(now);
+                    self.end_activities();
                     for effect in self.chat.desktop.close_all() {
                         self.chat.request_desktop(effect.into());
                     }
@@ -300,7 +305,9 @@ impl ClientModel {
                 self.zoom_stream(|zoom| zoom.moved_to(to.0, to.1), changed);
             }
             Action::ToggleWindowFullscreen => {
-                if self.ui.stage_only {
+                if self.uncover_window(HostWindow::Main) {
+                    self.ui.want_fullscreen = false;
+                } else if self.ui.stage_only {
                     // The stage alone has no window of its own to stay in.
                     self.ui.stage_only = false;
                     self.ui.want_fullscreen = false;
@@ -440,6 +447,7 @@ impl ClientModel {
             }
             Action::Admin(action) => self.act_on_admin(action, now),
             Action::Poll(action) => self.act_on_poll(action, now),
+            Action::Activity(action) => self.act_on_activities(action),
             Action::Debug(action) => self.act_on_debug(action, now),
             Action::SetGeneral(mut general) => {
                 general.clamp();
@@ -577,6 +585,9 @@ impl ClientModel {
                 changed.insert(Changed::SETTINGS);
             }
             Action::OpenMenu(menu) => {
+                if matches!(menu, OpenMenu::Attach(_)) {
+                    self.ask_missing_catalogue();
+                }
                 if self.ui.open_menu.as_ref() != Some(&menu) {
                     self.ui.open_menu = Some(menu);
                     changed.insert(Changed::OVERLAY);
@@ -633,6 +644,8 @@ impl ClientModel {
                             message,
                             answer,
                         } => self.remove_poll_option(channel, message, answer),
+                        ConfirmAction::EndActivity(room) => self.end_room(room),
+                        ConfirmAction::LeaveRound(close) => self.close_tabs_now(close),
                     }
                 }
             }

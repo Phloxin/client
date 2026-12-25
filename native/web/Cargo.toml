@@ -1,0 +1,24 @@
+# Web pages drawn off screen for the client: the activities' bundles and a chat's YouTube videos.
+# The library the client drives them with (`pylon-web-host`), the process that runs the browser
+# engine (`pylon-web-helper`), and what the two say to each other (`pylon-web-ipc`). Own workspace
+# and lock: the browser engine is a download of hundreds of megabytes, which no other workspace is
+# to need. `cef-dll-sys` fetches it when the helper is first built, checked against its published
+# sum (`.cargo/config.toml` says where to). Builds in the client's dev shell:
+#   nix develop <repository> -c cargo test -p pylon-web-ipc -p pylon-web-host
+# The tests with the real engine are run by `native/check.sh`, inside a rig (`in-rig.sh`).
+[workspace]
+resolver = "3"
+members = ["pylon-web-ipc", "pylon-web-host", "pylon-web-helper"]
+
+# The media engine's fork of str0m, as its own workspace patches it: a patch belongs to the
+# workspace being built, so it is repeated here.
+[patch.crates-io]
+str0m = { path = "../media-engine/vendor/str0m" }
+
+# Pictures are copied and summed in tests at 60 a second.
+[profile.dev.package.pylon-web-ipc]
+opt-level = 2
+
+# As the voice workspace has it: its tests' sound code is unusable without.
+[profile.dev.package."*"]
+opt-level = 2

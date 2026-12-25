@@ -1,9 +1,10 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use crate::{
-    AnswerId, Ban, ChannelAdmin, ChannelFileEntry, ChannelId, ClientId, FileId, Group, Invite,
-    Message, MessageId, Poll, PollAnswer, ProfileExtra, RegistrationMode, RequestError, Role,
-    Secret, ServerFacts, ServerLimits, ServerProbe, Tags,
+    ActivityProtocolSupport, ActivityRoom, ActivityRoomClosed, ActivityRoomUpdate, AnswerId, Ban,
+    ChannelAdmin, ChannelFileEntry, ChannelId, ClientId, FileId, Group, Invite, Message, MessageId,
+    Poll, PollAnswer, ProfileExtra, RegistrationMode, RequestError, Role, Secret, ServerFacts,
+    ServerLimits, ServerProbe, Tags,
 };
 
 /// What the core says. A page of messages or files is in the server's order, newest first.
@@ -26,6 +27,9 @@ pub enum ChatEvent {
     SessionClosed,
     /// The limits of the server we are signed in to, at most once per session.
     ServerLimits(ServerLimits),
+    /// Which versions of the activity rooms the server we are signed in to speaks. Comes with
+    /// `ServerLimits`; until it does, nothing is known of them.
+    ActivitySupport(ActivityProtocolSupport),
     /// What a server says about itself.
     ServerProbed {
         req_id: u64,
@@ -65,6 +69,8 @@ pub enum ChatEvent {
         /// Each channel's newest message. `None`: it has none.
         channel_last_message: BTreeMap<ChannelId, Option<MessageId>>,
         extras: BTreeMap<ClientId, ProfileExtra>,
+        /// The open activity rooms of the channels we can see. Replaces what was held.
+        rooms: Vec<ActivityRoom>,
         /// The server's time minus this machine's: positive when the server's clock is ahead. Added
         /// to this machine's time it gives the server's. `None`: not known.
         server_clock_offset_ms: Option<i64>,
@@ -340,6 +346,15 @@ pub enum ChatEvent {
         generation: u64,
         answers: Vec<AnswerId>,
     },
+
+    /// An activity room opened. One that is known already is replaced by this.
+    ActivityRoomOpened(ActivityRoom),
+    /// Who is in a room, or what it is doing, changed. Both are as they are now. May name a room
+    /// that is not known.
+    ActivityRoomUpdated(ActivityRoomUpdate),
+    /// A room is over. May name one that is not known. The rooms of a deleted channel go with it,
+    /// without this.
+    ActivityRoomClosed(ActivityRoomClosed),
 }
 
 /// What `ChatCommand::Admin` came to. A request that only changes something answers `Done`, unless

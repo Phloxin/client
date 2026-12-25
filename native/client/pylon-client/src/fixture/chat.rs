@@ -17,7 +17,7 @@ use pylon_chat_api::{
     ServerLimits, ServerProbe, UploadSource,
 };
 use pylon_client_state::{
-    Action, ChatAction, ClientModel, Outcome, Page, StoredFiles, TabAction,
+    Action, ActivityEvent, ChatAction, ClientModel, Outcome, Page, StoredFiles, TabAction,
     chat::{
         desk::{BookmarkFile, NewFile},
         layout::{Content, Side},
@@ -26,7 +26,7 @@ use pylon_client_state::{
 
 use super::{
     CH_DM, CH_GAMES, CH_GENERAL, CLIENT_ANA, CLIENT_BEN, CLIENT_ME, CLIENT_MIA, FixtureCore,
-    call_core,
+    activities, call_core,
     office::{self, Office, Us},
     polls,
     world::{self, Fetched},
@@ -302,6 +302,25 @@ const SCENES: [(Duration, Scene); 7] = [
 
 fn play(server: &Weak<Mutex<Server>>, events: &ChatEventSink, channel: &ChannelId) {
     let start = Instant::now();
+    if *channel == ChannelId::from(world::CH_PLAY) {
+        let Some(now_ms) = server.upgrade().map(|server| {
+            let server = server.lock().unwrap_or_else(PoisonError::into_inner);
+            server.now_ms
+        }) else {
+            return;
+        };
+        for (at, happen) in activities::happenings(now_ms) {
+            std::thread::sleep(at.saturating_sub(start.elapsed()));
+            // The window is still there.
+            if server.upgrade().is_none() {
+                return;
+            }
+            for event in happen {
+                events(EPOCH, event);
+            }
+        }
+        return;
+    }
     for (at, scene) in SCENES {
         std::thread::sleep(at.saturating_sub(start.elapsed()));
         let Some(server) = server.upgrade() else {
@@ -348,6 +367,7 @@ pub(super) fn text(channel: u64, id: u64, author: u64, at_ms: u64, content: &str
         reactions: Vec::new(),
         reply: None,
         call_duration_ms: None,
+        activity: None,
         label: None,
         missed_call: false,
     }
@@ -666,6 +686,7 @@ impl Server {
                     .collect(),
                 channel_last_message: newest,
                 extras: [(CLIENT_MIA.into(), mia), (CLIENT_BEN.into(), ben)].into(),
+                rooms: Vec::new(),
                 server_clock_offset_ms: Some(0),
             },
         ]
@@ -1197,6 +1218,8 @@ pub(super) struct Seed<'a> {
     pub(super) model: &'a mut ClientModel,
     server: Server,
     pub(super) now: Instant,
+    /// The server answers what is asked about activities. Else that stays on its way.
+    pub(super) answers_activities: bool,
 }
 
 impl<'a> Seed<'a> {
@@ -1205,12 +1228,16 @@ impl<'a> Seed<'a> {
             model,
             server: Server::new(unix_ms),
             now,
+            answers_activities: true,
         }
     }
 
     fn settle(&mut self, outcome: Outcome) {
         let mut waiting = outcome;
-        while !waiting.chat.is_empty() || !waiting.commands.is_empty() {
+        while !waiting.chat.is_empty()
+            || !waiting.commands.is_empty()
+            || !waiting.activities.is_empty()
+        {
             let asked = std::mem::take(&mut waiting);
             for (epoch, command) in asked.chat {
                 for event in self.server.answer(command) {
@@ -1223,13 +1250,27 @@ impl<'a> Seed<'a> {
                     waiting.then(self.model.event(picture, self.now));
                 }
             }
+            if !self.answers_activities {
+                continue;
+            }
+            for (epoch, effect) in asked.activities {
+                for event in activities::answer(effect) {
+                    // The mark on a video that was added goes by itself: here it stays for an hour.
+                    let added = matches!(event, ActivityEvent::VideoAdded { .. });
+                    let late = Duration::from_secs(if added { 3600 } else { 0 });
+                    waiting.then(self.model.activity_event(epoch, event, self.now + late));
+                }
+            }
         }
     }
 
     /// Gives the server something to administer, and us a place in it. Connects anew, which is when
     /// the roles are asked for.
     pub(super) fn employ(&mut self, us: Us, unix_ms: u64) {
-        let office = Office::new(us, unix_ms);
+        self.staff(Office::new(us, unix_ms));
+    }
+
+    pub(super) fn staff(&mut self, office: Office) {
         let roster = office.roster();
         self.server.office = Some(office);
         let directory = Arc::clone(&self.model.core.directory);
@@ -1250,6 +1291,11 @@ impl<'a> Seed<'a> {
 
     pub(super) fn event(&mut self, event: ClientEvent) {
         let outcome = self.model.event(event, self.now);
+        self.settle(outcome);
+    }
+
+    pub(super) fn activity_event(&mut self, event: ActivityEvent) {
+        let outcome = self.model.activity_event(EPOCH, event, self.now);
         self.settle(outcome);
     }
 

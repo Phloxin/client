@@ -179,6 +179,8 @@ impl Layout {
     /// was opened. A Streams tab belongs to the connected group only, so opening one brings the
     /// group's forward and does nothing for another channel.
     ///
+    /// An activity is always pinned, and gone to wherever its one tab is.
+    ///
     /// With no pane named, what the other pane holds and the active one does not is gone to there
     /// instead of being opened a second time; naming the pane is how a second copy is asked for.
     pub fn open(&mut self, content: Content, pane: Option<PaneId>, pinned: bool) -> bool {
@@ -186,6 +188,13 @@ impl Layout {
     }
 
     fn open_now(&mut self, content: Content, pane: Option<PaneId>, pinned: bool) {
+        let activity = matches!(content, Content::Activity(_));
+        if activity && let Some(there) = self.find(&content) {
+            self.go_to(there);
+            return;
+        }
+        // A preview goes when another tab is chosen, and that would leave the room.
+        let pinned = pinned || activity;
         if let Content::Streams(channel) = &content {
             if let Some(group) = &self.connected
                 && group.channel == *channel
@@ -255,7 +264,7 @@ impl Layout {
     }
 
     fn unpin_now(&mut self, id: TabId) {
-        if !self.tab(id).is_some_and(|tab| tab.pinned) || self.is_group_tab(id) {
+        if !self.tab(id).is_some_and(|tab| tab.pinned) || !self.can_unpin(id) {
             return;
         }
         if let Some(old) = self.pane_of(id).and_then(|pane| pane.preview)
@@ -288,16 +297,22 @@ impl Layout {
     }
 
     /// A user's close: removes the tabs and remembers them in strip order, each with its index at
-    /// the moment it goes, so reopening them last first puts every one back where it was.
+    /// the moment it goes, so reopening them last first puts every one back where it was. That of
+    /// an activity is not remembered: closing it left the room.
     fn close_tabs(&mut self, gone: &[TabId]) {
         let mut entries = Vec::new();
+        let mut any = false;
         for pane in &self.panes {
             let mut removed = 0;
             for (index, id) in pane.tabs.iter().enumerate() {
                 if !gone.contains(id) {
                     continue;
                 }
-                if let Some(tab) = self.tab(*id) {
+                any = true;
+                if let Some(tab) = self
+                    .tab(*id)
+                    .filter(|tab| !matches!(tab.content, Content::Activity(_)))
+                {
                     entries.push(ClosedTab {
                         content: tab.content.clone(),
                         pane: pane.id,
@@ -307,7 +322,7 @@ impl Layout {
                 removed += 1;
             }
         }
-        if entries.is_empty() {
+        if !any {
             return;
         }
         self.remove_tabs(gone);

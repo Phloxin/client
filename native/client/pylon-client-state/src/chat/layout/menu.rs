@@ -39,7 +39,7 @@ impl Layout {
             TabMenuItem::Pin
         };
         [
-            (!group, pin),
+            (self.can_unpin(tab), pin),
             (self.can_close(tab), TabMenuItem::Close),
             (true, TabMenuItem::CloseOthers),
             (true, TabMenuItem::CloseToRight),

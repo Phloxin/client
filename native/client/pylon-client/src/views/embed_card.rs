@@ -3,8 +3,11 @@
 // Called by `message_row.rs` for each of `MessageRow::embeds`, in order. A picture comes from the
 // program as a file's does (`attachments/calls.rs`), wherever on the web it lies.
 //
-// A picture opens in the viewer (`FileAction::OpenEmbed`). A film that lies elsewhere and a video of
-// YouTube open in the browser; a film of our server opens in the system's program for it.
+// A picture opens in the viewer (`FileAction::OpenEmbed`). A film that lies elsewhere opens in the
+// browser; a film of our server in the system's program for it.
+//
+// A video of YouTube plays in its card (`ActivityAction::PlayInline`; the rest in `player.rs`), one at a time. Under
+// it is the way to watch it with others (`ActivityAction::WatchTogether`), where the channel has that.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -14,7 +17,9 @@ use gpui::{
 };
 use pylon_chat_api::{Attachment, AttachmentKind, ChannelId, EmbedMedia, FileId, MessageId};
 use pylon_client_state::{
-    Action, FileAction,
+    Action, ActivityAction, ClientModel, FileAction,
+    activities::{EmbedKey, PlayerId, WatchButton},
+    chat::layout::PaneId,
     embeds::{EmbedKind, EmbedRow},
 };
 use pylon_ui::{Icon, emoji_text, icon, theme};
@@ -23,8 +28,9 @@ use crate::{
     app::PictureState,
     views::{
         attachment_inline::attachments::{self, calls},
+        chrome::pill,
         connection::ViewApp,
-        media,
+        media, player,
     },
 };
 
@@ -40,6 +46,13 @@ const UNKNOWN: (u32, u32) = (1200, 630);
 const FAILED_HEIGHT: f32 = 64.0;
 
 const MEDIA: &str = "embed-media";
+
+/// Which inline player currently has the pointer over it; controls are mounted only then so they
+/// are not hit-testable while hidden.
+#[derive(Default)]
+struct InlinePlayerHover(Option<PlayerId>);
+
+impl gpui::Global for InlinePlayerHover {}
 
 /// The size a picture has in the card: its own, or as large as there is room for.
 fn fitted((width, height): (u32, u32)) -> Size<Pixels> {
@@ -95,9 +108,17 @@ fn size_of(app: &ViewApp, media: &EmbedMedia, cx: &App) -> Option<(u32, u32)> {
 }
 
 /// A number that changes whenever the height of the card may change: with its picture's size becoming
-/// known, or the picture not to be had.
-pub(crate) fn height_stamp(app: &ViewApp, embed: &EmbedRow, cx: &App) -> u64 {
+/// known, or the picture not to be had, and with a video that plays or can be watched together.
+pub(crate) fn height_stamp(place: &Place, embed: &EmbedRow, cx: &App) -> u64 {
+    let app = place.app;
     let mut stamp = DefaultHasher::new();
+    if matches!(embed.what, EmbedKind::YouTube { .. }) {
+        let shown = app.read_model(cx, |m| {
+            let offers = m.offers_watch_together(place.channel);
+            (place.plays(m, embed), offers)
+        });
+        shown.hash(&mut stamp);
+    }
     if let Some(media) = picture_of(embed) {
         calls::picture_failed(app, &media.url, cx).hash(&mut stamp);
         size_of(app, media, cx).hash(&mut stamp);
@@ -107,10 +128,27 @@ pub(crate) fn height_stamp(app: &ViewApp, embed: &EmbedRow, cx: &App) -> u64 {
 
 pub(crate) struct Place<'a> {
     pub app: &'a ViewApp,
+    pub pane: PaneId,
     /// The feed that draws it, which is drawn anew when the picture has come.
     pub view: EntityId,
     pub channel: &'a ChannelId,
     pub message: &'a MessageId,
+}
+
+impl Place<'_> {
+    fn key(&self, embed: &EmbedRow) -> EmbedKey {
+        EmbedKey {
+            channel: self.channel.clone(),
+            message: self.message.clone(),
+            index: embed.index,
+        }
+    }
+
+    /// Whether the video plays here: the same message in the other pane has only the picture.
+    fn plays(&self, m: &ClientModel, embed: &EmbedRow) -> bool {
+        let inline = m.activities.inline();
+        inline.is_some_and(|inline| inline.pane == self.pane && inline.embed == self.key(embed))
+    }
 }
 
 pub(crate) fn render(place: &Place, embed: &EmbedRow, window: &Window, cx: &mut App) -> AnyElement {
@@ -196,10 +234,109 @@ pub(crate) fn render(place: &Place, embed: &EmbedRow, window: &Window, cx: &mut 
             let gap = over && !matches!(embed.what, EmbedKind::YouTube { .. });
             div().w_full().when(gap, |el| el.mt(px(4.0))).child(media)
         }))
+        .children(render_watch(place, embed, cx))
         .into_any_element()
 }
 
+/// "Watch together" under a video, where the channel offers it.
+fn render_watch(place: &Place, embed: &EmbedRow, cx: &App) -> Option<impl IntoElement + use<>> {
+    if !matches!(embed.what, EmbedKind::YouTube { .. }) {
+        return None;
+    }
+    let key = place.key(embed);
+    let state = place.app.read_model(cx, |m| {
+        (m.offers_watch_together(place.channel)).then(|| m.watch_button(&key))
+    })?;
+    let button = div()
+        .id("watch-together")
+        .debug_selector(|| "embed-watch".to_string())
+        .flex_none()
+        .px(px(10.0))
+        .py(px(3.0))
+        .rounded(px(theme::RADIUS_SM))
+        .border_1()
+        .border_color(theme::border_light())
+        .bg(theme::surface())
+        .text_size(px(theme::TEXT_XS))
+        .line_height(px(17.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text())
+        .child(state.label());
+    let button = match state {
+        WatchButton::Idle => {
+            let app = place.app.clone();
+            button
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme::primary()))
+                .active(|s| s.bg(theme::border_light()))
+                .tab_index(0)
+                .focus_visible(|s| s.border_color(theme::focus_ring()))
+                .on_click(move |_, _, cx| {
+                    let watch = ActivityAction::WatchTogether(key.clone());
+                    app.act(Action::Activity(watch), cx);
+                })
+        }
+        WatchButton::Busy => button.opacity(0.5),
+        WatchButton::Added => button,
+    };
+    Some(div().w_full().mt(px(8.0)).flex().child(button))
+}
+
+/// The player where the video plays, with its controls mounted only while the pointer is over it.
+fn render_player(place: &Place, cx: &App) -> Option<AnyElement> {
+    let inline = |m: &ClientModel| {
+        let inline = m.activities.inline()?;
+        Some((inline.player, inline.video_id.clone()))
+    };
+    let (player, video) = place.app.read_model(cx, inline)?;
+    let hovered = cx
+        .try_global::<InlinePlayerHover>()
+        .is_some_and(|hover| hover.0 == Some(player));
+    let view = place.view;
+    let frame = div()
+        .id(("embed-player", player.0))
+        .debug_selector(|| "embed-player".to_string())
+        .relative()
+        .w_full()
+        .aspect_ratio(16.0 / 9.0)
+        .rounded(px(theme::RADIUS_SM))
+        .overflow_hidden()
+        .on_hover(move |&over, _, cx| {
+            let next = over.then_some(player);
+            let was = cx
+                .try_global::<InlinePlayerHover>()
+                .and_then(|hover| hover.0);
+            if was != next {
+                cx.set_global(InlinePlayerHover(next));
+                cx.notify(view);
+            }
+        })
+        .child(player::slot(place.app, player, None, cx))
+        .when(hovered, |el| {
+            el.child(
+                pill()
+                    .debug_selector(|| "embed-player-controls".to_string())
+                    .children(player::controls(
+                        place.app,
+                        player::Place::Card,
+                        &video,
+                        false,
+                    )),
+            )
+        });
+    Some(frame.into_any_element())
+}
+
 fn render_media(place: &Place, embed: &EmbedRow, window: &Window, cx: &mut App) -> AnyElement {
+    if matches!(embed.what, EmbedKind::YouTube { .. }) {
+        let key = format!("yt-{}-{}", place.message, embed.index);
+        place.app.warm_up_web_for(&key, cx);
+    }
+    if place.app.read_model(cx, |m| place.plays(m, embed))
+        && let Some(player) = render_player(place, cx)
+    {
+        return player;
+    }
     if media::file_player_available()
         && let EmbedKind::Film { film, .. } = &embed.what
         && !is_elsewhere(&film.url)
@@ -319,10 +456,14 @@ fn render_media(place: &Place, embed: &EmbedRow, window: &Window, cx: &mut App) 
                 .into_any_element()
         }
         EmbedKind::YouTube { .. } => {
-            let url = embed.url.clone().unwrap_or_default();
+            let (pane, embed) = (place.pane, place.key(embed));
             frame
                 .aria_label("Play")
-                .on_click(move |_, _, cx| calls::open_link(&app, &url, cx))
+                .on_click(move |_, _, cx| {
+                    let embed = embed.clone();
+                    let play = ActivityAction::PlayInline { pane, embed };
+                    app.act(Action::Activity(play), cx);
+                })
                 .into_any_element()
         }
         EmbedKind::Picture(picture) => {

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pylon_call_api::ChannelId;
+use pylon_chat_api::RoomId;
 
 use super::content::{Content, PaneId, Tab, TabId};
 
@@ -183,6 +184,22 @@ impl Layout {
         self.tab(pane.active?)
     }
 
+    /// A tab with this content, in whichever pane.
+    pub fn find(&self, content: &Content) -> Option<TabId> {
+        let mut tabs = self.panes.iter().flat_map(|pane| &pane.tabs).copied();
+        tabs.find(|&tab| self.tab(tab).is_some_and(|tab| &tab.content == content))
+    }
+
+    /// The activity rooms that have a tab.
+    pub fn activity_rooms(&self) -> BTreeSet<RoomId> {
+        let tabs = self.tabs.values();
+        tabs.filter_map(|tab| match &tab.content {
+            Content::Activity(room) => Some(room.clone()),
+            _ => None,
+        })
+        .collect()
+    }
+
     pub fn connected(&self) -> Option<&Connected> {
         self.connected.as_ref()
     }
@@ -226,6 +243,14 @@ impl Layout {
     /// Whether the user can close this one tab: not a group tab, not the lone home tab.
     pub fn can_close(&self, tab: TabId) -> bool {
         self.tab(tab).is_some() && !self.is_group_tab(tab) && !self.is_home_tab(tab)
+    }
+
+    /// Whether a tab can be a preview: not a group tab, nor an activity's.
+    pub fn can_unpin(&self, tab: TabId) -> bool {
+        !self.is_group_tab(tab)
+            && self
+                .tab(tab)
+                .is_some_and(|tab| !matches!(tab.content, Content::Activity(_)))
     }
 
     /// Whether `tab` can split off into a second pane: there is only one and the tab is not its

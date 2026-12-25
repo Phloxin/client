@@ -21,6 +21,7 @@ use gpui::{
 use pylon_call_api::{CallPhase, ChannelId};
 use pylon_client_state::{
     Action, Changed, ClientModel, DmCall, OpenMenu, TabAction,
+    activities::HostWindow,
     chat::layout::{
         Content, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, Pane, PaneId, Side, SplitDirection, StageOwner,
         Tab, TabId, divider_ratio, edge_drop,
@@ -38,6 +39,8 @@ use pylon_ui::{
 use crate::{
     app::{ClientApp, ModelChanged},
     views::{
+        activity_card::activity_icon,
+        activity_view::ActivityView,
         admin::{
             bans::BansView, channel_details::ChannelDetailsView,
             server_settings::ServerSettingsView, server_summary::ServerSummaryView,
@@ -72,6 +75,7 @@ enum Body {
     /// A page of the administration.
     Admin(AnyView),
     ConnectionInfo(Entity<ConnectionInfoView>),
+    Activity(Entity<ActivityView>),
 }
 
 /// What a pane has in front.
@@ -121,7 +125,11 @@ pub struct PaneLayoutView {
 impl PaneLayoutView {
     pub fn new(app: Entity<ClientApp>, stage: Entity<StageMount>, cx: &mut Context<Self>) -> Self {
         cx.subscribe(&app, |this, _, event: &ModelChanged, cx| {
-            let shown = Changed::TABS | Changed::STAGE | Changed::SIDEBAR | Changed::CALL_BAR;
+            let shown = Changed::TABS
+                | Changed::STAGE
+                | Changed::SIDEBAR
+                | Changed::CALL_BAR
+                | Changed::ACTIVITIES;
             if event.0.intersects(shown) {
                 this.sync_strips(cx);
                 cx.notify();
@@ -488,6 +496,9 @@ impl PaneLayoutView {
             Content::ConnectionInfo => {
                 Body::ConnectionInfo(cx.new(|cx| ConnectionInfoView::new(app, cx)))
             }
+            Content::Activity(room) => {
+                Body::Activity(cx.new(|cx| ActivityView::new(app, room, HostWindow::Main, cx)))
+            }
         };
         // What a new window opens with is there with the window.
         let mut appeared = None;
@@ -495,9 +506,11 @@ impl PaneLayoutView {
             let now = cx.background_executor().now();
             match &body {
                 Body::Chat(chat) => chat.update(cx, |chat, cx| chat.fade_in(FADE, now, cx)),
-                Body::Streams(..) => self.stage.update(cx, |stage, cx| stage.fade_in(now, cx)),
+                Body::Streams(..) => {}
                 Body::Files(_) | Body::Profile(_) | Body::Traffic(_) => appeared = Some(now),
-                Body::ConnectionInfo(_) | Body::Admin(_) => appeared = Some(now),
+                Body::ConnectionInfo(_) | Body::Admin(_) | Body::Activity(_) => {
+                    appeared = Some(now);
+                }
             }
         }
         let shows = content.clone();
@@ -536,6 +549,7 @@ impl PaneLayoutView {
             Body::Traffic(view) => fading(view.clone(), there),
             Body::Admin(view) => fading(view.clone(), there),
             Body::ConnectionInfo(view) => fading(view.clone(), there),
+            Body::Activity(view) => fading(view.clone(), there),
             Body::Streams(channel, bar) => {
                 let m = self.app.read(cx).model();
                 let chat_in_front = m.chat.layout.panes().iter().any(|other| {
@@ -803,6 +817,7 @@ fn describe_tab(app: &ClientApp, pane: &Pane, tab: &Tab) -> TabItem {
     let m = app.model();
     let layout = &m.chat.layout;
     let mut call = None;
+    let mut heard = false;
     let icon = match &tab.content {
         Content::Chat(channel) => {
             call = m.dm_call(channel).map(|call| match call {
@@ -822,6 +837,14 @@ fn describe_tab(app: &ClientApp, pane: &Pane, tab: &Tab) -> TabItem {
         Content::Bans => TabIcon::Glyph(Icon::Ban),
         Content::ServerSettings => TabIcon::Glyph(Icon::Settings),
         Content::ConnectionInfo => TabIcon::Glyph(Icon::Activity),
+        Content::Activity(room) => {
+            heard = m.plays_in_background(room);
+            let activity = m
+                .activities
+                .room(room)
+                .map(|room| room.activity_id.as_str());
+            TabIcon::Glyph(activity_icon(activity.unwrap_or_default()))
+        }
     };
     let group = layout.is_group_tab(tab.id);
     TabItem {
@@ -830,6 +853,7 @@ fn describe_tab(app: &ClientApp, pane: &Pane, tab: &Tab) -> TabItem {
         pinned: tab.pinned,
         unread: m.is_tab_unread(tab.id),
         call,
+        heard,
         group,
         narrow: matches!(tab.content, Content::Streams(_)),
         closable: layout.can_close(tab.id),

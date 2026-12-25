@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ChannelId, ClientId, FileId, MessageId, Poll};
+use crate::{ActivityCard, ChannelId, ClientId, FileId, MessageId, Poll};
 
 /// A message's `kind` on the wire. A kind this client does not know is `Unknown`, and the message
 /// is still a message.
@@ -165,6 +165,9 @@ pub struct Message {
     pub reply: Option<ReplyPreview>,
     /// How long the call was, on a `CallEnded`.
     pub call_duration_ms: Option<u64>,
+    /// The room of an `Activity`: open, or how it went. `None` on every other message, and when
+    /// this client cannot read it.
+    pub activity: Option<ActivityCard>,
     /// The activity's name on an `Activity`, the poll's question on an `Interactable`. `None` on
     /// every other message.
     pub label: Option<String>,

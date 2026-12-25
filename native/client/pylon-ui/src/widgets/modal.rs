@@ -222,11 +222,15 @@ impl Render for Modal {
 
         let body_el = self.body.as_ref().map(|builder| builder(window, cx));
         let footer_el = self.footer.as_ref().map(|builder| builder(window, cx));
+        // One without a title begins with what it says.
+        let titled = !self.title.is_empty();
 
         let dialog = div()
             .id(("pylon-modal-dialog", cx.entity_id().as_u64()))
-            .w(self.width)
-            .max_w(px(560.0))
+            .debug_selector(|| "modal-dialog".into())
+            .w_full()
+            .max_w(self.width.min(px(560.0)))
+            .min_w_0()
             .overflow_hidden()
             .rounded(px(theme::DIALOG_RADIUS))
             .bg(theme::gradient_surface())
@@ -245,19 +249,21 @@ impl Render for Modal {
             .on_mouse_up(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .child(
-                div()
-                    .px(px(18.0))
-                    .pt(px(18.0))
-                    .text_size(px(theme::TEXT_LG))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(emoji_text(self.title.clone())),
-            )
+            .when(titled, |dialog| {
+                dialog.child(
+                    div()
+                        .px(px(18.0))
+                        .pt(px(18.0))
+                        .text_size(px(theme::TEXT_LG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(emoji_text(self.title.clone())),
+                )
+            })
             .children(body_el.map(|body| {
                 div()
                     .px(px(18.0))
-                    .pt(px(theme::SPACE_2))
+                    .pt(px(if titled { theme::SPACE_2 } else { 18.0 }))
                     .pb(px(18.0))
                     .child(body)
             }))
@@ -282,6 +288,7 @@ impl Render for Modal {
             .absolute()
             .inset_0()
             .size_full()
+            .p(px(theme::SPACE_4))
             .bg(theme::scrim())
             .occlude()
             .flex()
@@ -473,5 +480,47 @@ mod tests {
         cx.update(|window, cx| {
             assert!(host.read(cx).outside_focus.is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    fn modal_keeps_viewport_margins_on_narrow_window_and_requested_width_on_wide(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::size;
+
+        let (modal, cx) = cx.add_window_view(|_, cx| {
+            Modal::new("End activity?", cx)
+                .width(px(theme::DIALOG_WIDTH))
+                .body(|_, _| {
+                    div()
+                        .child("Everyone watching will return to the channel.")
+                        .into_any_element()
+                })
+        });
+        cx.update(|window, cx| {
+            modal.update(cx, |m, cx| m.open(0, None, window, cx));
+        });
+
+        cx.simulate_resize(size(px(360.0), px(240.0)));
+        cx.run_until_parked();
+        let narrow = cx.debug_bounds("modal-dialog").expect("dialog rendered");
+        assert!(
+            narrow.left() >= px(12.0),
+            "left margin too small: {:?}",
+            narrow.left()
+        );
+        let right_margin = px(360.0) - narrow.right();
+        assert!(
+            right_margin >= px(12.0),
+            "right margin too small: {:?}",
+            right_margin
+        );
+        assert_eq!(narrow.size.width, px(360.0 - 2.0 * theme::SPACE_4));
+
+        cx.simulate_resize(size(px(1280.0), px(800.0)));
+        cx.run_until_parked();
+        let wide = cx.debug_bounds("modal-dialog").expect("dialog rendered");
+        assert_eq!(wide.size.width, px(theme::DIALOG_WIDTH));
+        assert_eq!(wide.left(), px((1280.0 - theme::DIALOG_WIDTH) / 2.0));
     }
 }

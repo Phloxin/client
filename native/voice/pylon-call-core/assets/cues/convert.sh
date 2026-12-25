@@ -141,6 +141,10 @@ clip someone_banned neutral_banned_server_currentchannel
 clip error error
 clip insufficient_permissions insufficient_permissions
 clip channel_moved channel_moved
+clip activity_card_deal activity_card_deal
+clip activity_card_slide activity_card_slide
+clip activity_card_shuffle activity_card_shuffle
+clip activity_card_place activity_card_place
 
 for pack in default tts; do
   cat "$here/$pack"/*.wav | wc -c | awk -v pack="$pack" '{ print pack ": " $1 " bytes" }'

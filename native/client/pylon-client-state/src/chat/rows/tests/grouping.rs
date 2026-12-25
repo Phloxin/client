@@ -57,19 +57,27 @@ fn a_reply_starts_a_group_and_the_next_message_joins_it() {
 }
 
 #[test]
-fn call_and_activity_rows_have_no_header_and_break_the_group() {
-    for kind in [
-        MessageKind::CallStarted,
-        MessageKind::CallEnded,
-        MessageKind::Activity,
-    ] {
+fn call_rows_have_no_header_and_break_the_group() {
+    for kind in [MessageKind::CallStarted, MessageKind::CallEnded] {
         assert_eq!(second(1000, |_, b| b.kind = kind), Header::Without);
         assert_eq!(second(1000, |a, _| a.kind = kind), Header::Shown);
     }
 }
 
 #[test]
-fn pokes_polls_and_unknown_kinds_join_a_group_like_any_message() {
+fn activity_rows_always_keep_their_header_and_break_grouping() {
+    assert_eq!(
+        second(1000, |_, b| b.kind = MessageKind::Activity),
+        Header::Shown
+    );
+    assert_eq!(
+        second(1000, |a, _| a.kind = MessageKind::Activity),
+        Header::Shown
+    );
+}
+
+#[test]
+fn pokes_polls_and_unknown_kinds_are_headed_and_grouped_like_any_message() {
     for kind in [
         MessageKind::Poke,
         MessageKind::Interactable,
@@ -77,6 +85,12 @@ fn pokes_polls_and_unknown_kinds_join_a_group_like_any_message() {
     ] {
         assert_eq!(second(1000, |_, b| b.kind = kind), Header::Grouped);
         assert_eq!(second(1000, |a, _| a.kind = kind), Header::Grouped);
+        assert_eq!(second(GROUP_WINDOW_MS, |_, b| b.kind = kind), Header::Shown);
+        let of_another = |_: &mut Message, b: &mut Message| {
+            b.kind = kind;
+            b.author_id = client(3);
+        };
+        assert_eq!(second(1000, of_another), Header::Shown);
     }
 }
 

@@ -4,6 +4,7 @@
 //! avatars and presence status, voice) comes from the call core's directory and is not repeated
 //! here: this crate names channels and clients by id.
 
+mod activity;
 mod command;
 mod error;
 mod event;
@@ -16,8 +17,13 @@ mod roster;
 mod secret;
 mod server;
 
-use std::{io, sync::Arc};
+use std::{io, pin::Pin, sync::Arc};
 
+use pylon_activities_api::{
+    ActivityCatalogItem, OpenRoomResponse, RoomTicket, youtube::described_from,
+};
+
+pub use activity::*;
 pub use command::*;
 pub use error::*;
 pub use event::*;
@@ -66,6 +72,58 @@ pub trait ChatCore: Send + Sync + 'static {
     fn open_file(&self, epoch: Epoch, url: String) -> Arc<dyn FileParts> {
         let _ = (epoch, url);
         Arc::new(Unreadable)
+    }
+
+    /// The activity requests, made in the session `epoch`. A request goes out when it is made, not
+    /// when its answer is waited for, and dropping the answer does not take it back. It fails when
+    /// the session is not live or ends first. A core that does not override this answers none.
+    fn activities(&self, epoch: Epoch) -> Arc<dyn ActivityRest> {
+        let _ = epoch;
+        Arc::new(NoActivities)
+    }
+
+    /// Asks YouTube for a video's title and whether it can be played here, with nothing of our
+    /// session. Without an answer in 5 seconds the video counts as playable and has no title. A
+    /// core that does not override this has no answer.
+    fn describe_video(&self, epoch: Epoch, video_id: &str) -> VideoLookup {
+        let _ = (epoch, video_id);
+        Box::pin(async { described_from(None, None) })
+    }
+}
+
+/// The answer of `ChatCore::describe_video`, once it is there.
+pub type VideoLookup = Pin<Box<dyn Future<Output = Described> + Send>>;
+
+/// The activities of a core that has none.
+struct NoActivities;
+
+impl NoActivities {
+    fn answer<T>() -> RestFuture<T> {
+        Box::pin(async {
+            Err(RestError {
+                code: None,
+                status: None,
+                message: "activities are not available".into(),
+            })
+        })
+    }
+}
+
+impl ActivityRest for NoActivities {
+    fn list_activities(&self) -> RestFuture<Vec<ActivityCatalogItem>> {
+        Self::answer()
+    }
+
+    fn open_room(&self, _: &ChannelId, _: &str) -> RestFuture<OpenRoomResponse> {
+        Self::answer()
+    }
+
+    fn room_ticket(&self, _: &RoomId) -> RestFuture<RoomTicket> {
+        Self::answer()
+    }
+
+    fn end_room(&self, _: &RoomId) -> RestFuture<()> {
+        Self::answer()
     }
 }
 

@@ -106,6 +106,7 @@ pub(crate) fn connected() -> ClientModel {
             read_states: BTreeMap::new(),
             channel_last_message: BTreeMap::new(),
             extras: BTreeMap::new(),
+            rooms: Vec::new(),
             server_clock_offset_ms: None,
         },
     ] {

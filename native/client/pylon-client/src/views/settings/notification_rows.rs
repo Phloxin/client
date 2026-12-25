@@ -10,7 +10,7 @@ pub(super) struct Section {
 
 use NotificationRow::Sound;
 
-pub(super) const SECTIONS: [Section; 9] = [
+pub(super) const SECTIONS: [Section; 10] = [
     Section {
         id: "connections",
         title: "Connections",
@@ -90,6 +90,16 @@ pub(super) const SECTIONS: [Section; 9] = [
         rows: &[Sound(Cue::StreamStarted), Sound(Cue::StreamStopped)],
     },
     Section {
+        id: "activities",
+        title: "Activities",
+        rows: &[
+            Sound(Cue::ActivityCardDeal),
+            Sound(Cue::ActivityCardSlide),
+            Sound(Cue::ActivityCardShuffle),
+            Sound(Cue::ActivityCardPlace),
+        ],
+    },
+    Section {
         id: "warnings",
         title: "Warnings",
         rows: &[Sound(Cue::Error), Sound(Cue::TalkingWhileMuted)],
@@ -136,6 +146,10 @@ pub(super) fn label(row: NotificationRow) -> &'static str {
         Cue::Poked => "Someone poked you",
         Cue::StreamStarted => "Stream started",
         Cue::StreamStopped => "Stream stopped",
+        Cue::ActivityCardDeal => "A card is dealt or flipped",
+        Cue::ActivityCardSlide => "A card is passed or discarded",
+        Cue::ActivityCardShuffle => "The deck is shuffled",
+        Cue::ActivityCardPlace => "A card is played onto the pile",
         Cue::Error => "An error occurred",
         Cue::TalkingWhileMuted => "You spoke while muted",
     }

@@ -5,8 +5,9 @@ use pylon_call_api::{
     AccountState, CallPhase, CallQuality, ChannelId, ChannelInfo, ChannelKind, ClientId, Directory,
     EventLink, Presence, TileKey,
 };
-use pylon_chat_api::{AnswerId, FileId, MessageId};
+use pylon_chat_api::{AnswerId, FileId, MessageId, RoomId};
 
+use crate::activities::{HostWindow, TabClose};
 use crate::stream_view::Zoom;
 use crate::{Changed, ClientModel};
 
@@ -35,6 +36,10 @@ pub enum ConfirmAction {
         message: MessageId,
         answer: AnswerId,
     },
+    /// End an activity room for everyone.
+    EndActivity(RoomId),
+    /// Close tabs, one of them of a room where that costs us the round.
+    LeaveRound(TabClose),
 }
 
 impl ConfirmAction {
@@ -46,6 +51,8 @@ impl ConfirmAction {
                 | Self::DeleteFile { .. }
                 | Self::ClosePoll { .. }
                 | Self::RemovePollOption { .. }
+                | Self::EndActivity(_)
+                | Self::LeaveRound(_)
         )
     }
 }
@@ -81,6 +88,7 @@ pub enum CallButtonState {
     },
     Joining,
     Switching,
+    Leaving,
     Leave,
 }
 
@@ -91,6 +99,7 @@ impl CallButtonState {
             Self::Join { .. } => "Join",
             Self::Joining => "Joining…",
             Self::Switching => "Switching call…",
+            Self::Leaving => "Leaving…",
             Self::Leave => "Leave",
         }
     }
@@ -98,7 +107,7 @@ impl CallButtonState {
     pub fn enabled(&self) -> bool {
         match self {
             Self::Start { enabled } | Self::Join { enabled, .. } => *enabled,
-            Self::Joining | Self::Switching => false,
+            Self::Joining | Self::Switching | Self::Leaving => false,
             Self::Leave => true,
         }
     }
@@ -292,12 +301,13 @@ pub enum PeopleSection {
     Offline,
 }
 
-/// One row in the sidebar People tab (a 1:1 contact or a group DM).
+/// One row in the sidebar People tab (somebody on the server, us included, or a group DM).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeopleRow {
     pub section: PeopleSection,
     pub channel_id: Option<ChannelId>,
     pub client_id: Option<ClientId>,
+    pub is_self: bool,
     pub name: String,
     pub avatar: Option<String>,
     pub presence: Presence,
@@ -636,7 +646,10 @@ pub fn dm_call_button_state(model: &ClientModel, channel: &ChannelId) -> CallBut
         CallPhase::Switching { to, .. } if to == channel => {
             return CallButtonState::Joining;
         }
-        CallPhase::Joining { .. } | CallPhase::Switching { .. } | CallPhase::Leaving { .. } => {
+        CallPhase::Leaving { .. } => {
+            return CallButtonState::Leaving;
+        }
+        CallPhase::Joining { .. } | CallPhase::Switching { .. } => {
             return CallButtonState::Switching;
         }
         _ => {}
@@ -984,6 +997,7 @@ pub fn people_rows(model: &ClientModel) -> Vec<PeopleRow> {
             },
             channel_id: Some(ch.id.clone()),
             client_id: None,
+            is_self: false,
             name,
             avatar: None,
             presence: Presence::Online,
@@ -999,11 +1013,8 @@ pub fn people_rows(model: &ClientModel) -> Vec<PeopleRow> {
         }
     }
 
-    // 1:1 people
+    // Everybody on the server, us included.
     for (client_id, info) in &dir.clients {
-        if me == Some(client_id) {
-            continue;
-        }
         if !matches_query(&info.name) {
             continue;
         }
@@ -1037,6 +1048,7 @@ pub fn people_rows(model: &ClientModel) -> Vec<PeopleRow> {
             section,
             channel_id: ch_id.cloned(),
             client_id: Some(client_id.clone()),
+            is_self: me == Some(client_id),
             name: info.name.clone(),
             avatar: info.avatar.clone(),
             presence: info.presence,
@@ -1155,6 +1167,7 @@ impl ClientModel {
         if self.ui.theatre {
             self.leave_theatre(changed);
         } else if !self.all_tiles().is_empty() {
+            self.leave_activity_fullscreen(HostWindow::Main);
             self.ui.theatre = true;
             changed.insert(Changed::STAGE | Changed::TABS);
         }

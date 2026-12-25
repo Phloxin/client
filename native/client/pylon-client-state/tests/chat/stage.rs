@@ -150,6 +150,19 @@ fn the_stages_own_fullscreen_shows_it_alone_and_leaves_the_window_as_it_was() {
 }
 
 #[test]
+fn the_stage_alone_again_before_the_window_left_fullscreen_is_still_left_for_good() {
+    let mut desk = in_call(GENERAL);
+    show_streams(&mut desk, GENERAL);
+    desk.act(Action::ToggleFullscreen);
+    desk.window(true, false, true);
+    // The window says nothing of its own between these.
+    desk.act(Action::ToggleFullscreen);
+    desk.act(Action::ToggleFullscreen);
+    desk.act(Action::ToggleFullscreen);
+    assert!(!desk.model.ui.stage_only && !desk.model.wants_fullscreen());
+}
+
+#[test]
 fn the_stage_alone_ends_with_the_call_with_the_window_leaving_fullscreen_and_with_f11() {
     let alone = || {
         let mut desk = in_call(GENERAL);

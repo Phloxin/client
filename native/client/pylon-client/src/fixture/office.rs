@@ -229,6 +229,19 @@ impl Office {
         })
     }
 
+    /// Nobody may start activities in this channel.
+    pub(super) fn without_activities(mut self, channel: u64) -> Self {
+        let denied = Overwrite {
+            kind: OverwriteKind::Role,
+            id: 1.into(),
+            allow: Permissions::default(),
+            deny: Permissions::CREATE_ACTIVITY,
+        };
+        let set = self.channels.entry(channel.into()).or_default();
+        set.overwrites.push(denied);
+        self
+    }
+
     pub(super) fn roster(&self) -> ChatEvent {
         ChatEvent::RosterReady {
             tags: self.tags.clone(),

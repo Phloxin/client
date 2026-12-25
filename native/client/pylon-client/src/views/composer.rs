@@ -583,7 +583,7 @@ impl ComposerView {
             CallButtonState::Join { tooltip, .. } => tooltip.clone(),
             other => other.label().to_owned(),
         };
-        let (icon, color) = if leaves {
+        let (icon, color) = if matches!(state, CallButtonState::Leave | CallButtonState::Leaving) {
             (Icon::PhoneOff, theme::danger())
         } else {
             (Icon::PhoneCall, theme::success())

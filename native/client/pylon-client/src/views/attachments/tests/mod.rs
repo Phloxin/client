@@ -79,6 +79,7 @@ pub(crate) fn message(id: u64, author: u64, attachments: Vec<Attachment>) -> Mes
         reactions: Vec::new(),
         reply: None,
         call_duration_ms: None,
+        activity: None,
         label: None,
         missed_call: false,
     }

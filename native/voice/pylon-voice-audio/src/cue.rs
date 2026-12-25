@@ -2,7 +2,7 @@
 //
 // It is added after the mixer has made the call's sound, so neither the output volume nor deafen
 // nor the limiter acts on it, and before the echo canceller's reference is taken, so the canceller
-// knows of it. Only the sum is held to full scale.
+// knows of it. The callback holds the sum to full scale once everything is added.
 //
 // A clip crosses to the audio thread as an `Arc` through a preallocated wait-free ring (rtrb), and
 // comes back through another once it has played, was started again, was cut for a newer one or came
@@ -35,7 +35,7 @@ pub const MAX_CUES: usize = 4;
 const CUE_SLOTS: usize = 4 * MAX_CUES;
 /// How long after it was asked for a clip may still start, and how long after it was last heard one
 /// may go on.
-const LATE: Duration = Duration::from_secs(2);
+pub(crate) const LATE: Duration = Duration::from_secs(2);
 /// Linear fade-out length when a playing clip is cut or started over: 3 ms at 48 kHz.
 pub(crate) const CUT_FADE_SAMPLES: usize = 144;
 
@@ -241,9 +241,10 @@ impl CueMixer {
         }
     }
 
-    /// Adds the clips playing to `out` (interleaved stereo), the callback running at `now`. With
-    /// none playing `out` is left as it is.
-    pub fn mix(&mut self, out: &mut [f32], now: Instant, counts: &mut CueCounts) {
+    /// Adds the clips playing to `out` (interleaved stereo), the callback running at `now`. True
+    /// when any is: the sum is then to be held to full scale, once everything else is added too.
+    /// With none playing `out` is left as it is.
+    pub fn mix(&mut self, out: &mut [f32], now: Instant, counts: &mut CueCounts) -> bool {
         // Those the output left off in the middle of make room before any is started.
         for at in 0..MAX_CUES {
             if let Some(voice) =
@@ -301,13 +302,7 @@ impl CueMixer {
                 self.give_back(fading.clip);
             }
         }
-        if playing {
-            // The limiter has done its work before: what the device would cut off is cut here, so
-            // the echo canceller's reference is what is heard.
-            for sample in out {
-                *sample = sample.clamp(-1.0, 1.0);
-            }
-        }
+        playing
     }
 
     /// Hands back every clip, waiting or playing. Called off the audio thread while no callback
@@ -360,16 +355,16 @@ mod tests {
     }
 
     #[test]
-    fn what_a_clip_adds_past_full_scale_is_cut_off_and_with_none_playing_nothing_is_changed() {
+    fn a_clip_is_added_as_it_is_and_told_of_and_with_none_playing_nothing_is_changed() {
         let (mut sender, mut mixer) = cues();
         let mut counts = CueCounts::default();
         let now = Instant::now();
         assert!(sender.play(clip(BLOCK, 0.9), 1.0, now));
         let mut out = vec![0.9f32; 2 * BLOCK];
-        mixer.mix(&mut out, now, &mut counts);
-        assert!(out.iter().all(|s| *s == 1.0));
+        assert!(mixer.mix(&mut out, now, &mut counts));
+        assert!(out.iter().all(|s| *s == 1.8));
         let mut out = vec![1.25f32; 2 * BLOCK];
-        mixer.mix(&mut out, now, &mut counts);
+        assert!(!mixer.mix(&mut out, now, &mut counts));
         assert!(out.iter().all(|s| *s == 1.25));
     }
 
@@ -519,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_and_fading_slot_overflow_return_every_clip_and_fading_alone_clamps_output() {
+    fn clear_and_fading_slot_overflow_return_every_clip_and_one_that_only_fades_is_told_of() {
         let (mut sender, mut mixer) = cues();
         let mut counts = CueCounts::default();
         let now = Instant::now();
@@ -561,7 +556,7 @@ mod tests {
         assert_eq!(sender.out, 0);
         assert!(clips.iter().all(|c| Arc::strong_count(c) == 1));
 
-        // When no voice remains active, a fading clip alone still clamps `out` to full scale.
+        // When no voice remains active, a fading clip alone still has the sum held to full scale.
         let loud = clip(2 * BLOCK, 0.8);
         assert!(sender.play(loud.clone(), 1.0, now));
         for _ in 1..MAX_CUES {
@@ -573,8 +568,8 @@ mod tests {
         mixer.mix(&mut step, now, &mut counts);
         // All four voices finished; only `loud` remains in `fading`.
         let mut out = vec![0.9f32; 2 * 32];
-        mixer.mix(&mut out, now, &mut counts);
-        assert!(out.iter().all(|&s| s == 1.0));
+        assert!(mixer.mix(&mut out, now, &mut counts));
+        assert!(out.iter().all(|&s| s > 1.0));
         pull(&mut mixer, now, &mut counts);
         sender.collect();
         assert_eq!(sender.out, 0);

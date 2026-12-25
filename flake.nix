@@ -98,6 +98,45 @@
           # shell. ffmpeg-sys-next finds it through pkg-config (the .dev output).
           ffmpeg = import ./nix/ffmpeg-pylon.nix { inherit (pkgs) ffmpeg-headless; };
 
+          # What CEF's prebuilt libcef.so (native/web's helper) links and loads. In a variable of its
+          # own: nothing else in this shell is to find these.
+          cefRuntimeLibs = pkgs.lib.makeLibraryPath (
+            with pkgs;
+            [
+              glib
+              nss
+              nspr
+              atk
+              at-spi2-atk
+              at-spi2-core
+              cups
+              dbus
+              libdrm
+              expat
+              libxkbcommon
+              libgbm
+              pango
+              cairo
+              alsa-lib
+              libGL
+              udev
+              libxcb
+              libx11
+              libxcomposite
+              libxdamage
+              libxext
+              libxfixes
+              libxrandr
+              libxshmfence
+              stdenv.cc.cc.lib
+              libva
+              vulkan-loader
+              wayland
+              pipewire
+              libpulseaudio
+            ]
+          );
+
           rustOverlayPkgs = import nixpkgs {
             inherit (pkgs.stdenv.hostPlatform) system;
             overlays = [ rust-overlay.overlays.default ];
@@ -150,6 +189,8 @@
             # node_modules/electron, which honours ELECTRON_OVERRIDE_DIST_PATH.
             ELECTRON_EXEC_PATH = "${electron}/bin/electron";
             ELECTRON_OVERRIDE_DIST_PATH = "${electronDist}";
+
+            CEF_RUNTIME_LIBS = cefRuntimeLibs;
 
             shellHook = ''
               export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath (with pkgs; [ wayland libxkbcommon vulkan-loader fontconfig freetype ])}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

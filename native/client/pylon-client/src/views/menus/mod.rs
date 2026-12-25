@@ -166,7 +166,10 @@ macro_rules! menu_view {
                 cx: &mut gpui::Context<Self>,
             ) -> Self {
                 app.subscribe(cx, |_, changed, cx| {
-                    if changed.intersects(pylon_client_state::Changed::OVERLAY) {
+                    // Rooms open and end while a menu that offers them is open.
+                    let shown = pylon_client_state::Changed::OVERLAY
+                        | pylon_client_state::Changed::ACTIVITIES;
+                    if changed.intersects(shown) {
                         cx.notify();
                     }
                 })

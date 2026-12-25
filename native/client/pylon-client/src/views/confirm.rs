@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use gpui::{App, Context, Entity, FocusHandle, Window, div, prelude::*, px};
-use pylon_client_state::{Action, Changed, ConfirmDialog};
+use pylon_client_state::{Action, Changed, ConfirmDialog, activities::HostWindow};
 use pylon_ui::{
     emoji_text, theme,
     widgets::{Button, ButtonSize, ButtonVariant, Modal},
@@ -16,6 +16,8 @@ type ActionFn = Rc<dyn Fn(Action, &mut Window, &mut App)>;
 
 pub struct ConfirmDialogView {
     app: Entity<ClientApp>,
+    /// The window it is in: it shows what is asked there.
+    host: HostWindow,
     modal: Option<Entity<Modal>>,
     shown_dialog: Option<ConfirmDialog>,
     saved_focus: Option<FocusHandle>,
@@ -23,8 +25,13 @@ pub struct ConfirmDialogView {
 
 impl ConfirmDialogView {
     pub fn new(app: Entity<ClientApp>, cx: &mut Context<Self>) -> Self {
+        Self::in_window(app, HostWindow::Main, cx)
+    }
+
+    pub fn in_window(app: Entity<ClientApp>, host: HostWindow, cx: &mut Context<Self>) -> Self {
         cx.subscribe(&app, |_this, _app, ev: &ModelChanged, cx| {
-            if ev.0.intersects(Changed::OVERLAY) {
+            // A question goes to the main window when the one it was asked in is closed.
+            if ev.0.intersects(Changed::OVERLAY | Changed::ACTIVITIES) {
                 cx.notify();
             }
         })
@@ -32,6 +39,7 @@ impl ConfirmDialogView {
 
         Self {
             app,
+            host,
             modal: None,
             shown_dialog: None,
             saved_focus: None,
@@ -174,7 +182,9 @@ fn open_confirm_modal<V: 'static>(
 
 impl Render for ConfirmDialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dialog = self.app.read(cx).model().ui.confirm.clone();
+        let app = self.app.read(cx);
+        let here = app.question_host() == self.host;
+        let dialog = app.model().ui.confirm.clone().filter(|_| here);
         self.sync_modal(dialog, window, cx);
         match &self.modal {
             Some(modal) => modal.clone().into_any_element(),

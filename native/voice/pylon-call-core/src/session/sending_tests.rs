@@ -625,6 +625,7 @@ impl Call {
                 audio: AudioBackend::Test,
                 ask_gpu: Box::new(software),
                 feeds: None,
+                devices_fail: false,
             },
         };
         let _ready = timeout(WAIT, link.ready()).await.unwrap().unwrap().unwrap();

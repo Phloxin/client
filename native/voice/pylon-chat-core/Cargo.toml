@@ -7,7 +7,12 @@ publish = false
 # The chat engine: REST and event-socket traffic for messages, files, profiles and presence, on the
 # account session and the event socket the call core already holds.
 
+[features]
+# Builds the run of an activity room against a real server, which needs that server and an account.
+live = []
+
 [dependencies]
+pylon-activities-api = { path = "../../activities/pylon-activities-api" }
 pylon-chat-api = { path = "../pylon-chat-api" }
 pylon-call-core = { path = "../pylon-call-core" }
 pylon-voice-signal = { path = "../pylon-voice-signal" }
@@ -24,3 +29,7 @@ tracing = "0.1"
 pylon-call-api = { path = "../pylon-call-api" }
 # Time that passes at once, and more than one worker, for the tests.
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+
+[[test]]
+name = "live"
+required-features = ["live"]

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use pylon_call_api::{CallPhase, ChannelId, ClockFormat, InterfaceSettings, NativeSettings};
 use pylon_chat_api::{ChatCommand, PresenceKind};
 
+use crate::activities::HostWindow;
 use crate::chat::desk::{IDLE_POLL_INTERVAL_MS, IdleSettings, IdleTick, draft_scope};
 use crate::chat::layout::{Content, GroupTab, SavedLayout};
 use crate::chat_state::{FeedLook, LandOn};
@@ -31,6 +32,7 @@ impl ClientModel {
         self.follow_rights(now);
         self.follow_watch(now);
         self.chat.directory_changed = false;
+        self.follow_activities(now);
 
         self.follow_screen(now);
         self.follow_files_tabs(now);
@@ -661,7 +663,11 @@ impl ClientModel {
             self.leave_stage_only(changed);
         } else if !self.all_tiles().is_empty() {
             self.ui.stage_only = true;
-            self.ui.was_fullscreen = self.host.window.fullscreen;
+            // The window may be fullscreen for an activity, which is not what it is to go back to.
+            if !self.uncover_window(HostWindow::Main) {
+                // What was asked of the window: it may not have got there yet.
+                self.ui.was_fullscreen = self.ui.want_fullscreen;
+            }
             self.ui.want_fullscreen = true;
             changed.insert(Changed::STAGE | Changed::TABS);
         }

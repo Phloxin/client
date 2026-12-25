@@ -127,7 +127,8 @@ impl<'de> Deserialize<'de> for SavedLayout {
 }
 
 impl Layout {
-    /// What to save. The group's tabs and previews are left out, and a pane with nothing else. A
+    /// What to save. The group's tabs, activities and previews are left out, and a pane with
+    /// nothing else. A
     /// chat that was pinned before it went into the group is saved: it is pinned again without it.
     pub fn to_saved(&self) -> SavedLayout {
         let pinned_in_group = self.connected.as_ref().filter(|group| group.restore_pinned);
@@ -143,7 +144,7 @@ impl Layout {
                     .iter()
                     .filter(|&&tab| stays(tab))
                     .filter_map(|&tab| self.tab(tab))
-                    .filter(|tab| tab.pinned)
+                    .filter(|tab| tab.pinned && !matches!(tab.content, Content::Activity(_)))
                     .map(|tab| (tab.id, &tab.content))
                     .collect();
                 (!kept.is_empty()).then(|| SavedPane {
@@ -163,7 +164,7 @@ impl Layout {
     }
 
     /// Replaces the layout with a saved one: its tabs come back pinned, each pane on its saved
-    /// front tab (its first when that one is gone), a Streams tab never. The closed tabs are
+    /// front tab (its first when that one is gone), a Streams or an activity's tab never. The closed tabs are
     /// forgotten, and a connected group there is now is installed on top.
     pub fn restore(&mut self, saved: &SavedLayout) -> bool {
         let joined = self.connected.as_ref().map(|group| group.channel.clone());
@@ -189,7 +190,7 @@ impl Layout {
                 let Some(content) = content else {
                     continue;
                 };
-                if matches!(content, Content::Streams(_))
+                if matches!(content, Content::Streams(_) | Content::Activity(_))
                     || strip
                         .iter()
                         .any(|&tab| self.tab(tab).is_some_and(|tab| &tab.content == content))

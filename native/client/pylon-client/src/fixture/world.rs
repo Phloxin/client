@@ -10,7 +10,7 @@ use pylon_chat_api::{Attachment, Message, MessageKind};
 use pylon_ui::encode_png;
 
 use super::{
-    CLIENT_ANA, CLIENT_BEN, CLIENT_ME, CLIENT_MIA,
+    CLIENT_ANA, CLIENT_BEN, CLIENT_ME, CLIENT_MIA, activities,
     chat::{MINUTE, deleted_reply, file, reaction, reply_to, text},
     office::CH_BACKSTAGE,
     polls,
@@ -53,6 +53,9 @@ pub(super) const CH_SURVEY: u64 = 127;
 pub(super) const CH_SURVEY_TALK: u64 = 128;
 /// Playable fixture sound and film clips.
 pub(super) const CH_MEDIA: u64 = 129;
+/// Rooms of activities, open and over.
+pub(super) const CH_PLAY: u64 = 132;
+pub(super) const CH_PLAYED: u64 = 133;
 pub(super) const CH_DM_BEN: u64 = 201;
 pub(super) const CH_DM_ANA: u64 = 202;
 
@@ -137,6 +140,8 @@ pub(super) fn room(id: u64) -> ChannelInfo {
         CH_SURVEY => ("Survey", None),
         CH_SURVEY_TALK => ("Survey talk", None),
         CH_MEDIA => ("Media", None),
+        CH_PLAY => ("Game night", None),
+        CH_PLAYED => ("Game nights before", None),
         CH_BACKSTAGE => ("Backstage", None),
         CH_DM_BEN => ("", Some(CLIENT_BEN)),
         CH_DM_ANA => ("", Some(CLIENT_ANA)),
@@ -193,15 +198,17 @@ pub(super) fn rooms(now_ms: u64) -> Vec<(u64, Vec<Message>, u64)> {
             ANSWERED_FIRST + BACKLOG_MESSAGES + 1,
         ),
     ];
-    let of_polls = [
+    let of_kinds = [
         (CH_POLLS, polls::open(now_ms)),
         (CH_RESULTS, polls::closed(now_ms)),
         (CH_LINKS, polls::links(now_ms)),
         (CH_SURVEY, polls::survey(now_ms, true)),
         (CH_SURVEY_TALK, polls::survey(now_ms, false)),
         (CH_MEDIA, media(now_ms)),
+        (CH_PLAY, activities::open(now_ms)),
+        (CH_PLAYED, activities::ended(now_ms)),
     ];
-    rooms.extend(of_polls.into_iter().map(|(channel, messages)| {
+    rooms.extend(of_kinds.into_iter().map(|(channel, messages)| {
         let last = messages.last().and_then(|message| message.id.as_u64());
         (channel, messages, last.unwrap_or_default())
     }));

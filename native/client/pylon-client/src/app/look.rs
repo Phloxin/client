@@ -113,6 +113,7 @@ impl ClientApp {
         if !theme::set_look(look) {
             return;
         }
+        self.push_web_theme();
         cx.refresh_windows();
         let behind = behind(&look);
         if let Some(window) = self.desk.window.filter(|_| behind != before) {

@@ -21,6 +21,7 @@ use pylon_chat_api::Attachment;
 use pylon_client_state::{
     Action, ChatAction, ClientModel, OpenMenu, TabAction,
     chat::{
+        layout::PaneId,
         messages::Edge,
         rows::{
             Beginning, EdgeState, EmojiSize, Header, Line, MessageBody, MessageRow, Row, RowContent,
@@ -38,7 +39,7 @@ use pylon_ui::{
 use crate::{
     app::PictureState,
     views::{
-        attachment_inline,
+        activity_card, attachment_inline,
         chat_feed::{self, ChatFeedView, Marks, reactions, reply_line},
         connection::ViewApp,
         embed_card, member_menu, poll_card,
@@ -63,6 +64,7 @@ pub(crate) struct Draw<'a> {
     pub app: &'a ViewApp,
     /// The feed, which is drawn anew when a picture has come.
     pub feed: Entity<ChatFeedView>,
+    pub pane: PaneId,
     pub channel: &'a ChannelId,
     pub compact: bool,
     /// The message's files.
@@ -83,6 +85,8 @@ pub(crate) struct Draw<'a> {
     pub new_line: (f32, f32),
     /// What the feed holds for its poll's card.
     pub poll: Option<poll_card::Held>,
+    /// Its activity's card and what the feed holds for it.
+    pub activity: Option<(activity_card::Card, activity_card::Held)>,
 }
 
 /// Whether messages are drawn without pictures, each with its name beside the text.
@@ -512,6 +516,7 @@ fn render_message(
     let previews: Vec<AnyElement> = {
         let place = embed_card::Place {
             app: draw.app,
+            pane: draw.pane,
             view: draw.feed.entity_id(),
             channel: draw.channel,
             message: &message.id,
@@ -721,6 +726,7 @@ fn render_body(
     cx: &mut App,
 ) -> Option<AnyElement> {
     let held = draw.poll.take();
+    let activity = draw.activity.take();
     let draw = &*draw;
     let named = |kind: &str| {
         let selector = format!("{selector}-{kind}");
@@ -785,9 +791,12 @@ fn render_body(
             notice("call-started", Icon::PhoneCall, in_words(line, cx))
         }
         MessageBody::CallEnded { line } => notice("call-ended", Icon::PhoneEnd, in_words(line, cx)),
-        MessageBody::Activity { line } => {
-            notice("activity", Icon::DeviceGamepad2, in_words(line, cx))
-        }
+        MessageBody::Activity { line } => match activity {
+            Some((card, held)) => {
+                activity_card::render(draw.app, &draw.feed, &message.id, &card, &held, cx)
+            }
+            None => label("activity", Icon::DeviceGamepad2, in_words(line, cx)).into_any_element(),
+        },
         MessageBody::Poke { line } => {
             let line = label("poke", Icon::HandFinger, in_words(line, cx));
             div()

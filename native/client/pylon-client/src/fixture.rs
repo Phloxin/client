@@ -10,6 +10,7 @@ use pylon_call_api::{
 use pylon_client_state::{ClientModel, HostChange, StartHost, VideoState};
 use serde::Deserialize;
 
+mod activities;
 mod call_core;
 mod chat;
 mod figures;

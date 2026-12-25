@@ -1,5 +1,6 @@
 //! Carries out what the model asks for beyond the call: commands for the chat core, files to
-//! write, and requests of the desktop. And the way back: what the desktop tells becomes an action.
+//! write, requests of the desktop, and what is to be done for the rooms (`activities`). And the way
+//! back: what the desktop tells becomes an action.
 
 use std::{
     collections::VecDeque,
@@ -225,6 +226,7 @@ impl ClientApp {
         self.noted.chat.append(&mut outcome.chat);
         self.noted.files.append(&mut outcome.files);
         self.noted.desktop.append(&mut outcome.desktop);
+        self.noted.activities.append(&mut outcome.activities);
         outcome
     }
 
@@ -240,8 +242,11 @@ impl ClientApp {
                 chat,
                 files,
                 desktop,
+                activities,
                 ..
             } = mem::take(&mut self.noted);
+            // Also when nothing is asked for: the session the rooms belong to can be over.
+            self.carry_out_activities(activities);
             if chat.is_empty() && files.is_empty() && desktop.is_empty() {
                 return;
             }

@@ -7,9 +7,10 @@
 // What the model asks for beyond the call is carried out in the modules below, each its own
 // `impl ClientApp`: chat commands, files and the desktop (`desk`, `keyring`, `stored`,
 // `services`), pictures (`pictures`), waiting files' texts (`texts`), dialogs and the clipboard
-// (`exchange`), files opened with other programs (`open_with`), and the harness's side of chat
-// (`control`, `dump`).
+// (`exchange`), files opened with other programs (`open_with`), the activity rooms (`activities`),
+// the windows of activities and videos (`popouts`), and the harness's side of chat (`control`, `dump`).
 
+mod activities;
 mod control;
 mod desk;
 mod dump;
@@ -20,6 +21,9 @@ mod look;
 mod open_with;
 #[allow(dead_code)] // Called by the views that draw pictures.
 mod pictures;
+mod popouts;
+#[cfg(test)]
+pub(crate) use popouts::tests::close;
 mod services;
 mod stored;
 mod system;
@@ -28,6 +32,7 @@ mod testing;
 #[cfg(test)]
 mod tests;
 mod texts;
+pub(crate) mod web;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -47,8 +52,8 @@ use pylon_call_api::{
     ShareState, SinkId, StoredInputMode, TileKey, VideoSource,
 };
 use pylon_call_core::{
-    AudioBackend, ClientConfig, CustomVideoOutput, DecodeAdapter, ProgramFeed, RefreshTokenSink,
-    TestRoutes, VideoDevice, VideoOutputBuilder, client::VideoDeviceSource,
+    AudioBackend, ClientConfig, CustomVideoOutput, DecodeAdapter, ProgramFeed, ProgramSources,
+    RefreshTokenSink, TestRoutes, VideoDevice, VideoOutputBuilder, client::VideoDeviceSource,
 };
 use pylon_chat_api::{ChatCore, ChatEvent, ChatEventSink, Epoch, FileParts};
 use pylon_chat_core::{ChatConfig, chat_channel, run_chat};
@@ -69,8 +74,9 @@ use pylon_client_host::{
     tray::TrayEvent,
 };
 use pylon_client_state::{
-    Action, Changed, ClientModel, HostChange, KeySource as StateKeySource, Outcome, Page,
-    ServerAction, SettingsTab, StartHost, TileVisualState, VideoState, WindowHost,
+    Action, ActivityAction, Changed, ClientModel, HostChange, KeySource as StateKeySource, Outcome,
+    Page, ServerAction, SettingsTab, StartHost, TileVisualState, VideoState, WindowHost,
+    activities::PopoutId,
     chat::{layout::PaneId, rows::RowsChange},
 };
 use pylon_global_keys::{
@@ -93,15 +99,19 @@ use crate::{
     cli::{Cli, ProcessRole},
     fixture::{FixtureChat, FixtureCore, apply_fixture},
     pop_out::{PopOutState, open_pop_out_window},
+    window_shell::Held,
 };
 
 use self::{
+    activities::{ActivityRuntime, Heard, LEAVE_WAIT_LIMIT, TellActivities},
     desk::Desk,
     open_with::Openings,
     pictures::Pictures,
+    popouts::PopoutWindows,
     services::{DesktopEvent, DesktopServices, NoServices, Services, TellDesktop},
     system::Clock,
     texts::WaitingTexts,
+    web::{WebRuntime, WebWake},
 };
 
 pub use self::control::ChatControl;
@@ -203,6 +213,8 @@ pub enum ControlCommand {
 enum Wake {
     Core(ClientEvent),
     Chat(Epoch, Box<ChatEvent>),
+    Activities(Epoch, Heard),
+    Web(WebWake),
     Desktop(DesktopEvent),
     Layer(Attempted<VideoLayerHandle>),
     GlobalKey(KeyEvent),
@@ -323,6 +335,8 @@ pub struct ClientApp {
     program_feed: Option<Arc<Mutex<ProgramFeed>>>,
     /// What outcomes asked for beyond calls and is still to be done.
     noted: Outcome,
+    activities: ActivityRuntime,
+    web: WebRuntime,
     desk: Desk,
     pictures: Pictures,
     waiting_texts: WaitingTexts,
@@ -335,6 +349,10 @@ pub struct ClientApp {
     /// Pop-out window state while the stage is open in a separate window.
     pop_out: Option<PopOutState>,
     pop_out_opening: bool,
+    /// The windows of activities and videos.
+    popouts: PopoutWindows<Held>,
+    /// The window in which it was last asked to end its activity.
+    end_asked_in: Option<PopoutId>,
     layer_cfg_adapter: Option<DecodeAdapter>,
     layer_cfg_force_software: bool,
     current_layer: CurrentLayer<VideoLayerHandle>,
@@ -510,11 +528,13 @@ impl ClientApp {
         // mode. The chat core runs beside the call core on it, on the call core's session.
         let chat: Option<Arc<dyn ChatCore>>;
         let program_feed: Option<Arc<Mutex<ProgramFeed>>>;
+        let program_sources: Option<ProgramSources>;
         let (core, core_thread): (Option<Arc<dyn ClientCore>>, Option<JoinHandle<()>>) =
             if is_fixture {
                 let (made_up_core, made_up_chat) = fixture_cores(&model, unix_ms, &wake_tx);
                 chat = Some(made_up_chat);
                 program_feed = None;
+                program_sources = None;
                 (Some(made_up_core), None)
             } else {
                 start.pulse.active();
@@ -576,6 +596,7 @@ impl ClientApp {
                     }
                 });
                 let (feed, program_tap) = pylon_call_core::program();
+                program_sources = Some(program_tap.sources());
                 program_feed = Some(Arc::new(Mutex::new(feed)));
                 let thread = std::thread::Builder::new()
                     .name("pylon-core".into())
@@ -678,12 +699,24 @@ impl ClientApp {
             asked.then(model.act(open, now));
         }
 
+        let rooms_wake_tx = wake_tx.clone();
+        let tell_rooms: TellActivities = Arc::new(move |epoch, heard| {
+            let _ = rooms_wake_tx.send(Wake::Activities(epoch, heard));
+        });
+
         let mut app = Self {
             model,
             core,
             chat,
             program_feed,
             noted: Outcome::default(),
+            activities: ActivityRuntime::new(tell_rooms),
+            web: WebRuntime::new(
+                !is_fixture,
+                start.data_dir.clone(),
+                wake_tx.clone(),
+                program_sources,
+            ),
             desk,
             pictures: Pictures::default(),
             waiting_texts: WaitingTexts::default(),
@@ -693,6 +726,8 @@ impl ClientApp {
             main_layer: layer,
             pop_out: None,
             pop_out_opening: false,
+            popouts: PopoutWindows::default(),
+            end_asked_in: None,
             layer_cfg_adapter,
             layer_cfg_force_software: force_software,
             current_layer,
@@ -788,6 +823,8 @@ impl ClientApp {
             chat: None,
             program_feed: None,
             noted: Outcome::default(),
+            activities: ActivityRuntime::new(Arc::new(|_, _| {})),
+            web: WebRuntime::disabled(),
             desk: Desk::apart(),
             pictures: Pictures::default(),
             waiting_texts: WaitingTexts::default(),
@@ -797,6 +834,8 @@ impl ClientApp {
             main_layer: None,
             pop_out: None,
             pop_out_opening: false,
+            popouts: PopoutWindows::default(),
+            end_asked_in: None,
             layer_cfg_adapter: None,
             layer_cfg_force_software: false,
             current_layer,
@@ -831,6 +870,11 @@ impl ClientApp {
             last_video_error: String::new(),
             tell_signed_out: Box::new(|| {}),
         }
+    }
+
+    /// Whether `window` is the client's main window (as opposed to a pop-out window).
+    pub(crate) fn is_main_window(&self, window: AnyWindowHandle) -> bool {
+        self.desk.window == Some(window)
     }
 
     /// Gives the program its window, where what it decoded lands. The window's views are made with
@@ -1054,6 +1098,9 @@ impl ClientApp {
     // ── Actions & Host updates ───────────────────────────────────────────────
 
     pub fn act(&mut self, action: Action, cx: &mut Context<Self>) {
+        if matches!(action, Action::Activity(ActivityAction::AskEnd(_))) {
+            self.end_asked_in = None;
+        }
         if matches!(action, Action::RetryVideo) {
             self.trigger_retry_video(cx);
             return;
@@ -1452,6 +1499,7 @@ impl ClientApp {
             "fullscreen": self.model.host.window.fullscreen,
             "popped_out": self.model.ui.popped_out,
             "pop_out_window_open": self.pop_out.is_some(),
+            "popout_windows": self.popouts.open(),
             "rejoined_after_crash": self.model.host.start.rejoined_after_crash,
             "video_state": video_state,
             "layer": layer_stats,
@@ -1533,6 +1581,7 @@ impl ClientApp {
     pub fn begin_quit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.exit_ready {
             self.close_pop_out_for_quit(cx);
+            self.close_popouts_for_quit(cx);
             return true;
         }
         if self.quitting {
@@ -1541,6 +1590,7 @@ impl ClientApp {
         self.save_window_place(cx);
         self.quitting = true;
         self.close_pop_out_for_quit(cx);
+        self.close_popouts_for_quit(cx);
         self.recovery.close();
         self.pulse.ended("quit");
         self.keep_call(None);
@@ -1555,8 +1605,10 @@ impl ClientApp {
             cx,
         );
         self.desk.leave();
+        self.activities.end();
 
         let deadline = Instant::now() + QUIT_WAIT_LIMIT;
+        let leave_deadline = Instant::now() + LEAVE_WAIT_LIMIT;
         cx.spawn(async move |this, cx| {
             loop {
                 let done = this
@@ -1567,7 +1619,9 @@ impl ClientApp {
                                 .as_ref()
                                 .is_none_or(JoinHandle::is_finished);
                         let late = Instant::now() >= deadline;
-                        if (core_done && app.desk.has_left()) || late {
+                        let rooms_left =
+                            app.activities.has_left() || Instant::now() >= leave_deadline;
+                        if (core_done && app.desk.has_left() && rooms_left) || late {
                             app.desk.save_all(SAVE_WAIT_LIMIT);
                             if !core_done {
                                 tracing::warn!(
@@ -1575,6 +1629,7 @@ impl ClientApp {
                                 );
                             }
                             app.shutdown_video_layer();
+                            app.web.shutdown();
                             app.exit_ready = true;
                             cx.quit();
                             true
@@ -1596,21 +1651,28 @@ impl ClientApp {
     /// Synchronous last-chance shutdown hook run from `App::on_app_quit` (covers Windows
     /// `WM_ENDSESSION`, where GPUI grants 200 ms without asking `on_window_should_close`).
     pub fn on_app_quit(&mut self) {
-        if !self.quitting {
+        // After a closed window the rooms had their time.
+        let leaving_rooms = !self.quitting;
+        if leaving_rooms {
             // Nobody closed the window first: the drafts and tabs that wait are saved now.
             let outcome = self.model.act(Action::Quit, Instant::now());
             self.save(outcome.files);
+            // All that is asked for the rooms is that each is left.
+            self.activities.end();
         }
         if self.restart_normal_requested {
             self.desk.save_all(APP_QUIT_WAIT_LIMIT);
             self.send_command(ClientCommand::Shutdown);
             let deadline = Instant::now() + RESTART_WAIT_LIMIT;
-            while self.core_thread.as_ref().is_some_and(|t| !t.is_finished())
-                && Instant::now() < deadline
+            let leave_deadline = Instant::now() + LEAVE_WAIT_LIMIT;
+            while (self.core_thread.as_ref().is_some_and(|t| !t.is_finished())
+                && Instant::now() < deadline)
+                || (leaving_rooms && !self.activities.has_left() && Instant::now() < leave_deadline)
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
             self.shutdown_video_layer();
+            self.web.shutdown();
             self.openings.empty();
             return;
         }
@@ -1622,6 +1684,9 @@ impl ClientApp {
         }
         let deadline = Instant::now() + APP_QUIT_WAIT_LIMIT;
         self.desk.leave();
+        // Flush pending local drafts and tab state before waiting on network or core teardown,
+        // so slow remote shutdown cannot starve local disk writes.
+        self.desk.save_all(APP_QUIT_WAIT_LIMIT);
         while (!self.desk.has_left()
             || (!self.model.core.ended
                 && self.core_thread.as_ref().is_some_and(|t| !t.is_finished())))
@@ -1629,9 +1694,12 @@ impl ClientApp {
         {
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.desk
-            .save_all(deadline.saturating_duration_since(Instant::now()));
+        // They are being left meanwhile. After the saving, which they are not to take time from.
+        while leaving_rooms && !self.activities.has_left() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.shutdown_video_layer();
+        self.web.shutdown();
         // Last, when nothing is written into it any more.
         self.openings.empty();
     }
@@ -1658,6 +1726,7 @@ impl ClientApp {
                             self.trigger_layer_recovery(reason, now, &mut changed, &mut commands);
                         }
                     }
+                    let is_avatar_event = matches!(event, ClientEvent::Avatar { .. });
                     let avatar_to_decode = match &event {
                         ClientEvent::Avatar {
                             source,
@@ -1685,6 +1754,9 @@ impl ClientApp {
                     } else {
                         self.avatars.retain_live(&self.model);
                     }
+                    if is_avatar_event {
+                        self.sync_web_avatars();
+                    }
                 }
                 Wake::Layer(attempted) => {
                     self.on_layer_attempted(
@@ -1709,6 +1781,15 @@ impl ClientApp {
                     changed |= outcome.changed;
                     commands.extend(outcome.commands);
                     merge_wake(&mut wake_at, outcome.wake_at);
+                }
+                Wake::Activities(epoch, heard) => {
+                    let outcome = self.hear_activities(epoch, heard, now);
+                    changed |= outcome.changed;
+                    commands.extend(outcome.commands);
+                    merge_wake(&mut wake_at, outcome.wake_at);
+                }
+                Wake::Web(web_wake) => {
+                    self.handle_web_wake(web_wake, cx);
                 }
                 Wake::Desktop(DesktopEvent::Tray(TrayEvent::Quit)) => {
                     if self.begin_quit(cx) {
@@ -1758,6 +1839,9 @@ impl ClientApp {
         now: Instant,
         cx: &mut Context<Self>,
     ) -> Outcome {
+        if self.handle_web_export_chat_event(epoch, &event) {
+            return Outcome::default();
+        }
         let over = matches!(
             event,
             ChatEvent::SessionOpened { .. } | ChatEvent::SessionClosed
@@ -1784,6 +1868,7 @@ impl ClientApp {
     }
 
     fn run_tick(&mut self, cx: &mut Context<Self>) {
+        self.web.sync_output_delay();
         let now = Instant::now();
         let outcome = self.model.tick(now, wall_now_ms());
         self.finish_outcome(outcome, cx);
@@ -2098,12 +2183,19 @@ impl ClientApp {
         if changed.intersects(Changed::SETTINGS) {
             self.follow_look(cx);
             self.sync_player_gain();
+            self.web.sync_output_delay();
         }
         if changed.intersects(Changed::SIGN_IN | Changed::TABS | Changed::ROSTER | Changed::SIDEBAR)
         {
             self.check_media_active(cx);
         }
+        if changed
+            .intersects(Changed::ACTIVITIES | Changed::TABS | Changed::SIGN_IN | Changed::ROSTER)
+        {
+            self.reconcile_web_surfaces(changed, cx);
+        }
         self.sync_pop_out_window(cx);
+        self.sync_popout_windows(cx);
         if !changed.is_empty() {
             cx.emit(ModelChanged(changed));
         }
@@ -2591,9 +2683,7 @@ impl ClientApp {
             if let Some(Ok(layer)) = opened.layer {
                 layer.shutdown();
             }
-            let _ = opened.window.update(cx, |_, window, _| {
-                window.remove_window();
-            });
+            opened.window.close(cx);
             return;
         }
 
@@ -2601,9 +2691,7 @@ impl ClientApp {
             Some(Ok(layer)) => Some(layer),
             Some(Err(reason)) => {
                 tracing::error!(%reason, "pop-out video layer failed to open; returning stage to main window");
-                let _ = opened.window.update(cx, |_, window, _| {
-                    window.remove_window();
-                });
+                opened.window.close(cx);
                 let outcome = self.model.act(Action::DockStage, Instant::now());
                 self.finish_outcome(outcome, cx);
                 return;
@@ -2621,7 +2709,6 @@ impl ClientApp {
         self.pop_out = Some(PopOutState {
             window: opened.window,
             layer: pop_layer.clone(),
-            closing: false,
         });
 
         if let Some(layer) = pop_layer {
@@ -2645,7 +2732,7 @@ impl ClientApp {
 
     pub(crate) fn dock_stage_from_window_close(&mut self, cx: &mut Context<Self>) {
         if let Some(pop_out) = &mut self.pop_out {
-            pop_out.closing = true;
+            pop_out.window.is_closing();
         }
         self.dock_stage(cx);
     }
@@ -2672,11 +2759,7 @@ impl ClientApp {
                 self.hide_bound_tiles_on(&pop_layer);
                 pop_layer.shutdown();
             }
-            if !pop_out.closing {
-                let _ = pop_out.window.update(cx, |_, window, _| {
-                    window.remove_window();
-                });
-            }
+            pop_out.window.close(cx);
         }
 
         self.clear_tile_layer_cache();
@@ -2712,19 +2795,13 @@ impl ClientApp {
                 self.hide_bound_tiles_on(&pop_layer);
                 pop_layer.shutdown();
             }
-            if !pop_out.closing {
-                let _ = pop_out.window.update(cx, |_, window, _| {
-                    window.remove_window();
-                });
-            }
+            pop_out.window.close(cx);
         }
     }
 
     fn focus_pop_out_window(&mut self, cx: &mut Context<Self>) {
         if let Some(pop_out) = &self.pop_out {
-            let _ = pop_out.window.update(cx, |_, window, _| {
-                window.activate_window();
-            });
+            pop_out.window.bring_to_front(cx);
         }
     }
 

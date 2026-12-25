@@ -48,8 +48,9 @@ pub use playback::{
     StreamKind, playback,
 };
 pub use program::{
-    CHANNELS as PROGRAM_CHANNELS, ProgramFeed, ProgramSignal, ProgramTap,
-    RING_FRAMES as PROGRAM_RING_FRAMES, SAMPLE_RATE as PROGRAM_SAMPLE_RATE, program,
+    CHANNELS as PROGRAM_CHANNELS, HELD_FILL, MAX_SOURCES as MAX_PROGRAM_SOURCES, ProgramFeed,
+    ProgramFigures, ProgramSignal, ProgramSources, ProgramTap, RING_FRAMES as PROGRAM_RING_FRAMES,
+    SAMPLE_RATE as PROGRAM_SAMPLE_RATE, program,
 };
 pub use pylon_voice_capture::{
     InputMode, NoiseSuppression, Profile, Settings, StageState, StageStates,
@@ -58,8 +59,8 @@ pub use pylon_voice_playout::{PlayoutConfig, PlayoutStats};
 pub use reference::EchoReference;
 pub use revival::{ReopenNote, ReopenState, Way, retry_delay};
 pub use test_devices::{
-    Devices, SLOW_OPEN, TEST_OUTPUT, TEST_SILENCE, TEST_SLOW_TONE, TEST_TONE, test_device_list,
-    test_device_lists,
+    Devices, SLOW_OPEN, SLOW_OUTPUT_OPEN, TEST_OUTPUT, TEST_SILENCE, TEST_SLOW_OUTPUT,
+    TEST_SLOW_TONE, TEST_TONE, test_device_list, test_device_lists,
 };
 
 /// What the audio tells its host.

@@ -1,7 +1,7 @@
 // Made-up devices, for tests that must neither record nor play anything on the machine they run
 // on: an input that makes a steady tone, one that makes the same tone but is slow to open, one
-// that makes digital silence, and an output that pulls the mixer as a device would and throws the
-// sound away. Each runs on a thread of its own, paced by the clock in 10 ms periods, and tells the
+// that makes digital silence, an output that pulls the mixer as a device would and throws the
+// sound away, and one that does the same but is slow to open. Each runs on a thread of its own, paced by the clock in 10 ms periods, and tells the
 // same stream events a device of the OS's tells. A host chooses them for every stream of a
 // `VoiceAudio` with `VoiceAudio::open_with` and `Devices::Test`; nothing of the OS's audio is
 // opened then, its device list included.
@@ -10,7 +10,7 @@ use std::{
     f32::consts::TAU,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -34,6 +34,11 @@ pub const SLOW_OPEN: Duration = Duration::from_millis(2_500);
 pub const TEST_SILENCE: &str = "test-silence";
 /// The output that throws what it pulls away: the default output.
 pub const TEST_OUTPUT: &str = "test-output";
+/// An output as `TEST_OUTPUT` that opens only `SLOW_OUTPUT_OPEN` after it is asked, as a Bluetooth
+/// one or one that sleeps does. In no list, as an output of another program's may be.
+pub const TEST_SLOW_OUTPUT: &str = "test-slow-output";
+/// How long `TEST_SLOW_OUTPUT` takes to open.
+pub const SLOW_OUTPUT_OPEN: Duration = Duration::from_millis(800);
 
 const TONE_HZ: f32 = 440.0;
 /// -20 dBFS of a sine's mean power.
@@ -82,11 +87,33 @@ pub fn test_device_lists() -> DeviceLists {
     DeviceLists::from(&test_device_list())
 }
 
+/// Outputs whose id starts with this keep what they pull, for this crate's own tests: each test
+/// names one of its own, and reads it back with `recorded`. In no list.
+#[cfg(test)]
+pub(crate) const RECORDING_OUTPUT: &str = "test-recording-output-";
+
+#[cfg(test)]
+static RECORDED: std::sync::Mutex<std::collections::BTreeMap<String, Vec<f32>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Everything the recording output `device` has pulled, interleaved stereo.
+#[cfg(test)]
+pub(crate) fn recorded(device: &str) -> Vec<f32> {
+    let recorded = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+    recorded.get(device).cloned().unwrap_or_default()
+}
+
 /// The made-up device `device` names in `direction`'s list, or why there is none.
 fn resolve(device: &Device, direction: Direction) -> Result<&'static str, String> {
+    #[cfg(test)]
+    if let (Device::Id(id), Direction::Output) = (device, direction)
+        && id.starts_with(RECORDING_OUTPUT)
+    {
+        return Ok(id.clone().leak());
+    }
     let (default, ids): (&'static str, &[&'static str]) = match direction {
         Direction::Input => (TEST_TONE, &[TEST_TONE, TEST_SILENCE, TEST_SLOW_TONE]),
-        Direction::Output => (TEST_OUTPUT, &[TEST_OUTPUT]),
+        Direction::Output => (TEST_OUTPUT, &[TEST_OUTPUT, TEST_SLOW_OUTPUT]),
     };
     match device {
         Device::Default | Device::DefaultCommunications => Ok(default),
@@ -102,6 +129,7 @@ fn resolve(device: &Device, direction: Direction) -> Result<&'static str, String
 pub(crate) struct TestStream {
     device_id: String,
     period_frames: u32,
+    latency_us: AtomicU64,
     stop: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -109,14 +137,21 @@ pub(crate) struct TestStream {
 
 impl TestStream {
     pub fn info(&self) -> StreamInfo {
+        let us = self.latency_us.load(Ordering::Acquire);
         StreamInfo {
             device_id: Some(self.device_id.clone()),
             os_period_frames: Some(self.period_frames),
-            latency: Some(Duration::from_millis(10)),
+            latency: (us > 0).then(|| Duration::from_micros(us)),
             realtime: Some(false),
             xruns: 0,
             ended: self.ended.load(Ordering::Acquire),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_latency(&self, latency: Option<Duration>) {
+        let us = latency.map_or(0, |d| d.as_micros().min(u128::from(u64::MAX)) as u64);
+        self.latency_us.store(us, Ordering::Release);
     }
 
     /// Stops and waits for the stream's thread.
@@ -176,6 +211,7 @@ fn spawn(
     Ok(TestStream {
         device_id: device_id.into(),
         period_frames,
+        latency_us: AtomicU64::new(10_000),
         stop,
         ended,
         join: Some(join),
@@ -239,6 +275,9 @@ pub(crate) fn open_output(
     on_event: impl FnMut(StreamEvent) + Send + 'static,
 ) -> Result<TestStream, String> {
     let device = resolve(&config.device, Direction::Output)?;
+    if device == TEST_SLOW_OUTPUT {
+        std::thread::sleep(SLOW_OUTPUT_OPEN);
+    }
     let frames = config.requested_os_period_frames as usize;
     let mut samples = vec![0.0f32; frames * usize::from(OUTPUT_CHANNELS)];
     let latency = Duration::from_millis(10);
@@ -252,6 +291,14 @@ pub(crate) fn open_output(
                 samples: &mut samples,
                 play_time: due + latency,
             });
+            #[cfg(test)]
+            if device.starts_with(RECORDING_OUTPUT) {
+                let mut recorded = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+                recorded
+                    .entry(device.to_owned())
+                    .or_default()
+                    .extend_from_slice(&samples);
+            }
         },
     )
 }

@@ -12,11 +12,13 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, RenderImage, Rgba, SharedString, Window,
-    canvas, div, prelude::*, px, rgba,
+    AnyElement, App, Bounds, Context, CursorStyle, Element, ElementId, Entity, FocusHandle,
+    FontWeight, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
+    MouseButton, MouseDownEvent, Pixels, RenderImage, Rgba, SharedString, Window, canvas, div,
+    fill, point, prelude::*, px, rgba, size,
 };
 use pylon_call_api::{TileKey, VideoSource};
+use pylon_client_host::layer_glue::complement_rects;
 use pylon_client_state::{
     Action, Changed, OpenMenu, StageTile, TileVisualState, debug::box_lines::Line,
 };
@@ -141,6 +143,84 @@ fn render_placeholder_avatar(
         .into_any_element()
 }
 
+/// Four 1-pixel edge strips forming the outer border of `frame`.
+fn border_edges(frame: Bounds<Pixels>) -> [Bounds<Pixels>; 4] {
+    let one = px(1.0);
+    let x = frame.origin.x;
+    let y = frame.origin.y;
+    let w = frame.size.width;
+    let h = frame.size.height;
+    let inner_h = (h - one * 2.0).max(px(0.0));
+    [
+        Bounds::new(point(x, y), size(w, one)),
+        Bounds::new(point(x, y + h - one), size(w, one)),
+        Bounds::new(point(x, y + one), size(one, inner_h)),
+        Bounds::new(point(x + w - one, y + one), size(one, inner_h)),
+    ]
+}
+
+/// Paints its child only when no higher-stacked video tile overlaps its bounds.
+struct UncoveredPlate {
+    child: AnyElement,
+    tile_id: TileId,
+    holes: StageHoles,
+}
+
+impl Element for UncoveredPlate {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let covered = self
+            .holes
+            .over_frames(self.tile_id)
+            .iter()
+            .any(|upper| upper.intersects(&bounds));
+        if !covered {
+            self.child.paint(window, cx);
+        }
+    }
+}
+
 /// Renders a single stage tile (focused main tile, uniform grid tile, or strip thumbnail).
 pub fn render_tile(
     spec: TileRenderSpec<'_>,
@@ -186,6 +266,8 @@ pub fn render_tile(
     let key_kb = key.clone();
     let act_kb = Rc::clone(&on_action);
 
+    let clip_border = show_hole && tile_id.is_some();
+
     // Video tiles have square corners so the compositor blends holes without corner masks.
     let mut container = div()
         .id(ElementId::Name(SharedString::from(slug)))
@@ -197,7 +279,11 @@ pub fn render_tile(
         .tab_stop(true)
         .track_focus(&focus_handle)
         .border_1()
-        .border_color(theme::border())
+        .border_color(if clip_border {
+            rgba(0x00000000)
+        } else {
+            theme::border()
+        })
         .focus_visible(|s| s.border_2().border_color(theme::focus_ring()))
         .child(
             canvas(
@@ -496,7 +582,15 @@ pub fn render_tile(
             .when(tile.audio_muted, |el| {
                 el.child(icon(Icon::VolumeOff, px(12.0), theme::danger()))
             });
-        container = container.child(plate);
+        if let Some(tid) = tile_id.filter(|_| show_hole) {
+            container = container.child(UncoveredPlate {
+                child: plate.into_any_element(),
+                tile_id: tid,
+                holes: holes.clone(),
+            });
+        } else {
+            container = container.child(plate);
+        }
     }
 
     if !is_strip && tile.watched {
@@ -506,7 +600,33 @@ pub fn render_tile(
         });
     }
 
-    container
+    if let Some(tid) = tile_id.filter(|_| show_hole) {
+        let holes = holes.clone();
+        div()
+            .relative()
+            .size_full()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        let over = holes.over_frames(tid);
+                        let color = theme::border();
+                        for edge in border_edges(bounds) {
+                            for rect in complement_rects(edge, &over) {
+                                window.paint_quad(fill(rect, color));
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .child(container)
+            .into_any_element()
+    } else {
+        container.into_any_element()
+    }
 }
 
 /// Whose figures the boxes on the tiles show. Without it no tile has one.

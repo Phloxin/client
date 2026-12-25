@@ -299,3 +299,19 @@ fn reopening_what_the_other_pane_has_counts_as_a_move_of_the_keyboard() {
     assert_eq!(layout.active_pane_id(), layout.panes()[1].id);
     assert_eq!(layout.keyboard_moves(), moves + 1);
 }
+
+#[test]
+fn an_activity_opens_pinned_and_takes_the_previews_slot() {
+    let mut layout = with_pinned(&["a"]);
+    open(&mut layout, chat("b"));
+    let room = Content::Activity(pylon_chat_api::RoomId::new("r1").unwrap());
+    layout.open(room.clone(), None, false);
+    let pane = &layout.panes()[0];
+    assert_eq!((pane.tabs.len(), pane.preview), (2, None));
+    assert!(
+        layout
+            .front_tab(pane)
+            .is_some_and(|tab| tab.pinned && tab.content == room)
+    );
+    assert_eq!(room.to_string(), "activity:r1");
+}

@@ -15,6 +15,10 @@ use crate::theme;
 /// Standard delay before a hovered tooltip appears.
 pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 
+/// Vertical clearance between the pointer position and the visible tooltip pill so tooltips on
+/// compact horizontal toolbars do not sit over the adjacent button.
+pub const TOOLTIP_OFFSET_Y: f32 = theme::SPACE_5;
+
 /// When the pointer was last pressed on something with a tooltip.
 struct Pressed(Instant);
 
@@ -95,7 +99,11 @@ impl Render for UntilPressed {
             .try_global::<Pressed>()
             .is_some_and(|pressed| pressed.0 + TOOLTIP_DELAY > self.built);
         let content = (!pressed).then(|| self.content.clone());
-        div().children(content.map(|it| appears(it, "tooltip", TOOLTIP, Moves::Overlays)))
+        div()
+            // Transparent vertical buffer keeps the visible pill clear of the pointer row whether
+            // GPUI places the tooltip below the pointer or flips it above near the window bottom.
+            .when(content.is_some(), |el| el.py(px(TOOLTIP_OFFSET_Y)))
+            .children(content.map(|it| appears(it, "tooltip", TOOLTIP, Moves::Overlays)))
     }
 }
 
@@ -494,5 +502,81 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("tooltip").is_none());
+    }
+
+    struct ToolbarPair;
+
+    impl Render for ToolbarPair {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("top-a")
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .pylon_tooltip("First button"),
+                        )
+                        .child(
+                            div()
+                                .id("top-b")
+                                .debug_selector(|| "top-b".into())
+                                .w(px(30.0))
+                                .h(px(30.0)),
+                        ),
+                )
+                .child(
+                    div().flex().gap(px(4.0)).child(
+                        div()
+                            .id("bottom-a")
+                            .debug_selector(|| "bottom-a".into())
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .pylon_tooltip("Bottom button"),
+                    ),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn tooltip_clears_adjacent_toolbar_button_below_and_above(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ToolbarPair);
+        cx.simulate_resize(size(px(400.0), px(240.0)));
+        cx.run_until_parked();
+
+        // Top toolbar button: tooltip sits below the pointer and clears the neighboring button.
+        cx.simulate_mouse_move(point(px(15.0), px(15.0)), None, Default::default());
+        wait(cx, 600);
+        let tip = cx.debug_bounds("tooltip").expect("top tooltip shown");
+        let neighbor = cx.debug_bounds("top-b").expect("neighbor button");
+        assert!(
+            tip.top() >= px(15.0 + 1.0 + TOOLTIP_OFFSET_Y),
+            "expected tooltip below pointer clearance, got {tip:?}"
+        );
+        assert!(
+            tip.top() >= neighbor.bottom(),
+            "tooltip {tip:?} overlapped adjacent button {neighbor:?}"
+        );
+
+        // Bottom toolbar button: GPUI flips upward and bottom padding keeps the pill clear above.
+        cx.simulate_mouse_move(point(px(15.0), px(225.0)), None, Default::default());
+        wait(cx, 600);
+        let bottom_tip = cx.debug_bounds("tooltip").expect("bottom tooltip shown");
+        let bottom_btn = cx.debug_bounds("bottom-a").expect("bottom button");
+        assert!(
+            bottom_tip.bottom() <= px(225.0 - 1.0 - TOOLTIP_OFFSET_Y),
+            "expected tooltip above pointer clearance, got {bottom_tip:?}"
+        );
+        assert!(
+            bottom_tip.bottom() <= bottom_btn.top(),
+            "tooltip {bottom_tip:?} overlapped bottom button {bottom_btn:?}"
+        );
     }
 }

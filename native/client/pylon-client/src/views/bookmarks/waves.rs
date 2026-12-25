@@ -21,8 +21,9 @@ const SPEED: f32 = 0.2;
 const STEPS_PER_SECOND: f32 = 1000.0 / 70.0;
 /// How long the tip is lit after a burst has left it.
 const FLASH: Duration = Duration::from_millis(180);
-/// The time after a burst's start that stands still where nothing is to move: all three are out.
-const STILL_AT_MS: f32 = RING_GAP_MS * RINGS_PER_BURST as f32 + 600.0;
+/// The time after a burst's start that stands still where nothing is to move: all three are out
+/// around the tower while stopping clear of the wordmark and heading below it.
+const STILL_AT_MS: f32 = RING_GAP_MS * RINGS_PER_BURST as f32;
 
 /// How far a ring gets before the next burst starts.
 const STRIDE: f32 = 640.0;
@@ -254,12 +255,16 @@ fn flash() -> Svg {
     on_tip(svg().data(&data), side, PAGE_CELL.1).with_timed_transformation(movement)
 }
 
-/// The same rings at one moment, for whoever wants nothing to move.
-pub(super) fn still(reach: f32) -> Svg {
-    let radii: Vec<_> = (0..RINGS_PER_BURST)
+fn still_radii(reach: f32) -> Vec<(f32, f32)> {
+    (0..RINGS_PER_BURST)
         .map(|ring| (STILL_AT_MS - RING_GAP_MS * ring as f32) * SPEED)
         .map(|radius| (radius, brightness(radius, reach, 0.9)))
-        .collect();
+        .collect()
+}
+
+/// The same rings at one moment, for whoever wants nothing to move.
+pub(super) fn still(reach: f32) -> Svg {
+    let radii = still_radii(reach);
     let data = page_rings(&radii, |column, row| !in_tower(column, row));
     on_tip(svg().data(&data), square(radii[0].0), PAGE_CELL.1)
 }
@@ -368,5 +373,18 @@ mod tests {
             !in_tower(column, row)
         });
         assert!(around.len() < everywhere.len() && !around.is_empty());
+    }
+
+    #[test]
+    fn still_rings_stop_before_the_wordmark_and_heading() {
+        let radii = still_radii(742.0);
+        assert_eq!(radii.len(), RINGS_PER_BURST);
+        assert!(radii.iter().all(|&(r, _)| r > 0.0));
+        // The wordmark begins ~271 px below the tower's tip and the heading at ~348 px.
+        let outermost = radii.iter().map(|&(r, _)| r).fold(0.0_f32, f32::max);
+        assert!(
+            outermost < 270.0,
+            "outermost still ring {outermost} crosses the wordmark"
+        );
     }
 }

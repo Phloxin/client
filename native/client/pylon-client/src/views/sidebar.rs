@@ -328,7 +328,10 @@ impl SidebarView {
                         client: Some(cid),
                         ..
                     } => {
-                        if link_connected {
+                        let own = self.app.read_model(cx, |m| m.self_id() == Some(&cid));
+                        if own {
+                            self.app.act(Action::Tabs(TabAction::OpenProfile(cid)), cx);
+                        } else if link_connected {
                             self.app.act(Action::OpenDirect(cid), cx);
                         }
                     }
@@ -1199,6 +1202,8 @@ impl SidebarView {
             );
             let is_hovered = self.hovered_person_key.as_deref() == Some(hover_id.as_str());
             let shows_buttons = is_hovered || (is_selected && keyboard);
+            // Nobody writes to or calls themselves.
+            let shows_buttons = shows_buttons && !person.is_self;
             let show_call_btn = shows_buttons && !person.we_are_in_call;
             let (unread, status_says) = self.app.read_model(cx, |m| {
                 (
@@ -1387,7 +1392,9 @@ impl SidebarView {
                             el.child(
                                 div()
                                     .id(("person-call-btn", idx))
-                                    .size(px(24.0))
+                                    .debug_selector(|| "person-call".to_string())
+                                    // No higher than the picture, or the row would grow with it.
+                                    .size(px(theme::MEMBER_AVATAR_SIZE))
                                     .rounded(px(theme::RADIUS_SM))
                                     .bg(theme::surface())
                                     .border_1()
@@ -2263,8 +2270,8 @@ mod tests {
     }
 
     use crate::views::test_window::{
-        ANA, DM_MIA, GAMES, GENERAL, GROUP, ME, MIA, chat, client_of, connected, id_of, join, open,
-        watch,
+        ANA, DM_MIA, GAMES, GENERAL, GROUP, ME, MIA, TestWindow, chat, client_of, connected, id_of,
+        join, open, watch,
     };
     use pylon_client_state::chat::layout::Content;
 
@@ -2318,6 +2325,44 @@ mod tests {
         w.cx.run_until_parked();
         w.click("person-message");
         assert_eq!(w.fronts(), [chat(DM_MIA)]);
+    }
+
+    #[gpui::test]
+    fn nothing_among_the_people_moves_while_the_pointer_rests_on_a_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut w = open(connected(), cx);
+        w.click("tab-people");
+        let rows = [GROUP, ME, MIA, ANA, 4].map(|who| format!("person-{who}"));
+        let away = point(px(700.0), px(400.0));
+        w.cx.simulate_mouse_move(away, None, Modifiers::default());
+        w.cx.run_until_parked();
+        let places = |w: &mut TestWindow| rows.clone().map(|row| w.bounds(&row).unwrap());
+        let at_rest = places(&mut w);
+        for row in &rows {
+            let at = w.at(row);
+            w.cx.simulate_mouse_move(at, None, Modifiers::default());
+            w.cx.run_until_parked();
+            let own = *row == format!("person-{ME}");
+            assert_eq!(w.shows("person-message"), !own, "{row}");
+            assert_eq!(w.shows("person-call"), !own, "{row}");
+            assert_eq!(places(&mut w), at_rest, "{row}");
+        }
+    }
+
+    #[gpui::test]
+    fn our_own_row_among_the_people_opens_our_profile_and_no_chat(cx: &mut gpui::TestAppContext) {
+        let mut w = open(connected(), cx);
+        w.click("tab-people");
+        let own = format!("person-{ME}");
+        w.double_click(&own);
+        assert_eq!(w.fronts(), [Content::Profile(client_of(ME))]);
+        w.click(&format!("person-{MIA}"));
+        w.keys("up");
+        w.keys("enter");
+        assert_eq!(w.fronts(), [Content::Profile(client_of(ME))]);
+        w.right_click(&own);
+        assert!(w.shows("status-dnd") && !w.shows("member-menu-dm"));
     }
 
     #[gpui::test]
@@ -2384,6 +2429,7 @@ mod tests {
             reactions: Vec::new(),
             reply: None,
             call_duration_ms: None,
+            activity: None,
             label: None,
             missed_call: false,
         };

@@ -16,10 +16,12 @@ use pylon_call_api::{
     WatchState, WindowBounds,
 };
 use pylon_chat_api::{
+    ActivityError, ActivityProtocolSupport, ActivityRoom, ActivityRoomClosed, ActivityRoomUpdate,
     AdminAnswer, AdminAsk, Attachment, AttachmentKind, AuthReadyKind, Bookmark, ChannelFileEntry,
     ChatCommand, ChatEvent, Embed, EmbedMedia, FileFilter, Group, Message, OverwriteKind,
-    Permissions, Poll, PollAnswer, PresenceKind, RequestError, UploadSource,
+    Permissions, Poll, PollAnswer, PresenceKind, RequestError, RoomId, UploadSource,
 };
+use pylon_client_state::activities::{FullscreenTarget, HostWindow, PopoutId, RoomFacts};
 use pylon_client_state::admin::{ChannelField, RightState, RolesTab, Tag};
 use pylon_client_state::chat::desk::{BookmarkFile, BookmarkForm, NewFile, Step};
 use pylon_client_state::chat::layout::{AppShortcut, Content, Side, TabMenuItem};
@@ -30,12 +32,16 @@ use pylon_client_state::polls::{EmojiFor, PollEdit};
 use pylon_client_state::profile::{ClearAfter, ProfileDraft};
 use pylon_client_state::servers::ServerForm;
 use pylon_client_state::{
-    Action, AdminAction, Changed as C, ChatAction, DebugAction, DeskAction, FileAction, HostChange,
-    KeySource, MeAction, OpenMenu, Outcome, PollAction, ServerAction, SettingsTab, SharePickerTab,
-    SidebarTab, StartHost, StoredFiles, TabAction, VideoState, WindowHost,
+    Action, ActivityAction, ActivityEvent, ActivityPlayer, AdminAction, Changed as C, ChatAction,
+    DebugAction, DeskAction, FileAction, HostChange, KeySource, MeAction, OpenMenu, Outcome,
+    PollAction, ServerAction, SettingsTab, SharePickerTab, SidebarTab, StartHost, StoredFiles,
+    TabAction, VideoState, WindowHost,
 };
 
 use crate::access::{OWNER, holding};
+use crate::activities::{
+    self, a_room, embed, in_a_room, join, opened, play, playing, with_a_video, with_activities,
+};
 use crate::changed::{at_general, names, picture};
 use crate::common::{live_share, remote_video, screen};
 use crate::polls::{dialog, option, poll, poll_limits, poll_message};
@@ -68,7 +74,7 @@ kinds!(Action, action_kind, ACTIONS:
     ToggleCallBarExpanded KeyPressed KeyReleased StartKeyCapture CancelKeyCapture KeyCaptured
     ClearKey RetryKey StartShortcutCapture ClearShortcut OpenMenu CloseMenu SetTooltip
     ConfirmDialog CancelDialog DismissNotice RetryVideo Escape Tabs Chat OpenDirect Files Me
-    Servers Desk Admin Poll Debug);
+    Servers Desk Admin Activity Poll Debug);
 kinds!(TabAction, tab_kind, TABS:
     OpenChat OpenFiles OpenProfile OpenTraffic Open Activate FocusPane Pin Unpin Close CloseOthers
     CloseToRight ClosePane Reopen Move Split SetSplit Drag Shortcut Menu);
@@ -95,6 +101,11 @@ kinds!(AdminAction, admin_kind, ADMIN_ACTIONS:
     Ask OpenRoles ShowRoles CloseRoles OpenAddChannel CreateChannel AskDeleteChannel DeleteChannel
     CloseDialog ToggleFilter ClearFilter CloseResetCode OpenEditor TypeEditor SaveEditor CloseEditor
     EditOverwrite SetRight SaveOverwrite CloseOverwrite CreateInvite);
+kinds!(ActivityAction, activity_kind, ACTIVITIES:
+    Open Join AskEnd PlayInline StopInline WatchTogether PopOut PopOutInline BringBack ClosePopout
+    FocusPopout ToggleFullscreen LeaveFullscreen SetPlayer);
+kinds!(ActivityEvent, activity_event_kind, ACTIVITY_EVENTS:
+    Catalogue Opened Joined EndFailed VideoAdded Session Audible Fullscreen);
 kinds!(DebugAction, debug_kind, DEBUG_ACTIONS: ShowOnTiles OpenConnectionInfo Filter);
 kinds!(ClientEvent, call_event_kind, CALL_EVENTS:
     Account Directory Call Video Speaking LocalSound LocalTalking Quality Encryption Rings Devices
@@ -108,7 +119,8 @@ kinds!(ChatEvent, chat_event_kind, CHAT_EVENTS:
     PokeResult UploadProgress SendDone SendFailed EditFailed DeleteFailed ReactionFailed
     SelfPatchFailed PresenceFailed ServerError AttachmentBytes TextPreviewLoaded DownloadProgress
     DownloadFinished ChannelFilesPage FileOpResult AdminDone RosterReady TagsChanged
-    ChannelAdminChanged GroupChanged BanLifted PollDone PollChanged PollMine);
+    ChannelAdminChanged GroupChanged BanLifted PollDone PollChanged PollMine ActivitySupport
+    ActivityRoomOpened ActivityRoomUpdated ActivityRoomClosed);
 kinds!(HostChange, host_kind, HOST_CHANGES:
     Video NewLayer PictureSize Window Start Key Zone TwelveHour Notifications Idle AppVersion);
 
@@ -895,7 +907,7 @@ fn every_action_of_the_call_and_the_window() {
     ];
     // Those that hold others have a table of their own.
     let nested = [
-        "Tabs", "Chat", "Files", "Me", "Servers", "Desk", "Admin", "Poll", "Debug",
+        "Tabs", "Chat", "Files", "Me", "Servers", "Desk", "Admin", "Activity", "Poll", "Debug",
     ];
     let all: Vec<&str> = ACTIONS
         .iter()
@@ -2161,6 +2173,7 @@ fn every_event_of_the_chat_core() {
                 .into_iter()
                 .collect(),
                 extras: Default::default(),
+                rooms: Vec::new(),
                 server_clock_offset_ms: None,
             },
             C::SIDEBAR | C::INBOX | C::DESKTOP,
@@ -2645,10 +2658,243 @@ fn every_event_of_the_chat_core() {
             },
             C::EMPTY,
         ),
+        case(
+            at_general,
+            ChatEvent::ActivitySupport(ActivityProtocolSupport {
+                activities: Some(vec![1]),
+            }),
+            C::ACTIVITIES,
+        ),
+        case(
+            at_general,
+            ChatEvent::ActivityRoomOpened(ActivityRoom {
+                id: room_id(),
+                channel_id: general(),
+                activity_id: "chess".into(),
+                creator: id(MIA),
+                clients: Vec::new(),
+                opened_at: START_MS,
+                detail: None,
+            }),
+            C::ACTIVITIES,
+        ),
+        case(
+            room_listed,
+            ChatEvent::ActivityRoomUpdated(ActivityRoomUpdate {
+                room_id: room_id(),
+                channel_id: general(),
+                clients: vec![id(MIA)],
+                detail: Some("Move 3".into()),
+            }),
+            C::ACTIVITIES,
+        ),
+        case(
+            room_listed,
+            ChatEvent::ActivityRoomClosed(ActivityRoomClosed {
+                room_id: room_id(),
+                channel_id: general(),
+            }),
+            C::ACTIVITIES,
+        ),
     ];
     check(cases, CHAT_EVENTS, chat_event_kind, |desk, event| {
         desk.chat(event)
     });
+}
+
+fn room_id() -> RoomId {
+    activities::room_id("r1")
+}
+
+fn room_listed() -> Desk {
+    let mut desk = with_activities();
+    opened(&mut desk, a_room("r1", GENERAL, "chess", ME));
+    desk
+}
+
+/// In the room, which has a window of its own.
+fn room_popped_out() -> Desk {
+    let mut desk = in_a_room();
+    activities::activity(&mut desk, ActivityAction::PopOut(room_id()));
+    desk
+}
+
+fn popout_of_room(desk: &Desk) -> PopoutId {
+    let popout = desk.model.activities.popout_of(&room_id());
+    popout.expect("a window")
+}
+
+#[test]
+fn every_action_on_an_activity() {
+    let of_room = || FullscreenTarget::Activity(room_id());
+    let cases = vec![
+        // Whether it opens is known only with the answer.
+        case(
+            with_activities,
+            ActivityAction::Open {
+                channel: general(),
+                activity_id: "chess".into(),
+            },
+            C::EMPTY,
+        ),
+        case(room_listed, ActivityAction::Join(room_id()), C::EMPTY),
+        case(room_listed, ActivityAction::AskEnd(room_id()), C::OVERLAY),
+        made(
+            with_a_video,
+            |desk| ActivityAction::PlayInline {
+                pane: desk.pane(),
+                embed: embed(GENERAL, 10, 0),
+            },
+            C::ACTIVITIES,
+        ),
+        case(playing, ActivityAction::StopInline, C::ACTIVITIES),
+        case(
+            with_a_video,
+            ActivityAction::WatchTogether(embed(GENERAL, 10, 0)),
+            C::ACTIVITIES,
+        ),
+        case(in_a_room, ActivityAction::PopOut(room_id()), C::ACTIVITIES),
+        case(playing, ActivityAction::PopOutInline, C::ACTIVITIES),
+        made(
+            room_popped_out,
+            |desk| ActivityAction::BringBack(popout_of_room(desk)),
+            C::ACTIVITIES,
+        ),
+        made(
+            room_popped_out,
+            |desk| ActivityAction::ClosePopout(popout_of_room(desk)),
+            C::ACTIVITIES,
+        ),
+        // The window itself does it.
+        made(
+            room_popped_out,
+            |desk| ActivityAction::FocusPopout(popout_of_room(desk)),
+            C::EMPTY,
+        ),
+        case(
+            in_a_room,
+            ActivityAction::ToggleFullscreen(of_room()),
+            C::ACTIVITIES | C::STAGE | C::TABS,
+        ),
+        made(
+            in_a_room,
+            move |desk| {
+                activities::activity(desk, ActivityAction::ToggleFullscreen(of_room()));
+                ActivityAction::LeaveFullscreen(HostWindow::Main)
+            },
+            C::ACTIVITIES | C::STAGE | C::TABS,
+        ),
+        case(
+            at_general,
+            ActivityAction::SetPlayer(ActivityPlayer {
+                volume: 10,
+                ..ActivityPlayer::default()
+            }),
+            C::ACTIVITIES,
+        ),
+    ];
+    check(cases, ACTIVITIES, activity_kind, activities::activity);
+}
+
+#[test]
+fn every_event_of_an_activity() {
+    let request = |out: &Outcome| activities::request(out);
+    let no = || ActivityError::Other("no".into());
+    let cases = vec![
+        made(
+            Desk::connected,
+            move |desk| ActivityEvent::Catalogue {
+                req_id: request(&activities::support(desk)),
+                result: Ok(Vec::new()),
+            },
+            C::ACTIVITIES,
+        ),
+        made(
+            with_activities,
+            move |desk| {
+                let open = ActivityAction::Open {
+                    channel: general(),
+                    activity_id: "chess".into(),
+                };
+                ActivityEvent::Opened {
+                    req_id: request(&activities::activity(desk, open)),
+                    result: Ok(a_room("r1", GENERAL, "chess", ME)),
+                }
+            },
+            C::ACTIVITIES | C::TABS,
+        ),
+        made(
+            room_listed,
+            move |desk| {
+                let join = ActivityAction::Join(room_id());
+                ActivityEvent::Joined {
+                    req_id: request(&activities::activity(desk, join)),
+                    room: room_id(),
+                    result: Ok(()),
+                }
+            },
+            C::ACTIVITIES | C::TABS,
+        ),
+        case(
+            room_listed,
+            ActivityEvent::EndFailed {
+                room: room_id(),
+                error: no(),
+            },
+            C::OVERLAY,
+        ),
+        made(
+            || {
+                let mut desk = with_a_video();
+                opened(&mut desk, a_room("r1", GENERAL, "watch_together", ME));
+                join(&mut desk, "r1");
+                desk.open(GENERAL);
+                play(&mut desk, embed(GENERAL, 10, 0));
+                desk
+            },
+            move |desk| {
+                let watch = ActivityAction::WatchTogether(embed(GENERAL, 10, 0));
+                ActivityEvent::VideoAdded {
+                    req_id: request(&activities::activity(desk, watch)),
+                    result: Ok(()),
+                }
+            },
+            C::ACTIVITIES,
+        ),
+        case(
+            in_a_room,
+            ActivityEvent::Session {
+                room: room_id(),
+                facts: RoomFacts::default(),
+            },
+            C::ACTIVITIES,
+        ),
+        made(
+            in_a_room,
+            |desk| {
+                desk.open(GENERAL);
+                ActivityEvent::Audible {
+                    room: room_id(),
+                    on: true,
+                }
+            },
+            C::TABS,
+        ),
+        case(
+            in_a_room,
+            ActivityEvent::Fullscreen {
+                room: room_id(),
+                on: true,
+            },
+            C::ACTIVITIES | C::STAGE | C::TABS,
+        ),
+    ];
+    check(
+        cases,
+        ACTIVITY_EVENTS,
+        activity_event_kind,
+        activities::told,
+    );
 }
 
 /// Sends a registration from the dialog and returns its request's number.

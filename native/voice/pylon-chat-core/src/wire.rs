@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use pylon_chat_api::{
-    Attachment, AttachmentKind, ChannelFileEntry, ChannelId, ClientId, Embed, EmbedMedia, FileId,
-    Message, MessageId, MessageKind, Reaction, RegistrationMode, ReplyPreview, ServerLimits,
-    Snowflake,
+    ActivityCard, ActivityProtocolSupport, ActivityRoom, Attachment, AttachmentKind,
+    ChannelFileEntry, ChannelId, ClientId, Embed, EmbedMedia, FileId, Message, MessageId,
+    MessageKind, Reaction, RegistrationMode, ReplyPreview, ServerLimits, Snowflake,
 };
 use pylon_voice_signal::events::Client;
 use reqwest::Url;
@@ -53,8 +53,9 @@ pub(crate) struct WireMessage {
     edited_timestamp: Option<u64>,
     #[serde(default)]
     call: Option<WireCall>,
+    /// Read apart, so that one that does not read costs only itself.
     #[serde(default)]
-    activity: Option<WireActivity>,
+    activity: Option<Value>,
     /// Of whatever type: what is in it is read once the type is known.
     #[serde(default)]
     interactable: Option<Value>,
@@ -101,11 +102,6 @@ struct WireReference {
 #[derive(Deserialize)]
 struct WireCall {
     duration_ms: u64,
-}
-
-#[derive(Deserialize)]
-struct WireActivity {
-    name: String,
 }
 
 #[derive(Deserialize)]
@@ -237,6 +233,12 @@ pub(crate) enum WireViewerState {
     Other,
 }
 
+/// `ActivityRoomOpened`.
+#[derive(Deserialize)]
+pub(crate) struct WireRoomOpened {
+    pub room: ActivityRoom,
+}
+
 /// The users a page of reactors or of voters names.
 #[derive(Deserialize)]
 pub(crate) struct WireUserIds {
@@ -267,9 +269,13 @@ impl WireFile {
 }
 
 impl WireMessage {
-    fn label(&mut self) -> Option<String> {
+    fn label(&self) -> Option<String> {
         match self.kind {
-            MessageKind::Activity => self.activity.take().map(|it| it.name),
+            MessageKind::Activity => self
+                .activity
+                .as_ref()
+                .and_then(|it| it["name"].as_str())
+                .map(str::to_owned),
             // Read before the poll is, so that one this client cannot read still has its words.
             MessageKind::Interactable => self
                 .interactable
@@ -281,9 +287,13 @@ impl WireMessage {
     }
 
     /// `base` is the server's address, which the links that open without an account begin with.
-    pub fn into_message(mut self, base: &str) -> Message {
+    pub fn into_message(self, base: &str) -> Message {
         let label = self.label();
         let poll = self.interactable.as_ref().and_then(read_interactable);
+        let activity = self
+            .activity
+            .filter(|_| self.kind == MessageKind::Activity)
+            .and_then(|card| ActivityCard::deserialize(card).ok());
         let other_interactable = self.kind == MessageKind::Interactable && poll.is_none();
         let referenced = self.referenced_message;
         let reply = self
@@ -319,6 +329,7 @@ impl WireMessage {
                 .collect(),
             reply,
             call_duration_ms: self.call.map(|call| call.duration_ms),
+            activity,
             label,
             missed_call: false,
         }
@@ -326,7 +337,7 @@ impl WireMessage {
 }
 
 fn preview(message_id: MessageId, message: Option<Box<WireMessage>>) -> ReplyPreview {
-    let Some(mut message) = message else {
+    let Some(message) = message else {
         return ReplyPreview {
             message_id,
             author_id: None,
@@ -400,6 +411,13 @@ pub(crate) fn server_limits(limits: Option<&Value>) -> ServerLimits {
             .collect()
     });
     serde_json::from_value(Value::Object(numbers.unwrap_or_default())).unwrap_or_default()
+}
+
+/// What a server says of its activities. One that says nothing, or nothing that reads, has none.
+pub(crate) fn activity_support(protocols: Option<Value>) -> ActivityProtocolSupport {
+    protocols
+        .and_then(|protocols| serde_json::from_value(protocols).ok())
+        .unwrap_or_default()
 }
 
 pub(crate) fn registration(mode: Option<String>) -> RegistrationMode {

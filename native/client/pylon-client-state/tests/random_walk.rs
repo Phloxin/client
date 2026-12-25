@@ -14,7 +14,7 @@ use pylon_call_api::{
 };
 use pylon_client_state::{
     Action, ClientModel, HostChange, KeySource, OpenMenu, Page, SettingsTab, SharePickerTab,
-    SidebarTab, StartHost, VideoState, WindowHost,
+    SidebarTab, StartHost, VideoState, WindowHost, activities::HostWindow,
 };
 
 use common::{
@@ -478,16 +478,29 @@ fn random_walk_ten_thousand_steps_preserves_all_model_invariants() {
             );
         }
 
-        // Invariant 4: `keeps_display_awake()` holds only in a call, unminimised, with an unpaused
-        // laid-out remote tile.
+        // Invariant 4: `keeps_display_awake()` holds only when either an active call has an
+        // unpaused laid-out remote tile in an unminimised (or popped-out) window, or an activity
+        // or video is fullscreen in an unminimised main window or a pop-out window.
         if model.keeps_display_awake() {
-            assert!(model.in_call());
-            assert!(!model.host.window.minimised);
-            assert!(laid.iter().any(|t| {
-                model.core.video.iter().any(|rv| {
-                    &rv.tile == t && !rv.paused && rv.watch == WatchState::Yes && rv.sink.is_some()
-                })
-            }));
+            let call_video = model.in_call()
+                && (!model.host.window.minimised || model.ui.popped_out)
+                && laid.iter().any(|t| {
+                    model.core.video.iter().any(|rv| {
+                        &rv.tile == t
+                            && !rv.paused
+                            && rv.watch == WatchState::Yes
+                            && rv.sink.is_some()
+                    })
+                });
+            let main_fullscreen = !model.host.window.minimised
+                && model.activities.fullscreen(HostWindow::Main).is_some();
+            let popout_fullscreen = model.activities.popouts().keys().any(|&id| {
+                model
+                    .activities
+                    .fullscreen(HostWindow::Popout(id))
+                    .is_some()
+            });
+            assert!(call_video || main_fullscreen || popout_fullscreen);
         }
 
         // Invariant 5: Focus and partition are consistent with `all_tiles()`.

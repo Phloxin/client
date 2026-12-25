@@ -85,9 +85,9 @@ pub use pylon_media::{
     },
 };
 pub use pylon_voice_audio::{
-    Device, DeviceLists, Devices as AudioBackend, EchoReference, InputMode, MicLevel,
-    NoiseSuppression, Profile, ProgramFeed, ProgramSignal, ProgramTap, Settings as MicSettings,
-    program,
+    Device, DeviceLists, Devices as AudioBackend, EchoReference, HELD_FILL, InputMode,
+    MAX_PROGRAM_SOURCES, MicLevel, NoiseSuppression, Profile, ProgramFeed, ProgramFigures,
+    ProgramSignal, ProgramSources, ProgramTap, Settings as MicSettings, program,
 };
 pub use pylon_voice_e2ee::Status as E2eeStatus;
 pub use pylon_voice_signal::{

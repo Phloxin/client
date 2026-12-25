@@ -611,7 +611,7 @@ impl<'de> Deserialize<'de> for NotificationRow {
 }
 
 /// Every cue, in the order the enum has them.
-const CUES: [Cue; 35] = [
+const CUES: [Cue; 39] = [
     Cue::ChannelSwitched,
     Cue::TakenOut,
     Cue::SomeoneJoined,
@@ -647,6 +647,10 @@ const CUES: [Cue; 35] = [
     Cue::Error,
     Cue::InsufficientPermissions,
     Cue::ChannelMoved,
+    Cue::ActivityCardDeal,
+    Cue::ActivityCardSlide,
+    Cue::ActivityCardShuffle,
+    Cue::ActivityCardPlace,
 ];
 
 /// None is there twice, and none before the last is left out.
@@ -1307,7 +1311,7 @@ mod tests {
             serde_json::from_value(file_with_sounds(json!({ "on": false, "volume": 0.25 })))
                 .unwrap();
         assert_eq!(read.sounds.volume, 0.25);
-        let cues = Cue::ChannelMoved as usize + 1;
+        let cues = Cue::ActivityCardPlace as usize + 1;
         assert_eq!(
             read.notifications.sounds.len(),
             cues + 2,

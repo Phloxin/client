@@ -954,6 +954,7 @@ mod tests {
             ),
             (CallButtonState::Joining, false),
             (CallButtonState::Switching, false),
+            (CallButtonState::Leaving, false),
         ] {
             let actions = Rc::new(RefCell::new(Vec::new()));
             let snap = CallBarSnapshot {

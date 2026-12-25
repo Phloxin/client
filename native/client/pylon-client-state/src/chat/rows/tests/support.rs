@@ -66,6 +66,7 @@ pub fn msg(n: u64, timestamp_ms: u64) -> Message {
         reactions: Vec::new(),
         reply: None,
         call_duration_ms: None,
+        activity: None,
         label: None,
         missed_call: false,
     }
@@ -133,6 +134,7 @@ pub fn opening(read: Option<u64>, newest: Option<u64>) -> (ChatMessages, u64) {
             read_states: BTreeMap::from([(chan(), read.map(id))]),
             channel_last_message: BTreeMap::from([(chan(), newest.map(id))]),
             extras: BTreeMap::new(),
+            rooms: Vec::new(),
             server_clock_offset_ms: None,
         },
     );

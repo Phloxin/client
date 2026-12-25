@@ -1236,6 +1236,7 @@ fn two_chats_after(
             (GAMES.into(), None),
         ]),
         extras: BTreeMap::new(),
+        rooms: Vec::new(),
         server_clock_offset_ms: None,
     };
     let _ = model.chat_event(1, ready, now);
@@ -1393,6 +1394,7 @@ fn a_selection_ends_when_a_resync_no_longer_has_its_message(cx: &mut TestAppCont
         read_states: BTreeMap::new(),
         channel_last_message: BTreeMap::new(),
         extras: BTreeMap::new(),
+        rooms: Vec::new(),
         server_clock_offset_ms: None,
     });
     assert_eq!(feed.selected().as_deref(), Some("Message"), "not known yet");

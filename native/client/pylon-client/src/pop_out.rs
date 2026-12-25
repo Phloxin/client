@@ -11,11 +11,10 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowOptions, div, prelude::*, px, size,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Window,
+    WindowBackgroundAppearance, WindowOptions, div, prelude::*,
 };
-use pylon_client_host::{layer_glue::WindowHandles, program::APP_ID};
+use pylon_client_host::layer_glue::WindowHandles;
 use pylon_client_state::{Action, Changed, OpenMenu};
 use pylon_video_layer::{VideoLayerConfig, VideoLayerHandle};
 
@@ -24,26 +23,20 @@ use crate::{
     views::{
         notices::NoticesView, stage::StageView, stage_mount::StageMount, tile_menu::TileMenuView,
     },
+    window_shell::{self, Held},
 };
 
-pub const POP_OUT_WIDTH: f32 = 960.0;
-pub const POP_OUT_HEIGHT: f32 = 600.0;
-pub const POP_OUT_MIN_WIDTH: f32 = 360.0;
-pub const POP_OUT_MIN_HEIGHT: f32 = 240.0;
 pub const POP_OUT_TITLE: &str = "Video Streams";
 
 /// Live handle and optional platform video layer owned by an open pop-out window.
 pub(crate) struct PopOutState {
-    pub(crate) window: WindowHandle<PopOutView>,
+    pub(crate) window: Held,
     pub(crate) layer: Option<VideoLayerHandle>,
-    /// Set when `on_window_should_close` initiated docking so teardown does not remove the
-    /// window a second time while GPUI is already closing it.
-    pub(crate) closing: bool,
 }
 
 /// Result of opening a pop-out window and attempting to attach its video layer.
 pub(crate) struct OpenedPopOut {
-    pub(crate) window: WindowHandle<PopOutView>,
+    pub(crate) window: Held,
     pub(crate) layer: Option<Result<VideoLayerHandle, String>>,
 }
 
@@ -51,19 +44,8 @@ pub(crate) struct OpenedPopOut {
 /// `Transparent` (never `Blurred`) so the video layer subsurface shows through the punched tile
 /// hole, while `StageHoles` paints every non-hole pixel opaque `theme::canvas()`.
 pub fn pop_out_window_options(cx: &App) -> WindowOptions {
-    let bounds = Bounds::centered(None, size(px(POP_OUT_WIDTH), px(POP_OUT_HEIGHT)), cx);
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(POP_OUT_MIN_WIDTH), px(POP_OUT_MIN_HEIGHT))),
-        window_background: WindowBackgroundAppearance::Transparent,
-        window_decorations: Some(WindowDecorations::Server),
-        app_id: Some(APP_ID.to_string()),
-        titlebar: Some(TitlebarOptions {
-            title: Some(POP_OUT_TITLE.into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
+    let see_through = WindowBackgroundAppearance::Transparent;
+    window_shell::options(POP_OUT_TITLE.into(), see_through, 0, cx)
 }
 
 /// Opens the pop-out window and, when `layer_cfg` is `Some`, opens a platform `VideoLayerHandle`
@@ -77,8 +59,11 @@ pub(crate) fn open_pop_out_window(
     let opened_layer: Rc<RefCell<Option<Result<VideoLayerHandle, String>>>> =
         Rc::new(RefCell::new(None));
     let layer_slot = Rc::clone(&opened_layer);
-    let task = cx.open_window(options, move |window, cx| {
-        window.set_window_title(POP_OUT_TITLE);
+    let close_app = app.downgrade();
+    let closes = move |cx: &mut App| {
+        let _ = close_app.update(cx, |app, cx| app.dock_stage_from_window_close(cx));
+    };
+    let build = move |window: &mut Window, cx: &mut Context<PopOutView>| {
         if let Some(cfg) = layer_cfg {
             let handles = WindowHandles::of(window);
             // SAFETY: `ClientApp` shuts the pop-out layer down before allowing this window to
@@ -86,17 +71,11 @@ pub(crate) fn open_pop_out_window(
             let opened = unsafe { handles.open_layer(cfg) };
             *layer_slot.borrow_mut() = Some(opened);
         }
-
-        let close_app = app.downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = close_app.update(cx, |app, cx| app.dock_stage_from_window_close(cx));
-            true
-        });
-
-        cx.new(|cx| PopOutView::new(app, cx))
-    });
+        PopOutView::new(app, cx)
+    };
+    let task = window_shell::open(options, closes, build, cx);
     cx.spawn(async move |_| {
-        let window = task.await.map_err(|err| err.to_string())?;
+        let window = Held::new(task.await?);
         let layer = opened_layer.borrow_mut().take();
         Ok(OpenedPopOut { window, layer })
     })
@@ -223,7 +202,7 @@ impl Render for PopOutView {
 mod tests {
     use std::time::Instant;
 
-    use gpui::{Modifiers, TestAppContext, WindowBackgroundAppearance, WindowDecorations};
+    use gpui::{Modifiers, TestAppContext, WindowBounds, WindowDecorations, px, size};
     use pylon_call_api::{
         AccountState, CallPhase, CallState, ChannelId, ChannelInfo, ChannelKind, ClientEvent,
         ClientId, ClientInfo, Directory, EventLink, Presence, RemoteVideo, SinkId, TileKey,
@@ -232,6 +211,10 @@ mod tests {
     use pylon_client_state::{ClientModel, HostChange, call::confirm_dialog_for_sign_out};
 
     use super::*;
+    use crate::window_shell::{
+        HEIGHT as POP_OUT_HEIGHT, MIN_HEIGHT as POP_OUT_MIN_HEIGHT, MIN_WIDTH as POP_OUT_MIN_WIDTH,
+        WIDTH as POP_OUT_WIDTH,
+    };
 
     fn seed_two_tiles_model() -> ClientModel {
         let now = Instant::now();
@@ -343,6 +326,27 @@ mod tests {
             other => panic!("expected windowed bounds, got {other:?}"),
         };
         assert_eq!(bounds.size, size(px(POP_OUT_WIDTH), px(POP_OUT_HEIGHT)));
+    }
+
+    #[gpui::test]
+    fn dock_back_pressed_in_the_window_closes_it(cx: &mut TestAppContext) {
+        cx.update(|cx| pylon_ui::init(cx).unwrap());
+        let app = cx.new(|cx| ClientApp::new_for_test(seed_two_tiles_model(), cx));
+        app.update(cx, |app, cx| app.act(Action::CloseMenu, cx));
+        cx.run_until_parked();
+        let [window] = cx.windows()[..] else {
+            panic!("one window");
+        };
+        let mut cx = gpui::VisualTestContext::from_window(window, cx);
+        let over = gpui::point(px(300.0), px(300.0));
+        cx.simulate_mouse_move(over, None, Modifiers::default());
+        cx.run_until_parked();
+        let button = cx.debug_bounds("stage-dock-back-btn").expect("the button");
+        cx.simulate_mouse_move(button.center(), None, Modifiers::default());
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(!app.read_with(&cx, |app, _| app.model().ui.popped_out));
+        assert!(cx.windows().is_empty());
     }
 
     #[gpui::test]

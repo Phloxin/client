@@ -10,19 +10,24 @@ use pylon_call_api::{
 };
 use pylon_chat_api::{AdminAsk, ChatEvent, Message, OverwriteKind, ProfileExtra};
 use pylon_client_state::{
-    Action, AdminAction, ChatAction, ClientModel, DebugAction, FileAction, HostChange, OpenMenu,
-    PollAction, ServerAction, SettingsTab, SidebarTab, StartHost, TabAction, VideoState,
+    Action, ActivityAction, ActivityEvent, AdminAction, ChatAction, ClientModel, DebugAction,
+    FileAction, HostChange, OpenMenu, PollAction, ServerAction, SettingsTab, SidebarTab, StartHost,
+    TabAction, VideoState,
+    activities::{FullscreenTarget, RoomFacts},
     admin::ChannelField,
     chat::layout::Content,
     files::OpenedFrom,
     polls::{EmojiFor, PollEdit},
 };
 
+use pylon_activities_api::RoomStatus;
+
 use super::{
     CH_DM, CH_GAMES, CH_GENERAL, CLIENT_ANA, CLIENT_BEN, CLIENT_ME, CLIENT_MIA,
+    activities::{BOARD, CHESS, VIDEO_MESSAGE, WATCH, facts, room_id},
     chat::{self, MINUTE, Seed, Shown, waiting},
     figures,
-    office::{CH_BACKSTAGE, CLIENT_OTTER, Us},
+    office::{CH_BACKSTAGE, CLIENT_OTTER, Office, Us},
     polls::{
         self, POLL_ADDED, POLL_ANONYMOUS, POLL_GONE, POLL_MINE, POLL_MULTI, POLL_OPEN, POLL_TIE,
         POLL_WON,
@@ -31,15 +36,15 @@ use super::{
     world::{
         self, AVATAR_ME, AVATAR_MIA, CH_ANSWERED, CH_ARCHIVE, CH_BACKLOG, CH_BROKEN,
         CH_BROKEN_HISTORY, CH_CHEERED, CH_DM_ANA, CH_DM_BEN, CH_LINKS, CH_LOUNGE, CH_MEDIA, CH_NEW,
-        CH_PHOTOS, CH_POLLS, CH_RECORDINGS, CH_RESULTS, CH_SIGNS, CH_SLOW, CH_SLOW_HISTORY,
-        CH_SURVEY, CH_SURVEY_TALK, HANDBOOK_FILE, LARGE_FILE, LOG_FILE, NOTES_FILE, PANORAMA_FILE,
-        PANORAMA_MESSAGE, PICTURE_MESSAGE, RIDGE_FILE, WAITING_FILE,
+        CH_PHOTOS, CH_PLAY, CH_PLAYED, CH_POLLS, CH_RECORDINGS, CH_RESULTS, CH_SIGNS, CH_SLOW,
+        CH_SLOW_HISTORY, CH_SURVEY, CH_SURVEY_TALK, HANDBOOK_FILE, LARGE_FILE, LOG_FILE,
+        NOTES_FILE, PANORAMA_FILE, PANORAMA_MESSAGE, PICTURE_MESSAGE, RIDGE_FILE, WAITING_FILE,
     },
 };
 
 const CH_WORKSHOP: u64 = 120;
-const CLIENT_BRISK: u64 = 22;
-const CLIENT_WREN: u64 = 23;
+pub(super) const CLIENT_BRISK: u64 = 22;
+pub(super) const CLIENT_WREN: u64 = 23;
 /// Names with a family, a flag and a keycap.
 const NAMES_WITH_SIGNS: [(u64, &str); 3] = [
     (CLIENT_MIA, "mia 👨‍👩‍👧‍👦"),
@@ -551,6 +556,271 @@ pub const PRESETS: &[Preset] = &[
         },
     ),
     // Files.
+    // Activities.
+    preset(
+        "activity-live",
+        "the cards of four open rooms, with 7, 3, 1 and 0 people",
+        |start| {
+            start.plays(CH_PLAY);
+        },
+    ),
+    preset(
+        "activity-motion",
+        "the same cards while people come and go and one room ends",
+        |start| {
+            let _ = start
+                .plays(CH_PLAY)
+                .settings(|settings| settings.motion.enabled = true);
+        },
+    ),
+    preset(
+        "activity-ended",
+        "the cards of rooms that are over: scores below 0, people, and nobody",
+        |start| {
+            start.plays(CH_PLAYED);
+        },
+    ),
+    preset(
+        "activity-unsupported",
+        "open rooms on a server whose activities are not ours",
+        |start| {
+            let unix_ms = start.unix_ms;
+            let mut seed = start.crowd(&[CH_PLAY]);
+            seed.has_rooms(unix_ms);
+            seed.open_chat(CH_PLAY);
+        },
+    ),
+    preset(
+        "activity-menu",
+        "the menu of the composer's plus, with rooms to join and activities to start",
+        |start| {
+            let menu = OpenMenu::Attach(CH_PLAY.into());
+            start.plays(CH_PLAY).act(Action::OpenMenu(menu));
+        },
+    ),
+    preset(
+        "activity-forbidden",
+        "the same menu where we may join and not start",
+        |start| {
+            let unix_ms = start.unix_ms;
+            let mut seed = start.crowd(&[CH_PLAY]);
+            let office = Office::new(Us::Member, unix_ms);
+            seed.staff(office.without_activities(CH_PLAY));
+            seed.has_activities(unix_ms);
+            seed.open_chat(CH_PLAY);
+            seed.act(Action::OpenMenu(OpenMenu::Attach(CH_PLAY.into())));
+        },
+    ),
+    preset(
+        "activity-watch",
+        "a video with \"Watch together\" under it",
+        |start| {
+            start.watches();
+        },
+    ),
+    preset(
+        "activity-watch-busy",
+        "the same while the room is being opened",
+        |start| {
+            let mut seed = start.watches();
+            seed.answers_activities = false;
+            seed.activity(ActivityAction::WatchTogether(Seed::video()));
+        },
+    ),
+    preset(
+        "activity-watch-added",
+        "the same with the video in the room we are in",
+        |start| {
+            let mut seed = start.watches();
+            seed.watches_in_links();
+            seed.activity(ActivityAction::WatchTogether(Seed::video()));
+            seed.shows_video();
+        },
+    ),
+    preset(
+        "activity-player",
+        "a video that plays in its card",
+        |start| {
+            start.watches().plays_video();
+        },
+    ),
+    preset(
+        "activity-tab",
+        "the tab of a room we opened and may end",
+        |start| {
+            start.plays(CH_PLAY).join(BOARD);
+        },
+    ),
+    preset(
+        "activity-tab-player",
+        "the tab of Watch Together, whose controls float",
+        |start| {
+            start.plays(CH_PLAY).join(WATCH);
+        },
+    ),
+    preset(
+        "activity-no-ui",
+        "the tab of an activity this client cannot draw",
+        |start| {
+            let unix_ms = start.unix_ms;
+            start.plays(CH_PLAY).plays_golf(unix_ms);
+        },
+    ),
+    preset("activity-connecting", "a room on its way", |start| {
+        start.banner(facts(RoomStatus::Connecting));
+    }),
+    preset("activity-reconnecting", "a room that is lost", |start| {
+        start.banner(facts(RoomStatus::Reconnecting));
+    }),
+    preset(
+        "activity-failed",
+        "a room on a server without a room endpoint",
+        |start| {
+            start.banner(facts(RoomStatus::Failed));
+        },
+    ),
+    preset(
+        "activity-empty",
+        "a room that is over: Everyone left",
+        |start| {
+            start.over("empty");
+        },
+    ),
+    preset(
+        "activity-forced",
+        "a room that is over: The activity was ended",
+        |start| {
+            start.over("forced");
+        },
+    ),
+    preset(
+        "activity-shutdown",
+        "a room that is over: The server is restarting",
+        |start| {
+            start.over("shutdown");
+        },
+    ),
+    preset(
+        "activity-deleted",
+        "a room that is over: The channel was deleted",
+        |start| {
+            start.over("channel_deleted");
+        },
+    ),
+    preset(
+        "activity-error",
+        "a room that is over: The activity stopped because of an error",
+        |start| {
+            start.over("error");
+        },
+    ),
+    preset(
+        "activity-removed",
+        "a room that is over: You were removed from this activity",
+        |start| {
+            start.over("removed");
+        },
+    ),
+    preset(
+        "activity-over",
+        "a room that is over: The activity ended",
+        |start| {
+            start.over("");
+        },
+    ),
+    preset(
+        "activity-popped-out",
+        "the tab of a room with a window of its own",
+        |start| {
+            let mut seed = start.plays(CH_PLAY);
+            seed.join(CHESS);
+            seed.activity(ActivityAction::PopOut(room_id(CHESS)));
+        },
+    ),
+    preset(
+        "activity-windows",
+        "two activities and a video, each in a window of its own",
+        |start| {
+            let unix_ms = start.unix_ms;
+            let mut seed = start.crowd(&[CH_PLAY, CH_LINKS]);
+            seed.has_activities(unix_ms);
+            seed.shows_video();
+            seed.pops_out_video();
+            for room in [CHESS, BOARD] {
+                seed.join(room);
+                seed.activity(ActivityAction::PopOut(room_id(room)));
+            }
+        },
+    ),
+    preset(
+        "activity-popped-out-fullscreen",
+        "Watch Together in a window of its own, which is fullscreen",
+        |start| {
+            let mut seed = start.plays(CH_PLAY);
+            seed.join(WATCH);
+            seed.activity(ActivityAction::PopOut(room_id(WATCH)));
+            seed.fills(FullscreenTarget::Activity(room_id(WATCH)));
+        },
+    ),
+    preset(
+        "activity-fullscreen",
+        "an activity that fills the window",
+        |start| {
+            let mut seed = start.plays(CH_PLAY);
+            seed.join(BOARD);
+            seed.fills(FullscreenTarget::Activity(room_id(BOARD)));
+        },
+    ),
+    preset(
+        "activity-fullscreen-player",
+        "Watch Together filling the window",
+        |start| {
+            let mut seed = start.plays(CH_PLAY);
+            seed.join(WATCH);
+            seed.fills(FullscreenTarget::Activity(room_id(WATCH)));
+        },
+    ),
+    preset(
+        "activity-player-fullscreen",
+        "a video of the chat filling the window",
+        |start| {
+            let mut seed = start.watches();
+            seed.plays_video();
+            seed.fills(FullscreenTarget::InlineYouTube);
+        },
+    ),
+    preset(
+        "activity-speaker",
+        "a video that is heard while another tab is in front",
+        |start| {
+            let mut seed = start.plays(CH_PLAY);
+            seed.join(WATCH);
+            seed.activity_event(ActivityEvent::Audible {
+                room: room_id(WATCH),
+                on: true,
+            });
+            seed.open_chat(CH_PLAY);
+        },
+    ),
+    preset("activity-end", "the question before a room ends", |start| {
+        let mut seed = start.plays(CH_PLAY);
+        seed.join(BOARD);
+        seed.activity(ActivityAction::AskEnd(room_id(BOARD)));
+    }),
+    preset(
+        "activity-leave",
+        "the question before a round is given up",
+        |start| {
+            let mut seed = start.plays(CH_PLAY);
+            seed.join(CHESS);
+            let busy = true;
+            let playing = facts(RoomStatus::Joined);
+            seed.session(CHESS, RoomFacts { busy, ..playing });
+            if let Some(tab) = seed.model.chat.layout.active_tab().map(|tab| tab.id) {
+                seed.act(Action::Tabs(TabAction::Close(tab)));
+            }
+        },
+    ),
     preset("chat-files", "a channel's files", |start| {
         start.show(Shown::Files);
     }),
@@ -1000,6 +1270,55 @@ impl<'a> Start<'a> {
         seed
     }
 
+    /// Connected, with this room and everybody there is on the server, two of them with a picture.
+    fn crowd(self, rooms: &[u64]) -> Seed<'a> {
+        let mut seed = self.online(rooms);
+        let mut directory = (*seed.model.core.directory).clone();
+        for (client, name) in OTHERS {
+            directory
+                .clients
+                .insert(client.into(), person(name, Presence::Online));
+        }
+        for (client, source) in [(CLIENT_ME, AVATAR_ME), (CLIENT_MIA, AVATAR_MIA)] {
+            if let Some(info) = directory.clients.get_mut(&client.into()) {
+                info.avatar = Some(source.into());
+            }
+        }
+        seed.event(ClientEvent::Directory(Arc::new(directory)));
+        seed
+    }
+
+    /// This chat in front, on a server with activities.
+    fn plays(self, channel: u64) -> Seed<'a> {
+        let unix_ms = self.unix_ms;
+        let mut seed = self.crowd(&[channel]);
+        seed.has_activities(unix_ms);
+        seed.open_chat(channel);
+        seed
+    }
+
+    /// The chat with a video of YouTube, on a server with activities.
+    fn watches(self) -> Seed<'a> {
+        let mut seed = self.plays(CH_LINKS);
+        seed.shows_video();
+        seed
+    }
+
+    /// The tab of a room whose session is this.
+    fn banner(self, facts: RoomFacts) {
+        let mut seed = self.plays(CH_PLAY);
+        seed.join(BOARD);
+        seed.session(BOARD, facts);
+    }
+
+    /// The tab of a room that closed with the server's word for why.
+    fn over(self, reason: &str) {
+        self.banner(RoomFacts {
+            close_reason: (!reason.is_empty()).then(|| reason.to_owned()),
+            ..facts(RoomStatus::Closed)
+        });
+    }
+
     /// The same people on a server with roles, groups and bans.
     fn office(self, us: Us) -> Seed<'a> {
         let unix_ms = self.unix_ms;
@@ -1073,6 +1392,17 @@ impl<'a> Start<'a> {
         }
         let _ = seed.model.tick(seed.now, unix_ms);
         seed
+    }
+}
+
+impl Seed<'_> {
+    /// Goes to the message with the video.
+    fn shows_video(&mut self) {
+        self.open_chat(CH_LINKS);
+        self.act(Action::Chat(ChatAction::JumpTo {
+            channel: CH_LINKS.into(),
+            message: VIDEO_MESSAGE.into(),
+        }));
     }
 }
 
@@ -1507,6 +1837,7 @@ mod tests {
     use pylon_chat_api::{AttachmentKind, MessageKind, Permissions};
     use pylon_client_state::{
         Page,
+        activities::{HostWindow, PopoutTarget, WatchButton},
         admin::ChannelDialog,
         chat::{
             desk::{AlertKind, PreviewKind},
@@ -1840,6 +2171,104 @@ mod tests {
                 assert!(rows.iter().any(|row| row.uploader_id == CLIENT_ME.into()));
                 assert!(rows.iter().any(|row| row.uploader_id == CLIENT_MIA.into()));
             }
+            "activity-live" | "activity-motion" => {
+                assert_eq!(front(model), chat_of(CH_PLAY));
+                let people = |room: &pylon_activities_api::ActivityRoom| room.clients.len();
+                let rooms = model.activities.rooms().iter().map(people);
+                assert_eq!(rooms.collect::<Vec<_>>(), [7, 3, 1, 0]);
+                assert!(model.room_button(&room_id(CHESS)).disabled.is_none());
+            }
+            "activity-ended" => {
+                let held =
+                    window(CH_PLAYED).message(&crate::fixture::activities::SCORES_MESSAGE.into());
+                let ended = held.unwrap().activity.as_ref().unwrap().ended.as_ref();
+                let results = ended.unwrap().results.as_ref().unwrap();
+                assert_eq!(results.len(), 6);
+                assert!(results.iter().any(|result| result.score < 0));
+            }
+            "activity-unsupported" => {
+                assert_eq!(model.activities.rooms().len(), 4);
+                assert!(model.room_button(&room_id(CHESS)).disabled.is_some());
+                assert!(model.activity_menu(&CH_PLAY.into()).disabled.is_some());
+            }
+            "activity-menu" => {
+                let channel = ChannelId::from(CH_PLAY);
+                let menu = model.activity_menu(&channel);
+                assert_eq!((menu.rooms.len(), menu.start.len()), (4, 10));
+                assert_eq!(model.ui.open_menu, Some(OpenMenu::Attach(channel)));
+            }
+            "activity-forbidden" => {
+                let menu = model.activity_menu(&CH_PLAY.into());
+                assert_eq!((menu.disabled, menu.rooms.len()), (None, 4));
+                assert!(menu.start_disabled.is_some());
+            }
+            "activity-watch" | "activity-watch-busy" | "activity-watch-added" => {
+                assert_eq!(front(model), chat_of(CH_LINKS));
+                assert!(model.offers_watch_together(&CH_LINKS.into()));
+                let wanted = match name {
+                    "activity-watch" => WatchButton::Idle,
+                    "activity-watch-busy" => WatchButton::Busy,
+                    _ => WatchButton::Added,
+                };
+                assert_eq!(model.watch_button(&Seed::video()), wanted);
+            }
+            "activity-player" => {
+                let playing = model.activities.inline().unwrap();
+                assert_eq!(playing.embed, Seed::video());
+            }
+            "activity-tab" => {
+                assert_eq!(front(model), Some(Content::Activity(room_id(BOARD))));
+                assert!(model.can_end_room(&room_id(BOARD)));
+                assert_eq!(model.room_banner(&room_id(BOARD)), None);
+            }
+            "activity-tab-player" => {
+                assert_eq!(front(model), Some(Content::Activity(room_id(WATCH))));
+            }
+            "activity-no-ui" => {
+                let golf = room_id(crate::fixture::activities::GOLF);
+                assert_eq!(front(model), Some(Content::Activity(golf)));
+                assert!(pylon_activities_bundles::bundle("mini_golf").is_none());
+            }
+            "activity-connecting" => banner(model, "Connecting"),
+            "activity-reconnecting" => banner(model, "Reconnecting"),
+            "activity-failed" => banner(model, "This server has no room endpoint configured"),
+            "activity-empty" => banner(model, "Everyone left"),
+            "activity-forced" => banner(model, "The activity was ended"),
+            "activity-shutdown" => banner(model, "The server is restarting"),
+            "activity-deleted" => banner(model, "The channel was deleted"),
+            "activity-error" => banner(model, "The activity stopped because of an error"),
+            "activity-removed" => banner(model, "You were removed from this activity"),
+            "activity-over" => banner(model, "The activity ended"),
+            "activity-popped-out" => {
+                let out = model.popped_out_room(&room_id(CHESS)).unwrap();
+                assert_eq!(out.name, "Chess");
+            }
+            "activity-windows" => {
+                let popouts = model.activities.popouts().values();
+                let rooms = popouts.filter(|out| matches!(out.target, PopoutTarget::Activity(_)));
+                assert_eq!(rooms.count(), 2);
+                assert_eq!(model.activities.popouts().len(), 3);
+                assert!(model.activities.inline().is_none());
+            }
+            "activity-popped-out-fullscreen" => {
+                let out = model.activities.popout_of(&room_id(WATCH)).unwrap();
+                let fills = model.activities.fullscreen(HostWindow::Popout(out));
+                assert!(fills.is_some() && !model.activity_covers_window());
+            }
+            "activity-fullscreen" | "activity-fullscreen-player" | "activity-player-fullscreen" => {
+                assert!(model.activity_covers_window() && model.wants_fullscreen());
+                let fills = model.activities.fullscreen(HostWindow::Main);
+                let video = fills == Some(&FullscreenTarget::InlineYouTube);
+                assert_eq!(video, name == "activity-player-fullscreen");
+            }
+            "activity-speaker" => {
+                assert_eq!(front(model), chat_of(CH_PLAY));
+                assert!(model.plays_in_background(&room_id(WATCH)));
+            }
+            "activity-end" | "activity-leave" => {
+                let asks = model.ui.confirm.as_ref().unwrap();
+                assert_eq!(asks.title.is_empty(), name == "activity-leave");
+            }
             "files-many" => {
                 assert_eq!(files(CH_PHOTOS).rows.len(), 50);
                 assert!(files(CH_PHOTOS).more);
@@ -2016,6 +2445,12 @@ mod tests {
     }
 
     /// Who we are on the server with roles, and which dialog is open.
+    fn banner(model: &ClientModel, says: &str) {
+        let board = room_id(BOARD);
+        assert_eq!(model.room_banner(&board), Some(says));
+        assert_eq!(front(model), Some(Content::Activity(board)));
+    }
+
     fn office(name: &str, model: &ClientModel) {
         let backstage = ChannelId::from(CH_BACKSTAGE);
         let administrator = !matches!(name, "admin-moderator" | "member");
@@ -2134,7 +2569,7 @@ mod tests {
         let moving = PRESETS.iter().filter(moves).map(|preset| preset.name);
         assert_eq!(
             moving.collect::<Vec<_>>(),
-            ["tiles", "settings-appearance", "motion"]
+            ["tiles", "settings-appearance", "motion", "activity-motion"]
         );
     }
 

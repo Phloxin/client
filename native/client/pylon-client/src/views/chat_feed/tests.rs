@@ -50,6 +50,7 @@ fn message(id: u64, author: u64, content: &str) -> Message {
         reactions: Vec::new(),
         reply: None,
         call_duration_ms: None,
+        activity: None,
         label: None,
         missed_call: false,
     }
@@ -120,6 +121,7 @@ impl<'a> Feed<'a> {
                 history.last().map(|m| m.id.clone()),
             )]),
             extras: BTreeMap::new(),
+            rooms: Vec::new(),
             server_clock_offset_ms: None,
         };
         let _ = model.chat_event(1, ready, now);
@@ -1293,6 +1295,7 @@ fn every_kind_of_row_is_drawn(cx: &mut TestAppContext) {
         "message-1006-poke",
         "message-1007-poll",
         "message-1008-activity",
+        "author-1008",
         "message-1009-unsupported",
         "message-1010-file-removed",
         "message-1011-mentions-us",
@@ -1301,7 +1304,7 @@ fn every_kind_of_row_is_drawn(cx: &mut TestAppContext) {
     ] {
         assert!(feed.shows(selector), "{selector}");
     }
-    for selector in ["author-1003", "author-1008", "text-1006", "text-1014"] {
+    for selector in ["author-1003", "text-1006", "text-1014"] {
         assert!(!feed.shows(selector), "{selector}");
     }
     let days = feed.see(|f| {
@@ -1487,6 +1490,7 @@ fn a_turn_of_the_wheel_counts_when_a_page_arrives_before_it_is_drawn(cx: &mut Te
     assert!(feed.below() > 500.0);
 }
 
+mod activities;
 mod messages;
 mod motion;
 mod polls;

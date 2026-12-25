@@ -8,6 +8,8 @@ use std::{
     thread,
 };
 
+use serde_json::json;
+
 use super::*;
 
 /// The one address the tests' client may ask: every other of this machine is private to it.
@@ -219,4 +221,90 @@ fn an_address_is_elsewhere_only_when_it_says_so_itself() {
     ] {
         assert!(!is_elsewhere(url), "{url}");
     }
+}
+
+/// How long the client waited, by the runtime's own clock, and what it made of what it got.
+async fn described(url: &str) -> (Duration, Described) {
+    let begun = tokio::time::Instant::now();
+    let told = Foreign::allowing(only_the_first).describe(url).await;
+    (begun.elapsed(), told)
+}
+
+#[tokio::test]
+async fn a_video_is_asked_about_with_nothing_of_ours_and_read_by_its_answer() {
+    let (base, asked) = serve(|path| {
+        let (status, body) = match path {
+            "/titled" => ("200 OK", json!({ "title": "Clocks" }).to_string()),
+            "/untitled" => ("200 OK", "{}".into()),
+            "/page" => ("200 OK", "<p>".into()),
+            "/endless" => (
+                "200 OK",
+                json!({ "title": "x".repeat(MAX_LOOKUP) }).to_string(),
+            ),
+            "/private" => ("401 Unauthorized", "Unauthorized".into()),
+            "/gone" => ("404 Not Found", "Not Found".into()),
+            "/too-often" => ("429 Too Many Requests", String::new()),
+            _ => ("500 Internal Server Error", String::new()),
+        };
+        answered(status, "", &body)
+    });
+    let cases = [
+        ("/titled", Some("Clocks"), true),
+        ("/untitled", None, true),
+        ("/page", None, true),
+        ("/endless", None, true),
+        ("/private", None, false),
+        ("/gone", None, false),
+        // It says nothing of the video.
+        ("/too-often", None, true),
+        ("/broken", None, true),
+    ];
+    for (path, title, playable) in cases {
+        let (_, told) = described(&format!("{base}{path}")).await;
+        let title = title.map(str::to_owned);
+        assert_eq!(told, Described { title, playable }, "{path}");
+    }
+    let heads: Vec<String> = asked.try_iter().collect();
+    assert_eq!(heads.len(), cases.len());
+    for head in heads {
+        for header in ["authorization", "cookie", "referer", "pylon-api-version"] {
+            assert!(!head.contains(&format!("\r\n{header}:")), "{head}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_about_a_video_is_read_up_to_64_kib() {
+    // An answer of this many bytes, with the title at its start.
+    let titled = |bytes: usize| {
+        let mut body = json!({ "title": "Clocks" }).to_string();
+        body.push_str(&" ".repeat(bytes - body.len()));
+        body
+    };
+    let (base, _asked) = serve(move |path| {
+        let bytes = path.trim_start_matches('/').parse().unwrap();
+        answered("200 OK", "", &titled(bytes))
+    });
+    for (bytes, title) in [(65_536, Some("Clocks")), (65_537, None)] {
+        let (_, told) = described(&format!("{base}/{bytes}")).await;
+        let expected = Described {
+            title: title.map(str::to_owned),
+            playable: true,
+        };
+        assert_eq!(told, expected, "{bytes} bytes");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_video_nobody_tells_of_in_5_seconds_is_playable_without_a_title() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a", silent.local_addr().unwrap());
+    let (took, told) = described(&url).await;
+    let nothing = Described {
+        title: None,
+        playable: true,
+    };
+    assert_eq!(told, nothing);
+    let five = Duration::from_secs(5);
+    assert!(five <= took && took < five * 2, "{took:?}");
 }

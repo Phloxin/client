@@ -7,6 +7,7 @@
 //! model's.
 
 mod accounts;
+mod activities;
 mod admin;
 mod channel_files;
 mod download;
@@ -33,15 +34,17 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use pylon_activities_api::ActivityRest;
 use pylon_call_core::{BusEvent, SessionLifecycle, SessionLifecycleSink};
 use pylon_chat_api::{
-    ChatCommand, ChatCore, ChatEvent, ChatEventSink, Epoch, FileParts, NO_SESSION,
+    ChatCommand, ChatCore, ChatEvent, ChatEventSink, Epoch, FileParts, NO_SESSION, VideoLookup,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::debug;
 
 use crate::{
     accounts::Accounts,
+    activities::{Activities, SessionAsk},
     parts::{Parts, PieceAsk, Shared},
     session::{Post, Posted, Session},
 };
@@ -61,6 +64,8 @@ enum Input {
     /// A file was opened to be read in parts.
     Open(Epoch, Weak<Shared>),
     Piece(Epoch, PieceAsk),
+    /// A request whose answer goes to whoever made it.
+    Ask(Epoch, SessionAsk),
 }
 
 /// The way in to `run_chat`, for the interface (`ChatCore`) and for the call core
@@ -99,6 +104,16 @@ impl ChatCore for ChatHandle {
     /// The file holds the core up no longer than this handle and its sinks do.
     fn open_file(&self, epoch: Epoch, url: String) -> Arc<dyn FileParts> {
         Arc::new(Parts::open(epoch, url, self.inputs.downgrade()))
+    }
+
+    fn activities(&self, epoch: Epoch) -> Arc<dyn ActivityRest> {
+        let inputs = self.inputs.downgrade();
+        Arc::new(Activities { epoch, inputs })
+    }
+
+    fn describe_video(&self, epoch: Epoch, video_id: &str) -> VideoLookup {
+        let inputs = self.inputs.downgrade();
+        Activities { epoch, inputs }.describe(video_id)
     }
 }
 
@@ -139,6 +154,12 @@ pub async fn run_chat(config: ChatConfig, mut inbox: ChatInbox, events: ChatEven
                 Some(Input::Piece(epoch, ask)) => {
                     if let Some(session) = live.as_mut().filter(|session| session.epoch == epoch) {
                         session.piece(ask);
+                    }
+                }
+                // Dropped with a session that is not live, which tells whoever waits.
+                Some(Input::Ask(epoch, ask)) => {
+                    if let Some(session) = live.as_mut().filter(|session| session.epoch == epoch) {
+                        ask(session);
                     }
                 }
             },
@@ -206,6 +227,8 @@ fn lifecycle(
             if live.as_ref().is_some_and(|session| session.epoch == epoch) {
                 let limits = wire::server_limits(info.limits.as_ref());
                 events(epoch, ChatEvent::ServerLimits(limits));
+                let support = wire::activity_support(info.protocols);
+                events(epoch, ChatEvent::ActivitySupport(support));
             }
         }
         SessionLifecycle::Presences { epoch, presences } => {

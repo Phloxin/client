@@ -130,9 +130,7 @@ pub fn speech_clips() -> Vec<Vec<f32>> {
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
             let name = path.file_name().unwrap().to_string_lossy();
-            name.ends_with(".wav")
-                && !name.starts_with("activity_card")
-                && !name.starts_with("chat_message")
+            name.ends_with(".wav") && !name.starts_with("chat_message")
         })
         .collect();
     names.sort();

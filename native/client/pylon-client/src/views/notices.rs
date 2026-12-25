@@ -13,7 +13,7 @@ use pylon_ui::{
     Icon, emoji_text,
     motion::{Moves, TOAST, appears},
     theme,
-    widgets::{Button, ButtonSize, ButtonVariant},
+    widgets::{Button, ButtonSize, ButtonVariant, TAB_STRIP_HEIGHT},
 };
 
 use crate::{
@@ -84,6 +84,7 @@ fn render_banner(banner: Banner, on_turn_video_on: VoidFn, on_retry_video: VoidF
         div()
             .id(SharedString::from(format!("{id}-wrap")))
             .debug_selector(move || id.to_string())
+            .flex_none()
             .child(
                 Button::new(id, label)
                     .variant(ButtonVariant::Primary)
@@ -99,6 +100,7 @@ fn render_banner(banner: Banner, on_turn_video_on: VoidFn, on_retry_video: VoidF
         .child(
             div()
                 .id("top-banner")
+                .debug_selector(|| "top-banner".to_string())
                 .flex_none()
                 .w_full()
                 .px(px(theme::SPACE_4))
@@ -120,6 +122,10 @@ fn render_banner(banner: Banner, on_turn_video_on: VoidFn, on_retry_video: VoidF
                         .child(icon.render(px(16.0), icon_color))
                         .child(
                             div()
+                                .debug_selector(|| "top-banner-text".to_string())
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text())
@@ -131,19 +137,32 @@ fn render_banner(banner: Banner, on_turn_video_on: VoidFn, on_retry_video: VoidF
         .into_any_element()
 }
 
+const TOAST_TOP: f32 = HEADER_HEIGHT + 6.0;
+const TOAST_TOP_BELOW_TABS: f32 = HEADER_HEIGHT + TAB_STRIP_HEIGHT + 6.0;
+
 pub struct NoticesView {
     app: Entity<ClientApp>,
+    below_tabs: bool,
 }
 
 impl NoticesView {
     pub fn new(app: Entity<ClientApp>, cx: &mut Context<Self>) -> Self {
+        Self::with_placement(app, false, cx)
+    }
+
+    /// Creates a notice overlay offset below the tab strip so toasts clear tab titles.
+    pub fn below_tabs(app: Entity<ClientApp>, cx: &mut Context<Self>) -> Self {
+        Self::with_placement(app, true, cx)
+    }
+
+    fn with_placement(app: Entity<ClientApp>, below_tabs: bool, cx: &mut Context<Self>) -> Self {
         cx.subscribe(&app, |_this, _app, ev: &ModelChanged, cx| {
             if ev.0.intersects(Changed::OVERLAY) {
                 cx.notify();
             }
         })
         .detach();
-        Self { app }
+        Self { app, below_tabs }
     }
 }
 
@@ -159,11 +178,16 @@ impl Render for NoticesView {
             app.update(cx, |app, cx| app.act(Action::DismissNotice(id), cx));
         });
 
-        render_notices(&notices, on_dismiss)
+        let top_offset = if self.below_tabs {
+            TOAST_TOP_BELOW_TABS
+        } else {
+            TOAST_TOP
+        };
+        render_notices(&notices, top_offset, on_dismiss)
     }
 }
 
-fn render_notices(notices: &[TimedNotice], on_dismiss: DismissFn) -> AnyElement {
+fn render_notices(notices: &[TimedNotice], top_offset: f32, on_dismiss: DismissFn) -> AnyElement {
     let skip = notices.len().saturating_sub(MAX_NOTICES);
     let items: Vec<AnyElement> = notices
         .iter()
@@ -216,8 +240,8 @@ fn render_notices(notices: &[TimedNotice], on_dismiss: DismissFn) -> AnyElement 
     deferred(
         div()
             .absolute()
-            // Under the middle of the header, over no control of a composer.
-            .top(px(HEADER_HEIGHT + 6.0))
+            // Clear the header (and the tab strip when rendered over panes), over no composer control.
+            .top(px(top_offset))
             .left_0()
             .right_0()
             .flex()
@@ -257,14 +281,21 @@ mod tests {
 
     struct NoticesHarness {
         notices: Vec<TimedNotice>,
+        below_tabs: bool,
         dismissed: Rc<RefCell<Vec<u64>>>,
     }
 
     impl Render for NoticesHarness {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let dismissed = self.dismissed.clone();
+            let top_offset = if self.below_tabs {
+                TOAST_TOP_BELOW_TABS
+            } else {
+                TOAST_TOP
+            };
             div().size_full().child(render_notices(
                 &self.notices,
+                top_offset,
                 Rc::new(move |id, _, _| dismissed.borrow_mut().push(id)),
             ))
         }
@@ -320,6 +351,89 @@ mod tests {
     }
 
     #[gpui::test]
+    fn long_crash_banner_stays_within_800px_window_bounds(cx: &mut gpui::TestAppContext) {
+        let long_path = "/home/example/.local/share/pylon/logs/client-crash-2026-12-25T09-26-47Z-worker-failure.log";
+        let text = format!(
+            "Stopping after 3 worker failures within 60 s (last: decoder fault). Check {long_path}."
+        );
+        let (_, cx) = cx.add_window_view(|_, _cx| BannerHarness {
+            banner: Banner {
+                kind: BannerKind::AfterCrashes,
+                text: text.clone(),
+                action: None,
+            },
+            turn_video_on_clicks: Rc::new(Cell::new(0)),
+            retry_video_clicks: Rc::new(Cell::new(0)),
+        });
+        cx.simulate_resize(size(px(800.0), px(200.0)));
+        cx.run_until_parked();
+        let banner_bounds = cx.debug_bounds("top-banner").expect("top-banner bounds");
+        let text_bounds = cx
+            .debug_bounds("top-banner-text")
+            .expect("top-banner-text bounds");
+        assert!(banner_bounds.right() <= px(800.0), "{banner_bounds:?}");
+        assert!(
+            text_bounds.right() <= banner_bounds.right() - px(theme::SPACE_4),
+            "text overflowed banner right edge: text={text_bounds:?} banner={banner_bounds:?}"
+        );
+        assert!(
+            text_bounds.left() >= banner_bounds.left(),
+            "text escaped banner left edge: text={text_bounds:?} banner={banner_bounds:?}"
+        );
+
+        let (_, cx) = cx.add_window_view(|_, _cx| BannerHarness {
+            banner: Banner {
+                kind: BannerKind::SafeMode,
+                text: text.clone(),
+                action: Some(BannerAction::TurnVideoOn),
+            },
+            turn_video_on_clicks: Rc::new(Cell::new(0)),
+            retry_video_clicks: Rc::new(Cell::new(0)),
+        });
+        cx.simulate_resize(size(px(800.0), px(200.0)));
+        cx.run_until_parked();
+        let banner_bounds = cx.debug_bounds("top-banner").expect("top-banner bounds");
+        let text_bounds = cx
+            .debug_bounds("top-banner-text")
+            .expect("top-banner-text bounds");
+        let action_bounds = cx
+            .debug_bounds("banner-turn-video-on")
+            .expect("action button bounds");
+        assert!(
+            action_bounds.right() <= px(800.0),
+            "action button overflowed window: {action_bounds:?}"
+        );
+        assert!(
+            text_bounds.right() <= action_bounds.left(),
+            "text overlapped action button: text={text_bounds:?} action={action_bounds:?}"
+        );
+        assert!(banner_bounds.right() <= px(800.0), "{banner_bounds:?}");
+
+        // Also check inside the full 800x500 main window alongside the sidebar.
+        let mut model = crate::views::test_window::signed_out();
+        let _ = model.host(
+            pylon_client_state::HostChange::Start(pylon_client_state::StartHost {
+                rejoined_after_crash: false,
+                resuming_session: false,
+                after_crashes: Some(text),
+            }),
+            Instant::now(),
+        );
+        let mut w = crate::views::test_window::open_sized(model, 800.0, 500.0, cx);
+        let card = w.bounds("main-canvas-card").expect("main-canvas-card");
+        let banner_bounds = w.bounds("top-banner").expect("top-banner");
+        let text_bounds = w.bounds("top-banner-text").expect("top-banner-text");
+        assert!(
+            banner_bounds.right() <= card.right(),
+            "{banner_bounds:?} vs {card:?}"
+        );
+        assert!(
+            text_bounds.right() <= banner_bounds.right() - px(theme::SPACE_4),
+            "text overflowed banner inside main card: text={text_bounds:?} banner={banner_bounds:?}"
+        );
+    }
+
+    #[gpui::test]
     fn notices_cap_at_three_and_click_dismisses_target_notice(cx: &mut gpui::TestAppContext) {
         let now = Instant::now();
         let dismissed = Rc::new(RefCell::new(Vec::new()));
@@ -335,6 +449,7 @@ mod tests {
             window.resize(size(px(800.0), px(600.0)));
             NoticesHarness {
                 notices,
+                below_tabs: true,
                 dismissed: dismissed.clone(),
             }
         });
@@ -375,8 +490,12 @@ mod tests {
             toast
         };
         let toast = clear_of_the_composer(&mut w);
-        // Under the middle of the header, which is where it is looked for.
-        assert_eq!(toast.top(), px(HEADER_HEIGHT + 6.0));
+        // Below the header and tab strip so tab titles stay clear.
+        assert_eq!(toast.top(), px(HEADER_HEIGHT + TAB_STRIP_HEIGHT + 6.0));
+        assert!(
+            toast.top() >= px(HEADER_HEIGHT + TAB_STRIP_HEIGHT),
+            "toast overlaps tab strip band: {toast:?}"
+        );
         assert!((toast.center().x - px(640.0)).abs() <= px(1.0), "{toast:?}");
 
         // Beside another chat, on either side.
@@ -404,11 +523,12 @@ mod tests {
             };
             let (_, cx) = cx.add_window_view(|_, _| NoticesHarness {
                 notices: vec![notice],
+                below_tabs: false,
                 dismissed: dismissed.clone(),
             });
             let toast = cx.debug_bounds("notice-toast-7").expect("a toast");
             let off = if on { px(-18.0) } else { px(0.0) };
-            assert_eq!(toast.top(), px(HEADER_HEIGHT + 6.0) + off);
+            assert_eq!(toast.top(), px(TOAST_TOP) + off);
             cx.simulate_click(toast.center(), Default::default());
             assert_eq!(*dismissed.borrow(), [7]);
         }

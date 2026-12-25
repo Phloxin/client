@@ -70,6 +70,8 @@ pub struct TabItem {
     pub pinned: bool,
     pub unread: bool,
     pub call: Option<TabCall>,
+    /// It is heard while it is nowhere to be seen: a speaker after its title.
+    pub heard: bool,
     /// Belongs to the connected group, which stands together at the left edge.
     pub group: bool,
     /// An extension of the tab before it, with a fixed smaller width.
@@ -92,6 +94,7 @@ impl TabItem {
             pinned: false,
             unread: false,
             call: None,
+            heard: false,
             group: false,
             narrow: false,
             closable: true,
@@ -776,6 +779,16 @@ impl TabStrip {
                     .items_center()
                     .justify_center()
                     .child(self.render_call(id, call, window, cx))
+            }))
+            .children(tab.heard.then(|| {
+                div()
+                    .debug_selector(move || format!("tab-heard-{id}"))
+                    .flex_none()
+                    .size(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::Volume.render(px(14.0), text))
             }))
             .when(tab.unread, |el| el.child(Badge::dot(BadgePlace::Tab)))
             .children(pin)

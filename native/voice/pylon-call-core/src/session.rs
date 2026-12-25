@@ -700,10 +700,10 @@ pub struct CallSetup {
     pub decodes_probed: bool,
     /// Decoded cue clips shared with the persistent client loop for in-call `PlayCue`.
     pub cue_clips: Option<CueClips>,
-    /// File player's speaker tap handed in from `IdleAudio` and returned on teardown.
+    /// The program sources' speaker tap handed in from `IdleAudio` and returned on teardown.
     pub program: Option<pylon_voice_audio::ProgramTap>,
     /// Return slot populated when the call's `VoiceAudio` stops or drops.
-    pub(crate) program_home: Option<Arc<std::sync::Mutex<Option<pylon_voice_audio::ProgramTap>>>>,
+    pub(crate) program_home: Option<ProgramHome>,
     pub events: Option<CallEventSink>,
     pub(crate) session_events: Option<SessionEventSink>,
     /// Whether test patterns and the drawn camera are accepted by share/camera setup.
@@ -999,6 +999,9 @@ pub(crate) struct Machine {
     ask_gpu: AskGpu,
     #[cfg(test)]
     feeds: Option<crate::media::tests::Feeds>,
+    /// The devices cannot be opened: no made-up one fails before its thread runs.
+    #[cfg(test)]
+    devices_fail: bool,
 }
 
 type AskGpu = Box<dyn FnOnce(&DecodeAdapter) -> GpuAnswer + Send>;
@@ -1019,6 +1022,8 @@ impl Default for Machine {
             ask_gpu: Box::new(ask_gpu),
             #[cfg(test)]
             feeds: None,
+            #[cfg(test)]
+            devices_fail: false,
         }
     }
 }
@@ -1287,14 +1292,20 @@ pub(crate) async fn enter_call(
         reference: echo_reference,
     });
     // Waits for no device: each is opened on a thread of its own.
-    let opened = match audio::open_on(
+    let opened = audio::open_on(
         machine.audio,
         mic_setup,
         mic_muted,
         speaker_device.as_deref(),
         master_volume,
         initial_gains,
-    ) {
+    );
+    #[cfg(test)]
+    let opened = opened.and_then(|opened| match machine.devices_fail {
+        true => Err("no thread for the devices".to_owned()),
+        false => Ok(opened),
+    });
+    let opened = match opened {
         Ok(opened) => opened,
         Err(err) => {
             if let (Some(home), Some(tap)) = (&program_home, program.take()) {
@@ -1438,9 +1449,12 @@ pub(crate) async fn enter_call(
     ));
     let names = link.directory.member_names();
 
-    let client_id = me
-        .as_u64()
-        .ok_or_else(|| CallEnd::Failed(format!("our client id {me} is no u64")))?;
+    let Some(client_id) = me.as_u64() else {
+        audio.stop_off_task(link.shutdown_deadline()).await;
+        link.device = None;
+        link.speaking = None;
+        return Err(CallEnd::Failed(format!("our client id {me} is no u64")));
+    };
     // The captured source is shared: each session's microphone runs it in turn, the device
     // staying open between them.
     let microphone = match (tone, captured) {
@@ -1604,36 +1618,42 @@ fn silences_microphone(muted: bool, deafened: bool, server_mute: bool, server_de
     muted || deafened || server_mute || server_deaf
 }
 
+/// Where a call leaves the tap of the sounds that are not a call's as it lets go of its devices.
+type ProgramHome = Arc<std::sync::Mutex<Option<pylon_voice_audio::ProgramTap>>>;
+
 /// The devices of a call. Stopped on a worker thread so closing OS audio streams never stalls the
 /// async runtime or delays heartbeats.
-struct Devices {
-    audio: Option<VoiceAudio>,
-    program_home: Option<Arc<std::sync::Mutex<Option<pylon_voice_audio::ProgramTap>>>>,
+struct Devices(Option<OpenDevices>);
+
+/// Stops the devices as it is dropped, which waits for the OS, and leaves the tap they played in
+/// `program_home`: wherever this ends up, the tap is not lost with it.
+struct OpenDevices {
+    audio: VoiceAudio,
+    program_home: Option<ProgramHome>,
+}
+
+impl Drop for OpenDevices {
+    fn drop(&mut self) {
+        self.audio.stop();
+        if let (Some(home), Some(tap)) = (&self.program_home, self.audio.take_program()) {
+            *home.lock().unwrap_or_else(|e| e.into_inner()) = Some(tap);
+        }
+    }
 }
 
 impl Devices {
-    fn new(
-        audio: VoiceAudio,
-        program_home: Option<Arc<std::sync::Mutex<Option<pylon_voice_audio::ProgramTap>>>>,
-    ) -> Self {
-        Self {
-            audio: Some(audio),
+    fn new(audio: VoiceAudio, program_home: Option<ProgramHome>) -> Self {
+        Self(Some(OpenDevices {
+            audio,
             program_home,
-        }
+        }))
     }
 
     async fn stop_off_task(&mut self, deadline: Option<Instant>) {
-        let Some(mut audio) = self.audio.take() else {
+        let Some(open) = self.0.take() else {
             return;
         };
-        let program_home = self.program_home.take();
-        let work = off_task("pylon-voice audio stop", move || {
-            audio.stop();
-            if let (Some(home), Some(tap)) = (program_home, audio.take_program()) {
-                *home.lock().unwrap_or_else(|e| e.into_inner()) = Some(tap);
-            }
-            drop(audio);
-        });
+        let work = off_task("pylon-voice audio stop", move || drop(open));
         match deadline {
             Some(until) => {
                 if timeout_at(until, work).await.is_err() {
@@ -1651,25 +1671,20 @@ impl std::ops::Deref for Devices {
     type Target = VoiceAudio;
 
     fn deref(&self) -> &VoiceAudio {
-        self.audio
+        &self
+            .0
             .as_ref()
             .expect("the devices are there until stopped")
+            .audio
     }
 }
 
 impl Drop for Devices {
     fn drop(&mut self) {
-        if let Some(mut audio) = self.audio.take() {
-            let program_home = self.program_home.take();
+        if let Some(open) = self.0.take() {
             let closing = std::thread::Builder::new().name("pylon-voice audio close".into());
-            // Without a thread the closure is dropped here, and the devices with it.
-            let _ = closing.spawn(move || {
-                audio.stop();
-                if let (Some(home), Some(tap)) = (program_home, audio.take_program()) {
-                    *home.lock().unwrap_or_else(|e| e.into_inner()) = Some(tap);
-                }
-                drop(audio);
-            });
+            // Without a thread the closure is dropped here, and the devices are stopped here.
+            let _ = closing.spawn(move || drop(open));
         }
     }
 }

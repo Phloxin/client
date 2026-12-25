@@ -13,6 +13,7 @@ use pylon_chat_api::{
 };
 
 use crate::action::OpenMenu;
+use crate::activities::HostWindow;
 use crate::call;
 use crate::chat::desk::{
     Alert, AutoIdle, Bell, Bookmarks, Composer, Desktop, DraftStore, GateContext, Inbox, Notice,
@@ -405,7 +406,10 @@ impl ClientModel {
 
     /// Whether something lies over the panes, so that nobody reads what is in them.
     pub(crate) fn panes_covered(&self) -> bool {
-        self.ui.page != Page::Stage || self.ui.stage_only || self.ui.theatre
+        self.ui.page != Page::Stage
+            || self.ui.stage_only
+            || self.ui.theatre
+            || self.activity_covers_window()
     }
 
     /// Whether a channel's row is lit: a pane has its chat or its files in front, and it is not the
@@ -464,6 +468,7 @@ impl ClientModel {
             Content::Bans => "Bans".to_owned(),
             Content::ServerSettings => "Server Settings".to_owned(),
             Content::ConnectionInfo => "Connection Info".to_owned(),
+            Content::Activity(room) => self.activity_name(room),
         }
     }
 
@@ -843,6 +848,7 @@ impl ClientModel {
         self.leave_settings_if_open(&mut changed, &mut commands);
         self.leave_stage_only(&mut changed);
         self.leave_theatre(&mut changed);
+        self.leave_activity_fullscreen(HostWindow::Main);
         self.chat.mark(changed);
         self.chat.gathered.commands.append(&mut commands);
     }

@@ -5,6 +5,9 @@
 # timeout, when its assertions hang on real time (a bound in milliseconds, a count within a
 # window) so that load alone could fail it, or when it is known to fail now and then without a
 # defect behind it.
+#
+# A name stands under a comment that begins with its workspace ("# native/voice: ..."): check.ps1 gives
+# each step the names of its own workspace only.
 
 # native/voice: pylon-voice-playout
 time_scaled_speech_stays_close_to_the_clean_decode  # 35.1 s
@@ -166,8 +169,29 @@ a_shutdown_does_not_wait_past_its_time_for_a_refresh_that_is_never_answered  # 2
 
 # native/client: pylon-client
 turning_video_on_gives_up_a_core_that_does_not_end  # 3 s (2026-12-24)
+a_room_whose_session_does_not_end_holds_the_way_out_up_for_a_moment_only  # 1.5 s (2026-12-24)
 
 # native/client: pylon-client-host (each has a bound in real time)
 a_program_left_running_by_a_worker_does_not_keep_the_supervisor_waiting  # under 2 s (2026-12-24)
 a_program_left_running_by_a_worker_that_crashed_does_not_hold_up_the_next_one  # under 2 s (2026-12-24)
 the_window_that_explains_the_crashes_is_supervised_once_it_was_in_use  # under 2 s (2026-12-24)
+
+# native/activities: pylon-activities-core, a room session closed against a server on loopback, each
+# with an upper bound in milliseconds
+a_leave_reaches_the_server_and_ends_with_its_close  # under 2 s, limit 1 s (2026-12-24)
+a_leave_the_server_does_not_answer_closes_after_a_second  # under 2 s, limit 1.5 s (2026-12-24)
+a_session_still_connecting_ends_as_soon_as_it_is_closed  # under 2 s, limit 0.5 s (2026-12-24)
+
+# native/web: pylon-web-host with the real browser engine, each paced by the page's own clock and with
+# bounds in milliseconds (2026-12-25)
+a_datagram_takes_little_time  # 10.3 s
+no_picture_is_ever_wrong  # 10.1 s, longer with PYLON_WEB_SOAK_SECONDS
+a_page_that_makes_both_itself_is_heard_as_it_is_seen  # 9.2 s
+a_video_is_heard_as_it_is_seen  # 8.5 s
+a_hidden_page_gives_no_pictures_and_goes_on  # 8.5 s
+a_steady_tone_has_no_holes_and_goes_on_while_hidden  # 7.4 s
+
+# native/voice: pylon-call-core, each asserts a step within the 800 ms the slow made-up output takes to open
+a_call_joined_while_the_output_before_it_still_opens_and_all_after_it_play_the_sources  # (2026-12-25)
+the_sources_play_on_after_a_call_that_was_left_while_its_output_still_opened  # (2026-12-25)
+the_sources_play_on_in_a_channel_switched_to_while_the_output_still_opened  # (2026-12-25)

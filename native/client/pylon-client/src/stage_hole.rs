@@ -3,7 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 
@@ -62,6 +62,9 @@ pub struct StageHoles {
     pub holes: Rc<RefCell<Holes>>,
     /// Which tile's picture lies over which, where tiles overlap on their way.
     order: Rc<RefCell<BTreeMap<TileId, i32>>>,
+    /// Tiles currently gliding between places; they keep `ScaleFit::Contain` until settled so a
+    /// tile leaving the main area does not jump to `Cover` zoom on its first frame.
+    gliding: Rc<RefCell<BTreeSet<TileId>>>,
     /// The tile that shows a part of itself, and which.
     zoomed: Rc<Cell<Option<(TileId, Part)>>>,
 }
@@ -76,6 +79,23 @@ impl StageHoles {
         keep_holes_of(&mut self.holes.borrow_mut(), laid_out);
         let mut order = self.order.borrow_mut();
         order.retain(|tile, _| laid_out.contains(tile));
+        let mut gliding = self.gliding.borrow_mut();
+        gliding.retain(|tile| laid_out.contains(tile));
+    }
+
+    /// Marks whether `tile` is currently gliding between positions.
+    pub fn set_gliding(&self, tile: TileId, moving: bool) {
+        let mut gliding = self.gliding.borrow_mut();
+        if moving {
+            gliding.insert(tile);
+        } else {
+            gliding.remove(&tile);
+        }
+    }
+
+    /// Whether `tile` is currently gliding between positions.
+    pub fn is_gliding(&self, tile: TileId) -> bool {
+        self.gliding.borrow().contains(&tile)
     }
 
     /// Has `tile` show a part of itself from the next `tile_hole` on; every other tile is whole.
@@ -157,6 +177,14 @@ impl StageHoles {
             .collect()
     }
 
+    /// The full frame bounds (including the 1 px border) of tiles stacked above `tile`.
+    pub fn over_frames(&self, tile: TileId) -> Vec<Bounds<Pixels>> {
+        self.over(tile)
+            .into_iter()
+            .map(|hole| hole.dilate(px(1.0)))
+            .collect()
+    }
+
     /// The hole of a tile that is laid out: it fills its parent, puts the tile's picture there with
     /// `fit`, and paints black where the picture does not reach, but never over a tile that lies
     /// over this one.
@@ -182,6 +210,11 @@ impl StageHoles {
                     width: f32::from(bounds.size.width),
                     height: f32::from(bounds.size.height),
                 };
+                let effective_fit = if stage.is_gliding(tile_id) {
+                    ScaleFit::Contain
+                } else {
+                    fit
+                };
                 if let Some(layer) = &layer {
                     layer.place(
                         tile_id,
@@ -190,7 +223,7 @@ impl StageHoles {
                             scale,
                             visible: true,
                             z_order,
-                            fit,
+                            fit: effective_fit,
                             part,
                         },
                     );
@@ -203,7 +236,7 @@ impl StageHoles {
                 // Only a picture the layer shows leaves a part of the tile unpainted.
                 let picture = layer.as_ref().and_then(|layer| layer.size_of(tile_id));
                 let over = stage.over(tile_id);
-                for band in tile_bands(bounds, picture, scale, fit, part) {
+                for band in tile_bands(bounds, picture, scale, effective_fit, part) {
                     for rect in complement_rects(band, &over) {
                         window.paint_quad(fill(rect, rgba(0x000000ff)));
                     }

@@ -112,6 +112,7 @@ impl Walk {
             read_states: BTreeMap::from([(chan(), read)]),
             channel_last_message: BTreeMap::from([(chan(), self.newest())]),
             extras: BTreeMap::new(),
+            rooms: Vec::new(),
             server_clock_offset_ms: None,
         });
     }

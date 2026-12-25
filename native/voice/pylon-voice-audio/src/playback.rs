@@ -522,7 +522,7 @@ pub struct AudioSide {
     cues: CueMixer,
     /// The cues' other end, until it is taken.
     cue_sender: Option<CueSender>,
-    /// Optional continuous file-player output mixed after call processing and before AEC ref.
+    /// The continuous sounds that are not the call's, mixed after call processing and before AEC ref.
     program: Option<ProgramTap>,
     /// Wait-free slot installing a new `ProgramTap` from outside the audio callback.
     program_in: Consumer<ProgramTap>,
@@ -1336,28 +1336,12 @@ impl AudioSide {
         self.program_control.take()
     }
 
-    /// Installs `tap` directly when this side is off the audio thread.
-    pub(crate) fn set_program_local(&mut self, tap: ProgramTap, ctrl: &mut ProgramControl) {
-        while ctrl.rx.pop().is_ok() {}
-        while self.program_in.pop().is_ok() {}
-        ctrl.take_requested.store(false, Ordering::Release);
-        self.program = Some(tap);
-    }
-
-    /// Reclaims the newest `ProgramTap` when this side is off the audio thread.
-    pub(crate) fn take_program_local(&mut self, ctrl: &mut ProgramControl) -> Option<ProgramTap> {
-        let mut found = None;
-        while let Ok(tap) = ctrl.rx.pop() {
-            found = Some(tap);
-        }
-        if let Some(tap) = self.program.take() {
-            found = Some(tap);
-        }
-        while let Ok(tap) = self.program_in.pop() {
-            found = Some(tap);
-        }
-        ctrl.take_requested.store(false, Ordering::Release);
-        found
+    /// Takes the newest `ProgramTap` out, installed or on its way in. Called off the audio thread
+    /// while no callback holds this side.
+    pub(crate) fn take_program(&mut self) -> Option<ProgramTap> {
+        // The way in holds one.
+        let installed = self.program.take();
+        self.program_in.pop().ok().or(installed)
     }
 
     /// Installs a `ProgramTap` directly for tests driving `AudioSide::pull`.
@@ -1602,7 +1586,7 @@ impl AudioSide {
             }
         }
         // After the output volume, before the reference is taken.
-        self.cues.mix(out, now, &mut self.counts.cues);
+        let cues_play = self.cues.mix(out, now, &mut self.counts.cues);
         if let Ok(new_tap) = self.program_in.pop()
             && let Some(old_tap) = self.program.replace(new_tap)
             && let Err(rtrb::PushError::Full(old_tap)) = self.program_out.push(old_tap)
@@ -1618,6 +1602,14 @@ impl AudioSide {
         }
         if let Some(program) = &mut self.program {
             program.mix_into(out);
+        }
+        if cues_play {
+            // The limiter has done its work before: what the device would cut off is cut here, so
+            // the echo canceller's reference is what is heard. Only now that all is added: what is
+            // past full scale by the cues alone may not be with a source on top.
+            for sample in out.iter_mut() {
+                *sample = sample.clamp(-1.0, 1.0);
+            }
         }
         if let Some(tap) = &mut self.tap {
             tap.take(out, play_time);
@@ -1699,7 +1691,7 @@ mod tests {
         cell::Cell,
         ffi::c_int,
         ptr::NonNull,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::Ordering,
     };
 
     use opusic_sys as sys;
@@ -1712,15 +1704,15 @@ mod tests {
 
     struct Counting;
 
-    static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
     thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
+        /// By thread: another test's, running beside it, are not counted.
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
     }
 
     fn note() {
         if WATCHING.with(Cell::get) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATIONS.with(|count| count.set(count.get() + 1));
         }
     }
 
@@ -1752,11 +1744,11 @@ mod tests {
 
     /// Runs `f` and counts what this thread allocated or freed meanwhile.
     fn watched<T>(f: impl FnOnce() -> T) -> (T, usize) {
-        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        let before = ALLOCATIONS.with(Cell::get);
         WATCHING.with(|w| w.set(true));
         let result = f();
         WATCHING.with(|w| w.set(false));
-        (result, ALLOCATIONS.load(Ordering::Relaxed) - before)
+        (result, ALLOCATIONS.with(Cell::get) - before)
     }
 
     // ─── Opus packets ──────────────────────────────────────────────
@@ -4234,5 +4226,310 @@ mod tests {
         eprintln!(
             "callback timing ({ITERS} pulls): without_program p99={base_p99:.2}us max={base_max:.2}us; with_program p99={prog_p99:.2}us max={prog_max:.2}us"
         );
+    }
+
+    #[test]
+    fn the_call_mix_is_bit_for_bit_the_same_once_the_sources_beside_it_have_stopped_or_gone() {
+        let packets = tone_packets(440.0, 0.35, 30, |_| false);
+        let call = |beside: bool| {
+            let (mut feeder, mut side) = playing(0.65, HashMap::new());
+            let clock = Clock(Instant::now());
+            let mut out = vec![0f32; 2 * BLOCK];
+            let mut kept = Vec::new();
+            if beside {
+                let (first, tap) = crate::program::program();
+                let sources = tap.sources();
+                side.set_program_for_test(tap);
+                kept.push(first);
+                kept.extend(std::iter::from_fn(|| sources.add()));
+                for feed in &mut kept {
+                    feed.set_running(true);
+                    assert_eq!(feed.push(&[0.3; 2 * BLOCK]), 2 * BLOCK);
+                }
+                side.pull(&mut out, clock.at(20.0), clock.at(0.0));
+                assert!(out.iter().all(|s| *s == 1.0), "they were heard before");
+                kept.iter().for_each(|feed| feed.set_running(false));
+                kept.truncate(2);
+            } else {
+                side.pull(&mut out, clock.at(20.0), clock.at(0.0));
+            }
+            let mut captured = Vec::new();
+            feeder.add(1, 100).unwrap();
+            for pull in 0..40usize {
+                let at = 10.0 + pull as f64 * 10.0;
+                if pull % 2 == 0
+                    && let Some(data) = &packets[pull / 2]
+                {
+                    feeder.packet(&received(1, pull / 2, data.clone(), clock.at(at)));
+                }
+                out.fill(0.0);
+                side.pull(&mut out, clock.at(at + 20.0), clock.at(at));
+                captured.extend(out.iter().map(|s| s.to_bits()));
+            }
+            assert!(captured.iter().any(|s| f32::from_bits(*s) != 0.0));
+            captured
+        };
+        assert_eq!(call(false), call(true));
+    }
+
+    #[test]
+    fn deafen_attenuation_and_the_output_volume_at_nothing_leave_every_source_as_it_was_pushed() {
+        let packets = tone_packets(440.0, 0.4, 30, |_| false);
+        // What two sources add to a call, which is silenced or not; and the canceller's reference.
+        let call = |silenced: bool, sources: bool| {
+            let (mut feeder, mut side) = playing(1.0, HashMap::new());
+            let (own_in, mut own_out) = crate::reference::reference_ring();
+            side.set_reference_tap(ReferenceTap::new(
+                own_in,
+                crate::reference::ReferenceDrops::default(),
+            ));
+            let (first, tap) = crate::program::program();
+            let mut feeds = [first, tap.sources().add().unwrap()];
+            side.set_program_for_test(tap);
+            feeder.add(1, 100).unwrap();
+            feeder.add_stream_audio(2, 100, 1.0, false).unwrap();
+            if silenced {
+                feeder.set_deafened(true);
+                feeder.set_stream_bus(0.0, Duration::ZERO);
+                feeder.set_master(0.0);
+            }
+            let clock = Clock(Instant::now());
+            let mut heard = Vec::new();
+            let mut reference = Vec::new();
+            let mut out = vec![0f32; 2 * BLOCK];
+            for pull in 0..40usize {
+                let at = pull as f64 * 10.0;
+                if pull % 2 == 0
+                    && let Some(data) = &packets[pull / 2]
+                {
+                    for sink in [1, 2] {
+                        feeder.packet(&received(sink, pull / 2, data.clone(), clock.at(at)));
+                    }
+                }
+                if sources {
+                    for (feed, value) in feeds.iter_mut().zip([0.125f32, 0.0625]) {
+                        assert_eq!(feed.push(&[value; 2 * BLOCK]), 2 * BLOCK);
+                    }
+                }
+                out.fill(0.0);
+                side.pull(&mut out, clock.at(at + 20.0), clock.at(at));
+                heard.extend_from_slice(&out);
+                while let Ok(block) = own_out.pop() {
+                    reference.extend_from_slice(&block.samples);
+                }
+            }
+            (heard, reference)
+        };
+        // Both the voice and the stream's sound are there to be silenced.
+        let (loud, _) = call(false, false);
+        assert!(loud.iter().any(|s| s.abs() > 0.1));
+        let (silent, _) = call(true, false);
+        let settled = 20 * 2 * BLOCK;
+        assert!(silent[settled..].iter().all(|s| *s == 0.0));
+
+        let (heard, reference) = call(true, true);
+        assert!(heard[settled..].iter().all(|s| *s == 0.1875), "unscaled");
+        assert_eq!(reference.len(), heard.len() / 2);
+        assert!(reference[settled / 2..].iter().all(|s| *s == 0.1875));
+        // Over a call that is heard they are the same on top of it.
+        let (heard, reference) = call(false, true);
+        for (at, (with, without)) in heard.iter().zip(&loud).enumerate() {
+            let sum = without + 0.125 + 0.0625;
+            assert_eq!(*with, sum.clamp(-1.0, 1.0), "sample {at}");
+        }
+        for (block, frame) in reference.iter().zip(heard.as_chunks::<2>().0) {
+            assert_eq!(*block, (frame[0] + frame[1]) * 0.5);
+        }
+    }
+
+    #[test]
+    fn sources_come_and_go_under_a_running_callback_without_a_trace_in_the_one_that_stays() {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+
+        const SCALE: f32 = (1u32 << 20) as f32;
+        const ROUNDS: u32 = 20_000;
+        // Two of the others can be heard in one pull, one from its place just before it went, and
+        // what is played is their sum. So each sounds in every `APART`th frame only, by its number,
+        // and there it is its number times 4 and 1: the lowest bits tell how many were added up,
+        // in the rare case that their frames are the same. A muted one would add far more than all.
+        const OTHERS_SCALE: f32 = (1u32 << 22) as f32;
+        const APART: usize = 32;
+        const MUTED: u32 = 1 << 20;
+        // Every so many rounds one stays until it is heard, however little of the machine the
+        // callback gets.
+        const WAITED_FOR: u32 = 100;
+        let (_feeder, mut side) = playing(1.0, HashMap::new());
+        let (mut stays, tap) = crate::program::program();
+        let sources = tap.sources();
+        side.set_program_for_test(tap);
+        stays.set_running(true);
+        let done = Arc::new(AtomicBool::new(false));
+        // Every source up to this one has been removed.
+        let gone = Arc::new(AtomicU32::new(0));
+
+        // The one that stays: numbered frames on the left.
+        let staying = std::thread::spawn({
+            let done = Arc::clone(&done);
+            move || {
+                let (mut next, mut block) = (1u32, [0f32; 2 * BLOCK]);
+                while !done.load(Ordering::Acquire) {
+                    // Short of what 32-bit samples can number the numbers go round.
+                    for (n, frame) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        frame[0] = ((next + n as u32) % (1 << 19)) as f32 / SCALE;
+                    }
+                    next += stays.push(&block) as u32 / 2;
+                }
+            }
+        });
+        // The others, one after another, on the right: every second one muted.
+        let changing = std::thread::spawn({
+            let (done, gone) = (Arc::clone(&done), Arc::clone(&gone));
+            move || {
+                for round in 1..=ROUNDS {
+                    let mut feed = sources.add().expect("the one before is gone");
+                    let muted = round % 2 == 0;
+                    feed.set_gain(if muted { 0.0 } else { 1.0 });
+                    let value = if muted { MUTED } else { 4 * round + 1 };
+                    let mut block = vec![0f32; 2 * (64 + round as usize % 700)];
+                    let frames = block.as_chunks_mut::<2>().0;
+                    for frame in frames
+                        .iter_mut()
+                        .skip(round as usize / 2 % APART)
+                        .step_by(APART)
+                    {
+                        frame[1] = value as f32 / OTHERS_SCALE;
+                    }
+                    let mut pushed = feed.push(&block);
+                    feed.set_running(round % 3 == 0);
+                    for _ in 0..round % 50 {
+                        std::hint::spin_loop();
+                    }
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while round % WAITED_FOR == 1 && feed.heard() == 0 && Instant::now() < until {
+                        if pushed == 0 {
+                            // Every place is full of what was flushed, for want of a pull.
+                            pushed = feed.push(&block);
+                        }
+                        std::thread::yield_now();
+                    }
+                    drop(feed);
+                    gone.store(round, Ordering::Release);
+                }
+                done.store(true, Ordering::Release);
+            }
+        });
+
+        let clock = Clock(Instant::now());
+        let mut out = vec![0f32; 2 * BLOCK];
+        let (mut last, mut frames, mut heard, mut pulls) = (None, 0u64, BTreeSet::new(), 0u32);
+        while !done.load(Ordering::Acquire) {
+            let before = gone.load(Ordering::Acquire);
+            let at = f64::from(pulls) * 10.0;
+            pulls += 1;
+            out.fill(0.0);
+            let ((), touched) = watched(|| side.pull(&mut out, clock.at(at + 20.0), clock.at(at)));
+            assert_eq!(touched, 0, "allocated or freed in the callback");
+            for (at, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+                let others = (frame[1] * OTHERS_SCALE) as u32;
+                assert!(others < MUTED, "a muted source is heard");
+                let (sum, count) = (others / 4, others % 4);
+                assert!(
+                    sum >= count * (before + 1),
+                    "source {sum}, or {count} of that sum, heard after {before} was removed"
+                );
+                if count == 1 {
+                    assert!(sum % 2 == 1 && sum as usize / 2 % APART == at % APART);
+                    heard.insert(sum);
+                }
+                let number = (frame[0] * SCALE) as u32;
+                // Dry, or the number 0 as they go round.
+                if number != 0 {
+                    if let Some(last) = last {
+                        let on = (number + (1 << 19) - last) % (1 << 19);
+                        assert!(
+                            on == 1 || last == (1 << 19) - 1 && on == 2,
+                            "{last}, {number}"
+                        );
+                    }
+                    last = Some(number);
+                    frames += 1;
+                }
+            }
+        }
+        changing.join().unwrap();
+        staying.join().unwrap();
+        println!(
+            "{pulls} pulls, {frames} frames in order, {} of {ROUNDS} sources heard",
+            heard.len()
+        );
+        // Not all that were waited for: one that found room for a few frames only may have had none
+        // that sound.
+        assert!(frames > 0 && heard.len() as u32 >= ROUNDS / WAITED_FOR / 2);
+    }
+
+    #[test]
+    fn cues_and_sources_are_held_to_full_scale_once_and_only_when_all_are_added_up() {
+        // Past full scale before the last of them is added, on whichever side of the cues it is.
+        let same: CueClip = vec![0.75; 2 * BLOCK].into();
+        for (cues_at, sources_at, sum) in [
+            (&[0.75, 0.5][..], &[-0.5][..], 0.75),
+            (&[-0.5][..], &[0.75, 0.5][..], 0.75),
+            (&[0.75, 0.5][..], &[][..], 1.0),
+            (&[-0.75][..], &[-0.75][..], -1.0),
+        ] {
+            let (_feeder, mut side) = playing(1.0, HashMap::new());
+            let (reference, mut references) = crate::reference::reference_ring();
+            side.set_reference_tap(ReferenceTap::new(
+                reference,
+                crate::reference::ReferenceDrops::default(),
+            ));
+            let mut cues = side.take_cue_sender().unwrap();
+            let (first, tap) = crate::program::program();
+            let mut feeds = [first, tap.sources().add().unwrap()];
+            side.set_program_for_test(tap);
+            let clock = Clock(Instant::now());
+            for value in cues_at {
+                let clip: CueClip = vec![*value; BLOCK].into();
+                assert!(cues.play(clip, 1.0, clock.at(0.0)));
+            }
+            for (feed, value) in feeds.iter_mut().zip(sources_at) {
+                feed.push(&[*value; 2 * BLOCK]);
+            }
+            let out = pulled(&mut side, &clock, 0.0, BLOCK);
+            assert!(out.iter().all(|s| *s == sum), "{}, not {sum}", out[0]);
+            let reference = references.pop().unwrap();
+            assert!(reference.samples.iter().all(|s| *s == sum));
+        }
+        // The tail of a cue that was cut or started over is held to it as well.
+        let (_feeder, mut side) = playing(1.0, HashMap::new());
+        let mut cues = side.take_cue_sender().unwrap();
+        let clock = Clock(Instant::now());
+        for at in [0.0, 10.0] {
+            assert!(cues.play(same.clone(), 1.0, clock.at(at)));
+            let out = pulled(&mut side, &clock, at, BLOCK);
+            assert!(out.iter().all(|s| (0.75..=1.0).contains(s)));
+        }
+    }
+
+    #[test]
+    fn neither_the_output_nor_the_echo_reference_gets_a_sample_that_is_no_number() {
+        let (_feeder, mut side) = playing(1.0, HashMap::new());
+        let (reference, mut references) = crate::reference::reference_ring();
+        side.set_reference_tap(ReferenceTap::new(
+            reference,
+            crate::reference::ReferenceDrops::default(),
+        ));
+        let (mut feed, tap) = crate::program::program();
+        side.set_program_for_test(tap);
+        feed.push(&[f32::NAN, f32::INFINITY, 0.25, f32::NEG_INFINITY].repeat(BLOCK / 2));
+        let out = pulled(&mut side, &Clock(Instant::now()), 0.0, BLOCK);
+        assert!(
+            out == [0.0, 0.0, 0.25, 0.0].repeat(BLOCK / 2),
+            "{:?}",
+            &out[..4]
+        );
+        let reference = references.pop().unwrap();
+        assert_eq!(reference.samples[..4], [0.0, 0.125, 0.0, 0.125]);
+        assert!(reference.samples.iter().all(|s| s.is_finite()));
     }
 }

@@ -7,6 +7,9 @@ publish = false
 [dependencies]
 gpui = { path = "../vendor/gpui/crates/gpui", default-features = false, features = ["font-kit", "wayland"] }
 gpui_platform = { path = "../vendor/gpui/crates/gpui_platform", default-features = false, features = ["font-kit", "wayland"] }
+pylon-activities-api = { path = "../../activities/pylon-activities-api" }
+pylon-activities-bundles = { path = "../../activities/pylon-activities-bundles" }
+pylon-activities-core = { path = "../../activities/pylon-activities-core" }
 pylon-call-api = { path = "../../voice/pylon-call-api" }
 pylon-call-core = { path = "../../voice/pylon-call-core" }
 pylon-chat-api = { path = "../../voice/pylon-chat-api" }
@@ -17,6 +20,7 @@ pylon-global-keys = { path = "../pylon-global-keys" }
 pylon-media = { path = "../../media-engine/pylon-media", features = ["audio", "decode"] }
 pylon-ui = { path = "../pylon-ui" }
 pylon-video-layer = { path = "../pylon-video-layer" }
+pylon-web-host = { path = "../../web/pylon-web-host" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
@@ -26,6 +30,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [features]
 default = ["files"]
 files = ["pylon-media/files"]
+# Builds the run against the dev backend, which needs that backend and a harness account.
+live = []
 
 [dev-dependencies]
 gpui = { path = "../vendor/gpui/crates/gpui", default-features = false, features = ["font-kit", "wayland", "test-support"] }

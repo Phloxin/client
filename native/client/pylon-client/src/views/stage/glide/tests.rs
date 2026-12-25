@@ -437,3 +437,93 @@ fn on_a_screen_of_any_scale_a_tile_on_its_way_ends_on_whole_pixels(cx: &mut Test
         assert!(steps > 20);
     }
 }
+
+#[gpui::test]
+fn tile_leaving_main_area_keeps_contain_fit_until_glide_settles(cx: &mut TestAppContext) {
+    let mut w = stage(MotionSwitches::ALL_ON, cx);
+    w.act(Action::FocusTile(screen_of(MIA)));
+    w.settle();
+
+    let fit_of = |w: &mut Shown, client: u64| {
+        w.view
+            .read_with(w.cx, |view, _| view.layer.0.borrow()[&TileId(client)].fit)
+    };
+    assert_eq!(fit_of(&mut w, MIA), pylon_video_layer::ScaleFit::Contain);
+    assert_eq!(fit_of(&mut w, ANA), pylon_video_layer::ScaleFit::Cover);
+
+    // Focus ANA so MIA leaves the main area for the strip and ANA enters the main area.
+    w.act(Action::FocusTile(screen_of(ANA)));
+    // On the first frame of the glide, MIA is still at main-area bounds and must stay Contain
+    // rather than jumping to Cover zoom.
+    assert_eq!(
+        fit_of(&mut w, MIA),
+        pylon_video_layer::ScaleFit::Contain,
+        "outgoing main tile must keep Contain on frame 1 of glide"
+    );
+    assert_eq!(fit_of(&mut w, ANA), pylon_video_layer::ScaleFit::Contain);
+
+    let mut steps = 0;
+    while w.frame(8) {
+        steps += 1;
+        // While moving, both tiles use Contain.
+        assert_eq!(fit_of(&mut w, ANA), pylon_video_layer::ScaleFit::Contain);
+        if w.view
+            .read_with(w.cx, |view, _| view.inner.holes.is_gliding(TileId(MIA)))
+        {
+            assert_eq!(fit_of(&mut w, MIA), pylon_video_layer::ScaleFit::Contain);
+        }
+    }
+    assert!(steps > 20);
+    // Once settled in the strip, MIA switches to Cover.
+    assert_eq!(fit_of(&mut w, MIA), pylon_video_layer::ScaleFit::Cover);
+    assert_eq!(fit_of(&mut w, ANA), pylon_video_layer::ScaleFit::Contain);
+}
+
+#[gpui::test]
+fn lower_tile_border_does_not_paint_over_upper_tile_while_crossing(cx: &mut TestAppContext) {
+    let mut w = stage(MotionSwitches::ALL_ON, cx);
+    w.act(Action::FocusTile(screen_of(MIA)));
+    w.settle();
+
+    // Switch focus from MIA to ANA: ANA moves to main_area (z=0), MIA moves to strip (z=1),
+    // BEN stays in strip (z=2).
+    w.act(Action::FocusTile(screen_of(ANA)));
+
+    let border_bg = gpui::Background::from(pylon_ui::theme::border());
+    let mut saw_crossing = false;
+    while w.frame(8) {
+        let ana_frame = w.frame_of(ANA);
+        let mia_frame = w.frame_of(MIA);
+        let ben_frame = w.frame_of(BEN);
+        if !ana_frame.intersects(&mia_frame) {
+            continue;
+        }
+        saw_crossing = true;
+        // Every painted border quad not belonging to BEN (z=2) must lie outside MIA's interior
+        // (MIA has z=1, stacked above ANA at z=0).
+        let mia_interior = mia_frame.dilate(px(-1.0));
+        let quads: Vec<Bounds<Pixels>> = w.cx.update(|window, _| {
+            let scale = window.scale_factor();
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.background == border_bg)
+                .map(|quad| quad.bounds.map(|at| px(at.0 / scale)))
+                .collect()
+        });
+        for quad in &quads {
+            let on_ben_edge = quad.origin.x >= ben_frame.left() - px(0.5)
+                && quad.right() <= ben_frame.right() + px(0.5)
+                && quad.origin.y >= ben_frame.top() - px(0.5)
+                && quad.bottom() <= ben_frame.bottom() + px(0.5);
+            if on_ben_edge {
+                continue;
+            }
+            assert!(
+                !quad.intersects(&mia_interior),
+                "lower-tile border quad {quad:?} painted inside upper tile interior {mia_interior:?}"
+            );
+        }
+    }
+    assert!(saw_crossing, "expected MIA and ANA to cross during glide");
+}

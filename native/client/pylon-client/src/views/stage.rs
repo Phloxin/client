@@ -550,6 +550,7 @@ impl StageInner {
                     .size_full()
                     .child(glide.tile(
                         key,
+                        tid,
                         render_tile(
                             TileRenderSpec {
                                 tile,
@@ -586,6 +587,7 @@ impl StageInner {
                     z_order += 1;
                     grid_children.push(glide.tile_in_grid(
                         key,
+                        tid,
                         (idx, count),
                         render_tile(
                             TileRenderSpec {
@@ -633,6 +635,7 @@ impl StageInner {
                             .h(px(theme::STRIP_TILE_HEIGHT))
                             .child(glide.tile(
                                 key,
+                                tid,
                                 render_tile(
                                     TileRenderSpec {
                                         tile,

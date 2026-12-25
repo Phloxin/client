@@ -217,7 +217,7 @@ pub async fn run_client_with_video_device(
     .await;
 }
 
-/// `run_client_with_video_device`, handing the file player's speaker tap (`ProgramTap`) across
+/// `run_client_with_video_device`, handing the program sources' speaker tap (`ProgramTap`) across
 /// idle audio and every voice call so playback position stays continuous.
 pub async fn run_client_with_video_device_and_program(
     config: ClientConfig,
@@ -5744,6 +5744,305 @@ mod tests {
         wait_event(&mut ev_rx, |ev| matches!(ev, ClientEvent::Ended)).await;
         timeout(WAIT, runner).await.unwrap().unwrap();
         let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// What a source fed without a pause was through with once the client had ended.
+    struct Fed {
+        pushed: u64,
+        heard: u64,
+        /// Still in the ring, never played.
+        left: u64,
+        /// The longest its playing stood still after it had begun.
+        gap: Duration,
+    }
+
+    /// Keeps `feed` full until told to stop, as a source that never runs out does.
+    fn keep_full(
+        mut feed: pylon_voice_audio::ProgramFeed,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<Fed> {
+        std::thread::spawn(move || {
+            let chunk = [0.01_f32; 480 * 2];
+            let (mut pushed, mut heard, mut gap) = (0, 0, Duration::ZERO);
+            let mut moved = StdInstant::now();
+            while !stop.load(Ordering::Relaxed) {
+                pushed += feed.push(&chunk) as u64 / 2;
+                let now = feed.heard();
+                if now != heard {
+                    if heard > 0 {
+                        gap = gap.max(moved.elapsed());
+                    }
+                    (heard, moved) = (now, StdInstant::now());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut room = 0;
+            while let written @ 1.. = feed.push(&chunk) {
+                room += written as u64 / 2;
+            }
+            Fed {
+                pushed,
+                heard: feed.heard(),
+                left: pylon_voice_audio::PROGRAM_RING_FRAMES as u64 - room,
+                gap,
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn two_sources_lose_nothing_as_calls_are_joined_and_left() {
+        let mut cluster = FakeCluster::start(ServerBehavior::default()).await;
+        let settings_path = temp_settings_path("sources-handoff");
+        let (first, tap) = pylon_voice_audio::program();
+        let sources = tap.sources();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let feed = |feed: pylon_voice_audio::ProgramFeed| {
+            feed.set_running(true);
+            keep_full(feed, Arc::clone(&stop))
+        };
+        let mut feeding = vec![feed(first)];
+
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (ev_tx, mut ev_rx) = unbounded_channel();
+        let sink: EventSink = Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        });
+        let lifecycle: SessionLifecycleSink = Arc::new(|_| {});
+        let runner = tokio::spawn(run_client_with_video_device_and_program(
+            cluster.client_config(settings_path.clone(), None),
+            "test".into(),
+            lifecycle,
+            None,
+            Some(tap),
+            cmd_rx,
+            sink,
+        ));
+        cmd_tx
+            .send(ClientCommand::SignIn {
+                server: "loopback.test".into(),
+                user: "alice".into(),
+                password: Secret::new("secret".into()),
+            })
+            .unwrap();
+        wait_event(&mut ev_rx, |ev| {
+            matches!(
+                ev,
+                ClientEvent::Account(AccountState::Online {
+                    link: EventLink::Connected,
+                    ..
+                })
+            )
+        })
+        .await;
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cmd_tx.send(ClientCommand::Join(sf(LOBBY))).unwrap();
+            if feeding.len() == 1 {
+                // Added while the devices go from the one to the other.
+                feeding.push(feed(sources.add().unwrap()));
+            }
+            cluster.wait_asked("CreateSource").await;
+            wait_event(&mut ev_rx, |ev| {
+                matches!(
+                    ev,
+                    ClientEvent::Call(CallState {
+                        phase: CallPhase::Connected { .. },
+                        ..
+                    })
+                )
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cmd_tx.send(ClientCommand::Leave).unwrap();
+            wait_event(&mut ev_rx, |ev| {
+                matches!(
+                    ev,
+                    ClientEvent::Call(CallState {
+                        phase: CallPhase::None,
+                        ..
+                    })
+                )
+            })
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cmd_tx.send(ClientCommand::Shutdown).unwrap();
+        wait_event(&mut ev_rx, |ev| matches!(ev, ClientEvent::Ended)).await;
+        timeout(WAIT, runner).await.unwrap().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        for fed in feeding {
+            let fed = fed.join().unwrap();
+            println!(
+                "{} pushed, {} played, {} left; still for {:?} at most",
+                fed.pushed, fed.heard, fed.left, fed.gap
+            );
+            assert!(fed.heard > 0);
+            assert_eq!(fed.pushed, fed.heard + fed.left);
+        }
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// The client on an output that the OS takes its time to open, outside calls and in them, with
+    /// one source that plays to it and is fed only while it is looked at.
+    struct OnSlowOutput {
+        cluster: FakeCluster,
+        settings_path: PathBuf,
+        feed: pylon_voice_audio::ProgramFeed,
+        commands: UnboundedSender<ClientCommand>,
+        events: UnboundedReceiver<ClientEvent>,
+        runner: tokio::task::JoinHandle<()>,
+    }
+
+    impl OnSlowOutput {
+        async fn start(tag: &str, ticket_delay: Duration) -> Self {
+            let cluster = FakeCluster::start(ServerBehavior {
+                ticket_delay,
+                ..Default::default()
+            })
+            .await;
+            let settings_path = temp_settings_path(tag);
+            let (feed, tap) = pylon_voice_audio::program();
+            let (commands, cmd_rx) = unbounded_channel();
+            let (ev_tx, mut events) = unbounded_channel();
+            let sink: EventSink = Arc::new(move |ev| {
+                let _ = ev_tx.send(ev);
+            });
+            let lifecycle: SessionLifecycleSink = Arc::new(|_| {});
+            let runner = tokio::spawn(run_client_with_video_device_and_program(
+                cluster.client_config(settings_path.clone(), None),
+                "test".into(),
+                lifecycle,
+                None,
+                Some(tap),
+                cmd_rx,
+                sink,
+            ));
+            commands
+                .send(ClientCommand::SetAudio(crate::settings::AudioSettings {
+                    output_device: pylon_voice_audio::TEST_SLOW_OUTPUT.into(),
+                    ..Default::default()
+                }))
+                .unwrap();
+            commands
+                .send(ClientCommand::SignIn {
+                    server: "loopback.test".into(),
+                    user: "alice".into(),
+                    password: Secret::new("secret".into()),
+                })
+                .unwrap();
+            wait_event(&mut events, |ev| {
+                matches!(
+                    ev,
+                    ClientEvent::Account(AccountState::Online {
+                        link: EventLink::Connected,
+                        ..
+                    })
+                )
+            })
+            .await;
+            Self {
+                cluster,
+                settings_path,
+                feed,
+                commands,
+                events,
+                runner,
+            }
+        }
+
+        async fn join(&mut self, channel: &str) {
+            self.commands
+                .send(ClientCommand::Join(sf(channel)))
+                .unwrap();
+            self.cluster.wait_asked("CreateSource").await;
+        }
+
+        async fn leave(&mut self) {
+            self.commands.send(ClientCommand::Leave).unwrap();
+            wait_event(&mut self.events, |ev| {
+                matches!(
+                    ev,
+                    ClientEvent::Call(CallState {
+                        phase: CallPhase::None,
+                        ..
+                    })
+                )
+            })
+            .await;
+        }
+
+        /// Whether 100 ms of the source's sound are heard from now on, within 3 s.
+        async fn is_heard(&mut self) -> bool {
+            let before = self.feed.heard();
+            let until = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < until {
+                self.feed.push(&[0.2; 480 * 2]);
+                if self.feed.heard() >= before + 4_800 {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            false
+        }
+
+        async fn end(mut self) {
+            self.commands.send(ClientCommand::Shutdown).unwrap();
+            wait_event(&mut self.events, |ev| matches!(ev, ClientEvent::Ended)).await;
+            timeout(WAIT, self.runner).await.unwrap().unwrap();
+            let _ = std::fs::remove_file(self.settings_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_joined_while_the_output_before_it_still_opens_and_all_after_it_play_the_sources()
+     {
+        let mut client = OnSlowOutput::start("join-while-opening", Duration::ZERO).await;
+        client.feed.set_running(true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.join(LOBBY).await;
+        assert_eq!(client.feed.heard(), 0, "the output before it had opened");
+        let in_the_call = client.is_heard().await;
+        client.leave().await;
+        let after_it = client.is_heard().await;
+        client.join(LOBBY).await;
+        let in_the_next = client.is_heard().await;
+        assert_eq!((in_the_call, after_it, in_the_next), (true, true, true));
+        client.end().await;
+    }
+
+    #[tokio::test]
+    async fn the_sources_play_on_after_a_call_that_was_left_while_its_output_still_opened() {
+        let mut client = OnSlowOutput::start("leave-while-opening", Duration::ZERO).await;
+        client.join(LOBBY).await;
+        client.feed.set_running(true);
+        client.leave().await;
+        assert_eq!(client.feed.heard(), 0, "the call's output had opened");
+        let after_it = client.is_heard().await;
+        client.join(LOBBY).await;
+        let in_the_next = client.is_heard().await;
+        assert_eq!((after_it, in_the_next), (true, true));
+        client.end().await;
+    }
+
+    #[tokio::test]
+    async fn the_sources_play_on_in_a_channel_switched_to_while_the_output_still_opened() {
+        let ticket_delay = Duration::from_millis(200);
+        let mut client = OnSlowOutput::start("switch-while-opening", ticket_delay).await;
+        client
+            .commands
+            .send(ClientCommand::Join(sf(LOBBY)))
+            .unwrap();
+        // It is asked for once the call has its devices, and the call is not joined yet.
+        let asked = client.cluster.next_op().await;
+        assert_eq!(asked["data"]["channel_id"], LOBBY);
+        client.feed.set_running(true);
+        client.join(ROOM_2).await;
+        assert_eq!(client.feed.heard(), 0, "the first call's output had opened");
+        let in_the_second = client.is_heard().await;
+        client.leave().await;
+        let after_it = client.is_heard().await;
+        assert_eq!((in_the_second, after_it), (true, true));
+        client.end().await;
     }
 
     #[tokio::test]

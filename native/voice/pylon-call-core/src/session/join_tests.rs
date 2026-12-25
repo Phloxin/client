@@ -11,7 +11,7 @@ use std::sync::{
 
 use futures_util::{SinkExt, StreamExt};
 use pylon_media::video::decode::probe_software;
-use pylon_voice_audio::{ChainReport, TEST_TONE};
+use pylon_voice_audio::{AudioConfig, ChainReport, TEST_TONE};
 use tokio::{
     net::TcpListener,
     sync::mpsc::{UnboundedSender, unbounded_channel},
@@ -422,6 +422,7 @@ fn host() -> Host {
             audio: AudioBackend::Test,
             ask_gpu: Box::new(|adapter| panic!("{adapter} was asked what it decodes")),
             feeds: None,
+            devices_fail: false,
         },
     }
 }
@@ -1387,6 +1388,7 @@ async fn one_link_enters_and_leaves_two_calls_without_recreating_event_bus() {
             audio: AudioBackend::Test,
             ask_gpu: Box::new(|_| panic!("no GPU probe expected")),
             feeds: None,
+            devices_fail: false,
         };
         let _interrupt_tx = link.reset_call_interrupt();
         let call = run_call(&mut link, &tls, account.clone(), &me_id, &channel, setup);
@@ -1437,6 +1439,7 @@ async fn per_call_interrupt_cancels_in_flight_connect_and_resets_for_next_call()
             audio: AudioBackend::Test,
             ask_gpu: Box::new(|_| panic!("no GPU probe expected")),
             feeds: None,
+            devices_fail: false,
         };
         setup
     };
@@ -1608,6 +1611,7 @@ async fn shutdown_leave_sends_op5_before_closing_transports_and_voice_socket() {
         audio: AudioBackend::Test,
         ask_gpu: Box::new(|_| panic!("no GPU probe expected")),
         feeds: None,
+        devices_fail: false,
     };
 
     let interrupt_tx = link.reset_call_interrupt();
@@ -1652,6 +1656,106 @@ async fn shutdown_leave_sends_op5_before_closing_transports_and_voice_socket() {
         "shutdown must send op 5 leave before closing voice transports: {recorded:?}"
     );
     link.events.close(Duration::from_millis(100)).await;
+}
+
+/// A call without a microphone on the made-up devices.
+fn plain_setup() -> CallSetup {
+    let mut setup = CallSetup::from_settings(
+        "localhost".into(),
+        NativeSettings::default(),
+        None,
+        false,
+        false,
+    );
+    setup.mic_device = None;
+    setup.speaker_device = None;
+    setup.sides = Sides::on_the_cpu();
+    setup.machine = Machine::for_backend(AudioBackend::Test);
+    setup
+}
+
+#[tokio::test]
+async fn a_call_that_ends_before_it_is_joined_has_given_the_programs_tap_back() {
+    let too_large = Snowflake::parse("99999999999999999999").unwrap();
+    for (why, id, left, devices_fail, said) in [
+        ("left before its devices are opened", me(), true, false, ""),
+        (
+            "its devices cannot be opened",
+            me(),
+            false,
+            true,
+            "no thread",
+        ),
+        (
+            "its own id is no number it can use",
+            too_large,
+            false,
+            false,
+            "is no u64",
+        ),
+    ] {
+        let servers = Servers::start(Vec::new()).await;
+        servers.found.open();
+        let (commands, received) = unbounded_channel();
+        let (mut link, account) = servers.link(received);
+        let _ready = timeout(WAIT, link.ready()).await.unwrap().unwrap().unwrap();
+        let channel = link.directory.find_callable_channel("Lobby").unwrap();
+        let tls = net::tls_config();
+        let (feed, tap) = pylon_voice_audio::program();
+        feed.set_running(true);
+        let home = Arc::new(Mutex::new(None));
+        let mut setup = plain_setup();
+        setup.program = Some(tap);
+        setup.program_home = Some(Arc::clone(&home));
+        setup.machine.devices_fail = devices_fail;
+        if left {
+            commands.send(CallCommand::Leave).unwrap();
+        }
+        let _interrupt = link.reset_call_interrupt();
+        let entering = enter_call(&mut link, &tls, account, &id, &channel, setup);
+        match timeout(WAIT, entering).await.expect(why) {
+            Ok(entered) => assert!(left && entered.is_none(), "{why}"),
+            Err(end) => assert!(format!("{end:?}").contains(said), "{why}: {end:?}"),
+        }
+        let given_back = home.lock().unwrap().take();
+        assert!(given_back.is_some_and(|tap| tap.is_running()), "{why}");
+        link.events.close(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn devices_let_go_of_while_the_output_still_opens_give_the_programs_tap_back() {
+    for stopped in [true, false] {
+        let slow = crate::settings::AudioSettings {
+            output_device: pylon_voice_audio::TEST_SLOW_OUTPUT.into(),
+            ..Default::default()
+        };
+        let config = AudioConfig {
+            output: slow.output_device_parsed(),
+            ..AudioConfig::default()
+        };
+        let (audio, _feeder, _told) =
+            VoiceAudio::open_in_background(config, AudioBackend::Test).unwrap();
+        let (feed, tap) = pylon_voice_audio::program();
+        feed.set_running(true);
+        audio.set_program(tap);
+        audio.open_output();
+        let home = Arc::new(Mutex::new(None));
+        let mut devices = Devices::new(audio, Some(Arc::clone(&home)));
+        sleep(Duration::from_millis(100)).await;
+        assert!(devices.opening());
+        if stopped {
+            devices.stop_off_task(None).await;
+            assert!(home.lock().unwrap().is_some());
+        }
+        drop(devices);
+        let until = tokio::time::Instant::now() + WAIT;
+        while home.lock().unwrap().is_none() && tokio::time::Instant::now() < until {
+            sleep(Duration::from_millis(5)).await;
+        }
+        let tap = home.lock().unwrap().take();
+        assert!(tap.is_some_and(|tap| tap.is_running()));
+    }
 }
 
 mod reconnect_and_switch_tests {

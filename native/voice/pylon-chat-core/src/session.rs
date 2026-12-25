@@ -101,8 +101,8 @@ pub(crate) struct Session {
     pub lost_reads: HashMap<ChannelId, Option<MessageId>>,
     /// The changes of each poll that wait, with their request's number.
     pub polls: Turns<PollKey, (u64, PollAsk)>,
-    /// For pictures of somebody else's server.
-    foreign: Foreign,
+    /// For pictures and videos of somebody else's server.
+    pub foreign: Foreign,
     /// For the pieces of files, which need a header the account's own requests do not take.
     ranged: Option<reqwest::Client>,
     pub files: OpenFiles,
