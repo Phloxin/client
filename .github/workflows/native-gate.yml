@@ -19,6 +19,10 @@ on:
       # What the native workspaces read outside native/ (native/check-select.sh).
       - 'pylon-e2ee'
       - 'src/renderer/src/assets/soundpacks/tts/**'
+      - 'src/renderer/src/assets/soundpacks/default/**'
+      - 'src/renderer/src/activities/ui/**'
+      - 'src/renderer/src/lib/activities/**'
+      - 'src/renderer/src/styles/**'
       - 'resources/tray/**'
       # The dev shell the gate runs in on Linux.
       - 'flake.nix'
@@ -32,6 +36,10 @@ on:
       # What the native workspaces read outside native/ (native/check-select.sh).
       - 'pylon-e2ee'
       - 'src/renderer/src/assets/soundpacks/tts/**'
+      - 'src/renderer/src/assets/soundpacks/default/**'
+      - 'src/renderer/src/activities/ui/**'
+      - 'src/renderer/src/lib/activities/**'
+      - 'src/renderer/src/styles/**'
       - 'resources/tray/**'
       # The dev shell the gate runs in on Linux.
       - 'flake.nix'
@@ -103,10 +111,14 @@ jobs:
           tokens=()
           [ "$SEL_FMT" = 1 ] && tokens+=(fmt:voice)
           [ "$SEL_FMT_CLIENT" = 1 ] && tokens+=(fmt:client)
+          [ "$SEL_FMT_ACTIVITIES" = 1 ] && tokens+=(fmt:activities)
+          [ "$SEL_FMT_WEB" = 1 ] && tokens+=(fmt:web)
           [ "$SEL_VOICE" = 1 ] && tokens+=(voice)
           [ "$SEL_ENGINE" = 1 ] && tokens+=(media-engine)
           [ "$SEL_CORE" = 1 ] && tokens+=(audio-capture-core)
           [ "$SEL_CLIENT" = 1 ] && tokens+=(client)
+          [ "$SEL_ACTIVITIES" = 1 ] && tokens+=(activities)
+          [ "$SEL_WEB" = 1 ] && tokens+=(web)
           windows=$(IFS=,; echo "${tokens[*]}")
           linux=false
           if [ -n "$windows" ] || [ "$SEL_JS" = 1 ]; then linux=true; fi
@@ -180,6 +192,27 @@ jobs:
             native/media-engine
             native/voice
             native/client
+            native/activities
+            native/web
+
+      - name: Restore CEF runtime (Linux)
+        id: cef-cache
+        if: contains(format(',{0},', needs.select.outputs.windows), ',web,')
+        uses: actions/cache/restore@v5
+        with:
+          path: native/web/cef
+          key: cef-linux-${{ hashFiles('native/web/Cargo.lock') }}
+
+      - name: Populate CEF runtime (Linux, not cached)
+        if: contains(format(',{0},', needs.select.outputs.windows), ',web,') && steps.cef-cache.outputs.cache-hit != 'true'
+        run: nix develop . -c bash -c 'cd native/web && cargo build --locked -p pylon-web-helper'
+
+      - name: Save CEF runtime (Linux, not cached)
+        if: contains(format(',{0},', needs.select.outputs.windows), ',web,') && steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: native/web/cef
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
 
       - name: Run the gate
         env:
@@ -230,13 +263,18 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Setup Node.js (js:activities)
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
       # The same FFmpeg, under the same key, as the other workflows build for Windows.
       - name: Restore the media engine's FFmpeg
         id: ffmpeg-cache
         uses: actions/cache/restore@v5
         with:
           path: native/media-engine/ffmpeg-win
-          key: ffmpeg-win-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/amf-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
+          key: ffmpeg-win-files-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/amf-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
 
       - name: Setup MSYS2 for FFmpeg (not cached)
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -258,8 +296,10 @@ jobs:
       - name: Build the media engine's FFmpeg (not cached)
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: msys2 {0}
+        env:
+          PYLON_FFMPEG_FILES: '1'
         run: |
-          bash native/media-engine/windows/ffmpeg-build.sh \
+          PYLON_FFMPEG_FILES=1 bash native/media-engine/windows/ffmpeg-build.sh \
             "$(cygpath -u "$RUNNER_TEMP")/ffbuild" \
             "$(cygpath -u "$GITHUB_WORKSPACE")/native/media-engine/ffmpeg-win"
 
@@ -270,7 +310,14 @@ jobs:
           path: native/media-engine/ffmpeg-win
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
 
-      # check.ps1 builds the four workspaces into one target folder, and clippy's into another.
+      - name: Verify FFmpeg includes avformat
+        shell: pwsh
+        run: |
+          if (-not (Get-ChildItem 'native\media-engine\ffmpeg-win\bin' -Filter 'avformat-*.dll' -File -ErrorAction SilentlyContinue)) {
+            throw 'missing avformat-*.dll in native\media-engine\ffmpeg-win\bin'
+          }
+
+      # check.ps1 builds the workspaces into one target folder, and clippy's into another.
       # rust-cache would clean such a folder once for each workspace, of the others' crates.
       - name: Restore the Rust build
         id: rust-cache
@@ -285,6 +332,36 @@ jobs:
           key: native-gate-windows-${{ hashFiles('native/*/Cargo.lock', 'native/*/Cargo.toml', 'native/check.ps1') }}
           restore-keys: native-gate-windows-
 
+      - name: Restore CEF runtime (Windows)
+        id: cef-cache
+        if: contains(format(',{0},', needs.select.outputs.windows), ',web,')
+        uses: actions/cache/restore@v5
+        with:
+          path: C:\cef
+          key: cef-win-${{ hashFiles('native/web/Cargo.lock') }}
+
+      - name: Populate CEF runtime (Windows, not cached)
+        if: contains(format(',{0},', needs.select.outputs.windows), ',web,') && steps.cef-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if (-not $vsPath) { throw 'Visual Studio with x64 C++ tools not found' }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $ninjaDir = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+          New-Item -ItemType Directory -Force 'C:\cef' | Out-Null
+          $cmd = "call `"$vcvars`" >nul && set `"PATH=$ninjaDir;%PATH%`" && set `"CEF_PATH=C:\cef`" && set `"CARGO_TARGET_DIR=$env:GITHUB_WORKSPACE\target`" && cd /d `"$env:GITHUB_WORKSPACE\native\web`" && cargo build --locked -p pylon-web-helper --lib"
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw "pylon-web-helper build failed with exit code $LASTEXITCODE" }
+
+      - name: Save CEF runtime (Windows, not cached)
+        if: contains(format(',{0},', needs.select.outputs.windows), ',web,') && steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: C:\cef
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
+
       - name: Run the gate
         shell: cmd
         env:
@@ -293,6 +370,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File native\check.ps1 -Mode quick
           -Root "%GITHUB_WORKSPACE%"
           -FfmpegDir "%GITHUB_WORKSPACE%\native\media-engine\ffmpeg-win"
+          -CefDir "C:\cef"
           -Select "%SELECT%"
 
       # Also after a failed gate: what was built is good for the next run.

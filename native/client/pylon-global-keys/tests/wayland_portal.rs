@@ -28,7 +28,7 @@ use futures_lite::{StreamExt, future, pin};
 use pylon_call_api::{KeyAction, KeyCombo, KeyEvent, KeySettings, KeyStatus, StoredInputMode};
 use pylon_global_keys::{GlobalKeys, ParentWindow};
 
-const TEST_APP_ID: &str = "app.pylon.client.native";
+const TEST_APP_ID: &str = "app.pylon.client";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
 const GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";

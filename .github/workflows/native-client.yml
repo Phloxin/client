@@ -41,11 +41,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            # 45: FFmpeg build when its cache misses plus the three native workspaces.
-            timeout: 45
-          - os: windows-latest
-            # 60: FFmpeg build (about 20 min on cache miss) plus the three native workspaces.
+            # 60: FFmpeg and CEF builds on cache miss plus all native workspaces and staging checks.
             timeout: 60
+          - os: windows-latest
+            # 90: FFmpeg and CEF builds on cache miss plus all native workspaces and staging checks.
+            timeout: 90
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
@@ -55,6 +55,11 @@ jobs:
         uses: actions/checkout@v6
         with:
           submodules: true
+
+      - name: Setup Node.js (js:activities)
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -69,20 +74,27 @@ jobs:
             native/media-engine
             native/voice
             native/client
+            native/activities
+            native/web
 
       - name: Install native build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            nasm meson ninja-build pkg-config patchelf cmake \
-            dbus desktop-file-utils \
-            libva-dev libdrm-dev libegl-dev libclang-dev libpipewire-0.3-dev \
-            libxkbcommon-dev libfontconfig1-dev libfreetype-dev libwayland-dev libvulkan-dev
+            binutils cmake desktop-file-utils meson nasm ninja-build patchelf pkg-config \
+            dbus xdg-utils \
+            libclang-dev libdrm-dev libegl-dev libfontconfig1-dev libfreetype-dev \
+            libpipewire-0.3-dev libva-dev libvulkan-dev libwayland-dev libxkbcommon-dev \
+            libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 \
+            libcairo2 libcups2t64 libdbus-1-3 libegl1 libgbm1 libnspr4 libnss3 \
+            libpango-1.0-0 libudev1 libva2 libva-drm2 libvulkan1 libwayland-client0 \
+            libwayland-egl1 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+            libxfixes3 libxrandr2
 
       - name: Validate Linux desktop entry
         if: runner.os == 'Linux'
-        run: desktop-file-validate native/client/pylon-client/assets/linux/app.pylon.client.native.desktop
+        run: desktop-file-validate native/client/pylon-client/assets/linux/app.pylon.client.desktop
 
       - name: Read the runner's distribution (Linux)
         id: os-release
@@ -95,12 +107,14 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: native/media-engine/ffmpeg-linux
-          key: ffmpeg-linux-${{ steps.os-release.outputs.id }}-${{ hashFiles('native/media-engine/linux/ffmpeg-build.sh', 'native/media-engine/ffmpeg-vaapi-rate-change.patch', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
+          key: ffmpeg-linux-files-${{ steps.os-release.outputs.id }}-${{ hashFiles('native/media-engine/linux/ffmpeg-build.sh', 'native/media-engine/ffmpeg-vaapi-rate-change.patch', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
 
       - name: Build the media engine's FFmpeg (Linux, FFmpeg not cached)
         if: runner.os == 'Linux' && steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
+        env:
+          PYLON_FFMPEG_FILES: '1'
         run: |
-          bash native/media-engine/linux/ffmpeg-build.sh \
+          PYLON_FFMPEG_FILES=1 bash native/media-engine/linux/ffmpeg-build.sh \
             "$RUNNER_TEMP/ffbuild" "$GITHUB_WORKSPACE/native/media-engine/ffmpeg-linux"
 
       - name: Save the media engine's FFmpeg (Linux, FFmpeg not cached)
@@ -110,13 +124,29 @@ jobs:
           path: native/media-engine/ffmpeg-linux
           key: ${{ steps.ffmpeg-cache-linux.outputs.cache-primary-key }}
 
+      - name: Verify FFmpeg includes libavformat (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          compgen -G "native/media-engine/ffmpeg-linux/lib/libavformat.so.*" >/dev/null || {
+            echo "missing libavformat in native/media-engine/ffmpeg-linux/lib" >&2
+            exit 1
+          }
+
+      - name: Restore CEF runtime (Linux)
+        id: cef-cache-linux
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@v5
+        with:
+          path: native/web/cef
+          key: cef-linux-${{ hashFiles('native/web/Cargo.lock') }}
+
       - name: Restore the media engine's FFmpeg (Windows)
         id: ffmpeg-cache-win
         if: runner.os == 'Windows'
         uses: actions/cache/restore@v5
         with:
           path: native/media-engine/ffmpeg-win
-          key: ffmpeg-win-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/amf-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
+          key: ffmpeg-win-files-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/amf-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
 
       - name: Setup MSYS2 for FFmpeg (Windows, FFmpeg not cached)
         if: runner.os == 'Windows' && steps.ffmpeg-cache-win.outputs.cache-hit != 'true'
@@ -138,8 +168,10 @@ jobs:
       - name: Build the media engine's FFmpeg (Windows, FFmpeg not cached)
         if: runner.os == 'Windows' && steps.ffmpeg-cache-win.outputs.cache-hit != 'true'
         shell: msys2 {0}
+        env:
+          PYLON_FFMPEG_FILES: '1'
         run: |
-          bash native/media-engine/windows/ffmpeg-build.sh \
+          PYLON_FFMPEG_FILES=1 bash native/media-engine/windows/ffmpeg-build.sh \
             "$(cygpath -u "$RUNNER_TEMP")/ffbuild" \
             "$(cygpath -u "$GITHUB_WORKSPACE")/native/media-engine/ffmpeg-win"
 
@@ -150,10 +182,41 @@ jobs:
           path: native/media-engine/ffmpeg-win
           key: ${{ steps.ffmpeg-cache-win.outputs.cache-primary-key }}
 
-      - name: Check formatting (native/voice, native/client)
+      - name: Verify FFmpeg includes avformat (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-ChildItem 'native\media-engine\ffmpeg-win\bin' -Filter 'avformat-*.dll' -File -ErrorAction SilentlyContinue)) {
+            throw 'missing avformat-*.dll in native\media-engine\ffmpeg-win\bin'
+          }
+
+      - name: Restore CEF runtime (Windows)
+        id: cef-cache-win
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v5
+        with:
+          path: C:\cef
+          key: cef-win-${{ hashFiles('native/web/Cargo.lock') }}
+
+      - name: Check formatting (native/voice, native/client, native/activities, native/web)
+        shell: bash
         run: |
           (cd native/voice && cargo fmt --check)
           (cd native/client && cargo fmt --check)
+          (cd native/activities && cargo fmt --check)
+          (cd native/web && cargo fmt --check)
+
+      - name: Run activities JS tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(node --test --test-reporter=tap "native/activities/pylon-activities-bundles/js-tests/*.test.mjs")
+          printf '%s\n' "$out"
+          passed=$(printf '%s\n' "$out" | awk '$1 == "#" && $2 == "pass" { print $3 }')
+          if [ -z "$passed" ] || [ "$passed" = "0" ]; then
+            echo "no activities JS tests passed" >&2
+            exit 1
+          fi
 
       - name: Test and build native workspaces (Linux)
         if: runner.os == 'Linux'
@@ -172,6 +235,8 @@ jobs:
           # The sidecar without `encode` and `capture`: what such a build refuses.
           (cd native/media-engine && cargo test --locked --no-fail-fast -p pylon-media-host --features pylon-media-host/video --bins) || failed=1
           (cd native/voice && cargo test --locked --no-fail-fast --workspace --all-targets) || failed=1
+          (cd native/activities && cargo test --locked --no-fail-fast --workspace) || failed=1
+          (cd native/web && cargo test --locked --no-fail-fast -p pylon-web-ipc -p pylon-web-host --lib --bins --examples --test lifetime) || failed=1
           (cd native/client && cargo test --locked --no-fail-fast --workspace) || failed=1
           if [ "$failed" != 0 ]; then
             echo "tests failed (above): the release builds are not run" >&2
@@ -179,7 +244,92 @@ jobs:
           fi
           (cd native/media-engine && cargo build --release --locked -p pylon-media --features audio,decode,encode,capture,files -p pylon-media-host --features pylon-media-host/capture,pylon-media-host/voice,pylon-media-host/video -p pylon-video-output -p pylon-video-count)
           (cd native/voice && cargo build --release --locked -p pylon-voice-cli --bins)
+          (cd native/activities && cargo build --release --locked --workspace)
+          # Never enable bridge-everywhere in shipped builds.
+          (cd native/web && cargo build --release --locked -p pylon-web-helper)
           (cd native/client && cargo build --release --locked --workspace)
+
+      - name: Save CEF runtime (Linux, not cached)
+        if: runner.os == 'Linux' && steps.cef-cache-linux.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: native/web/cef
+          key: ${{ steps.cef-cache-linux.outputs.cache-primary-key }}
+
+      - name: Stage and smoke-verify Linux app
+        if: runner.os == 'Linux'
+        env:
+          FFMPEG_DIR: ${{ github.workspace }}/native/media-engine/ffmpeg-linux
+        run: |
+          set -euo pipefail
+          cef_ver=$(sed -n '/^name = "cef-dll-sys"$/{n;s/^version = ".*+\(.*\)"$/\1/p}' native/web/Cargo.lock)
+          [ -n "$cef_ver" ] || { echo "failed to read cef-dll-sys version from native/web/Cargo.lock" >&2; exit 1; }
+          stage_out="$RUNNER_TEMP/stage-linux"
+          app_dir="$stage_out/app"
+          native/packaging/stage-linux.sh \
+            --out-dir "$stage_out" \
+            --ffmpeg-dir "$FFMPEG_DIR" \
+            --cef-dir "$GITHUB_WORKSPACE/native/web/cef/$cef_ver/cef_linux_x86_64" \
+            --client-bin "$GITHUB_WORKSPACE/native/client/target/release/pylon-client" \
+            --helper-bin "$GITHUB_WORKSPACE/native/web/target/release/pylon-web-helper"
+
+          # Verify staged files directly; full verify-linux.sh requires electron-builder dist artifacts.
+          for rel in \
+            "pylon" \
+            "cef/$cef_ver/pylon-web-helper" \
+            "cef/$cef_ver/libcef.so" \
+            "cef/$cef_ver/CREDITS.html" \
+            "cef/$cef_ver/locales/en-US.pak" \
+            "THIRD-PARTY-NOTICES.txt" \
+            "FFMPEG-NOTICE.txt" \
+            "licenses/COPYING.LGPLv2.1" \
+            "licenses/libopus-COPYING" \
+            "licenses/sonora-LICENSE" \
+            "licenses/nnnoiseless-COPYING"
+          do
+            [ -e "$app_dir/$rel" ] || { echo "missing staged file: $rel" >&2; exit 1; }
+          done
+          if find "$app_dir" -name 'chrome-sandbox' | grep -q .; then
+            echo "chrome-sandbox must not be staged" >&2
+            exit 1
+          fi
+          locale_count=$(find "$app_dir/cef/$cef_ver/locales" -type f | wc -l)
+          [ "$locale_count" -eq 1 ] || { echo "expected only en-US.pak in locales, found $locale_count" >&2; exit 1; }
+
+          for f in "$app_dir/pylon" "$app_dir"/lib*.so.* "$app_dir/cef/$cef_ver/pylon-web-helper"; do
+            [ -f "$f" ] || continue
+            rpath=$(readelf -d "$f" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*\[\(.*\)\]/\2/p')
+            [ "$rpath" = '$ORIGIN' ] || { echo "$f has RPATH/RUNPATH='$rpath' (expected '\$ORIGIN')" >&2; exit 1; }
+          done
+          if readelf -d "$app_dir/pylon" "$app_dir"/lib*.so.* | grep -q 'libopus'; then
+            echo "pylon or bundled FFmpeg links shared libopus" >&2
+            exit 1
+          fi
+
+          ldd_client=$(env -u LD_LIBRARY_PATH ldd "$app_dir/pylon")
+          if grep -q 'not found' <<<"$ldd_client"; then
+            echo "$ldd_client" >&2
+            exit 1
+          fi
+          for ff in libavcodec libavfilter libavutil libavformat libswresample; do
+            grep -Eq "^\s*${ff}\.so\.[0-9]+ => ${app_dir}/" <<<"$ldd_client" || {
+              echo "$ff did not resolve from $app_dir" >&2
+              echo "$ldd_client" >&2
+              exit 1
+            }
+          done
+
+          ldd_helper=$(env -u LD_LIBRARY_PATH ldd "$app_dir/cef/$cef_ver/pylon-web-helper")
+          if grep -q 'not found' <<<"$ldd_helper"; then
+            echo "$ldd_helper" >&2
+            exit 1
+          fi
+          grep -Eq "^\s*libcef\.so => ${app_dir}/cef/${cef_ver}/libcef\.so" <<<"$ldd_helper" || {
+            echo "libcef.so did not resolve from $app_dir/cef/$cef_ver" >&2
+            echo "$ldd_helper" >&2
+            exit 1
+          }
+          echo "Linux staging smoke verification passed"
 
       - name: Test and build native workspaces (Windows)
         if: runner.os == 'Windows'
@@ -188,7 +338,7 @@ jobs:
           FFMPEG_DIR: ${{ github.workspace }}\native\media-engine\ffmpeg-win
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: |
-          $env:PATH = "${{ github.workspace }}\native\media-engine\ffmpeg-win\bin;$env:PATH"
+          $env:PATH = "$env:GITHUB_WORKSPACE\native\media-engine\ffmpeg-win\bin;$env:PATH"
           function Run-Checked([string]$Dir, [string[]]$CargoArgs) {
             Push-Location $Dir
             try {
@@ -216,13 +366,126 @@ jobs:
           # The sidecar without `encode` and `capture`: what such a build refuses.
           Test-Workspace 'native/media-engine' @('test', '--locked', '--no-fail-fast', '-p', 'pylon-media-host', '--features', 'pylon-media-host/video', '--bins')
           Test-Workspace 'native/voice' @('test', '--locked', '--no-fail-fast', '--workspace', '--all-targets')
+          Test-Workspace 'native/activities' @('test', '--locked', '--no-fail-fast', '--workspace')
+          Test-Workspace 'native/web' @('test', '--locked', '--no-fail-fast', '-p', 'pylon-web-ipc', '-p', 'pylon-web-host', '--lib', '--bins', '--examples', '--test', 'lifetime')
           Test-Workspace 'native/client' @('test', '--locked', '--no-fail-fast', '--workspace')
           if ($failures.Count -gt 0) {
             throw "the release builds are not run, tests failed:`n$($failures -join "`n")"
           }
           Run-Checked 'native/media-engine' (@('build', '--release', '--locked') + $engine)
           Run-Checked 'native/voice' @('build', '--release', '--locked', '-p', 'pylon-voice-cli', '--bins')
+          Run-Checked 'native/activities' @('build', '--release', '--locked', '--workspace')
           Run-Checked 'native/client' @('build', '--release', '--locked', '--workspace')
+
+          # Build release pylon_web_helper.dll (never bridge-everywhere) and pair with bootstrap.exe.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if (-not $vsPath) { throw 'Visual Studio with x64 C++ tools not found' }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $ninjaDir = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+          New-Item -ItemType Directory -Force 'C:\cef' | Out-Null
+          $cmd = "call `"$vcvars`" >nul && set `"PATH=$ninjaDir;%PATH%`" && set `"CEF_PATH=C:\cef`" && cd /d `"$env:GITHUB_WORKSPACE\native\web`" && cargo build --release --locked -p pylon-web-helper --lib"
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw "pylon-web-helper release build failed with exit code $LASTEXITCODE" }
+
+          $cefVer = [regex]::Match((Get-Content 'native\web\Cargo.lock' -Raw), 'name = "cef-dll-sys"\r?\nversion = "[^"+]*\+([^"]*)"').Groups[1].Value
+          if (-not $cefVer) { throw 'failed to read cef-dll-sys version from native\web\Cargo.lock' }
+          $bootstrapExe = "C:\cef\$cefVer\cef_windows_x86_64\bootstrap.exe"
+          if (-not (Test-Path $bootstrapExe)) { throw "missing CEF bootstrap.exe at $bootstrapExe" }
+          Copy-Item $bootstrapExe 'native\web\target\release\pylon_web_helper.exe' -Force
+
+      - name: Save CEF runtime (Windows, not cached)
+        if: runner.os == 'Windows' && steps.cef-cache-win.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: C:\cef
+          key: ${{ steps.cef-cache-win.outputs.cache-primary-key }}
+
+      - name: Stage and smoke-verify Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cefVer = [regex]::Match((Get-Content 'native\web\Cargo.lock' -Raw), 'name = "cef-dll-sys"\r?\nversion = "[^"+]*\+([^"]*)"').Groups[1].Value
+          if (-not $cefVer) { throw 'failed to read cef-dll-sys version from native\web\Cargo.lock' }
+          $cefDir = "C:\cef\$cefVer\cef_windows_x86_64"
+          $stageOut = Join-Path $env:RUNNER_TEMP 'stage-win'
+          $appDir = Join-Path $stageOut 'app'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File native\packaging\stage-windows.ps1 `
+            -OutDir $stageOut `
+            -FfmpegDir "$env:GITHUB_WORKSPACE\native\media-engine\ffmpeg-win" `
+            -CefDir $cefDir `
+            -ClientBin "$env:GITHUB_WORKSPACE\native\client\target\release\pylon-client.exe" `
+            -HelperDir "$env:GITHUB_WORKSPACE\native\web\target\release"
+          if ($LASTEXITCODE -ne 0) { throw "stage-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+          # Verify staged files directly; full verify-windows.ps1 requires electron-builder dist artifacts.
+          $required = @(
+            'pylon.exe',
+            "cef\$cefVer\pylon_web_helper.exe",
+            "cef\$cefVer\pylon_web_helper.dll",
+            "cef\$cefVer\libcef.dll",
+            "cef\$cefVer\CREDITS.html",
+            "cef\$cefVer\locales\en-US.pak",
+            'THIRD-PARTY-NOTICES.txt',
+            'FFMPEG-NOTICE.txt',
+            'licenses\COPYING.LGPLv2.1',
+            'licenses\libopus-COPYING',
+            'licenses\sonora-LICENSE',
+            'licenses\nnnoiseless-COPYING'
+          )
+          foreach ($rel in $required) {
+            if (-not (Test-Path (Join-Path $appDir $rel))) { throw "missing staged file: $rel" }
+          }
+          if (Get-ChildItem $appDir -Recurse -Filter 'chrome-sandbox*' -ErrorAction SilentlyContinue) {
+            throw 'chrome-sandbox must not be staged'
+          }
+          $locales = @(Get-ChildItem (Join-Path $appDir "cef\$cefVer\locales") -File)
+          if ($locales.Count -ne 1 -or $locales[0].Name -ne 'en-US.pak') {
+            throw "expected only en-US.pak in locales, found: $($locales.Name -join ', ')"
+          }
+          $helperHash = (Get-FileHash -Algorithm SHA256 (Join-Path $appDir "cef\$cefVer\pylon_web_helper.exe")).Hash
+          $bootHash = (Get-FileHash -Algorithm SHA256 (Join-Path $cefDir 'bootstrap.exe')).Hash
+          if ($helperHash -ne $bootHash) {
+            throw "pylon_web_helper.exe SHA-256 ($helperHash) != bootstrap.exe ($bootHash)"
+          }
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = @(& $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe') | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found via vswhere' }
+          $binaries = @(Get-ChildItem $appDir -File | Where-Object { $_.Extension -in '.exe', '.dll' }) +
+                      @(Get-ChildItem (Join-Path $appDir "cef\$cefVer") -File | Where-Object { $_.Name -in 'pylon_web_helper.exe', 'pylon_web_helper.dll' })
+          foreach ($bin in $binaries) {
+            $imports = & $dumpbin /nologo /dependents $bin.FullName
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $($bin.FullName)" }
+            $opus = @($imports) -match '^\s+\S*opus\S*\.dll\s*$'
+            if ($opus) { throw "$($bin.Name) imports Opus DLL: $($opus -join ', ')" }
+            if ($bin.Name -eq 'pylon.exe') {
+              foreach ($ff in 'avcodec-', 'avfilter-', 'avutil-', 'avformat-', 'swresample-') {
+                if (-not (@($imports) -match "^\s+${ff}\d+\.dll\s*$")) {
+                  throw "pylon.exe does not import ${ff}*.dll"
+                }
+              }
+            }
+            if ($bin.Name -eq 'pylon_web_helper.dll') {
+              if (-not (@($imports) -match '^\s+libcef\.dll\s*$')) {
+                throw 'pylon_web_helper.dll does not import libcef.dll'
+              }
+            }
+          }
+
+          $savedPath = $env:PATH
+          try {
+            $env:PATH = (($env:PATH -split ';') | Where-Object {
+              $_ -and -not (Test-Path -Path (Join-Path $_ 'avcodec-*.dll') -ErrorAction SilentlyContinue)
+            }) -join ';'
+            $stagedExe = Join-Path $appDir 'pylon.exe'
+            cmd /c """$stagedExe"" --help >nul 2>&1"
+            if ($LASTEXITCODE -ne 0) { throw "staged pylon.exe --help exited with code $LASTEXITCODE" }
+          } finally {
+            $env:PATH = $savedPath
+          }
+          Write-Host 'Windows staging smoke verification passed'
 
   native-client-status:
     name: Native client build status

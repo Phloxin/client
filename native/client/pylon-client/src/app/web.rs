@@ -1548,6 +1548,9 @@ impl ClientApp {
 
 // ── Helper binary discovery & HostConfig ─────────────────────────────────────
 
+/// CEF runtime version matching `cef-dll-sys` in `native/web/Cargo.lock`.
+pub(crate) const EXPECTED_CEF_VERSION: &str = env!("PYLON_EXPECTED_CEF_VERSION");
+
 fn helper_binary_name() -> &'static str {
     if cfg!(windows) {
         "pylon_web_helper.exe"
@@ -1558,17 +1561,39 @@ fn helper_binary_name() -> &'static str {
 
 /// Locates the `pylon-web-helper` binary:
 /// 1. `PYLON_WEB_HELPER` environment variable,
-/// 2. beside the running executable or in a sibling `cef/` directory,
+/// 2. `<exe_dir>/cef/<EXPECTED_CEF_VERSION>/<helper>`, then flat `<exe_dir>/<helper>` and
+///    `<exe_dir>/cef/<helper>`,
 /// 3. in-tree dev build output (`native/web/target/{release,debug}/`).
 pub(crate) fn discover_helper() -> PathBuf {
-    if let Some(env_path) = std::env::var_os("PYLON_WEB_HELPER").filter(|v| !v.is_empty()) {
-        return PathBuf::from(env_path);
-    }
-    let name = helper_binary_name();
+    let env_override = std::env::var_os("PYLON_WEB_HELPER").map(PathBuf::from);
     let exe = std::env::current_exe().ok();
-    let exe_dir = exe.as_ref().and_then(|p| p.parent());
+    let manifest_dir = option_env!("CARGO_MANIFEST_DIR").map(Path::new);
+    discover_helper_with(
+        env_override.as_deref(),
+        exe.as_deref(),
+        manifest_dir,
+        EXPECTED_CEF_VERSION,
+        helper_binary_name(),
+    )
+}
+
+fn discover_helper_with(
+    env_override: Option<&Path>,
+    exe_path: Option<&Path>,
+    manifest_dir: Option<&Path>,
+    expected_cef_version: &str,
+    name: &str,
+) -> PathBuf {
+    if let Some(env_path) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        return env_path.to_path_buf();
+    }
+    let exe_dir = exe_path.and_then(|p| p.parent());
     if let Some(dir) = exe_dir {
-        for candidate in [dir.join(name), dir.join("cef").join(name)] {
+        for candidate in [
+            dir.join("cef").join(expected_cef_version).join(name),
+            dir.join(name),
+            dir.join("cef").join(name),
+        ] {
             if candidate.is_file() {
                 return candidate;
             }
@@ -1588,8 +1613,8 @@ pub(crate) fn discover_helper() -> PathBuf {
             }
         }
     }
-    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
-        let workspace_root = Path::new(manifest).join("..").join("..").join("web");
+    if let Some(manifest) = manifest_dir {
+        let workspace_root = manifest.join("..").join("..").join("web");
         for profile in ["release", "debug"] {
             let dev = workspace_root.join("target").join(profile).join(name);
             if dev.is_file() {

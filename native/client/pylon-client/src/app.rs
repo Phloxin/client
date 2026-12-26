@@ -18,6 +18,7 @@ mod dump;
 mod exchange;
 mod keyring;
 mod look;
+mod migration;
 mod open_with;
 #[allow(dead_code)] // Called by the views that draw pictures.
 mod pictures;
@@ -32,6 +33,7 @@ mod testing;
 #[cfg(test)]
 mod tests;
 mod texts;
+mod updater;
 pub(crate) mod web;
 
 use std::{
@@ -75,7 +77,8 @@ use pylon_client_host::{
 };
 use pylon_client_state::{
     Action, ActivityAction, Changed, ClientModel, HostChange, KeySource as StateKeySource, Outcome,
-    Page, ServerAction, SettingsTab, StartHost, TileVisualState, VideoState, WindowHost,
+    Page, ServerAction, SettingsTab, StartHost, TileVisualState, UpdaterAction, VideoState,
+    WindowHost,
     activities::PopoutId,
     chat::{layout::PaneId, rows::RowsChange},
 };
@@ -111,6 +114,7 @@ use self::{
     services::{DesktopEvent, DesktopServices, NoServices, Services, TellDesktop},
     system::Clock,
     texts::WaitingTexts,
+    updater::{UpdaterController, UpdaterWake},
     web::{WebRuntime, WebWake},
 };
 
@@ -215,6 +219,7 @@ enum Wake {
     Chat(Epoch, Box<ChatEvent>),
     Activities(Epoch, Heard),
     Web(WebWake),
+    Updater(UpdaterWake),
     Desktop(DesktopEvent),
     Layer(Attempted<VideoLayerHandle>),
     GlobalKey(KeyEvent),
@@ -375,6 +380,8 @@ pub struct ClientApp {
     last_picture_sizes: BTreeMap<TileKey, (u32, u32)>,
 
     data_dir: PathBuf,
+    migration: Option<pylon_client_host::migration::MigrationState>,
+    updater: UpdaterController,
     state_file: Option<PathBuf>,
     last_saved_call: Option<ClientActiveCall>,
     fallback_user: String,
@@ -496,13 +503,22 @@ impl ClientApp {
             asked.then(model.host(change, now));
         }
 
+        let mut update_apply_error_banner = None;
         if let Some(fixture_name) = &start.cli.fixture {
             if let Err(err) = apply_fixture(&mut model, fixture_name, now, unix_ms) {
                 tracing::error!(%err, "failed to load fixture");
             }
         } else {
-            let rejoined_after_crash =
-                start.cli.role == ProcessRole::Worker && start.cli.banner.is_some();
+            let banner_update_error = start
+                .cli
+                .banner
+                .as_deref()
+                .and_then(pylon_client_host::updater::parse_update_failed_banner)
+                .map(str::to_owned);
+            let rejoined_after_crash = start.cli.role == ProcessRole::Worker
+                && start.cli.banner.is_some()
+                && banner_update_error.is_none();
+            update_apply_error_banner = banner_update_error;
             if rejoined_after_crash || start.cli.after_crashes.is_some() {
                 let _ = model.host(
                     HostChange::Start(StartHost {
@@ -699,6 +715,13 @@ impl ClientApp {
             asked.then(model.act(open, now));
         }
 
+        let updater =
+            UpdaterController::new(is_fixture, start.cli.test_hooks, Some(wake_tx.clone()));
+        asked.then(model.host(
+            HostChange::Updater(updater.initial_host(update_apply_error_banner)),
+            now,
+        ));
+
         let rooms_wake_tx = wake_tx.clone();
         let tell_rooms: TellActivities = Arc::new(move |epoch, heard| {
             let _ = rooms_wake_tx.send(Wake::Activities(epoch, heard));
@@ -747,6 +770,8 @@ impl ClientApp {
             last_visible_holes: BTreeSet::new(),
             last_picture_sizes: BTreeMap::new(),
             data_dir: start.data_dir,
+            migration: None,
+            updater,
             state_file: start.state_file,
             last_saved_call: None,
             fallback_user,
@@ -775,6 +800,22 @@ impl ClientApp {
         app.sync_tiles_and_layer(cx);
         app.start_background_tasks(wake_rx, cx);
         app.finish_outcome(asked, cx);
+        if start.cli.migration_eligible() {
+            app.init_migration_handoff(start.cli.import_electron_from.as_deref(), cx);
+        }
+        app.init_updater(
+            is_fixture,
+            start.cli.already_running,
+            start.cli.test_hooks,
+            saved_settings.general.check_updates_on_launch
+                && app.model.host.updater.apply_error_banner.is_none(),
+            cx,
+        );
+        #[cfg(target_os = "windows")]
+        {
+            let enabled = pylon_client_host::windows_install::launch_on_startup_enabled();
+            app.host(HostChange::LaunchOnStartup(Some(enabled)), cx);
+        }
         if app.model.ui.popped_out {
             let entity = cx.entity();
             cx.defer(move |cx| {
@@ -855,6 +896,8 @@ impl ClientApp {
             last_visible_holes: BTreeSet::new(),
             last_picture_sizes: BTreeMap::new(),
             data_dir: PathBuf::new(),
+            migration: None,
+            updater: UpdaterController::disabled(),
             state_file: None,
             last_saved_call: None,
             fallback_user: String::new(),
@@ -1119,6 +1162,12 @@ impl ClientApp {
         }
         if matches!(action, Action::RetryKey(_)) {
             self.force_keys_resync = true;
+        }
+        if matches!(action, Action::Updater(UpdaterAction::DownloadUpdate))
+            && !self.updater.is_download_in_flight()
+        {
+            self.updater.download_from_launch_prompt =
+                self.model.host.updater.launch_prompt_visible;
         }
         let now = Instant::now();
         let outcome = self.model.act(action, now);
@@ -1579,13 +1628,31 @@ impl ClientApp {
     /// once `ClientEvent::Ended` arrives or 9 s elapse. Returns `true` if the window may close
     /// immediately.
     pub fn begin_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.begin_quit_internal(cx, true)
+    }
+
+    pub(super) fn begin_quit_internal(
+        &mut self,
+        cx: &mut Context<Self>,
+        allow_install_on_quit: bool,
+    ) -> bool {
         if self.exit_ready {
+            if allow_install_on_quit {
+                self.maybe_stage_install_on_quit();
+            } else {
+                self.updater.cancel_download();
+            }
             self.close_pop_out_for_quit(cx);
             self.close_popouts_for_quit(cx);
             return true;
         }
         if self.quitting {
             return false;
+        }
+        if allow_install_on_quit {
+            self.maybe_stage_install_on_quit();
+        } else {
+            self.updater.cancel_download();
         }
         self.save_window_place(cx);
         self.quitting = true;
@@ -1651,6 +1718,7 @@ impl ClientApp {
     /// Synchronous last-chance shutdown hook run from `App::on_app_quit` (covers Windows
     /// `WM_ENDSESSION`, where GPUI grants 200 ms without asking `on_window_should_close`).
     pub fn on_app_quit(&mut self) {
+        self.updater.cancel_download();
         // After a closed window the rooms had their time.
         let leaving_rooms = !self.quitting;
         if leaving_rooms {
@@ -1791,6 +1859,9 @@ impl ClientApp {
                 Wake::Web(web_wake) => {
                     self.handle_web_wake(web_wake, cx);
                 }
+                Wake::Updater(updater_wake) => {
+                    self.handle_updater_wake(updater_wake, cx);
+                }
                 Wake::Desktop(DesktopEvent::Tray(TrayEvent::Quit)) => {
                     if self.begin_quit(cx) {
                         cx.quit();
@@ -1806,7 +1877,7 @@ impl ClientApp {
                 }
                 Wake::SupervisorGone => {
                     tracing::warn!("supervisor exited unexpectedly; leaving call and quitting");
-                    let _ = self.begin_quit(cx);
+                    let _ = self.begin_quit_internal(cx, false);
                     return;
                 }
                 Wake::CoreExited => {

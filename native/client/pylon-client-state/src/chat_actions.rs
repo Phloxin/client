@@ -812,6 +812,7 @@ impl ClientModel {
             || chat.ask_password.is_some()
             || chat.server_dialog.is_some()
             || chat.viewer.is_some()
+            || self.host.updater.launch_prompt_visible
             || self.has_admin_dialog()
     }
 
@@ -910,9 +911,12 @@ impl ClientModel {
         }
     }
 
-    /// The dialog on top: a question, then what it may have been asked from.
+    /// The dialog on top: matches `Overlays::over_panes` stacking order from top to bottom.
     fn close_top_dialog(&mut self) {
-        if self.ui.confirm.take().is_some() {
+        if self.host.updater.launch_prompt_visible {
+            self.host.updater.launch_prompt_visible = false;
+            self.chat.mark(Changed::OVERLAY | Changed::SETTINGS);
+        } else if self.ui.confirm.take().is_some() {
             self.chat.mark(Changed::OVERLAY);
         } else if self.has_admin_dialog() {
             self.close_admin_dialog();
@@ -932,5 +936,39 @@ impl ClientModel {
         } else {
             self.close_viewer();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crate::{Action, ClientModel, ConfirmAction, ConfirmDialog, HostChange, UpdaterHost};
+
+    #[test]
+    fn escape_closes_launch_update_prompt_before_underlying_confirm_dialog() {
+        let now = Instant::now();
+        let mut model = ClientModel::new();
+        let _ = model.host(
+            HostChange::Updater(UpdaterHost {
+                launch_prompt_visible: true,
+                ..UpdaterHost::default()
+            }),
+            now,
+        );
+        model.ui.confirm = Some(ConfirmDialog {
+            title: "Sign out?".into(),
+            body: "Leave the current session?".into(),
+            confirm_label: "Sign out".into(),
+            cancel_label: "Cancel".into(),
+            action: ConfirmAction::SignOut,
+        });
+
+        let _ = model.act(Action::Escape, now);
+        assert!(!model.host.updater.launch_prompt_visible);
+        assert!(model.ui.confirm.is_some());
+
+        let _ = model.act(Action::Escape, now);
+        assert!(model.ui.confirm.is_none());
     }
 }

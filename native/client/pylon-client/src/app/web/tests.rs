@@ -628,3 +628,109 @@ fn real_cef_activity_surface_renders_first_frame_inside_rig(cx: &mut TestAppCont
     assert!(saw_ready, "tic_tac_toe bundle never posted Ready");
     assert!(saw_frame, "CEF never delivered a FrameReady picture");
 }
+
+#[test]
+fn expected_cef_version_is_a_single_path_segment() {
+    assert!(!EXPECTED_CEF_VERSION.is_empty());
+    assert_ne!(EXPECTED_CEF_VERSION, ".");
+    assert_ne!(EXPECTED_CEF_VERSION, "..");
+    assert!(!EXPECTED_CEF_VERSION.contains(['/', '\\', '\0']));
+}
+
+#[test]
+fn discover_helper_prefers_env_then_versioned_cef_then_flat_then_dev() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"").unwrap();
+    }
+
+    let root = TempDir(std::env::temp_dir().join(format!(
+        "pylon-discover-helper-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let helper_name = helper_binary_name();
+    let ver = "158.0.7";
+    let app_dir = root.0.join("app");
+    let exe = app_dir.join("pylon");
+    let dev_debug = root
+        .0
+        .join("native")
+        .join("web")
+        .join("target")
+        .join("debug")
+        .join(helper_name);
+    let dev_release = root
+        .0
+        .join("native")
+        .join("web")
+        .join("target")
+        .join("release")
+        .join(helper_name);
+    let flat_cef = app_dir.join("cef").join(helper_name);
+    let flat_beside = app_dir.join(helper_name);
+    let versioned = app_dir.join("cef").join(ver).join(helper_name);
+    let override_path = root.0.join("custom-helper");
+
+    // 1. Nothing exists yet -> defaults to <exe_dir>/<helper>.
+    assert_eq!(
+        discover_helper_with(None, Some(&exe), None, ver, helper_name),
+        flat_beside
+    );
+
+    // 2. Dev debug fallback.
+    touch(&dev_debug);
+    assert_eq!(
+        discover_helper_with(None, Some(&exe), None, ver, helper_name),
+        dev_debug
+    );
+
+    // 3. Dev release beats dev debug.
+    touch(&dev_release);
+    assert_eq!(
+        discover_helper_with(None, Some(&exe), None, ver, helper_name),
+        dev_release
+    );
+
+    // 4. Flat cef/ beats dev builds.
+    touch(&flat_cef);
+    assert_eq!(
+        discover_helper_with(None, Some(&exe), None, ver, helper_name),
+        flat_cef
+    );
+
+    // 5. Flat beside exe beats flat cef/.
+    touch(&flat_beside);
+    assert_eq!(
+        discover_helper_with(None, Some(&exe), None, ver, helper_name),
+        flat_beside
+    );
+
+    // 6. Versioned cef/<EXPECTED_CEF_VERSION>/<helper> beats flat fallbacks.
+    touch(&versioned);
+    assert_eq!(
+        discover_helper_with(None, Some(&exe), None, ver, helper_name),
+        versioned
+    );
+
+    // 7. Non-empty env override always wins, while an empty one is ignored.
+    assert_eq!(
+        discover_helper_with(Some(Path::new("")), Some(&exe), None, ver, helper_name),
+        versioned
+    );
+    assert_eq!(
+        discover_helper_with(Some(&override_path), Some(&exe), None, ver, helper_name),
+        override_path
+    );
+}

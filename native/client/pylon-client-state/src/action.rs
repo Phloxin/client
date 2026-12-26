@@ -20,6 +20,7 @@ use crate::polls::PollAction;
 use crate::profile::MeAction;
 use crate::servers::ServerAction;
 use crate::stream_view::Zoom;
+use crate::updater::UpdaterAction;
 
 /// Source of a key press or release event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -260,6 +261,17 @@ impl Default for UiState {
     }
 }
 
+/// User actions for Electron-to-native migration notices and old data cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MigrationAction {
+    /// Dismiss the one-time notice that audio devices were reset to the system default.
+    DismissDeviceResetNotice,
+    /// Dismiss the one-time notice that Electron's `servers.json` could not be decrypted.
+    DismissServersDecryptFailedNotice,
+    /// Delete the recorded Electron `userData` directory (only valid when migration is `Done`).
+    DeleteOldElectronData,
+}
+
 /// User and keyboard actions fed into `ClientModel::act`.
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -381,6 +393,8 @@ pub enum Action {
     SetShortcuts(Box<AppShortcutSettings>),
     /// Where the window is; `None` forgets it.
     SetWindowBounds(Option<WindowBounds>),
+    /// Toggle launching Pylon on Windows sign-in.
+    SetLaunchOnStartup(bool),
     SetMicTest(bool),
     ToggleMicTest,
     PreviewCue(Cue),
@@ -430,4 +444,8 @@ pub enum Action {
     Activity(ActivityAction),
     Poll(PollAction),
     Debug(DebugAction),
+    /// Electron-to-native migration notices and cleanup.
+    Migration(MigrationAction),
+    /// Native auto-updater checks, downloads, install handoff, and prompt actions.
+    Updater(UpdaterAction),
 }

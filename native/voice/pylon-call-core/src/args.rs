@@ -31,7 +31,7 @@ usage: pylon-voice-cli join --user <name> --channel <id or name> [--host <host:p
 
   join         log in, join the voice channel and its call's encryption, receive the others'
                microphones, leave on Ctrl-C or after --for
-  --host       the backend, default pylon.cnaplab.com:8443
+  --host       the backend, default 127.0.0.1:8443
   --user       the account's username
   --channel    a voice channel's id, or else its name
   --for        leave after this many seconds in the channel
@@ -91,7 +91,7 @@ usage: pylon-voice-cli join --user <name> --channel <id or name> [--host <host:p
 The password is read from PYLON_PASSWORD. Logs go to stderr (filter: PYLON_VOICE_LOG, default
 info); stdout carries one JSON line per event.";
 
-pub const DEFAULT_HOST: &str = "pylon.cnaplab.com:8443";
+pub const DEFAULT_HOST: &str = "127.0.0.1:8443";
 
 /// The environment variable the password comes from.
 pub const PASSWORD_VAR: &str = "PYLON_PASSWORD";

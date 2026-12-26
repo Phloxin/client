@@ -42,10 +42,24 @@
       ];
       forAllSystems =
         f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      mkRustPlatform =
+        pkgs:
+        let
+          rustOverlayPkgs = import nixpkgs {
+            inherit (pkgs.stdenv.hostPlatform) system;
+            overlays = [ rust-overlay.overlays.default ];
+          };
+          toolchain = rustOverlayPkgs.rust-bin.stable."1.100.1".minimal;
+        in
+        pkgs.makeRustPlatform {
+          cargo = toolchain;
+          rustc = toolchain;
+        };
     in
     {
       packages = forAllSystems (pkgs: rec {
         pylon = pkgs.callPackage ./nix/package.nix {
+          rustPlatform = mkRustPlatform pkgs;
           pylonE2eeSrc = pylon-e2ee;
           str0mSrc = str0m;
         };
@@ -54,6 +68,7 @@
 
       overlays.default = final: prev: {
         pylon = final.callPackage ./nix/package.nix {
+          rustPlatform = mkRustPlatform final;
           pylonE2eeSrc = pylon-e2ee;
           str0mSrc = str0m;
         };

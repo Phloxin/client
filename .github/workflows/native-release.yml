@@ -1,0 +1,766 @@
+name: Native Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release version tag matching native/client/pylon-client/Cargo.toml (e.g. v0.2.0)'
+        type: string
+        required: true
+      description:
+        description: 'Release notes body (optional)'
+        type: string
+        required: false
+        default: ''
+      allow_cef_behind:
+        description: 'Allow release when pinned CEF lags behind Chromium Stable'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: native-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Preflight checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      release_tag: ${{ steps.validate.outputs.release_tag }}
+      cef_version: ${{ steps.validate.outputs.cef_version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Validate release tag, Cargo.toml version, and release state
+        id: validate
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          semver_id='(0|[1-9][0-9]*|[0-9]*[A-Za-z]([0-9A-Za-z-]*[0-9A-Za-z])?|[0-9]+-[0-9A-Za-z-]*[0-9A-Za-z])'
+          semver_re="^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${semver_id}(\.${semver_id})*)?$"
+          if [[ ! "$RELEASE_TAG" =~ $semver_re ]]; then
+            echo "::error::Invalid release_tag '$RELEASE_TAG'. Expected strict SemVer 2.0 format like v0.2.0 or v0.2.0-rc.1."
+            exit 1
+          fi
+
+          cargo_version=$(awk '
+            /^\[package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^[[:space:]]*version[[:space:]]*=/ {
+              gsub(/.*=[[:space:]]*"|".*/, "")
+              print
+              exit
+            }
+          ' native/client/pylon-client/Cargo.toml)
+          if [ -z "$cargo_version" ]; then
+            echo "::error::Failed to read version from native/client/pylon-client/Cargo.toml."
+            exit 1
+          fi
+
+          expected_tag="v${cargo_version}"
+          if [ "$RELEASE_TAG" != "$expected_tag" ]; then
+            echo "::error::release_tag '$RELEASE_TAG' does not match native/client/pylon-client/Cargo.toml version '$cargo_version' (expected '$expected_tag')."
+            exit 1
+          fi
+
+          # Fail closed if the Git tag already exists on origin; gh release create
+          # silently ignores --target when tag_name already exists.
+          existing_tag=$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")
+          if [ -n "$existing_tag" ]; then
+            echo "::error::Git tag 'refs/tags/${RELEASE_TAG}' already exists on origin (${existing_tag}). Bump the version or remove the unused tag before releasing."
+            exit 1
+          fi
+
+          # Preflight runs with contents: read, which sees published releases (not drafts).
+          # Existing draft releases are rejected in sign-and-publish under contents: write.
+          set +e
+          release_out=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1)
+          gh_rc=$?
+          set -e
+          if [ "$gh_rc" -eq 0 ]; then
+            echo "::error::Published release '${RELEASE_TAG}' already exists. Published releases are immutable; bump the version for a new release."
+            exit 1
+          elif ! grep -qi 'release not found' <<<"$release_out"; then
+            echo "::error::Unexpected error checking existing release '${RELEASE_TAG}': ${release_out}"
+            exit 1
+          fi
+
+          cef_version=$(awk '
+            /^\[\[package\]\]/ { in_pkg = 1; is_cef = 0; next }
+            in_pkg && /^name = "cef-dll-sys"$/ { is_cef = 1; next }
+            is_cef && /^version = / {
+              gsub(/^version = "|".*$/, "")
+              sub(/^[^+]*\+/, "")
+              print
+              exit
+            }
+          ' native/web/Cargo.lock)
+          if [ -z "$cef_version" ]; then
+            echo "::error::Failed to read cef-dll-sys version from native/web/Cargo.lock."
+            exit 1
+          fi
+
+          echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "cef_version=${cef_version}" >> "$GITHUB_OUTPUT"
+          echo "Validated release ${RELEASE_TAG} (version=${cargo_version}, cef=${cef_version})"
+
+      - name: Check CEF security currency
+        env:
+          ALLOW_CEF_BEHIND: ${{ inputs.allow_cef_behind }}
+        run: |
+          set +e
+          args=()
+          if [ "$ALLOW_CEF_BEHIND" = "true" ]; then
+            args+=(--allow-behind)
+          fi
+          output=$(python3 scripts/check-cef-security.py "${args[@]}" 2>&1)
+          rc=$?
+          printf '%s\n' "$output"
+          {
+            echo "## CEF Security Check"
+            echo ""
+            if [ "$ALLOW_CEF_BEHIND" = "true" ]; then
+              echo "**Override:** \`allow_cef_behind=true\`"
+              echo ""
+            fi
+            echo '```text'
+            printf '%s\n' "$output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+  build-linux:
+    name: Build and verify Linux packages
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Setup Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native/media-engine
+            native/voice
+            native/activities
+            native/web
+            native/client
+
+      - name: Install Linux build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils cmake desktop-file-utils meson nasm ninja-build patchelf pkg-config \
+            dbus xdg-utils \
+            libclang-dev libdrm-dev libegl-dev libfontconfig1-dev libfreetype-dev \
+            libpipewire-0.3-dev libva-dev libvulkan-dev libwayland-dev libxkbcommon-dev \
+            libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 \
+            libcairo2 libcups2t64 libdbus-1-3 libegl1 libgbm1 libnspr4 libnss3 \
+            libpango-1.0-0 libudev1 libva2 libva-drm2 libvulkan1 libwayland-client0 \
+            libwayland-egl1 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+            libxfixes3 libxrandr2
+
+      - name: Read runner distribution
+        id: os-release
+        run: echo "id=$(. /etc/os-release && echo "${ID}-${VERSION_ID}")" >> "$GITHUB_OUTPUT"
+
+      - name: Restore FFmpeg (Linux)
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: native/media-engine/ffmpeg-linux
+          key: ffmpeg-linux-files-${{ steps.os-release.outputs.id }}-${{ hashFiles('native/media-engine/linux/ffmpeg-build.sh', 'native/media-engine/ffmpeg-vaapi-rate-change.patch', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
+
+      - name: Build FFmpeg (Linux, not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        env:
+          PYLON_FFMPEG_FILES: '1'
+        run: |
+          PYLON_FFMPEG_FILES=1 bash native/media-engine/linux/ffmpeg-build.sh \
+            "$RUNNER_TEMP/ffbuild" "$GITHUB_WORKSPACE/native/media-engine/ffmpeg-linux"
+
+      - name: Save FFmpeg (Linux, not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: native/media-engine/ffmpeg-linux
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+
+      - name: Verify FFmpeg includes libavformat
+        run: |
+          compgen -G "native/media-engine/ffmpeg-linux/lib/libavformat.so.*" >/dev/null || {
+            echo "::error::Missing libavformat.so.* in native/media-engine/ffmpeg-linux/lib"
+            exit 1
+          }
+
+      - name: Restore CEF runtime (Linux)
+        id: cef-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: native/web/cef
+          key: cef-linux-${{ hashFiles('native/web/Cargo.lock') }}
+
+      - name: Build release pylon-client and pylon-web-helper
+        env:
+          FFMPEG_DIR: ${{ github.workspace }}/native/media-engine/ffmpeg-linux
+          PKG_CONFIG_PATH: ${{ github.workspace }}/native/media-engine/ffmpeg-linux/lib/pkgconfig
+          LD_LIBRARY_PATH: ${{ github.workspace }}/native/media-engine/ffmpeg-linux/lib
+        run: |
+          set -euo pipefail
+          # Never enable bridge-everywhere in shipped builds.
+          (cd native/web && cargo build --release --locked -p pylon-web-helper)
+          (cd native/client && cargo build --release --locked -p pylon-client)
+
+      - name: Save CEF runtime (Linux, not cached)
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: native/web/cef
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
+
+      - name: Cache electron-builder tools (Linux)
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/electron-builder
+          key: linux-eb-${{ hashFiles('native/packaging/electron-builder-native.yml', 'package-lock.json') }}
+          restore-keys: linux-eb-
+
+      - name: Install electron-builder
+        run: npm ci --ignore-scripts
+
+      - name: Stage and package AppImage and .deb
+        env:
+          FFMPEG_DIR: ${{ github.workspace }}/native/media-engine/ffmpeg-linux
+          CEF_VERSION: ${{ needs.preflight.outputs.cef_version }}
+        run: |
+          set -euo pipefail
+          # Single electron-builder invocation so latest-linux.yml lists both AppImage and .deb.
+          native/packaging/stage-linux.sh \
+            --out-dir "$RUNNER_TEMP/stage-linux" \
+            --ffmpeg-dir "$FFMPEG_DIR" \
+            --cef-dir "$GITHUB_WORKSPACE/native/web/cef/${CEF_VERSION}/cef_linux_x86_64" \
+            --client-bin "$GITHUB_WORKSPACE/native/client/target/release/pylon-client" \
+            --helper-bin "$GITHUB_WORKSPACE/native/web/target/release/pylon-web-helper" \
+            --electron-builder "$GITHUB_WORKSPACE/node_modules/electron-builder/cli.js" \
+            --build
+
+      - name: Download Electron 0.1.8 .deb for upgrade verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/old-deb"
+          gh release download v0.1.8 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.deb' \
+            --dir "$RUNNER_TEMP/old-deb"
+          ls -lh "$RUNNER_TEMP/old-deb"
+
+      - name: Verify packaged Linux artifacts and container upgrades
+        run: |
+          set -euo pipefail
+          old_deb=$(find "$RUNNER_TEMP/old-deb" -maxdepth 1 -type f -name '*.deb' | head -n 1)
+          [ -f "$old_deb" ] || { echo "::error::Failed to locate downloaded v0.1.8 .deb"; exit 1; }
+          # Binaries built on ubuntu-24.04 target glibc >= 2.39; verify in ubuntu:24.04.
+          native/packaging/verify-linux.sh \
+            --dist-dir "$RUNNER_TEMP/stage-linux/dist" \
+            --stage-dir "$RUNNER_TEMP/stage-linux/app" \
+            --deb-018 "$old_deb" \
+            --distros "ubuntu:24.04" \
+            --run-container-tests \
+            --check-helper
+
+      - name: Verify packaged pylon-web-helper answers IPC Hello
+        env:
+          CEF_VERSION: ${{ needs.preflight.outputs.cef_version }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          deb="$RUNNER_TEMP/stage-linux/dist/pylon_${VERSION}_amd64.deb"
+          [ -f "$deb" ] || { echo "::error::Missing packaged .deb: $deb"; exit 1; }
+          deb_extract=$(mktemp -d "$RUNNER_TEMP/deb-helper-check.XXXXXX")
+          trap 'rm -rf "$deb_extract"' EXIT
+          dpkg-deb -x "$deb" "$deb_extract"
+          helper="$deb_extract/opt/Pylon/cef/${CEF_VERSION}/pylon-web-helper"
+          [ -x "$helper" ] || { echo "::error::Missing packaged helper in .deb: $helper"; exit 1; }
+          python3 - "$helper" <<'PY'
+          import json, os, socket, struct, subprocess, sys, tempfile
+
+          helper = sys.argv[1]
+          parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+          parent_sock.settimeout(15.0)
+          env = dict(os.environ)
+          env.pop("LD_LIBRARY_PATH", None)
+          with tempfile.TemporaryDirectory(prefix="pylon-helper-check-") as profile:
+              proc = subprocess.Popen(
+                  [
+                      helper,
+                      f"--pylon-channel={child_sock.fileno()}",
+                      f"--pylon-profile={profile}",
+                      "--pylon-language=en-US",
+                  ],
+                  pass_fds=(child_sock.fileno(),),
+                  env=env,
+              )
+              child_sock.close()
+              try:
+                  buf = b""
+                  while len(buf) < 24:
+                      chunk = parent_sock.recv(24 - len(buf))
+                      if not chunk:
+                          raise SystemExit("pylon-web-helper closed channel before sending Hello header")
+                      buf += chunk
+                  total_len, json_len, _mem_len, _handle = struct.unpack("<IIQQ", buf)
+                  if json_len == 0 or json_len > total_len or total_len > 65536:
+                      raise SystemExit(f"invalid Hello frame lengths: total={total_len}, json={json_len}")
+                  payload = b""
+                  while len(payload) < json_len:
+                      chunk = parent_sock.recv(json_len - len(payload))
+                      if not chunk:
+                          raise SystemExit("pylon-web-helper closed channel mid-Hello payload")
+                      payload += chunk
+                  msg = json.loads(payload.decode("utf-8"))
+                  hello = msg.get("Hello") if isinstance(msg, dict) else None
+                  if not isinstance(hello, dict) or hello.get("protocol") != 1 or not hello.get("engine"):
+                      raise SystemExit(f"unexpected Hello response: {msg!r}")
+                  print(f"OK packaged pylon-web-helper answered Hello: {hello}")
+              finally:
+                  parent_sock.close()
+                  try:
+                      proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                          proc.wait(timeout=5)
+          PY
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-release-linux
+          path: |
+            ${{ runner.temp }}/stage-linux/dist/pylon-${{ needs.preflight.outputs.version }}.AppImage
+            ${{ runner.temp }}/stage-linux/dist/pylon_${{ needs.preflight.outputs.version }}_amd64.deb
+            ${{ runner.temp }}/stage-linux/dist/latest-linux.yml
+          if-no-files-found: error
+          compression-level: 0
+
+  build-windows:
+    name: Build and verify Windows installer
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Setup Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native/media-engine
+            native/voice
+            native/activities
+            native/web
+            native/client
+
+      - name: Restore FFmpeg (Windows)
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: native/media-engine/ffmpeg-win
+          key: ffmpeg-win-files-${{ hashFiles('native/media-engine/windows/ffmpeg-build.sh', 'native/media-engine/nvenc-reconfig-no-idr.patch', 'native/media-engine/amf-reconfig-no-idr.patch', 'native/media-engine/ffmpeg-openh264-reconfig.patch') }}
+
+      - name: Setup MSYS2 for FFmpeg (Windows, not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make diffutils patch tar xz curl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-libvpl
+            mingw-w64-ucrt-x86_64-ffnvcodec-headers
+            mingw-w64-ucrt-x86_64-amf-headers
+
+      - name: Build FFmpeg (Windows, not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        env:
+          PYLON_FFMPEG_FILES: '1'
+        run: |
+          PYLON_FFMPEG_FILES=1 bash native/media-engine/windows/ffmpeg-build.sh \
+            "$(cygpath -u "$RUNNER_TEMP")/ffbuild" \
+            "$(cygpath -u "$GITHUB_WORKSPACE")/native/media-engine/ffmpeg-win"
+
+      - name: Save FFmpeg (Windows, not cached)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: native/media-engine/ffmpeg-win
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+
+      - name: Verify FFmpeg includes avformat
+        shell: pwsh
+        run: |
+          if (-not (Get-ChildItem 'native\media-engine\ffmpeg-win\bin' -Filter 'avformat-*.dll' -File -ErrorAction SilentlyContinue)) {
+            throw 'missing avformat-*.dll in native\media-engine\ffmpeg-win\bin'
+          }
+
+      - name: Restore CEF runtime (Windows)
+        id: cef-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: C:\cef
+          key: cef-win-${{ hashFiles('native/web/Cargo.lock') }}
+
+      - name: Build release pylon-client and pylon_web_helper
+        shell: pwsh
+        env:
+          FFMPEG_DIR: ${{ github.workspace }}\native\media-engine\ffmpeg-win
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+          CEF_VERSION: ${{ needs.preflight.outputs.cef_version }}
+        run: |
+          $env:PATH = "$env:GITHUB_WORKSPACE\native\media-engine\ffmpeg-win\bin;$env:PATH"
+
+          Push-Location 'native\client'
+          try {
+            & cargo build --release --locked -p pylon-client
+            if ($LASTEXITCODE -ne 0) { throw "pylon-client release build failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+          # Build pylon_web_helper.dll (never bridge-everywhere) and pair with CEF bootstrap.exe.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if (-not $vsPath) { throw 'Visual Studio with x64 C++ tools not found' }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $ninjaDir = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+          New-Item -ItemType Directory -Force 'C:\cef' | Out-Null
+          $cmd = "call `"$vcvars`" >nul && set `"PATH=$ninjaDir;%PATH%`" && set `"CEF_PATH=C:\cef`" && cd /d `"$env:GITHUB_WORKSPACE\native\web`" && cargo build --release --locked -p pylon-web-helper --lib"
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw "pylon-web-helper release build failed with exit code $LASTEXITCODE" }
+
+          $bootstrapExe = "C:\cef\$env:CEF_VERSION\cef_windows_x86_64\bootstrap.exe"
+          if (-not (Test-Path $bootstrapExe)) { throw "missing CEF bootstrap.exe at $bootstrapExe" }
+          Copy-Item $bootstrapExe 'native\web\target\release\pylon_web_helper.exe' -Force
+
+      - name: Save CEF runtime (Windows, not cached)
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: C:\cef
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
+
+      - name: Cache electron-builder tools (Windows)
+        uses: actions/cache@v5
+        with:
+          path: ~/AppData/Local/electron-builder/Cache
+          key: win-eb-${{ hashFiles('native/packaging/electron-builder-native.yml', 'package-lock.json') }}
+          restore-keys: win-eb-
+
+      - name: Install electron-builder
+        run: npm ci --ignore-scripts
+
+      - name: Stage and build Windows NSIS installer
+        shell: pwsh
+        env:
+          CEF_VERSION: ${{ needs.preflight.outputs.cef_version }}
+        run: |
+          $stageOut = Join-Path $env:RUNNER_TEMP 'stage-win'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File native\packaging\stage-windows.ps1 `
+            -OutDir $stageOut `
+            -FfmpegDir "$env:GITHUB_WORKSPACE\native\media-engine\ffmpeg-win" `
+            -CefDir "C:\cef\$env:CEF_VERSION\cef_windows_x86_64" `
+            -ClientBin "$env:GITHUB_WORKSPACE\native\client\target\release\pylon-client.exe" `
+            -HelperDir "$env:GITHUB_WORKSPACE\native\web\target\release" `
+            -ElectronBuilder "$env:GITHUB_WORKSPACE\node_modules\electron-builder\cli.js" `
+            -Build
+          if ($LASTEXITCODE -ne 0) { throw "stage-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Verify packaged Windows installer
+        shell: pwsh
+        env:
+          CEF_VERSION: ${{ needs.preflight.outputs.cef_version }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          $stageOut = Join-Path $env:RUNNER_TEMP 'stage-win'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File native\packaging\verify-windows.ps1 `
+            -DistDir (Join-Path $stageOut 'dist') `
+            -StageDir (Join-Path $stageOut 'app') `
+            -CefDir "C:\cef\$env:CEF_VERSION\cef_windows_x86_64"
+          if ($LASTEXITCODE -ne 0) { throw "verify-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $blockmap = Join-Path $stageOut "dist\pylon-$env:VERSION-setup.exe.blockmap"
+          if (-not (Test-Path $blockmap)) { throw "missing expected blockmap: $blockmap" }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-release-windows
+          path: |
+            ${{ runner.temp }}/stage-win/dist/pylon-${{ needs.preflight.outputs.version }}-setup.exe
+            ${{ runner.temp }}/stage-win/dist/pylon-${{ needs.preflight.outputs.version }}-setup.exe.blockmap
+            ${{ runner.temp }}/stage-win/dist/latest.yml
+          if-no-files-found: error
+          compression-level: 0
+
+  sign-and-publish:
+    name: Sign manifest and publish prerelease
+    needs: [preflight, build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Download Linux release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: native-release-linux
+          path: release-assets
+
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: native-release-windows
+          path: release-assets
+
+      - name: Verify collected release artifacts
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -la release-assets
+          if find release-assets -name 'latest-mac.yml' | grep -q .; then
+            echo "::error::latest-mac.yml must not be included in native releases"
+            exit 1
+          fi
+          for f in \
+            "pylon-${VERSION}-setup.exe" \
+            "pylon-${VERSION}-setup.exe.blockmap" \
+            "latest.yml" \
+            "pylon-${VERSION}.AppImage" \
+            "pylon_${VERSION}_amd64.deb" \
+            "latest-linux.yml"
+          do
+            [ -f "release-assets/$f" ] || { echo "::error::Missing expected release artifact: $f"; exit 1; }
+          done
+
+      - name: Generate, sign, and verify native.json
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PYLON_UPDATE_SIGNING_KEY: ${{ secrets.PYLON_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PYLON_UPDATE_SIGNING_KEY}" ]; then
+            echo "::error::PYLON_UPDATE_SIGNING_KEY secret is not configured in the 'release' environment."
+            exit 1
+          fi
+
+          python3 scripts/native-manifest.py generate \
+            --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --windows "release-assets/pylon-${VERSION}-setup.exe" \
+            --appimage "release-assets/pylon-${VERSION}.AppImage" \
+            --deb "release-assets/pylon_${VERSION}_amd64.deb" \
+            --out "release-assets/native.json"
+
+          python3 scripts/native-manifest.py sign \
+            --manifest "release-assets/native.json" \
+            --out "release-assets/native.json.sig"
+
+          # Fail closed if UPDATE_VERIFYING_KEY in manifest.rs is placeholder or mismatched.
+          python3 scripts/native-manifest.py verify \
+            --manifest "release-assets/native.json" \
+            --sig "release-assets/native.json.sig" \
+            --manifest-rs "native/client/pylon-client-host/src/updater/manifest.rs" \
+            --repo "$GITHUB_REPOSITORY" \
+            --expected-version "$VERSION"
+
+      - name: Create draft release, verify assets, and publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.release_tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          DESCRIPTION: ${{ inputs.description }}
+        run: |
+          set -euo pipefail
+
+          # Fail closed if the Git tag already exists on origin so --target cannot be silently ignored.
+          existing_tag=$(git ls-remote --tags origin "refs/tags/${TAG}")
+          if [ -n "$existing_tag" ]; then
+            echo "::error::Git tag 'refs/tags/${TAG}' already exists on origin (${existing_tag}); refusing to attach release to an existing tag."
+            exit 1
+          fi
+
+          # Under contents: write, gh release view sees both published and draft releases.
+          # Only proceed when GitHub confirms the release does not exist.
+          set +e
+          release_out=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName 2>&1)
+          gh_rc=$?
+          set -e
+          if [ "$gh_rc" -eq 0 ]; then
+            is_draft=$(python3 -c 'import json, sys; print(str(json.loads(sys.argv[1]).get("isDraft", False)).lower())' "$release_out")
+            if [ "$is_draft" = "true" ]; then
+              echo "::error::A draft release for '${TAG}' already exists. Delete the incomplete draft before retrying."
+            else
+              echo "::error::Published release '${TAG}' already exists; refusing to overwrite."
+            fi
+            exit 1
+          elif ! grep -qi 'release not found' <<<"$release_out"; then
+            echo "::error::Unexpected error checking existing release '${TAG}': ${release_out}"
+            exit 1
+          fi
+
+          notes_args=(--generate-notes)
+          notes_file=""
+          if [ -n "$DESCRIPTION" ]; then
+            notes_file=$(mktemp)
+            trap 'rm -f "$notes_file"' EXIT
+            printf '%s\n' "$DESCRIPTION" > "$notes_file"
+            notes_args=(--notes-file "$notes_file")
+          fi
+
+          assets=(
+            "release-assets/pylon-${VERSION}-setup.exe"
+            "release-assets/pylon-${VERSION}-setup.exe.blockmap"
+            "release-assets/latest.yml"
+            "release-assets/pylon-${VERSION}.AppImage"
+            "release-assets/pylon_${VERSION}_amd64.deb"
+            "release-assets/latest-linux.yml"
+            "release-assets/native.json"
+            "release-assets/native.json.sig"
+          )
+
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            "${notes_args[@]}" \
+            "${assets[@]}"
+
+          # Verify draft state and all 8 expected assets before publishing as prerelease.
+          draft_json=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets,isDraft,isPrerelease)
+          python3 - "$draft_json" "$VERSION" <<'PY'
+          import json, sys
+
+          info = json.loads(sys.argv[1])
+          ver = sys.argv[2]
+          if info.get("isDraft") is not True or info.get("isPrerelease") is not True:
+              raise SystemExit(f"unexpected draft release state before publish: {info!r}")
+          expected = {
+              f"pylon-{ver}-setup.exe",
+              f"pylon-{ver}-setup.exe.blockmap",
+              "latest.yml",
+              f"pylon-{ver}.AppImage",
+              f"pylon_{ver}_amd64.deb",
+              "latest-linux.yml",
+              "native.json",
+              "native.json.sig",
+          }
+          assets = {a["name"]: a.get("size", 0) for a in info.get("assets", [])}
+          if "latest-mac.yml" in assets:
+              raise SystemExit("unexpected latest-mac.yml uploaded to draft release")
+          missing = sorted(expected - set(assets))
+          extra = sorted(set(assets) - expected)
+          empty = sorted(name for name, size in assets.items() if size <= 0)
+          if missing or extra or empty:
+              raise SystemExit(
+                  f"draft release asset check failed: missing={missing}, extra={extra}, empty={empty}"
+              )
+          print(f"OK draft state and all {len(expected)} expected assets verified")
+          PY
+
+          # Publish as prerelease (never latest).
+          gh release edit "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft=false \
+            --prerelease \
+            --latest=false
+
+          pub_json=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,url)
+          list_json=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName,isDraft,isPrerelease,isLatest)
+          python3 - "$pub_json" "$list_json" "$TAG" <<'PY'
+          import json, sys
+
+          info = json.loads(sys.argv[1])
+          releases = json.loads(sys.argv[2])
+          tag = sys.argv[3]
+          if info.get("isDraft") is not False or info.get("isPrerelease") is not True:
+              raise SystemExit(f"unexpected published release state: {info!r}")
+          entry = next((r for r in releases if r.get("tagName") == tag), None)
+          if entry is None:
+              raise SystemExit(f"published release {tag!r} not found in release list")
+          if (
+              entry.get("isDraft") is not False
+              or entry.get("isPrerelease") is not True
+              or entry.get("isLatest") is not False
+          ):
+              raise SystemExit(f"unexpected published release flags: {entry!r}")
+          print(f"Published prerelease (isLatest=false): {info['url']}")
+          PY

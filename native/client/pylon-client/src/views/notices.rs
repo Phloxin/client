@@ -7,7 +7,8 @@ use gpui::{
     deferred, div, prelude::*, px,
 };
 use pylon_client_state::{
-    Action, Banner, BannerAction, BannerKind, Changed, MAX_NOTICES, TimedNotice,
+    Action, Banner, BannerAction, BannerKind, Changed, MAX_NOTICES, MigrationAction, TimedNotice,
+    UpdaterAction,
 };
 use pylon_ui::{
     Icon, emoji_text,
@@ -42,9 +43,22 @@ impl BannerView {
 
 impl Render for BannerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(banner) = self.app.read(cx).model().active_banner(Instant::now()) else {
-            return div().into_any_element();
+        let (banner, device_reset_notice, servers_decrypt_failed_notice, apply_error_banner) = {
+            let model = self.app.read(cx).model();
+            (
+                model.active_banner(Instant::now()),
+                model.host.migration.device_reset_notice,
+                model.host.migration.servers_decrypt_failed_notice,
+                model.host.updater.apply_error_banner.clone(),
+            )
         };
+        if banner.is_none()
+            && !device_reset_notice
+            && !servers_decrypt_failed_notice
+            && apply_error_banner.is_none()
+        {
+            return div().into_any_element();
+        }
 
         let app_turn_on = self.app.clone();
         let on_turn_video_on: VoidFn = Rc::new(move |_, cx| {
@@ -54,9 +68,134 @@ impl Render for BannerView {
         let on_retry_video: VoidFn = Rc::new(move |_, cx| {
             app_retry.update(cx, |app, cx| app.act(Action::RetryVideo, cx));
         });
+        let app_dismiss_device = self.app.clone();
+        let on_dismiss_device_reset: VoidFn = Rc::new(move |_, cx| {
+            app_dismiss_device.update(cx, |app, cx| {
+                app.act(
+                    Action::Migration(MigrationAction::DismissDeviceResetNotice),
+                    cx,
+                );
+            });
+        });
+        let app_dismiss_decrypt = self.app.clone();
+        let on_dismiss_servers_decrypt: VoidFn = Rc::new(move |_, cx| {
+            app_dismiss_decrypt.update(cx, |app, cx| {
+                app.act(
+                    Action::Migration(MigrationAction::DismissServersDecryptFailedNotice),
+                    cx,
+                );
+            });
+        });
+        let app_dismiss_update_error = self.app.clone();
+        let on_dismiss_update_error: VoidFn = Rc::new(move |_, cx| {
+            app_dismiss_update_error.update(cx, |app, cx| {
+                app.act(Action::Updater(UpdaterAction::DismissApplyErrorBanner), cx);
+            });
+        });
 
-        render_banner(banner, on_turn_video_on, on_retry_video)
+        let mut stack = div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .bg(theme::ground(theme::Ground::Page));
+
+        if let Some(banner) = banner {
+            stack = stack.child(render_banner(banner, on_turn_video_on, on_retry_video));
+        }
+        if let Some(message) = apply_error_banner {
+            stack = stack.child(render_migration_notice(
+                "updater-apply-error-banner",
+                "updater-apply-error-dismiss",
+                theme::danger_tint(),
+                Icon::AlertTriangle,
+                theme::danger(),
+                message,
+                on_dismiss_update_error,
+            ));
+        }
+        if servers_decrypt_failed_notice {
+            stack = stack.child(render_migration_notice(
+                "migration-servers-decrypt-notice",
+                "migration-servers-decrypt-dismiss",
+                theme::danger_tint(),
+                Icon::AlertTriangle,
+                theme::danger(),
+                "Saved server passwords from Pylon 0.1 could not be decrypted. Please sign in again.",
+                on_dismiss_servers_decrypt,
+            ));
+        }
+        if device_reset_notice {
+            stack = stack.child(render_migration_notice(
+                "migration-device-reset-notice",
+                "migration-device-reset-dismiss",
+                theme::surface(),
+                Icon::AlertTriangle,
+                theme::info(),
+                "Pylon now uses your system default audio devices because Pylon 0.1 audio device IDs do not carry over.",
+                on_dismiss_device_reset,
+            ));
+        }
+        stack.into_any_element()
     }
+}
+
+fn render_migration_notice(
+    banner_id: &'static str,
+    dismiss_id: &'static str,
+    bg: gpui::Rgba,
+    icon: Icon,
+    icon_color: gpui::Rgba,
+    message: impl Into<SharedString>,
+    on_dismiss: VoidFn,
+) -> AnyElement {
+    let message = message.into();
+    div()
+        .id(banner_id)
+        .debug_selector(move || banner_id.to_string())
+        .flex_none()
+        .w_full()
+        .px(px(theme::SPACE_4))
+        .py(px(theme::SPACE_2))
+        .bg(bg)
+        .border_b_1()
+        .border_color(theme::border())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::SPACE_3))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .child(div().flex_none().child(icon.render(px(16.0), icon_color)))
+                .child(
+                    div()
+                        .debug_selector(move || format!("{banner_id}-text"))
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(theme::TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child(message),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{dismiss_id}-wrap")))
+                .debug_selector(move || dismiss_id.to_string())
+                .flex_none()
+                .child(
+                    Button::new(dismiss_id, "Dismiss")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .on_click(move |window, cx| on_dismiss(window, cx)),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_banner(banner: Banner, on_turn_video_on: VoidFn, on_retry_video: VoidFn) -> AnyElement {
@@ -532,5 +671,104 @@ mod tests {
             cx.simulate_click(toast.center(), Default::default());
             assert_eq!(*dismissed.borrow(), [7]);
         }
+    }
+
+    #[gpui::test]
+    fn migration_notices_show_on_sign_in_and_connected_views_and_dismiss_independently(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::views::test_window::{connected, open_sized, signed_out};
+        use pylon_client_state::{HostChange, MigrationHost};
+
+        // Signed-out screen shows both notices and fits cleanly inside the 800px window.
+        let mut model = signed_out();
+        let _ = model.host(
+            HostChange::Migration(MigrationHost {
+                device_reset_notice: true,
+                servers_decrypt_failed_notice: true,
+                can_delete_old_electron_data: false,
+                old_electron_data_path: None,
+            }),
+            Instant::now(),
+        );
+        let mut w = open_sized(model, 800.0, 500.0, cx);
+        let card = w.bounds("main-canvas-card").expect("main-canvas-card");
+        for (notice, dismiss) in [
+            (
+                "migration-servers-decrypt-notice",
+                "migration-servers-decrypt-dismiss",
+            ),
+            (
+                "migration-device-reset-notice",
+                "migration-device-reset-dismiss",
+            ),
+        ] {
+            let b = w.bounds(notice).expect(notice);
+            let d = w.bounds(dismiss).expect(dismiss);
+            assert!(b.right() <= card.right(), "{b:?} vs {card:?}");
+            assert!(d.right() <= b.right(), "{d:?} vs {b:?}");
+        }
+
+        // Dismissing decrypt notice clears only that notice.
+        w.click("migration-servers-decrypt-dismiss");
+        assert!(!w.shows("migration-servers-decrypt-notice"));
+        assert!(w.shows("migration-device-reset-notice"));
+        assert!(w.model(|m| !m.host.migration.servers_decrypt_failed_notice));
+        assert!(w.model(|m| m.host.migration.device_reset_notice));
+
+        // Dismissing device reset notice clears the remaining notice.
+        w.click("migration-device-reset-dismiss");
+        assert!(!w.shows("migration-device-reset-notice"));
+        assert!(w.model(|m| !m.host.migration.device_reset_notice));
+
+        // Connected shell also shows the notice banner and dismisses it.
+        let mut model = connected();
+        let _ = model.host(
+            HostChange::Migration(MigrationHost {
+                device_reset_notice: true,
+                servers_decrypt_failed_notice: false,
+                can_delete_old_electron_data: false,
+                old_electron_data_path: None,
+            }),
+            Instant::now(),
+        );
+        let mut w = open_sized(model, 1000.0, 600.0, cx);
+        assert!(w.shows("migration-device-reset-notice"));
+        w.click("migration-device-reset-dismiss");
+        assert!(!w.shows("migration-device-reset-notice"));
+    }
+
+    #[gpui::test]
+    fn updater_apply_error_banner_renders_and_dismisses(cx: &mut gpui::TestAppContext) {
+        use crate::views::test_window::{connected, open_sized};
+        use pylon_client_state::{HostChange, UpdaterHost};
+
+        let mut model = connected();
+        let _ = model.host(
+            HostChange::Updater(UpdaterHost {
+                apply_error_banner: Some(
+                    "The update was cancelled. Please try again from Settings.".into(),
+                ),
+                ..Default::default()
+            }),
+            Instant::now(),
+        );
+        let mut w = open_sized(model, 800.0, 500.0, cx);
+        let card = w.bounds("main-canvas-card").expect("main-canvas-card");
+        let banner = w
+            .bounds("updater-apply-error-banner")
+            .expect("updater-apply-error-banner");
+        let dismiss = w
+            .bounds("updater-apply-error-dismiss")
+            .expect("updater-apply-error-dismiss");
+        assert!(banner.right() <= card.right(), "{banner:?} vs {card:?}");
+        assert!(
+            dismiss.right() <= banner.right(),
+            "{dismiss:?} vs {banner:?}"
+        );
+
+        w.click("updater-apply-error-dismiss");
+        assert!(!w.shows("updater-apply-error-banner"));
+        assert!(w.model(|m| m.host.updater.apply_error_banner.is_none()));
     }
 }

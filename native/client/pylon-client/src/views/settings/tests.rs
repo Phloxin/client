@@ -187,7 +187,15 @@ impl TestSettingsHost {
         }
     }
 
-    fn push_host(&mut self, change: HostChange, cx: &mut Context<Self>) {
+    pub(super) fn for_general_test() -> Self {
+        let mut this = Self::new();
+        let _ = this
+            .model
+            .act(Action::OpenSettings(SettingsTab::General), this.now);
+        this
+    }
+
+    pub(super) fn push_host(&mut self, change: HostChange, cx: &mut Context<Self>) {
         let outcome = self.model.host(change, self.now);
         self.commands.extend(outcome.commands);
         if !outcome.changed.is_empty() {

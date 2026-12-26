@@ -1,5 +1,5 @@
 /// The id of the call client to the desktop: its window's and that of its installed `.desktop` file.
-pub const APP_ID: &str = "app.pylon.client.native";
+pub const APP_ID: &str = "app.pylon.client";
 
 /// What differs between the programs that host a call in a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

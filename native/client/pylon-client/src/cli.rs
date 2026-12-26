@@ -58,6 +58,8 @@ pub enum ProcessRole {
 pub struct Cli {
     pub role: ProcessRole,
     pub data_dir: Option<PathBuf>,
+    /// Test-only Electron `userData` directory override for one-time migration.
+    pub import_electron_from: Option<PathBuf>,
     pub fixture: Option<String>,
     pub stats_file: Option<PathBuf>,
     pub stay: Option<Duration>,
@@ -74,6 +76,8 @@ pub struct Cli {
     pub events_via: Option<String>,
     /// From an invite link among the arguments. A link that is none is passed over.
     pub invite: Option<Invite>,
+    /// Unrecognized arguments collected so the caller can warn once logging is ready.
+    pub ignored_args: Vec<String>,
 
     // Internal supervisor -> worker arguments.
     pub no_video: bool,
@@ -89,6 +93,7 @@ impl Default for Cli {
         Self {
             role: ProcessRole::Supervisor,
             data_dir: None,
+            import_electron_from: None,
             fixture: None,
             stats_file: None,
             stay: None,
@@ -104,6 +109,7 @@ impl Default for Cli {
             api_via: None,
             events_via: None,
             invite: None,
+            ignored_args: Vec::new(),
             no_video: false,
             after_crashes: None,
             already_running: false,
@@ -111,6 +117,23 @@ impl Default for Cli {
             state_file: None,
             banner: None,
         }
+    }
+}
+
+impl Cli {
+    /// Whether this invocation is eligible to run or resume one-time Electron-to-native migration.
+    ///
+    /// Skipped for fixtures, `--test-hooks`, `--already-running`, `--no-supervisor` (direct mode),
+    /// and isolated `--data-dir` runs unless `--import-electron-from` is explicitly provided.
+    pub fn migration_eligible(&self) -> bool {
+        if self.fixture.is_some()
+            || self.test_hooks
+            || self.already_running
+            || self.role == ProcessRole::Direct
+        {
+            return false;
+        }
+        self.data_dir.is_none() || self.import_electron_from.is_some()
     }
 }
 
@@ -136,6 +159,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, Str
             "--no-supervisor" => explicit_role = Some(ProcessRole::Direct),
             "--supervisor" => explicit_role = Some(ProcessRole::Supervisor),
             "--data-dir" => cli.data_dir = Some(PathBuf::from(need("--data-dir")?)),
+            "--import-electron-from" => {
+                cli.import_electron_from = Some(PathBuf::from(need("--import-electron-from")?))
+            }
             "--fixture" => {
                 let name = need("--fixture")?;
                 if name == "help" {
@@ -191,13 +217,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, Str
             }
             "--state-file" => cli.state_file = Some(PathBuf::from(need("--state-file")?)),
             "--banner" => cli.banner = Some(need("--banner")?),
+            // Installer relaunch and AppImage sandbox flags are accepted and never forwarded to
+            // the web helper.
+            "--updated" | "--no-sandbox" => {}
             link if link
                 .get(..6)
                 .is_some_and(|start| start.eq_ignore_ascii_case("pylon:")) =>
             {
                 cli.invite = cli.invite.or_else(|| Invite::from_link(link));
             }
-            other => return Err(format!("unknown argument: {other}")),
+            other => cli.ignored_args.push(other.to_owned()),
         }
     }
     // A password would go there.
@@ -331,5 +360,65 @@ mod tests {
             assert!(run_parse(flag).is_err());
             assert!(run_parse(&format!("{flag} --test-hooks")).is_ok());
         }
+    }
+
+    #[test]
+    fn installer_and_sandbox_flags_are_accepted_silently() {
+        let Ok(ParseOutcome::Run(cli)) =
+            run_parse("--updated --no-sandbox --data-dir /tmp/d pylon://join?host=h&code=ABCD")
+        else {
+            panic!("expected Run");
+        };
+        assert!(cli.ignored_args.is_empty());
+        assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/d")));
+        assert!(cli.invite.is_some());
+        assert_eq!(cli.role, ProcessRole::Supervisor);
+    }
+
+    #[test]
+    fn unknown_flags_and_positional_args_are_recorded_and_ignored() {
+        let Ok(ParseOutcome::Run(cli)) =
+            run_parse("--force-run stray-arg --some-flag=1 --updated --no-sandbox --user alice")
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cli.ignored_args,
+            vec!["--force-run", "stray-arg", "--some-flag=1"]
+        );
+        assert_eq!(cli.user.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn migration_eligibility_respects_data_dir_override_and_isolation_flags() {
+        let parsed = |line: &str| match run_parse(line) {
+            Ok(ParseOutcome::Run(cli)) => *cli,
+            other => panic!("expected Run for `{line}`, got {other:?}"),
+        };
+
+        assert!(parsed("").migration_eligible());
+        assert!(parsed("--worker").migration_eligible());
+        assert!(
+            parsed("--data-dir /tmp/native --import-electron-from /tmp/elec").migration_eligible()
+        );
+        assert!(
+            parsed("--worker --data-dir /tmp/native --import-electron-from /tmp/elec")
+                .migration_eligible()
+        );
+
+        assert!(!parsed("--data-dir /tmp/native").migration_eligible());
+        assert!(!parsed("--worker --data-dir /tmp/native").migration_eligible());
+        assert!(!parsed("--no-supervisor").migration_eligible());
+        assert!(
+            !parsed("--no-supervisor --data-dir /tmp/native --import-electron-from /tmp/elec")
+                .migration_eligible()
+        );
+        assert!(!parsed("--fixture in-call").migration_eligible());
+        assert!(!parsed("--test-hooks").migration_eligible());
+        assert!(
+            !parsed("--test-hooks --data-dir /tmp/native --import-electron-from /tmp/elec")
+                .migration_eligible()
+        );
+        assert!(!parsed("--already-running").migration_eligible());
     }
 }

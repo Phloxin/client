@@ -13,8 +13,14 @@
 #
 # Prints "laptop does not answer" and exits 3 when ssh gets no answer.
 #
+# Environment variables:
+#   PYLON_WIN_HOST     SSH target (e.g. user@host). Required unless --plan is used.
+#   PYLON_WIN_SCRATCH  Remote staging directory (default C:/pylon-scratch).
+#   PYLON_WIN_ROOT     Optional remote source copy passed as -Root to check.ps1
+#                      (default in check.ps1: C:\pylon\client-native-voice).
+#
 # Build and ignore rules: files matched by a .gitignore (target, logs, staged build output)
-# are left out. The laptop's source copy is C:\Users\Chris\pylon\client-native-voice.
+# are left out.
 #
 # ssh and scp are called in their plain forms, one call per command; the laptop's shell is
 # cmd, and PowerShell only runs through the copied script.
@@ -38,9 +44,9 @@ done
 
 NATIVE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 ROOT=$(dirname "$NATIVE")
-LAPTOP=chris@10.0.0.62
-SCRATCH='C:/Users/Chris/pylon-scratch'
-SCRATCH_WIN='C:\\Users\\Chris\\pylon-scratch'
+LAPTOP="${PYLON_WIN_HOST:-}"
+SCRATCH="${PYLON_WIN_SCRATCH:-C:/pylon-scratch}"
+SCRATCH_WIN="${PYLON_WIN_SCRATCH_WIN:-${SCRATCH//\//\\\\}}"
 
 cd "$ROOT" || exit 2
 
@@ -74,6 +80,11 @@ else
   SELECT_ARG=$(IFS=,; echo "${TOKENS[*]}")
 fi
 
+if [ -z "$LAPTOP" ]; then
+  echo "error: set PYLON_WIN_HOST=user@host before running native/check-windows.sh" >&2
+  exit 2
+fi
+
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/check-windows.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
@@ -98,7 +109,9 @@ for f in "$TMP/native-src.tgz" "$NATIVE/check.ps1" "$NATIVE/check-slow-tests.txt
 done
 
 # The laptop's shell is cmd: the backslashes below reach it as single ones.
-ssh $LAPTOP "powershell -NoProfile -ExecutionPolicy Bypass -File $SCRATCH_WIN\\check.ps1 -Mode $MODE -Archive $SCRATCH_WIN\\native-src.tgz -Select $SELECT_ARG" 2> "$TMP/err"
+ROOT_ARG=""
+[ -n "${PYLON_WIN_ROOT:-}" ] && ROOT_ARG=" -Root ${PYLON_WIN_ROOT}"
+ssh $LAPTOP "powershell -NoProfile -ExecutionPolicy Bypass -File $SCRATCH_WIN\\check.ps1 -Mode $MODE$ROOT_ARG -Archive $SCRATCH_WIN\\native-src.tgz -Select $SELECT_ARG" 2> "$TMP/err"
 rc=$?
 if [ -s "$TMP/err" ]; then
   grep -v '^\*\*' "$TMP/err" >&2 || true

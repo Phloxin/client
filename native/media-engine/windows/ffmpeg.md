@@ -51,7 +51,7 @@ installed does no harm: the script's own build comes first on the search path.
    connection does not end it. On the test laptop (4 cores) the whole run, dav1d and OpenH264
    included, took about 9 minutes with `JOBS=4` (the number of compilers at once; without it, one
    per logical core); the work directory keeps the downloaded tarballs, so a second run does not
-   fetch them again. The test laptop's prefix is `C:\Users\Chris\pylon\ffmpeg-9.0.2-files`,
+   fetch them again. The default prefix is `C:\pylon\ffmpeg-9.0.2-files`,
    the default of `-FfmpegDir` in `native/check.ps1`, which links and loads it for the `decode`
    and `files` features. A MSYS2 without meson, ninja and the AMF headers gets them with
    `pacman -S --needed mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-amf-headers`.

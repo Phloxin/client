@@ -9,7 +9,7 @@ use std::{
 use gpui::Context;
 use pylon_call_api::Secret;
 use pylon_client_host::keychain::{
-    self, CredentialWrite, Password, PasswordSource, Passwords, credential_key,
+    self, CredentialWrite, Kept, Password, PasswordSource, Passwords, credential_key,
 };
 use pylon_client_state::{Action, Outcome, ServerAction};
 
@@ -61,6 +61,8 @@ impl ClientApp {
         password: &Secret,
         cx: &mut Context<Self>,
     ) {
+        // User-initiated password save supersedes any pending migrated password for this bookmark.
+        self.mark_migration_password_resolved(&bookmark.id, cx);
         let saved = keychain::Bookmark {
             id: bookmark.id.clone(),
             nickname: bookmark.nickname.clone(),
@@ -73,7 +75,24 @@ impl ClientApp {
         }
     }
 
+    /// Submits a migrated Electron server password through the standard `Passwords::save` keyring
+    /// write path. If the keyring is locked or absent, the password stays usable in memory for
+    /// this session (`Kept::ThisRun`) and remains pending in `migration.json` for the next launch.
+    pub(super) fn save_migrated_password(
+        &mut self,
+        bookmark: &keychain::Bookmark,
+        password: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let password = Password::new(password);
+        if let Some(write) = self.desk.keyring.passwords.save(bookmark, password) {
+            self.run_errand(bookmark.id.clone(), Errand::Write(write), cx);
+        }
+    }
+
     pub(super) fn forget_password(&mut self, bookmark: String, cx: &mut Context<Self>) {
+        // Deleting a bookmark removes it from any pending Electron password migration.
+        self.mark_migration_password_resolved(&bookmark, cx);
         self.desk.keyring.passwords.forget(&bookmark);
         self.run_errand(bookmark, Errand::Delete, cx);
     }
@@ -115,7 +134,10 @@ impl ClientApp {
                 cx.spawn(async move |this, cx| {
                     let written = written.await;
                     let _ = this.update(cx, |app, cx| {
-                        app.desk.keyring.passwords.written(&write, written);
+                        let kept = app.desk.keyring.passwords.written(&write, written);
+                        if kept == Kept::Keyring {
+                            app.mark_migration_password_resolved(&bookmark, cx);
+                        }
                         app.next_errand(bookmark, cx);
                     });
                 })

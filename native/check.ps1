@@ -11,7 +11,7 @@
 #                 audio-capture-core, client, activities (its JS tests included), web (the
 #                 tests with the browser engine included).
 #                 Untouched steps are marked SKIP (matching native/check.sh quick).
-#   -Root         the source copy, default C:\Users\Chris\pylon\client-native-voice. Cargo's
+#   -Root         the source copy, default C:\pylon\client-native-voice. Cargo's
 #                 target directory is <Root>\target for the tests and <Root>\target-clippy for
 #                 clippy, so the two do not invalidate each other's builds.
 #   -Archive      a tgz of native/media-engine, native/voice, native/audio-capture-core,
@@ -23,11 +23,11 @@
 #                 target folders are kept.
 #   -FfmpegDir    the install prefix of native/media-engine/windows/ffmpeg-build.sh (FFmpeg with the
 #                 decoders: pylon-media's `decode` feature links it and its tests load its DLLs),
-#                 default C:\Users\Chris\pylon\ffmpeg-9.0.2-files. Its bin folder goes on PATH
+#                 default C:\pylon\ffmpeg-9.0.2-files. Its bin folder goes on PATH
 #                 for every step. LIBCLANG_PATH defaults to C:\Program Files\LLVM\bin when unset.
 #
 #   -CefDir       where cef-dll-sys finds the browser engine's files for native/web's helper, as
-#                 <CefDir>\<version>\cef_windows_x86_64, default C:\Users\Chris\pylon\cef. Without
+#                 <CefDir>\<version>\cef_windows_x86_64, default C:\pylon\cef. Without
 #                 them clippy:web:helper and test:web:engine are SKIP and say "skipped:". It
 #                 fetches them itself (180 MB), checked against the published sum, when
 #                 pylon-web-helper is built with CEF_PATH set to that folder. No test there opens
@@ -54,10 +54,10 @@
 
 param(
   [ValidateSet('quick', 'full')][string]$Mode = 'quick',
-  [string]$Root = 'C:\Users\Chris\pylon\client-native-voice',
+  [string]$Root = 'C:\pylon\client-native-voice',
   [string]$Archive = '',
-  [string]$FfmpegDir = 'C:\Users\Chris\pylon\ffmpeg-9.0.2-files',
-  [string]$CefDir = 'C:\Users\Chris\pylon\cef',
+  [string]$FfmpegDir = 'C:\pylon\ffmpeg-9.0.2-files',
+  [string]$CefDir = 'C:\pylon\cef',
   [string]$Select = 'all'
 )
 $ErrorActionPreference = 'Continue'
@@ -346,9 +346,32 @@ if (Test-Path $cefLock) {
   if (Test-Path "$folder\libcef.dll") { $cef = $folder }
 }
 $cefMissing = "skipped: the browser engine $cefVersion is not in $CefDir"
-# Its wrapper is built with CMake and Ninja, which come with the build tools.
-$vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
-$cefTools = "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set `"PATH=$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;%PATH%`" && set CEF_PATH=$CefDir&& "
+# Its wrapper is built with CMake and Ninja, which come with Visual Studio or Build Tools.
+$vs = ''
+$vswhere = if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe' } else { '' }
+if ($vswhere -and (Test-Path $vswhere)) {
+  $foundVs = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+  if ($foundVs) { $vs = $foundVs.Trim() }
+}
+if (-not $vs -or -not (Test-Path (Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'))) {
+  $fallbackVs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
+  if (Test-Path (Join-Path $fallbackVs 'VC\Auxiliary\Build\vcvars64.bat')) {
+    $vs = $fallbackVs
+  }
+}
+$cefToolsParts = @()
+if ($vs) {
+  $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+  if (Test-Path $vcvars) {
+    $cefToolsParts += "call `"$vcvars`" >nul"
+  }
+  $ninjaDir = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+  if (Test-Path $ninjaDir) {
+    $cefToolsParts += "set `"PATH=$ninjaDir;%PATH%`""
+  }
+}
+$cefToolsParts += "set `"CEF_PATH=$CefDir`""
+$cefTools = ($cefToolsParts -join ' && ') + ' && '
 
 # ---- clippy ----------------------------------------------------------------------------
 

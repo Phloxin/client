@@ -22,12 +22,14 @@ const MEM_GROUP_ICON: u16 = 0x1030; // MOVEABLE | PURE | DISCARDABLE
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
 
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    emit_expected_cef_version(&manifest_dir);
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    let manifest_dir =
-        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let icon_path = manifest_dir.join("../../../build/icon.ico");
     println!("cargo::rerun-if-changed={}", icon_path.display());
 
@@ -38,6 +40,54 @@ fn main() {
         }
         Err(_) => {}
     }
+}
+
+fn emit_expected_cef_version(manifest_dir: &Path) {
+    let lock_path = manifest_dir.join("../../web/Cargo.lock");
+    println!("cargo::rerun-if-changed={}", lock_path.display());
+    let contents = fs::read_to_string(&lock_path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", lock_path.display()));
+    let version = parse_cef_version(&contents)
+        .unwrap_or_else(|err| panic!("invalid {}: {err}", lock_path.display()));
+    println!("cargo::rustc-env=PYLON_EXPECTED_CEF_VERSION={version}");
+}
+
+fn parse_cef_version(lock_contents: &str) -> Result<String, String> {
+    let mut in_package = false;
+    let mut in_cef_dll_sys = false;
+    for raw_line in lock_contents.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            in_package = true;
+            in_cef_dll_sys = false;
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if line == r#"name = "cef-dll-sys""# {
+            in_cef_dll_sys = true;
+            continue;
+        }
+        if in_cef_dll_sys && let Some(rest) = line.strip_prefix("version = ") {
+            let full = rest.trim_matches('"');
+            let cef_version = full
+                .split_once('+')
+                .map(|(_, meta)| meta)
+                .ok_or_else(|| format!("cef-dll-sys version lacks '+<cef_version>': {full}"))?;
+            if cef_version.is_empty()
+                || cef_version == "."
+                || cef_version == ".."
+                || cef_version.contains(['/', '\\', '\0'])
+            {
+                return Err(format!(
+                    "cef-dll-sys CEF version is not a valid path segment: {cef_version:?}"
+                ));
+            }
+            return Ok(cef_version.to_owned());
+        }
+    }
+    Err("missing cef-dll-sys package entry".into())
 }
 
 fn embed_icon_msvc(icon_path: &Path) {

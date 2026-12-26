@@ -5,6 +5,34 @@
 
 use std::time::{Duration, Instant};
 
+/// Exit code returned by a worker when a downloaded update is ready to be applied by the
+/// supervisor.
+pub const APPLY_UPDATE_EXIT_CODE: i32 = 76;
+
+/// Classification of a worker process exit code by the crash supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitKind {
+    Clean,
+    Usage,
+    RestartNormal,
+    ApplyUpdate,
+    Crash,
+}
+
+/// Classifies a worker exit code so intentional exits (clean quit, usage refusal, normal restart,
+/// and update handoff) are never treated as crashes.
+pub fn classify_exit_code(code: Option<i32>) -> ExitKind {
+    match code {
+        Some(0) => ExitKind::Clean,
+        Some(2) => ExitKind::Usage,
+        Some(c) if c == i32::from(crate::supervisor::RESTART_NORMAL_EXIT_CODE) => {
+            ExitKind::RestartNormal
+        }
+        Some(APPLY_UPDATE_EXIT_CODE) => ExitKind::ApplyUpdate,
+        _ => ExitKind::Crash,
+    }
+}
+
 /// How long the call may take to leave. Its own waits, one after the other, come to about 9 s.
 const LEAVE_LIMIT: Duration = Duration::from_secs(10);
 

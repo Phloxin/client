@@ -1,0 +1,40 @@
+name: CEF Security Check
+
+on:
+  schedule:
+    # Weekly on Monday mornings UTC.
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-cef-security:
+    name: Compare pinned CEF against Chromium Stable
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Run CEF security check
+        run: |
+          set +e
+          output=$(python3 scripts/check-cef-security.py 2>&1)
+          rc=$?
+          printf '%s\n' "$output"
+          {
+            echo "## CEF Security Check"
+            echo ""
+            case "$rc" in
+              0) echo "**Result:** Up to date with Chromium Stable." ;;
+              1) echo "**Result:** Pinned CEF version is behind Chromium Stable." ;;
+              *) echo "**Result:** Check failed to complete (exit code ${rc})." ;;
+            esac
+            echo ""
+            echo '```text'
+            printf '%s\n' "$output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

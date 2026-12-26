@@ -1095,7 +1095,7 @@ mod tests {
         let bus = PrivateBus::start();
         let connection = bus.connect();
         let mut updates = dock(&connection);
-        let uri = "application://app.pylon.client.native.desktop";
+        let uri = "application://app.pylon.client.desktop";
         let mut attention = Attention::with(linux::Attention::start_on(bus.bus()));
         attention.set_unread(3);
         assert_eq!(next(&mut updates), (uri.into(), 3, true));

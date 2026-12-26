@@ -17,7 +17,10 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,10 +28,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     crash::{resolve_data_dir, unbiased_now_ms, wall_now_ms},
+    exit::{ExitKind, classify_exit_code},
     heartbeat::{HeartbeatSnapshot, WorkerPhase, write_atomic},
+    instance::InstanceLock,
     program::{OnThirdFailure, Program},
     token_pipe,
+    updater::{
+        ApplyOutcome, apply_pending_update, consume_pending_update, format_update_failed_banner,
+    },
 };
+
+pub use crate::exit::APPLY_UPDATE_EXIT_CODE;
+
+/// Process-wide flag flipped when the supervisor receives a session-teardown signal (`SIGTERM` on
+/// Linux) so it skips applying any pending update during logout/shutdown.
+static SUPERVISOR_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 /// Exit status returned by a worker in safe mode to request a fresh normal worker with video on
 /// without altering the crash history.
@@ -359,6 +373,18 @@ pub fn run_supervisor(
     raw_args: &[String],
     data_dir_override: Option<&Path>,
 ) -> ExitCode {
+    run_supervisor_with_lock(program, raw_args, data_dir_override, None)
+}
+
+/// Runs the supervisor parent loop while owning `lock` so it can be explicitly released right
+/// before `exec`ing an updated binary or exiting after spawning an install-on-quit setup.
+pub fn run_supervisor_with_lock(
+    program: Program,
+    raw_args: &[String],
+    data_dir_override: Option<&Path>,
+    lock: Option<InstanceLock>,
+) -> ExitCode {
+    install_shutdown_signal_handler();
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(err) => {
@@ -370,19 +396,47 @@ pub fn run_supervisor(
     if let Some(logs) = data_dir.join(program.crash_log).parent() {
         let _ = fs::create_dir_all(logs);
     }
-    let code = supervise(program, &data_dir, |worker| {
-        let mut command = Command::new(&exe);
-        command.args(build_worker_args(
-            raw_args,
-            worker.heartbeat_file,
-            worker.state_file,
-            worker.audio_only,
-            worker.banner,
-            worker.after_crashes,
-        ));
-        command
-    });
+    let code = supervise_with_options(
+        program,
+        &data_dir,
+        IN_USE_AFTER,
+        lock,
+        &SUPERVISOR_SHUTDOWN,
+        |worker| {
+            let mut command = Command::new(&exe);
+            command.args(build_worker_args(
+                raw_args,
+                worker.heartbeat_file,
+                worker.state_file,
+                worker.audio_only,
+                worker.banner,
+                worker.after_crashes,
+            ));
+            command
+        },
+    );
     ExitCode::from(code)
+}
+
+#[cfg(target_os = "linux")]
+fn install_shutdown_signal_handler() {
+    extern "C" fn on_sigterm(_: libc::c_int) {
+        SUPERVISOR_SHUTDOWN.store(true, Ordering::Release);
+    }
+    SUPERVISOR_SHUTDOWN.store(false, Ordering::Release);
+    // SAFETY: an all-zero `sigaction` is valid and `on_sigterm` performs only an atomic store.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_sigterm as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        let _ = libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_shutdown_signal_handler() {
+    SUPERVISOR_SHUTDOWN.store(false, Ordering::Release);
 }
 
 /// Optional per-run supervisor log file (`logs/client-supervisor.log` for `OnThirdFailure::SayWhy`).
@@ -423,19 +477,35 @@ struct WorkerStart<'a> {
 
 /// Starts workers with `command` and restarts them as the policy says, until one ends the run.
 /// Returns the supervisor's exit status.
+#[cfg(test)]
 fn supervise(
     program: Program,
     data_dir: &Path,
     command: impl Fn(&WorkerStart<'_>) -> Command,
 ) -> u8 {
-    supervise_with(program, data_dir, IN_USE_AFTER, command)
+    let shutdown = AtomicBool::new(false);
+    supervise_with_options(program, data_dir, IN_USE_AFTER, None, &shutdown, command)
 }
 
 /// The same, where the window that explains the crashes counts as in use after another time.
+#[cfg(all(test, unix))]
 fn supervise_with(
     program: Program,
     data_dir: &Path,
     in_use_after: Duration,
+    command: impl Fn(&WorkerStart<'_>) -> Command,
+) -> u8 {
+    let shutdown = AtomicBool::new(false);
+    supervise_with_options(program, data_dir, in_use_after, None, &shutdown, command)
+}
+
+/// Full supervisor loop with explicit `InstanceLock` ownership and shutdown-signal tracking.
+fn supervise_with_options(
+    program: Program,
+    data_dir: &Path,
+    in_use_after: Duration,
+    mut lock: Option<InstanceLock>,
+    shutdown: &AtomicBool,
     command: impl Fn(&WorkerStart<'_>) -> Command,
 ) -> u8 {
     let mut log = SupervisorLog::open(program, data_dir);
@@ -489,6 +559,8 @@ fn supervise_with(
         if current_token.is_some() || showing_after_crashes {
             cmd.env_remove(pylon_call_core::args::PASSWORD_VAR);
         }
+        #[cfg(target_os = "linux")]
+        sanitize_appimage_env(&mut cmd);
         #[cfg(target_os = "windows")]
         cmd.env(
             crate::parent::SUPERVISOR_PID_VAR,
@@ -520,7 +592,7 @@ fn supervise_with(
         });
 
         let mut monitor = HeartbeatMonitor::new(unbiased_now_ms(), wall_now_ms());
-        let end = watch_worker(program, &mut child, &mut monitor, &heartbeat);
+        let end = watch_worker(program, &mut child, &mut monitor, &heartbeat, shutdown);
         drop(lifeline);
         if let Some((pump, mut write)) = token_pump {
             // Everything the worker told is taken in before the next one starts.
@@ -530,6 +602,14 @@ fn supervise_with(
         let lived = unbiased_now_ms().saturating_sub(monitor.worker_started_unbiased_ms);
         let reason = match end {
             WorkerEnd::Finished(code) => break code,
+            WorkerEnd::Shutdown => {
+                log.line(&format!(
+                    "{} supervisor: shutdown signal received; skipping any pending update",
+                    program.name
+                ));
+                let _ = consume_pending_update(data_dir);
+                break 0;
+            }
             WorkerEnd::RestartNormal => {
                 log.line(&format!(
                     "{} supervisor: worker requested normal restart with video enabled",
@@ -540,6 +620,72 @@ fn supervise_with(
                 after_crashes = None;
                 showing_after_crashes = false;
                 continue;
+            }
+            WorkerEnd::ApplyUpdate => {
+                if shutdown.load(Ordering::Acquire) {
+                    log.line(&format!(
+                        "{} supervisor: shutdown in progress; skipping pending update",
+                        program.name
+                    ));
+                    let _ = consume_pending_update(data_dir);
+                    break 0;
+                }
+                match apply_pending_update(data_dir, &mut lock) {
+                    ApplyOutcome::NoPendingUpdate => {
+                        log.line(&format!(
+                            "{} supervisor: worker exited with update code {} but no pending-update.json was found",
+                            program.name, APPLY_UPDATE_EXIT_CODE
+                        ));
+                        break 0;
+                    }
+                    ApplyOutcome::DoneNoRestart => {
+                        log.line(&format!(
+                            "{} supervisor: update applied without restart; exiting",
+                            program.name
+                        ));
+                        break 0;
+                    }
+                    ApplyOutcome::ExecRestart {
+                        program: target_exe,
+                    } => {
+                        log.line(&format!(
+                            "{} supervisor: update applied; releasing lock and launching {}",
+                            program.name,
+                            target_exe.display()
+                        ));
+                        let _ = fs::remove_file(&state_file);
+                        heartbeat.remove();
+                        drop(lock.take());
+                        match exec_updated_program(&target_exe) {
+                            Ok(()) => break 0,
+                            Err(err) => {
+                                log.line(&format!(
+                                    "{} supervisor: failed to exec updated binary {}: {err}",
+                                    program.name,
+                                    target_exe.display()
+                                ));
+                                lock = InstanceLock::try_acquire(data_dir).ok();
+                                audio_only = false;
+                                banner = Some(format_update_failed_banner(&format!(
+                                    "Could not launch updated Pylon: {err}"
+                                )));
+                                after_crashes = None;
+                                showing_after_crashes = false;
+                                continue;
+                            }
+                        }
+                    }
+                    ApplyOutcome::RelaunchOldWithBanner { message } => {
+                        log.line(&format!(
+                            "{} supervisor: update did not complete ({message}); relaunching previous worker",
+                            program.name
+                        ));
+                        banner = Some(format_update_failed_banner(&message));
+                        after_crashes = None;
+                        showing_after_crashes = false;
+                        continue;
+                    }
+                }
             }
             WorkerEnd::Failed(reason) => reason,
         };
@@ -604,8 +750,13 @@ fn supervise_with(
 enum WorkerEnd {
     /// It ended by itself in a way that is no failure: the supervisor's own exit status.
     Finished(u8),
+    /// Session teardown / `SIGTERM` received by the supervisor: stop cleanly without applying
+    /// updates or restarting.
+    Shutdown,
     /// Worker asked for a fresh normal worker with video on (safe-mode "Turn video on").
     RestartNormal,
+    /// Worker wrote `pending-update.json` and exited with `APPLY_UPDATE_EXIT_CODE` (76).
+    ApplyUpdate,
     /// It died, or was killed as hung, for this reason.
     Failed(String),
 }
@@ -617,9 +768,14 @@ fn watch_worker(
     child: &mut Child,
     monitor: &mut HeartbeatMonitor,
     heartbeat: &HeartbeatFile,
+    shutdown: &AtomicBool,
 ) -> WorkerEnd {
     let mut said = false;
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            forward_shutdown_to_child(child);
+            return WorkerEnd::Shutdown;
+        }
         let status = child.try_wait();
         let verdict = monitor.check(
             unbiased_now_ms(),
@@ -627,14 +783,15 @@ fn watch_worker(
             HeartbeatSnapshot::read(&heartbeat.path),
         );
         match status {
-            Ok(Some(status)) if status.success() => return WorkerEnd::Finished(0),
-            // Exit code 2 = usage / unsupported platform (e.g. X11 refusal): do not loop.
-            Ok(Some(status)) if status.code() == Some(2) => return WorkerEnd::Finished(2),
-            // Exit code 75 = start a fresh normal worker with video on (safe-mode recovery).
-            Ok(Some(status)) if status.code() == Some(i32::from(RESTART_NORMAL_EXIT_CODE)) => {
-                return WorkerEnd::RestartNormal;
-            }
-            Ok(Some(status)) => return WorkerEnd::Failed(format!("worker exited with {status}")),
+            Ok(Some(status)) => match classify_exit_code(status.code()) {
+                ExitKind::Clean => return WorkerEnd::Finished(0),
+                ExitKind::Usage => return WorkerEnd::Finished(2),
+                ExitKind::RestartNormal => return WorkerEnd::RestartNormal,
+                ExitKind::ApplyUpdate => return WorkerEnd::ApplyUpdate,
+                ExitKind::Crash => {
+                    return WorkerEnd::Failed(format!("worker exited with {status}"));
+                }
+            },
             Ok(None) => {}
             Err(err) => return WorkerEnd::Failed(format!("wait error: {err}")),
         }
@@ -725,6 +882,128 @@ fn build_worker_args(
 /// Where the call that is on is noted when no path is given.
 pub fn active_call_path(program: Program, data_dir: &Path) -> PathBuf {
     data_dir.join(program.state_file)
+}
+
+#[cfg(any(target_os = "linux", test))]
+const APPIMAGE_SANITIZED_VARS: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "PATH",
+    "XDG_DATA_DIRS",
+    "GSETTINGS_SCHEMA_DIR",
+];
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EnvUpdate {
+    Unchanged,
+    Set(String),
+    Remove,
+}
+
+/// Strips colon-separated entries inside `appdir` (exact match or `<appdir>/...`) from a
+/// search-path variable injected by an AppImage launcher.
+///
+/// Returns `EnvUpdate::Remove` when stripping leaves no non-empty entries so the caller removes
+/// the variable rather than setting it to `""` (empty `LD_LIBRARY_PATH` or `PATH` adds `.` on
+/// Linux).
+#[cfg(any(target_os = "linux", test))]
+fn strip_appdir_entries(value: &str, appdir: &str) -> EnvUpdate {
+    let normalized = appdir.trim_end_matches('/');
+    if normalized.is_empty() {
+        return EnvUpdate::Unchanged;
+    }
+    let mut stripped_any = false;
+    let mut kept = Vec::new();
+    for entry in value.split(':') {
+        let under_appdir = entry == normalized
+            || entry
+                .strip_prefix(normalized)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if under_appdir {
+            stripped_any = true;
+        } else if !entry.is_empty() {
+            kept.push(entry);
+        }
+    }
+    if !stripped_any {
+        return EnvUpdate::Unchanged;
+    }
+    if kept.is_empty() {
+        EnvUpdate::Remove
+    } else {
+        EnvUpdate::Set(kept.join(":"))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_appimage_env_sanitization<F>(cmd: &mut Command, appdir: Option<&str>, lookup: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(appdir) = appdir.filter(|dir| !dir.trim_end_matches('/').is_empty()) else {
+        return;
+    };
+    for &var in APPIMAGE_SANITIZED_VARS {
+        let Some(value) = lookup(var) else {
+            continue;
+        };
+        match strip_appdir_entries(&value, appdir) {
+            EnvUpdate::Unchanged => {}
+            EnvUpdate::Set(cleaned) => {
+                cmd.env(var, cleaned);
+            }
+            EnvUpdate::Remove => {
+                cmd.env_remove(var);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sanitize_appimage_env(cmd: &mut Command) {
+    let appdir = std::env::var("APPDIR").ok();
+    apply_appimage_env_sanitization(cmd, appdir.as_deref(), |var| std::env::var(var).ok());
+}
+
+fn forward_shutdown_to_child(child: &mut Child) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `child.id()` is a live child process PID owned by this supervisor.
+        unsafe {
+            let _ = libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Replaces the current supervisor process with the updated executable using clean arguments and a
+/// sanitized environment (stripping stale AppImage paths so the new binary starts fresh).
+fn exec_updated_program(program: &Path) -> std::io::Result<()> {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "linux")]
+    {
+        sanitize_appimage_env(&mut cmd);
+        cmd.env_remove("APPIMAGE");
+        cmd.env_remove("APPDIR");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd.spawn()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1786,5 +2065,203 @@ mod tests {
             "worker must not be restarted after both processes stopped together; supervisor said: {:?}",
             said.trim()
         );
+    }
+
+    #[test]
+    fn appimage_env_strip_removes_variable_when_only_appdir_entries_remain() {
+        assert_eq!(
+            strip_appdir_entries("/tmp/.mount_Pylon/usr/lib", "/tmp/.mount_Pylon"),
+            EnvUpdate::Remove
+        );
+        assert_eq!(
+            strip_appdir_entries(
+                "/tmp/.mount_Pylon:/tmp/.mount_Pylon/usr/lib:",
+                "/tmp/.mount_Pylon/"
+            ),
+            EnvUpdate::Remove
+        );
+    }
+
+    #[test]
+    fn appimage_env_strip_keeps_non_appdir_entries_and_avoids_prefix_collision() {
+        assert_eq!(
+            strip_appdir_entries(
+                "/tmp/.mount_Pylon/usr/lib:/tmp/.mount_Pylon2/usr/lib:/usr/lib",
+                "/tmp/.mount_Pylon"
+            ),
+            EnvUpdate::Set("/tmp/.mount_Pylon2/usr/lib:/usr/lib".into())
+        );
+        assert_eq!(
+            strip_appdir_entries(
+                "/tmp/.mount_Pylon2/bin:/usr/local/bin:/usr/bin",
+                "/tmp/.mount_Pylon"
+            ),
+            EnvUpdate::Unchanged
+        );
+        assert_eq!(
+            strip_appdir_entries("/usr/share:/usr/local/share", ""),
+            EnvUpdate::Unchanged
+        );
+        assert_eq!(
+            strip_appdir_entries("/usr/share:/usr/local/share", "/"),
+            EnvUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn appimage_env_sanitization_applies_remove_set_and_unchanged_to_command() {
+        use std::ffi::OsStr;
+
+        let mut cmd = Command::new("pylon");
+        apply_appimage_env_sanitization(&mut cmd, Some("/tmp/.mount_Pylon/"), |var| match var {
+            "LD_LIBRARY_PATH" => Some("/tmp/.mount_Pylon/usr/lib:".into()),
+            "PATH" => Some("/tmp/.mount_Pylon/usr/bin:/usr/bin".into()),
+            "XDG_DATA_DIRS" => Some("/usr/local/share:/usr/share".into()),
+            "GSETTINGS_SCHEMA_DIR" => Some("/tmp/.mount_Pylon".into()),
+            _ => None,
+        });
+        let updates: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert_eq!(
+            updates,
+            vec![
+                (OsStr::new("GSETTINGS_SCHEMA_DIR"), None),
+                (OsStr::new("LD_LIBRARY_PATH"), None),
+                (OsStr::new("PATH"), Some(OsStr::new("/usr/bin"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn appimage_env_sanitization_leaves_command_untouched_when_appdir_unset_or_empty() {
+        for appdir in [None, Some(""), Some("/")] {
+            let mut cmd = Command::new("pylon");
+            apply_appimage_env_sanitization(&mut cmd, appdir, |_| {
+                Some("/tmp/.mount_Pylon/usr/lib".into())
+            });
+            assert_eq!(cmd.get_envs().count(), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_status_76_relaunch_passes_update_failed_banner_and_does_not_count_as_crash() {
+        let dir = TestDir::new("exit-76-banner");
+        // Write a corrupt pending-update.json so apply fails and supervisor relaunches with banner.
+        fs::write(
+            dir.0.join(crate::updater::PENDING_UPDATE_FILE),
+            b"{invalid-json",
+        )
+        .unwrap();
+
+        let observed = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let obs = Arc::clone(&observed);
+        let code = supervise(Program::CLIENT, &dir.0, |worker| {
+            let mut list = obs.lock().unwrap();
+            list.push(worker.banner.map(str::to_owned));
+            if list.len() == 1 {
+                sh(&format!("exit {APPLY_UPDATE_EXIT_CODE}"))
+            } else {
+                sh("exit 0")
+            }
+        });
+        assert_eq!(code, 0);
+        let banners = observed.lock().unwrap().clone();
+        assert_eq!(banners.len(), 2);
+        assert_eq!(banners[0], None);
+        let relaunch_banner = banners[1].as_deref().expect("expected update error banner");
+        assert!(
+            crate::updater::parse_update_failed_banner(relaunch_banner).is_some(),
+            "unexpected banner: {relaunch_banner}"
+        );
+        assert!(!dir.0.join(crate::updater::PENDING_UPDATE_FILE).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shutdown_flag_skips_pending_update_when_worker_exits_76() {
+        use sha2::{Digest, Sha256};
+
+        let dir = TestDir::new("exit-76-shutdown");
+        let up = crate::updater::updates_dir(&dir.0);
+        fs::create_dir_all(&up).unwrap();
+        let installer = up.join("pylon-0.2.1.AppImage");
+        let payload = b"updated-binary";
+        fs::write(&installer, payload).unwrap();
+        let target = dir.0.join("Pylon.AppImage");
+        fs::write(&target, b"original-binary").unwrap();
+
+        let pending = crate::updater::PendingUpdate {
+            version: "0.2.1".into(),
+            installer_path: installer,
+            expected_sha256: hex::encode(Sha256::digest(payload)),
+            expected_size: payload.len() as u64,
+            install_kind: crate::updater::PendingInstallKind::AppImage {
+                target_path: target.clone(),
+            },
+            restart: false,
+        };
+        crate::updater::write_pending_update(&dir.0, &pending).unwrap();
+
+        // Pre-set shutdown flag (as SIGTERM handler does during session logout).
+        let shutdown = AtomicBool::new(true);
+        let code = supervise_with_options(
+            Program::CLIENT,
+            &dir.0,
+            IN_USE_AFTER,
+            None,
+            &shutdown,
+            |_| sh(&format!("exit {APPLY_UPDATE_EXIT_CODE}")),
+        );
+        assert_eq!(code, 0);
+        // Target binary was NOT modified and pending-update.json was cleaned up.
+        assert_eq!(fs::read(&target).unwrap(), b"original-binary");
+        assert!(!dir.0.join(crate::updater::PENDING_UPDATE_FILE).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_status_76_with_install_on_quit_appimage_applies_and_exits_zero() {
+        use sha2::{Digest, Sha256};
+
+        let dir = TestDir::new("exit-76-install-on-quit");
+        let up = crate::updater::updates_dir(&dir.0);
+        fs::create_dir_all(&up).unwrap();
+        let installer = up.join("pylon-0.2.1.AppImage");
+        let payload = b"updated-appimage-on-quit";
+        fs::write(&installer, payload).unwrap();
+        let target = dir.0.join("Pylon.AppImage");
+        fs::write(&target, b"original-appimage").unwrap();
+
+        let pending = crate::updater::PendingUpdate {
+            version: "0.2.1".into(),
+            installer_path: installer,
+            expected_sha256: hex::encode(Sha256::digest(payload)),
+            expected_size: payload.len() as u64,
+            install_kind: crate::updater::PendingInstallKind::AppImage {
+                target_path: target.clone(),
+            },
+            restart: false,
+        };
+        crate::updater::write_pending_update(&dir.0, &pending).unwrap();
+
+        let lock = InstanceLock::try_acquire(&dir.0).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let starts = Arc::new(Mutex::new(0usize));
+        let starts_ref = Arc::clone(&starts);
+        let code = supervise_with_options(
+            Program::CLIENT,
+            &dir.0,
+            IN_USE_AFTER,
+            Some(lock),
+            &shutdown,
+            |_| {
+                *starts_ref.lock().unwrap() += 1;
+                sh(&format!("exit {APPLY_UPDATE_EXIT_CODE}"))
+            },
+        );
+        assert_eq!(code, 0);
+        assert_eq!(*starts.lock().unwrap(), 1);
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert!(!dir.0.join(crate::updater::PENDING_UPDATE_FILE).exists());
     }
 }

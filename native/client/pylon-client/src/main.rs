@@ -81,7 +81,7 @@ fn main() -> ExitCode {
 
     // Supervisor acquires the single-instance lock before loading GPUI or media libraries.
     if cli.role == ProcessRole::Supervisor {
-        let _lock = match InstanceLock::try_acquire(&data_dir) {
+        let lock = match InstanceLock::try_acquire(&data_dir) {
             Ok(lock) => lock,
             Err(InstanceError::AlreadyRunning) => {
                 // The window there comes forward, with the invite this start may have been given.
@@ -98,11 +98,22 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        return supervisor::run_supervisor(PROGRAM, &raw_args, Some(&data_dir));
+        if cli.migration_eligible() {
+            run_supervisor_file_import(&data_dir, cli.import_electron_from.as_deref());
+        }
+        return supervisor::run_supervisor_with_lock(
+            PROGRAM,
+            &raw_args,
+            Some(&data_dir),
+            Some(lock),
+        );
     }
 
     install_panic_hook(PROGRAM, data_dir.clone());
     init_logging(&data_dir);
+    for arg in &cli.ignored_args {
+        tracing::warn!(arg = %arg, "ignoring unknown argument");
+    }
     pylon_media::memory::return_large_blocks_to_the_system();
 
     if cli.already_running {
@@ -125,10 +136,51 @@ fn main() -> ExitCode {
     run_worker(cli, data_dir, pipe_token)
 }
 
-fn init_logging(data_dir: &Path) {
-    let filter = EnvFilter::try_from_env("PYLON_CLIENT_LOG")
+fn log_filter() -> EnvFilter {
+    EnvFilter::try_from_env("PYLON_CLIENT_LOG")
         .or_else(|_| EnvFilter::try_from_env("RUST_LOG"))
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
+/// Runs supervisor-side Electron file import under a scoped tracing subscriber so migration
+/// warnings are persisted to `<data_dir>/logs/client.log` and the file handle is released before
+/// spawning the worker process.
+fn run_supervisor_file_import(data_dir: &Path, override_electron_dir: Option<&Path>) {
+    let filter = log_filter();
+    let to_stderr = std::io::stderr().is_terminal();
+    let run = || {
+        if let Err(err) =
+            pylon_client_host::migration::run_file_import(data_dir, override_electron_dir)
+        {
+            tracing::warn!(%err, "Electron migration file import failed");
+            if !to_stderr {
+                eprintln!("{} migration: {err}", PROGRAM.name);
+            }
+        }
+    };
+    match RotatingLogWriter::open_client_log(data_dir, to_stderr) {
+        Ok(writer) => {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(writer)
+                .with_ansi(false)
+                .with_env_filter(filter)
+                .finish();
+            tracing::subscriber::with_default(subscriber, run);
+        }
+        Err(err) => {
+            eprintln!("{}: failed to open rotating log: {err}", PROGRAM.name);
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_ansi(to_stderr)
+                .with_env_filter(filter)
+                .finish();
+            tracing::subscriber::with_default(subscriber, run);
+        }
+    }
+}
+
+fn init_logging(data_dir: &Path) {
+    let filter = log_filter();
     let to_stderr = std::io::stderr().is_terminal();
     match RotatingLogWriter::open_client_log(data_dir, to_stderr) {
         Ok(writer) => {
@@ -193,6 +245,21 @@ fn run_already_running_window(stay: Option<Duration>) {
 }
 
 fn run_worker(cli: Cli, data_dir: std::path::PathBuf, pipe_token: Option<String>) -> ExitCode {
+    let is_dev_or_test = cli.fixture.is_some()
+        || cli.test_hooks
+        || cli.data_dir.is_some()
+        || cli.already_running
+        || cli.role == ProcessRole::Direct
+        || cli.import_electron_from.is_some();
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Err(err) = pylon_client_host::windows_install::register_url_protocol_if_installed(
+            &exe_path,
+            is_dev_or_test,
+        )
+    {
+        tracing::warn!(%err, "failed to register pylon:// URL protocol handler");
+    }
+
     let state_file = if cli.fixture.is_some() {
         None
     } else {
@@ -574,5 +641,38 @@ fn write_stats_payload_atomic(path: &Path, payload: &Value) {
         }
         let _ = fs::remove_file(&tmp);
         let _ = fs::write(path, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervisor_file_import_persists_migration_warnings_to_client_log() {
+        let root = std::env::temp_dir().join(format!(
+            "pylon-supervisor-mig-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("native");
+        let electron_dir = root.join("electron");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&electron_dir).unwrap();
+        fs::write(electron_dir.join("servers.json"), "{not-valid-json").unwrap();
+
+        run_supervisor_file_import(&data_dir, Some(&electron_dir));
+
+        let log_path = data_dir.join("logs").join("client.log");
+        let log_text = fs::read_to_string(&log_path).expect("client.log written by supervisor");
+        assert!(
+            log_text.contains("failed to read or decrypt Electron servers.json"),
+            "expected migration warning in client.log, got: {log_text}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

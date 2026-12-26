@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pylon
+Comment=Voice and video calls on Pylon
+Exec=pylon-client %u
+Icon=app.pylon.client
+StartupWMClass=app.pylon.client
+MimeType=x-scheme-handler/pylon;
+Terminal=false
+Categories=Network;AudioVideo;

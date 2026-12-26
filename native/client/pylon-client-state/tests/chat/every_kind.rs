@@ -33,9 +33,10 @@ use pylon_client_state::profile::{ClearAfter, ProfileDraft};
 use pylon_client_state::servers::ServerForm;
 use pylon_client_state::{
     Action, ActivityAction, ActivityEvent, ActivityPlayer, AdminAction, Changed as C, ChatAction,
-    DebugAction, DeskAction, FileAction, HostChange, KeySource, MeAction, OpenMenu, Outcome,
-    PollAction, ServerAction, SettingsTab, SharePickerTab, SidebarTab, StartHost, StoredFiles,
-    TabAction, VideoState, WindowHost,
+    DebugAction, DeskAction, FileAction, HostChange, InstallCapability, KeySource, MeAction,
+    MigrationAction, MigrationHost, OpenMenu, Outcome, PollAction, ServerAction, SettingsTab,
+    SharePickerTab, SidebarTab, StartHost, StoredFiles, TabAction, UpdateStatus, UpdaterAction,
+    UpdaterHost, VideoState, WindowHost,
 };
 
 use crate::access::{OWNER, holding};
@@ -70,11 +71,11 @@ kinds!(Action, action_kind, ACTIONS:
     SetStageControlFocused ToggleFullscreen ToggleTheatre PopOutStage DockStage FocusPopOut ZoomStream MoveZoom ToggleWindowFullscreen ToggleShare OpenSharePicker
     CloseSharePicker SelectSharePickerTab StartShare RetuneShare PauseShare StopShare ToggleCamera
     StartCamera PauseCamera StopCamera SetAudio SetVideo SetKeys SetSounds SetInterface SetChat
-    SetMotion SetAppearance SetPlayer SetGeneral SetNotifications SetShortcuts SetWindowBounds SetMicTest ToggleMicTest PreviewCue
+    SetMotion SetAppearance SetPlayer SetGeneral SetNotifications SetShortcuts SetWindowBounds SetLaunchOnStartup SetMicTest ToggleMicTest PreviewCue
     ToggleCallBarExpanded KeyPressed KeyReleased StartKeyCapture CancelKeyCapture KeyCaptured
     ClearKey RetryKey StartShortcutCapture ClearShortcut OpenMenu CloseMenu SetTooltip
     ConfirmDialog CancelDialog DismissNotice RetryVideo Escape Tabs Chat OpenDirect Files Me
-    Servers Desk Admin Activity Poll Debug);
+    Servers Desk Admin Activity Poll Debug Migration Updater);
 kinds!(TabAction, tab_kind, TABS:
     OpenChat OpenFiles OpenProfile OpenTraffic Open Activate FocusPane Pin Unpin Close CloseOthers
     CloseToRight ClosePane Reopen Move Split SetSplit Drag Shortcut Menu);
@@ -107,6 +108,10 @@ kinds!(ActivityAction, activity_kind, ACTIVITIES:
 kinds!(ActivityEvent, activity_event_kind, ACTIVITY_EVENTS:
     Catalogue Opened Joined EndFailed VideoAdded Session Audible Fullscreen);
 kinds!(DebugAction, debug_kind, DEBUG_ACTIONS: ShowOnTiles OpenConnectionInfo Filter);
+kinds!(MigrationAction, migration_kind, MIGRATION_ACTIONS:
+    DismissDeviceResetNotice DismissServersDecryptFailedNotice DeleteOldElectronData);
+kinds!(UpdaterAction, updater_kind, UPDATER_ACTIONS:
+    CheckForUpdates DownloadUpdate RestartAndInstall DismissLaunchPrompt OpenReleaseNotes DismissApplyErrorBanner);
 kinds!(ClientEvent, call_event_kind, CALL_EVENTS:
     Account Directory Call Video Speaking LocalSound LocalTalking Quality Encryption Rings Devices
     Settings Share Camera ShareSources SoundApps MicLevel TileStats DebugStats ChannelChanged Avatar Notice
@@ -122,7 +127,7 @@ kinds!(ChatEvent, chat_event_kind, CHAT_EVENTS:
     ChannelAdminChanged GroupChanged BanLifted PollDone PollChanged PollMine ActivitySupport
     ActivityRoomOpened ActivityRoomUpdated ActivityRoomClosed);
 kinds!(HostChange, host_kind, HOST_CHANGES:
-    Video NewLayer PictureSize Window Start Key Zone TwelveHour Notifications Idle AppVersion);
+    Video NewLayer PictureSize Window Start Migration Updater Key Zone TwelveHour Notifications Idle AppVersion LaunchOnStartup);
 
 /// What a case does, made on the desk it is done on.
 type Make<T> = Box<dyn Fn(&mut Desk) -> T>;
@@ -821,6 +826,7 @@ fn every_action_of_the_call_and_the_window() {
             })),
             answered,
         ),
+        case(at_general, Action::SetLaunchOnStartup(true), C::EMPTY),
         case(
             in_the_audio_settings,
             Action::SetMicTest(true),
@@ -907,7 +913,18 @@ fn every_action_of_the_call_and_the_window() {
     ];
     // Those that hold others have a table of their own.
     let nested = [
-        "Tabs", "Chat", "Files", "Me", "Servers", "Desk", "Admin", "Activity", "Poll", "Debug",
+        "Tabs",
+        "Chat",
+        "Files",
+        "Me",
+        "Servers",
+        "Desk",
+        "Admin",
+        "Activity",
+        "Poll",
+        "Debug",
+        "Migration",
+        "Updater",
     ];
     let all: Vec<&str> = ACTIONS
         .iter()
@@ -927,6 +944,104 @@ fn every_action_of_the_debug_views() {
     ];
     check(cases, DEBUG_ACTIONS, debug_kind, |desk, action| {
         desk.act(Action::Debug(action))
+    });
+}
+
+#[test]
+fn every_action_of_migration() {
+    let with_migration = || {
+        let mut desk = at_general();
+        desk.host(HostChange::Migration(MigrationHost {
+            device_reset_notice: true,
+            servers_decrypt_failed_notice: true,
+            can_delete_old_electron_data: true,
+            old_electron_data_path: Some(PathBuf::from("/tmp/old-pylon")),
+        }));
+        desk
+    };
+    let cases = vec![
+        case(
+            with_migration,
+            MigrationAction::DismissDeviceResetNotice,
+            C::SETTINGS | C::BANNER | C::SIGN_IN,
+        ),
+        case(
+            with_migration,
+            MigrationAction::DismissServersDecryptFailedNotice,
+            C::SETTINGS | C::BANNER | C::SIGN_IN,
+        ),
+        case(
+            with_migration,
+            MigrationAction::DeleteOldElectronData,
+            C::EMPTY,
+        ),
+    ];
+    check(cases, MIGRATION_ACTIONS, migration_kind, |desk, action| {
+        desk.act(Action::Migration(action))
+    });
+}
+
+#[test]
+fn every_action_of_updater() {
+    let with_available = || {
+        let mut desk = at_general();
+        desk.host(HostChange::Updater(UpdaterHost {
+            current_version: "0.2.0".into(),
+            install: InstallCapability::AutoInstall,
+            status: UpdateStatus::Available {
+                version: "0.2.1".into(),
+                size: Some(1024),
+                notes_url: "https://github.com/Phloxin/client/releases/tag/v0.2.1".into(),
+                can_install: true,
+                read_only_reason: None,
+            },
+            launch_prompt_visible: true,
+            apply_error_banner: Some("The update was cancelled.".into()),
+        }));
+        desk
+    };
+    let with_downloaded = || {
+        let mut desk = at_general();
+        desk.host(HostChange::Updater(UpdaterHost {
+            current_version: "0.2.0".into(),
+            install: InstallCapability::AutoInstall,
+            status: UpdateStatus::Downloaded {
+                version: "0.2.1".into(),
+                notes_url: "https://github.com/Phloxin/client/releases/tag/v0.2.1".into(),
+            },
+            launch_prompt_visible: true,
+            apply_error_banner: None,
+        }));
+        desk
+    };
+    let cases = vec![
+        case(at_general, UpdaterAction::CheckForUpdates, C::EMPTY),
+        case(
+            with_available,
+            UpdaterAction::DownloadUpdate,
+            C::OVERLAY | C::SETTINGS,
+        ),
+        case(
+            with_downloaded,
+            UpdaterAction::RestartAndInstall,
+            C::OVERLAY | C::SETTINGS,
+        ),
+        case(
+            with_available,
+            UpdaterAction::DismissLaunchPrompt {
+                dont_show_again: true,
+            },
+            C::OVERLAY | C::SETTINGS,
+        ),
+        case(with_available, UpdaterAction::OpenReleaseNotes, C::EMPTY),
+        case(
+            with_available,
+            UpdaterAction::DismissApplyErrorBanner,
+            C::BANNER | C::SETTINGS,
+        ),
+    ];
+    check(cases, UPDATER_ACTIONS, updater_kind, |desk, action| {
+        desk.act(Action::Updater(action))
     });
 }
 
@@ -2956,6 +3071,23 @@ fn every_change_of_the_host() {
             C::SIGN_IN | C::BANNER,
         ),
         case(
+            signed_out,
+            HostChange::Migration(MigrationHost {
+                device_reset_notice: true,
+                ..MigrationHost::default()
+            }),
+            C::SETTINGS | C::BANNER | C::SIGN_IN,
+        ),
+        case(
+            signed_out,
+            HostChange::Updater(UpdaterHost {
+                current_version: "0.2.0".into(),
+                launch_prompt_visible: true,
+                ..UpdaterHost::default()
+            }),
+            C::SETTINGS | C::OVERLAY | C::BANNER,
+        ),
+        case(
             at_general,
             HostChange::Key(KeyAction::Mute, KeyStatus::Refused),
             C::SETTINGS,
@@ -2983,6 +3115,11 @@ fn every_change_of_the_host() {
                 HostChange::AppVersion("0.1.10 (Linux)".into())
             },
             C::PROFILE,
+        ),
+        case(
+            at_general,
+            HostChange::LaunchOnStartup(Some(true)),
+            C::SETTINGS,
         ),
     ];
     check(cases, HOST_CHANGES, host_kind, |desk, change| {

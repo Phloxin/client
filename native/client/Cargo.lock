@@ -5690,7 +5690,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -5719,24 +5719,38 @@ dependencies = [
 name = "pylon-client-host"
 version = "0.1.0"
 dependencies = [
+ "aes 0.9.4",
+ "aes-gcm",
  "ashpd",
+ "base64 0.22.1",
+ "cbc",
+ "ed25519-dalek",
  "futures-lite",
  "gpui",
+ "hex",
  "libc",
+ "oo7",
+ "pbkdf2",
  "pylon-call-api",
  "pylon-call-core",
  "pylon-media",
  "pylon-video-layer",
  "raw-window-handle",
+ "reqwest",
+ "semver",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2 0.11.3",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "wayland-client",
  "wayland-protocols",
  "windows",
+ "windows-registry",
  "zbus 6.8.0",
+ "zeroize",
 ]
 
 [[package]]

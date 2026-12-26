@@ -65,6 +65,7 @@ use crate::{
         stage_mount::StageMount,
         stream_settings::StreamSettingsView,
         tile_menu::TileMenuView,
+        update_prompt::UpdatePromptView,
         viewers::ViewersView,
     },
     window_shell::{Follow, FollowsFullscreen},
@@ -145,6 +146,7 @@ struct Overlays {
     crop: Entity<CropDialogView>,
     incoming: Entity<IncomingCallView>,
     confirm: Entity<ConfirmDialogView>,
+    update_prompt: Entity<UpdatePromptView>,
     reconnecting: Entity<ReconnectingView>,
 }
 
@@ -184,6 +186,7 @@ impl Overlays {
             crop: cx.new(|cx| CropDialogView::new(view(), cx)),
             incoming: cx.new(|cx| IncomingCallView::new(app.clone(), cx)),
             confirm: cx.new(|cx| ConfirmDialogView::new(app.clone(), cx)),
+            update_prompt: cx.new(|cx| UpdatePromptView::new(app.clone(), cx)),
             reconnecting: cx.new(|cx| ReconnectingView::new(view(), cx)),
         }
     }
@@ -227,6 +230,7 @@ impl Overlays {
             self.crop.clone().into_any_element(),
             self.incoming.clone().into_any_element(),
             self.confirm.clone().into_any_element(),
+            self.update_prompt.clone().into_any_element(),
             self.reconnecting.clone().into_any_element(),
         ]);
         out
@@ -519,6 +523,7 @@ impl RootView {
             || m.admin.roles_popup.is_some()
             || m.admin.channel_dialog.is_some()
             || m.admin.reset_code.is_some()
+            || m.host.updater.launch_prompt_visible
     }
 
     /// Reconciles model-requested fullscreen transitions with the OS window and returns the

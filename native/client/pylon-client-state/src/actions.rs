@@ -11,8 +11,9 @@ use crate::chat::layout::{AppShortcut, GroupTab};
 use crate::chat_state::LandOn;
 use crate::profile::{JOIN_WATCH_WAIT, PendingWatch};
 use crate::{
-    Action, Changed, ClientModel, ConfirmAction, MoveTargetKind, OpenMenu, Page,
-    STAGE_CHROME_DURATION, SettingsTab, SharePickerState, SharePickerTab, call, keys, stream_view,
+    Action, Changed, ClientModel, ConfirmAction, MigrationAction, MoveTargetKind, OpenMenu, Page,
+    STAGE_CHROME_DURATION, SettingsTab, SharePickerState, SharePickerTab, UpdateStatus,
+    UpdaterAction, call, desktop::DesktopRequest, keys, stream_view,
 };
 
 impl ClientModel {
@@ -449,6 +450,91 @@ impl ClientModel {
             Action::Poll(action) => self.act_on_poll(action, now),
             Action::Activity(action) => self.act_on_activities(action),
             Action::Debug(action) => self.act_on_debug(action, now),
+            Action::Migration(action) => match action {
+                MigrationAction::DismissDeviceResetNotice => {
+                    if self.host.migration.device_reset_notice {
+                        self.host.migration.device_reset_notice = false;
+                        changed.insert(Changed::SETTINGS | Changed::BANNER | Changed::SIGN_IN);
+                        self.chat
+                            .request_desktop(DesktopRequest::DismissMigrationDeviceResetNotice);
+                    }
+                }
+                MigrationAction::DismissServersDecryptFailedNotice => {
+                    if self.host.migration.servers_decrypt_failed_notice {
+                        self.host.migration.servers_decrypt_failed_notice = false;
+                        changed.insert(Changed::SETTINGS | Changed::BANNER | Changed::SIGN_IN);
+                        self.chat.request_desktop(
+                            DesktopRequest::DismissMigrationServersDecryptFailedNotice,
+                        );
+                    }
+                }
+                MigrationAction::DeleteOldElectronData => {
+                    if self.host.migration.can_delete_old_electron_data {
+                        self.chat
+                            .request_desktop(DesktopRequest::DeleteOldElectronData);
+                    }
+                }
+            },
+            Action::Updater(action) => match action {
+                UpdaterAction::CheckForUpdates => {
+                    if !matches!(
+                        self.host.updater.status,
+                        UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+                    ) {
+                        self.chat.request_desktop(DesktopRequest::CheckForUpdates);
+                    }
+                }
+                UpdaterAction::DownloadUpdate => {
+                    if matches!(
+                        self.host.updater.status,
+                        UpdateStatus::Available {
+                            can_install: true,
+                            ..
+                        }
+                    ) {
+                        if self.host.updater.launch_prompt_visible {
+                            self.host.updater.launch_prompt_visible = false;
+                            changed.insert(Changed::OVERLAY | Changed::SETTINGS);
+                        }
+                        self.chat.request_desktop(DesktopRequest::DownloadUpdate);
+                    }
+                }
+                UpdaterAction::RestartAndInstall => {
+                    if matches!(self.host.updater.status, UpdateStatus::Downloaded { .. }) {
+                        if self.host.updater.launch_prompt_visible {
+                            self.host.updater.launch_prompt_visible = false;
+                            changed.insert(Changed::OVERLAY | Changed::SETTINGS);
+                        }
+                        self.chat
+                            .request_desktop(DesktopRequest::RestartAndInstallUpdate);
+                    }
+                }
+                UpdaterAction::DismissLaunchPrompt { dont_show_again } => {
+                    if self.host.updater.launch_prompt_visible {
+                        self.host.updater.launch_prompt_visible = false;
+                        changed.insert(Changed::OVERLAY | Changed::SETTINGS);
+                    }
+                    if dont_show_again && self.core.settings.general.check_updates_on_launch {
+                        let mut settings = (*self.core.settings).clone();
+                        settings.general.check_updates_on_launch = false;
+                        let general = settings.general.clone();
+                        self.core.settings = Arc::new(settings);
+                        commands.push(ClientCommand::SetGeneral(general));
+                        changed.insert(Changed::SETTINGS);
+                    }
+                }
+                UpdaterAction::OpenReleaseNotes => {
+                    if let Some(url) = self.host.updater.release_notes_url() {
+                        self.chat
+                            .request_desktop(DesktopRequest::OpenExternalUrl(url.to_owned()));
+                    }
+                }
+                UpdaterAction::DismissApplyErrorBanner => {
+                    if self.host.updater.apply_error_banner.take().is_some() {
+                        changed.insert(Changed::BANNER | Changed::SETTINGS);
+                    }
+                }
+            },
             Action::SetGeneral(mut general) => {
                 general.clamp();
                 commands.push(ClientCommand::SetGeneral(general));
@@ -463,6 +549,10 @@ impl ClientModel {
                 if self.core.settings.window_bounds != bounds {
                     commands.push(ClientCommand::SetWindowBounds(bounds));
                 }
+            }
+            Action::SetLaunchOnStartup(enabled) => {
+                self.chat
+                    .request_desktop(DesktopRequest::SetLaunchOnStartup(enabled));
             }
             Action::SetMicTest(on) => {
                 if self.ui.page == Page::Settings

@@ -51,6 +51,7 @@ pub mod stage_mount;
 pub mod stream_settings;
 pub mod tile;
 pub mod tile_menu;
+pub mod update_prompt;
 pub mod viewers;
 pub mod web_surface;
 

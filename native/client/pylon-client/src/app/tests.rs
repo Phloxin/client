@@ -3025,3 +3025,241 @@ fn control_pipe_parses_pop_out_and_dock_back_commands() {
     let focus: ControlCommand = serde_json::from_str(r#"{"cmd":"focus_pop_out"}"#).unwrap();
     assert_eq!(focus, ControlCommand::FocusPopOut);
 }
+
+#[gpui::test]
+fn migration_handoff_keeps_passwords_when_keyring_locked_and_converges_to_done_when_unlocked(
+    cx: &mut TestAppContext,
+) {
+    use pylon_client_host::{
+        keychain::credential_key,
+        migration::{
+            LoadOutcome, MigrationPhase, MigrationState, SERVERS_FILE,
+            servers::read_servers_linux_with_v11_lookup,
+        },
+    };
+    use pylon_client_state::{MigrationAction, StoredFiles};
+
+    let data_dir = Folder::new("migration-handoff-data");
+    let electron_dir = Folder::new("migration-handoff-electron");
+    let servers = serde_json::json!([
+        { "id": "srv-1", "nickname": "One", "host": "one.example", "username": "ada", "password": "pw-one" },
+        { "id": "srv-2", "nickname": "Two", "host": "two.example", "username": "bob", "password": "pw-two" }
+    ]);
+    std::fs::write(
+        electron_dir.0.join(SERVERS_FILE),
+        serde_json::json!({ "plain": servers.to_string() }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        data_dir.0.join("bookmarks.json"),
+        serde_json::json!({
+            "bookmarks": [
+                { "id": "srv-1", "nickname": "One", "host": "one.example", "username": "ada" },
+                { "id": "srv-2", "nickname": "Two", "host": "two.example", "username": "bob" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    MigrationState::files_done(
+        electron_dir.0.clone(),
+        vec!["srv-1".into(), "srv-2".into()],
+        true,
+        false,
+    )
+    .save(&data_dir.0)
+    .unwrap();
+
+    // Run 1: keyring is locked/absent (`keys.held = None`).
+    let run1 = Program::on("sign-in", cx);
+    run1.app.update(cx, |app, cx| {
+        app.data_dir = data_dir.0.clone();
+        let stored: StoredFiles = read_stored(&data_dir.0);
+        let outcome = app.model.load(stored, Instant::now());
+        app.finish_outcome(outcome, cx);
+        app.init_migration_handoff_with(
+            None,
+            |dir| read_servers_linux_with_v11_lookup(dir, || Ok(Vec::new())),
+            cx,
+        );
+    });
+    run1.keyring_answers(cx);
+    run1.keyring_answers(cx);
+
+    // Pending IDs stay in `migration.json` while cleanup remains unavailable.
+    let LoadOutcome::Loaded(after_locked) = MigrationState::load(&data_dir.0).unwrap() else {
+        panic!("expected Loaded migration state");
+    };
+    assert_eq!(after_locked.pending_ids(), &["srv-1", "srv-2"]);
+    assert!(run1.read(cx, |m| m.host.migration.device_reset_notice));
+    assert!(!run1.read(cx, |m| m.host.migration.can_delete_old_electron_data));
+
+    // Even with the keyring locked, migrated passwords stay usable for this session via `Kept::ThisRun`.
+    run1.act(Action::Servers(ServerAction::Connect("srv-1".into())), cx);
+    let sent = run1.calls.take();
+    assert!(sent.iter().any(|cmd| matches!(
+        cmd,
+        ClientCommand::SignIn { server, user, password }
+            if server == "one.example" && user == "ada" && password.expose() == "pw-one"
+    )));
+
+    // Run 2: keyring is unlocked (`keys.held = Some(...)`).
+    let run2 = Program::on("sign-in", cx);
+    run2.keys.borrow_mut().held = Some(HashMap::new());
+    run2.app.update(cx, |app, cx| {
+        app.data_dir = data_dir.0.clone();
+        let stored: StoredFiles = read_stored(&data_dir.0);
+        let outcome = app.model.load(stored, Instant::now());
+        app.finish_outcome(outcome, cx);
+        app.init_migration_handoff_with(
+            None,
+            |dir| read_servers_linux_with_v11_lookup(dir, || Ok(Vec::new())),
+            cx,
+        );
+    });
+    run2.keyring_answers(cx);
+    run2.keyring_answers(cx);
+
+    // Both passwords were persisted to the keyring and migration converged to `Done`.
+    {
+        let keys = run2.keys.borrow();
+        let held = keys.held.as_ref().unwrap();
+        assert_eq!(
+            held.get(&credential_key("srv-1")),
+            Some(&("ada".to_owned(), b"pw-one".to_vec()))
+        );
+        assert_eq!(
+            held.get(&credential_key("srv-2")),
+            Some(&("bob".to_owned(), b"pw-two".to_vec()))
+        );
+    }
+    let LoadOutcome::Loaded(after_unlocked) = MigrationState::load(&data_dir.0).unwrap() else {
+        panic!("expected Loaded migration state");
+    };
+    assert_eq!(after_unlocked.phase, MigrationPhase::Done);
+    assert!(run2.read(cx, |m| m.host.migration.can_delete_old_electron_data));
+    assert_eq!(
+        run2.read(cx, |m| m.host.migration.old_electron_data_path.clone()),
+        Some(electron_dir.0.clone())
+    );
+
+    // Dismiss notice and verify persistence.
+    run2.act(
+        Action::Migration(MigrationAction::DismissDeviceResetNotice),
+        cx,
+    );
+    assert!(!run2.read(cx, |m| m.host.migration.device_reset_notice));
+    let LoadOutcome::Loaded(dismissed) = MigrationState::load(&data_dir.0).unwrap() else {
+        panic!("expected Loaded migration state");
+    };
+    assert!(!dismissed.device_reset_notice);
+
+    // Delete old Electron data via model action -> removes folder and clears cleanup availability.
+    run2.act(
+        Action::Migration(MigrationAction::DeleteOldElectronData),
+        cx,
+    );
+    assert!(!electron_dir.0.exists());
+    assert!(!run2.read(cx, |m| m.host.migration.can_delete_old_electron_data));
+    assert_eq!(
+        run2.read(cx, |m| m.host.migration.old_electron_data_path.clone()),
+        None
+    );
+}
+
+#[gpui::test]
+fn manual_password_save_and_bookmark_delete_clear_pending_migration_ids(cx: &mut TestAppContext) {
+    use pylon_client_host::migration::{
+        LoadOutcome, MigrationPhase, MigrationState, SERVERS_FILE,
+        servers::read_servers_linux_with_v11_lookup,
+    };
+    use pylon_client_state::{
+        MigrationAction, StoredFiles, chat::desk::BookmarkForm, servers::ServerForm,
+    };
+
+    let data_dir = Folder::new("migration-manual-data");
+    let electron_dir = Folder::new("migration-manual-electron");
+    let servers = serde_json::json!([
+        { "id": "srv-edit", "nickname": "Edit", "host": "e.example", "username": "ada", "password": "old-pw" },
+        { "id": "srv-del", "nickname": "Del", "host": "d.example", "username": "bob", "password": "del-pw" }
+    ]);
+    std::fs::write(
+        electron_dir.0.join(SERVERS_FILE),
+        serde_json::json!({ "plain": servers.to_string() }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        data_dir.0.join("bookmarks.json"),
+        serde_json::json!({
+            "bookmarks": [
+                { "id": "srv-edit", "nickname": "Edit", "host": "e.example", "username": "ada" },
+                { "id": "srv-del", "nickname": "Del", "host": "d.example", "username": "bob" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    MigrationState::files_done(
+        electron_dir.0.clone(),
+        vec!["srv-edit".into(), "srv-del".into()],
+        false,
+        true,
+    )
+    .save(&data_dir.0)
+    .unwrap();
+
+    // Keyring stays locked so automatic migration does not clear either ID.
+    let prog = Program::on("sign-in", cx);
+    prog.app.update(cx, |app, cx| {
+        app.data_dir = data_dir.0.clone();
+        let stored: StoredFiles = read_stored(&data_dir.0);
+        let outcome = app.model.load(stored, Instant::now());
+        app.finish_outcome(outcome, cx);
+        app.init_migration_handoff_with(
+            None,
+            |dir| read_servers_linux_with_v11_lookup(dir, || Ok(Vec::new())),
+            cx,
+        );
+    });
+    prog.keyring_answers(cx);
+    prog.keyring_answers(cx);
+
+    assert!(prog.read(cx, |m| m.host.migration.servers_decrypt_failed_notice));
+    prog.act(
+        Action::Migration(MigrationAction::DismissServersDecryptFailedNotice),
+        cx,
+    );
+    assert!(!prog.read(cx, |m| m.host.migration.servers_decrypt_failed_notice));
+
+    // User manually saves a new password for `srv-edit` -> removes `srv-edit` from pending_ids.
+    prog.act(
+        Action::Servers(ServerAction::OpenDialog(ServerForm::Edit(
+            "srv-edit".into(),
+        ))),
+        cx,
+    );
+    prog.act(
+        Action::Servers(ServerAction::SaveEdit {
+            form: BookmarkForm {
+                nickname: "Edit".into(),
+                host: "e.example".into(),
+                username: "ada".into(),
+            },
+            password: Some(Secret::new("new-pw".into())),
+        }),
+        cx,
+    );
+    let LoadOutcome::Loaded(after_edit) = MigrationState::load(&data_dir.0).unwrap() else {
+        panic!("expected Loaded");
+    };
+    assert_eq!(after_edit.pending_ids(), &["srv-del"]);
+
+    // User deletes `srv-del` -> removes `srv-del` and transitions migration to `Done`.
+    prog.act(Action::Servers(ServerAction::Delete("srv-del".into())), cx);
+    let LoadOutcome::Loaded(after_delete) = MigrationState::load(&data_dir.0).unwrap() else {
+        panic!("expected Loaded");
+    };
+    assert_eq!(after_delete.phase, MigrationPhase::Done);
+    assert!(!after_delete.servers_decrypt_failed_notice);
+    assert!(prog.read(cx, |m| m.host.migration.can_delete_old_electron_data));
+}

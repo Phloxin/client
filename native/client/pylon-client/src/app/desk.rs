@@ -190,6 +190,26 @@ fn in_words(request: &DesktopRequest, has_token: bool) -> Value {
         DesktopRequest::ForgetPassword { bookmark } => {
             json!({ "request": "forget_password", "bookmark": bookmark })
         }
+        DesktopRequest::DismissMigrationDeviceResetNotice => {
+            json!({ "request": "dismiss_migration_device_reset_notice" })
+        }
+        DesktopRequest::DismissMigrationServersDecryptFailedNotice => {
+            json!({ "request": "dismiss_migration_servers_decrypt_failed_notice" })
+        }
+        DesktopRequest::DeleteOldElectronData => {
+            json!({ "request": "delete_old_electron_data" })
+        }
+        DesktopRequest::SetLaunchOnStartup(enabled) => {
+            json!({ "request": "set_launch_on_startup", "enabled": enabled })
+        }
+        DesktopRequest::CheckForUpdates => json!({ "request": "check_for_updates" }),
+        DesktopRequest::DownloadUpdate => json!({ "request": "download_update" }),
+        DesktopRequest::RestartAndInstallUpdate => {
+            json!({ "request": "restart_and_install_update" })
+        }
+        DesktopRequest::OpenExternalUrl(url) => {
+            json!({ "request": "open_external_url", "url": url })
+        }
     }
 }
 
@@ -304,6 +324,53 @@ impl ClientApp {
             }
             DesktopRequest::ForgetPassword { bookmark } => {
                 self.forget_password(bookmark, cx);
+                return None;
+            }
+            DesktopRequest::DismissMigrationDeviceResetNotice => {
+                self.persist_dismiss_device_reset_notice();
+                return None;
+            }
+            DesktopRequest::DismissMigrationServersDecryptFailedNotice => {
+                self.persist_dismiss_servers_decrypt_failed_notice();
+                return None;
+            }
+            DesktopRequest::DeleteOldElectronData => {
+                return self.handle_delete_old_electron_data_request(cx);
+            }
+            DesktopRequest::SetLaunchOnStartup(enabled) => {
+                if let Err(err) = pylon_client_host::windows_install::set_launch_on_startup(enabled)
+                {
+                    tracing::warn!(%err, enabled, "failed to update launch on startup setting");
+                    return Some(self.model.act(
+                        Action::Desk(DeskAction::Say(format!(
+                            "Could not update launch on startup: {err}"
+                        ))),
+                        Instant::now(),
+                    ));
+                }
+                return Some(self.model.host(
+                    HostChange::LaunchOnStartup(Some(
+                        pylon_client_host::windows_install::launch_on_startup_enabled(),
+                    )),
+                    Instant::now(),
+                ));
+            }
+            DesktopRequest::CheckForUpdates => {
+                self.request_manual_update_check(cx);
+                return None;
+            }
+            DesktopRequest::DownloadUpdate => {
+                self.request_update_download(cx);
+                return None;
+            }
+            DesktopRequest::RestartAndInstallUpdate => {
+                self.request_restart_and_install_update(cx);
+                return None;
+            }
+            DesktopRequest::OpenExternalUrl(url) => {
+                if self.desk.log.is_none() {
+                    self.open_link(&url, cx);
+                }
                 return None;
             }
             _ => {}

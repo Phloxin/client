@@ -13,7 +13,7 @@ Supervisor flags (default: --supervisor for `join`, --no-supervisor for `test-so
   --data-dir <path>       directory for logs/crash-last.log and active-call.json
 
 Join options:
-  --host <host:port>      backend host (default pylon.cnaplab.com:8443)
+  --host <host:port>      backend host (default 127.0.0.1:8443)
   --user <name>           account username (password read from PYLON_PASSWORD)
   --channel <id or name>  voice channel id or name
   --for <seconds>         leave and exit after N seconds

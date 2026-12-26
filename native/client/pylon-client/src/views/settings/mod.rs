@@ -508,12 +508,14 @@ pub(crate) fn warning_note(text: impl Into<SharedString>) -> gpui::Div {
         .gap(px(theme::SPACE_2))
         .child(
             div()
+                .flex_none()
                 .pt(px(1.0))
                 .child(Icon::AlertTriangle.render(px(14.0), theme::warning())),
         )
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .text_size(px(theme::TEXT_SM))
                 .text_color(theme::warning())
                 .child(text.into()),

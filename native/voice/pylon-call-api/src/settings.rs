@@ -538,6 +538,8 @@ pub struct GeneralSettings {
     pub auto_idle_minutes: u32,
     pub retain_window_bounds: bool,
     pub keep_system_awake: bool,
+    #[serde(default = "default_true")]
+    pub check_updates_on_launch: bool,
 }
 
 impl Default for GeneralSettings {
@@ -547,6 +549,7 @@ impl Default for GeneralSettings {
             auto_idle_minutes: 15,
             retain_window_bounds: true,
             keep_system_awake: false,
+            check_updates_on_launch: true,
         }
     }
 }
@@ -1084,7 +1087,8 @@ mod tests {
                 "auto_idle_enabled": true,
                 "auto_idle_minutes": 15,
                 "retain_window_bounds": true,
-                "keep_system_awake": false
+                "keep_system_awake": false,
+                "check_updates_on_launch": true
             })
         );
         assert_eq!(
@@ -1164,6 +1168,7 @@ mod tests {
                 auto_idle_minutes: 90,
                 retain_window_bounds: false,
                 keep_system_awake: true,
+                check_updates_on_launch: false,
             },
             notifications: NotificationSettings {
                 soundpack: SoundPack::TeamSpeakTts,
@@ -1422,5 +1427,21 @@ mod tests {
         assert_eq!(read.sound_state(DirectMessage), SoundState::On);
         assert_eq!(read.sound_state(Mention), SoundState::On);
         assert_eq!(read.os_row(DirectMessage), Some(false));
+    }
+
+    #[test]
+    fn general_settings_without_check_updates_on_launch_defaults_to_true() {
+        let general: GeneralSettings = serde_json::from_value(json!({
+            "auto_idle_enabled": false,
+            "auto_idle_minutes": 20,
+            "retain_window_bounds": false,
+            "keep_system_awake": true
+        }))
+        .unwrap();
+        assert!(general.check_updates_on_launch);
+        assert!(!general.auto_idle_enabled);
+        assert_eq!(general.auto_idle_minutes, 20);
+        assert!(!general.retain_window_bounds);
+        assert!(general.keep_system_awake);
     }
 }

@@ -352,3 +352,78 @@ fn nothing_of_the_chat_wakes_the_program_later_than_it_is_due() {
     });
     assert_eq!(out.wake_at, Some(desk.now + Duration::from_secs(3)));
 }
+
+#[test]
+fn migration_host_updates_and_actions_emit_expected_desktop_requests() {
+    use std::path::PathBuf;
+
+    use pylon_client_state::{MigrationAction, MigrationHost};
+
+    let mut desk = Desk::connected();
+    let initial = MigrationHost {
+        device_reset_notice: true,
+        servers_decrypt_failed_notice: true,
+        can_delete_old_electron_data: true,
+        old_electron_data_path: Some(PathBuf::from("/tmp/old-pylon")),
+    };
+    let out = desk.host(HostChange::Migration(initial.clone()));
+    assert!(out.changed.contains(Changed::SETTINGS | Changed::BANNER));
+    assert_eq!(desk.model.host.migration, initial);
+
+    // Repeating identical MigrationHost is a no-op.
+    assert!(desk.host(HostChange::Migration(initial)).changed.is_empty());
+
+    let out = desk.act(Action::Migration(MigrationAction::DismissDeviceResetNotice));
+    assert!(!desk.model.host.migration.device_reset_notice);
+    assert!(out.changed.contains(Changed::BANNER));
+    assert!(
+        out.desktop
+            .iter()
+            .any(|r| matches!(r, DesktopRequest::DismissMigrationDeviceResetNotice))
+    );
+
+    let out = desk.act(Action::Migration(
+        MigrationAction::DismissServersDecryptFailedNotice,
+    ));
+    assert!(!desk.model.host.migration.servers_decrypt_failed_notice);
+    assert!(out.desktop.iter().any(|r| matches!(
+        r,
+        DesktopRequest::DismissMigrationServersDecryptFailedNotice
+    )));
+
+    let out = desk.act(Action::Migration(MigrationAction::DeleteOldElectronData));
+    assert!(
+        out.desktop
+            .iter()
+            .any(|r| matches!(r, DesktopRequest::DeleteOldElectronData))
+    );
+
+    // Once cleanup is unavailable, DeleteOldElectronData emits no request.
+    desk.host(HostChange::Migration(MigrationHost::default()));
+    let out = desk.act(Action::Migration(MigrationAction::DeleteOldElectronData));
+    assert!(out.desktop.is_empty());
+}
+
+#[test]
+fn launch_on_startup_updates_settings_and_requests_desktop_write() {
+    let mut desk = Desk::connected();
+    assert_eq!(desk.model.host.launch_on_startup, None);
+
+    let out = desk.host(HostChange::LaunchOnStartup(Some(true)));
+    assert!(out.changed.contains(Changed::SETTINGS));
+    assert_eq!(desk.model.host.launch_on_startup, Some(true));
+    assert!(
+        desk.host(HostChange::LaunchOnStartup(Some(true)))
+            .changed
+            .is_empty()
+    );
+
+    let out = desk.act(Action::SetLaunchOnStartup(false));
+    assert!(
+        out.desktop
+            .iter()
+            .any(|r| matches!(r, DesktopRequest::SetLaunchOnStartup(false)))
+    );
+    // The model waits for the host to report the resulting registry state.
+    assert_eq!(desk.model.host.launch_on_startup, Some(true));
+}

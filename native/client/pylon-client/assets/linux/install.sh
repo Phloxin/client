@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_ID="app.pylon.client.native"
+APP_ID="app.pylon.client"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../../../.." && pwd)"
 DESKTOP_SRC="${SCRIPT_DIR}/${APP_ID}.desktop"
@@ -279,7 +279,7 @@ fi
 TMP_DESKTOP="$(mktemp "${APP_DIR}/.${APP_ID}.desktop.XXXXXX")"
 while IFS= read -r line; do
   if [[ "${line}" == Exec=* ]]; then
-    printf 'Exec=%s\n' "${EXEC_VALUE}"
+    printf 'Exec=%s %%u\n' "${EXEC_VALUE}"
   else
     printf '%s\n' "${line}"
   fi

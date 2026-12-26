@@ -26,9 +26,11 @@ mod settle;
 pub mod stream_view;
 pub mod text;
 mod unanswered;
+pub mod updater;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{BitOr, BitOrAssign};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,8 +48,8 @@ use activities::HostWindow;
 
 pub use access::PersonRights;
 pub use action::{
-    Action, ChannelError, KeySource, MissedCall, OpenMenu, Page, SettingsTab, SharePickerState,
-    SharePickerTab, SidebarTab, TimedNotice, UiState,
+    Action, ChannelError, KeySource, MigrationAction, MissedCall, OpenMenu, Page, SettingsTab,
+    SharePickerState, SharePickerTab, SidebarTab, TimedNotice, UiState,
 };
 pub use activities::{Activities, ActivityAction, ActivityEffect, ActivityEvent};
 pub use admin::{Admin, AdminAction};
@@ -73,6 +75,7 @@ pub use stream_view::{
 };
 pub use text::{Banner, BannerAction, BannerKind, DeviceKind};
 pub use unanswered::Sending;
+pub use updater::{InstallCapability, UpdateStatus, UpdaterAction, UpdaterHost};
 
 /// Duration that a floating notice stays visible before expiring.
 pub const NOTICE_DURATION: Duration = Duration::from_secs(6);
@@ -292,6 +295,8 @@ pub struct HostState {
     pub video: VideoHost,
     pub window: WindowHost,
     pub start: StartHost,
+    pub migration: MigrationHost,
+    pub updater: UpdaterHost,
     pub keys: BTreeMap<KeyAction, KeyStatus>,
     /// The system's time zone. UTC until the program says.
     pub zone: jiff::tz::TimeZone,
@@ -303,6 +308,8 @@ pub struct HostState {
     pub idle: Option<Duration>,
     /// The build we connect as, such as "0.1.9 (Linux)".
     pub app_version: Option<String>,
+    /// Whether Windows launches Pylon at sign-in (`None` on other platforms or before read).
+    pub launch_on_startup: Option<bool>,
 }
 
 impl Default for HostState {
@@ -311,12 +318,15 @@ impl Default for HostState {
             video: VideoHost::default(),
             window: WindowHost::default(),
             start: StartHost::default(),
+            migration: MigrationHost::default(),
+            updater: UpdaterHost::default(),
             keys: BTreeMap::new(),
             zone: jiff::tz::TimeZone::UTC,
             twelve_hour: false,
             notifications: false,
             idle: None,
             app_version: None,
+            launch_on_startup: None,
         }
     }
 }
@@ -365,6 +375,19 @@ pub struct StartHost {
     pub after_crashes: Option<String>,
 }
 
+/// Electron-to-native migration notices and cleanup availability reported by the host program.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrationHost {
+    /// Electron had a non-default audio input or output device selected; native uses system default.
+    pub device_reset_notice: bool,
+    /// Electron's `servers.json` could not be decrypted; the user needs to sign in again.
+    pub servers_decrypt_failed_notice: bool,
+    /// `true` only when migration reached `Done` and the recorded Electron profile still exists.
+    pub can_delete_old_electron_data: bool,
+    /// Path to the recorded Electron profile directory when cleanup is available.
+    pub old_electron_data_path: Option<PathBuf>,
+}
+
 /// Updates fed from the host program around the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostChange {
@@ -373,6 +396,8 @@ pub enum HostChange {
     PictureSize(TileKey, (u32, u32)),
     Window(WindowHost),
     Start(StartHost),
+    Migration(MigrationHost),
+    Updater(UpdaterHost),
     Key(KeyAction, KeyStatus),
     /// The system's time zone, when it is first read and whenever it has changed.
     Zone(jiff::tz::TimeZone),
@@ -384,6 +409,8 @@ pub enum HostChange {
     Idle(Option<Duration>),
     /// The build we connect as.
     AppVersion(String),
+    /// Whether Windows launches Pylon at sign-in.
+    LaunchOnStartup(Option<bool>),
 }
 
 /// Single source of truth for everything the call client window displays and every rule governing
@@ -720,6 +747,24 @@ impl ClientModel {
                 }
                 self.host.start = start;
                 changed.insert(Changed::BANNER);
+            }
+            HostChange::Migration(migration) => {
+                if self.host.migration != migration {
+                    self.host.migration = migration;
+                    changed.insert(Changed::SETTINGS | Changed::BANNER | Changed::SIGN_IN);
+                }
+            }
+            HostChange::Updater(updater) => {
+                if self.host.updater != updater {
+                    self.host.updater = updater;
+                    changed.insert(Changed::SETTINGS | Changed::OVERLAY | Changed::BANNER);
+                }
+            }
+            HostChange::LaunchOnStartup(enabled) => {
+                if self.host.launch_on_startup != enabled {
+                    self.host.launch_on_startup = enabled;
+                    changed.insert(Changed::SETTINGS);
+                }
             }
             HostChange::Key(action, status) => {
                 let prev = self.host.keys.get(&action);

@@ -57,6 +57,22 @@ pub enum DesktopRequest {
     ForgetPassword {
         bookmark: String,
     },
+    /// Persist dismissal of the one-time Electron audio-device reset notice to `migration.json`.
+    DismissMigrationDeviceResetNotice,
+    /// Persist dismissal of the one-time Electron `servers.json` decrypt failure notice.
+    DismissMigrationServersDecryptFailedNotice,
+    /// Delete the recorded old Electron data folder after migration reached `Done`.
+    DeleteOldElectronData,
+    /// Enable or disable launching Pylon on Windows sign-in.
+    SetLaunchOnStartup(bool),
+    /// Manually check for a native update.
+    CheckForUpdates,
+    /// Download the currently available native update package.
+    DownloadUpdate,
+    /// Write `pending-update.json` (`restart: true`) and exit cleanly for supervisor apply.
+    RestartAndInstallUpdate,
+    /// Open a verified external URL (such as release notes) in the system browser.
+    OpenExternalUrl(String),
 }
 
 impl DesktopRequest {
@@ -68,6 +84,14 @@ impl DesktopRequest {
                 | Self::ReadPassword { .. }
                 | Self::SavePassword { .. }
                 | Self::ForgetPassword { .. }
+                | Self::DismissMigrationDeviceResetNotice
+                | Self::DismissMigrationServersDecryptFailedNotice
+                | Self::DeleteOldElectronData
+                | Self::SetLaunchOnStartup(_)
+                | Self::CheckForUpdates
+                | Self::DownloadUpdate
+                | Self::RestartAndInstallUpdate
+                | Self::OpenExternalUrl(_)
         )
     }
 }
