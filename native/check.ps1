@@ -361,13 +361,13 @@ if (-not $vs -or -not (Test-Path (Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat
 }
 $cefToolsParts = @()
 if ($vs) {
-  $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-  if (Test-Path $vcvars) {
-    $cefToolsParts += "call `"$vcvars`" >nul"
-  }
   $ninjaDir = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
   if (Test-Path $ninjaDir) {
     $cefToolsParts += "set `"PATH=$ninjaDir;%PATH%`""
+  }
+  $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+  if (Test-Path $vcvars) {
+    $cefToolsParts += "call `"$vcvars`" >nul"
   }
 }
 $cefToolsParts += "set `"CEF_PATH=$CefDir`""

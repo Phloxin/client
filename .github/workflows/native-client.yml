@@ -385,7 +385,7 @@ jobs:
           $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
           $ninjaDir = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
           New-Item -ItemType Directory -Force 'C:\cef' | Out-Null
-          $cmd = "call `"$vcvars`" >nul && set `"PATH=$ninjaDir;%PATH%`" && set `"CEF_PATH=C:\cef`" && cd /d `"$env:GITHUB_WORKSPACE\native\web`" && cargo build --release --locked -p pylon-web-helper --lib"
+          $cmd = "set `"PATH=$ninjaDir;%PATH%`" && call `"$vcvars`" >nul && set `"CEF_PATH=C:\cef`" && cd /d `"$env:GITHUB_WORKSPACE\native\web`" && cargo build --release --locked -p pylon-web-helper --lib"
           cmd /c $cmd
           if ($LASTEXITCODE -ne 0) { throw "pylon-web-helper release build failed with exit code $LASTEXITCODE" }
 
