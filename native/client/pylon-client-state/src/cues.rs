@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use pylon_call_api::{AccountState, CallPhase, ChangedBy, ClientId, Cue, EventLink, IncomingRing};
+use pylon_call_api::{
+    AccountState, CallPhase, ChangedBy, ChannelId, ClientId, Cue, EventLink, IncomingRing,
+    VoiceChangeReason,
+};
 
 /// Grace period after joining, switching, or reconnecting during which stream start/stop cues stay
 /// silent so existing channel streams do not chime.
@@ -22,9 +25,38 @@ pub fn cue_for_channel_change(
         (ChangedBy::Recovery, _) => None,
         (ChangedBy::Us, Some(_)) => Some(Cue::ChannelSwitched),
         (ChangedBy::Us, None) => None,
-        (ChangedBy::Moderator, Some(_)) => Some(Cue::ChannelSwitched),
+        (ChangedBy::Moderator, Some(_)) => Some(Cue::YouWereMoved),
         (ChangedBy::Moderator, None) => Some(Cue::TakenOut),
     }
+}
+
+/// Cue for a peer's voice channel transition relative to `active_channel`.
+pub fn cue_for_peer_voice_transition(
+    active_channel: &ChannelId,
+    from: Option<&ChannelId>,
+    to: Option<&ChannelId>,
+    reason: Option<VoiceChangeReason>,
+) -> Option<Cue> {
+    if from == to {
+        return None;
+    }
+    if to == Some(active_channel) {
+        return Some(match reason {
+            Some(VoiceChangeReason::Moved) => Cue::SomeoneMovedIn,
+            _ => Cue::SomeoneJoined,
+        });
+    }
+    if from == Some(active_channel) {
+        return match reason {
+            Some(VoiceChangeReason::Moved) => Some(Cue::SomeoneMovedOut),
+            Some(VoiceChangeReason::KickedChannel) => Some(Cue::SomeoneKickedChannel),
+            Some(VoiceChangeReason::ConnectionLost) => Some(Cue::SomeoneConnectionLost),
+            // Server kicks and bans play their own dedicated cue from ClientKicked / ClientBanned.
+            Some(VoiceChangeReason::KickedServer | VoiceChangeReason::Banned) => None,
+            _ => Some(Cue::SomeoneLeft),
+        };
+    }
+    None
 }
 
 /// Cues for account state and event-socket link transitions.

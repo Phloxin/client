@@ -240,8 +240,82 @@ fn the_tiles_of_the_main_area_glide_when_the_strip_folds(cx: &mut TestAppContext
     w.act(Action::ToggleStripCollapsed);
     let places = w.places();
     assert_eq!(places[0], alone);
+    w.frame(60);
+    let returning = w.frame_of(MIA);
+    assert!(with_strip.bottom() < returning.bottom() && returning.bottom() < alone.bottom());
     w.settle();
     assert_eq!(w.places()[1..], places[1..]);
+}
+
+#[gpui::test]
+fn stopping_watch_glides_the_closed_stream_into_the_dock_and_expands_the_remaining_one(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| set_motion(MotionSwitches::ALL_ON, cx));
+    let mut model = connected();
+    join(&mut model, GENERAL);
+    watch(&mut model, &[MIA, ANA]);
+    let model = Rc::new(RefCell::new(model));
+    let (view, vcx) = cx.add_window_view(|_, cx| {
+        let (view, acting) = (cx.weak_entity(), Rc::clone(&model));
+        let on_action = Rc::new(move |action, cx: &mut App| {
+            let _ = acting.borrow_mut().act(action, std::time::Instant::now());
+            let _ = view.update(cx, |_, cx| cx.notify());
+        });
+        Stage {
+            model,
+            inner: StageInner::new(on_action, cx),
+            layer: Rc::default(),
+            away: false,
+        }
+    });
+    let mut w = Shown { view, cx: vcx };
+    w.resize(1200.0, 800.0);
+    w.settle();
+
+    let mia_grid = w.frame_of(MIA);
+    let ana_grid = w.frame_of(ANA);
+
+    // Stop watching ANA: MIA becomes the sole watched stream and ANA moves into the dock.
+    w.view.update(w.cx, |view, cx| {
+        let mut model = view.model.borrow_mut();
+        let mut videos = model.core.video.clone();
+        videos[1].watch = pylon_call_api::WatchState::No;
+        videos[1].sink = None;
+        let _ = model.event(
+            pylon_call_api::ClientEvent::Video(videos),
+            std::time::Instant::now(),
+        );
+        cx.notify();
+    });
+    w.cx.run_until_parked();
+
+    // Frame 1 starts from the prior grid positions, then glides smoothly to main + dock.
+    assert_eq!(w.frame_of(MIA), mia_grid);
+    assert_eq!(w.frame_of(ANA), ana_grid);
+    assert!(w.frame(30));
+    let mia_mid = w.frame_of(MIA);
+    let ana_mid = w.frame_of(ANA);
+    w.settle();
+    let mia_end = w.frame_of(MIA);
+    let ana_end = w.frame_of(ANA);
+
+    assert!(
+        mia_grid.size.width < mia_mid.size.width && mia_mid.size.width < mia_end.size.width,
+        "mia width: {mia_grid:?} -> {mia_mid:?} -> {mia_end:?}"
+    );
+    assert!(
+        ana_grid.size.width > ana_mid.size.width && ana_mid.size.width > ana_end.size.width,
+        "ana width: {ana_grid:?} -> {ana_mid:?} -> {ana_end:?}"
+    );
+    assert!(
+        ana_grid.top() < ana_mid.top() && ana_mid.top() < ana_end.top(),
+        "ana top: {ana_grid:?} -> {ana_mid:?} -> {ana_end:?}"
+    );
+    assert!(
+        ana_grid.left() > ana_mid.left() && ana_mid.left() > ana_end.left(),
+        "ana left: {ana_grid:?} -> {ana_mid:?} -> {ana_end:?}"
+    );
 }
 
 #[gpui::test]

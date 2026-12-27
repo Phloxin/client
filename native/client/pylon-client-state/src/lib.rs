@@ -644,6 +644,18 @@ impl ClientModel {
             ClientEvent::ChannelChanged { from, to, by } => {
                 self.on_channel_changed(from, to, by, now, &mut changed, &mut commands);
             }
+            ClientEvent::VoiceTransition {
+                client,
+                from,
+                to,
+                reason,
+            } => {
+                if let Some((channel, joined)) =
+                    self.on_voice_transition(client, from, to, reason, &mut commands)
+                {
+                    self.tell_joined(&[joined], &channel);
+                }
+            }
             ClientEvent::Avatar {
                 client,
                 source,

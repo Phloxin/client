@@ -351,3 +351,79 @@ fn a_previews_picture_from_elsewhere_is_saved_by_the_browser(cx: &mut TestAppCon
     click(cx, "image-viewer-download");
     assert_eq!(calls(cx), ["save_file 100 /files/1 1.png"]);
 }
+
+#[gpui::test]
+fn closing_a_chat_picture_fades_it_out_while_returning_focus_at_once(cx: &mut TestAppContext) {
+    use pylon_ui::motion::{MotionSwitches, set_motion};
+    cx.update(|cx| set_motion(MotionSwitches::ALL_ON, cx));
+    let (desk, room, cx) = gallery(cx);
+    have(whole(2), shown(400, 200), cx);
+    let frame = |later, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(later));
+        let asked = cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        asked > 0
+    };
+    frame(1000, cx);
+    frame(16, cx);
+    assert!(!frame(16, cx));
+    let full = place(cx, "image-viewer-picture").unwrap().size.width;
+
+    // Closing clears the model and returns focus immediately while the fade-out runs.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(viewed(&desk, cx), None);
+    assert!(has_keyboard(&room, cx));
+    assert!(shows(cx, "viewer"));
+    assert!(shows(cx, "image-viewer"));
+
+    // Mid-way through the picture's fade-out it shrinks, then vanishes before the scrim finishes.
+    assert!(frame(90, cx));
+    assert!(place(cx, "image-viewer-picture").unwrap().size.width < full);
+    assert!(frame(90, cx));
+    assert!(!shows(cx, "image-viewer-picture"));
+    assert!(shows(cx, "image-viewer"));
+
+    // Once the scrim finishes at 220 ms, the viewer is dropped and asks for no more frames.
+    assert!(frame(40, cx));
+    assert!(!shows(cx, "viewer"));
+    assert!(!frame(16, cx));
+}
+
+#[gpui::test]
+fn opening_another_picture_during_fade_out_replaces_the_leaving_viewer(cx: &mut TestAppContext) {
+    use pylon_ui::motion::{MotionSwitches, set_motion};
+    cx.update(|cx| set_motion(MotionSwitches::ALL_ON, cx));
+    let (desk, _, cx) = gallery(cx);
+    let frame = |later, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(later));
+        let asked = cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        asked > 0
+    };
+    frame(1000, cx);
+    frame(16, cx);
+
+    // Dismiss image 2, advance part-way through its fade-out, then open image 3.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(frame(100, cx));
+    assert!(shows(cx, "viewer"));
+
+    desk.files(
+        FileAction::OpenImage {
+            channel: id_of(GENERAL),
+            message: 13.into(),
+            file: 3.into(),
+        },
+        cx,
+    );
+    assert_eq!(viewed(&desk, cx).as_deref(), Some("3.png"));
+    assert!(shows(cx, "image-viewer"));
+
+    // Past the old viewer's 220 ms mark, the new viewer must still be open.
+    frame(300, cx);
+    frame(16, cx);
+    assert_eq!(viewed(&desk, cx).as_deref(), Some("3.png"));
+    assert!(shows(cx, "image-viewer"));
+}

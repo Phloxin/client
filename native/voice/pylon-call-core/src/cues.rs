@@ -18,7 +18,7 @@ const SAMPLE_RATE: u32 = 48_000;
 const FILE_RATE: u32 = SAMPLE_RATE / 2;
 
 /// Every cue, in the order the enum has them.
-const CUES: [Cue; 39] = [
+const CUES: [Cue; 43] = [
     Cue::ChannelSwitched,
     Cue::TakenOut,
     Cue::SomeoneJoined,
@@ -58,6 +58,10 @@ const CUES: [Cue; 39] = [
     Cue::ActivityCardSlide,
     Cue::ActivityCardShuffle,
     Cue::ActivityCardPlace,
+    Cue::YouWereMoved,
+    Cue::SomeoneMovedIn,
+    Cue::SomeoneMovedOut,
+    Cue::SomeoneConnectionLost,
 ];
 
 /// The clips are found by the cue's place in the enum.
@@ -122,6 +126,10 @@ fn built_in(pack: SoundPack, cue: Cue) -> &'static [u8] {
         Cue::ActivityCardSlide => clip!(pack, "activity_card_slide"),
         Cue::ActivityCardShuffle => clip!(pack, "activity_card_shuffle"),
         Cue::ActivityCardPlace => clip!(pack, "activity_card_place"),
+        Cue::YouWereMoved => clip!(pack, "you_were_moved"),
+        Cue::SomeoneMovedIn => clip!(pack, "someone_moved_in"),
+        Cue::SomeoneMovedOut => clip!(pack, "someone_moved_out"),
+        Cue::SomeoneConnectionLost => clip!(pack, "someone_connection_lost"),
     }
 }
 

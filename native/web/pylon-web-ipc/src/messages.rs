@@ -16,9 +16,9 @@ pub const MAX_MESSAGE: usize = 9 * 1024 * 1024;
 /// socket listens for it, and the helper answers for it itself.
 pub const SHELL_ORIGIN: &str = "https://shell.invalid";
 
-/// The most pixels a picture has: those of 1920 by 1080, whatever its shape. A larger view is drawn
+/// The most pixels a picture has: those of 3840 by 2160, whatever its shape. A larger view is drawn
 /// at a smaller scale.
-pub const MAX_PIXELS: u64 = 1920 * 1080;
+pub const MAX_PIXELS: u64 = 3840 * 2160;
 
 /// The most a side of a view may be, in CSS pixels.
 pub const MAX_SIDE: u32 = 16384;
@@ -369,10 +369,12 @@ mod tests {
 
     #[test]
     fn a_view_is_drawn_as_asked_up_to_the_most_pixels_and_smaller_above() {
-        let view = View::drawn(1280, 720, 1.5).unwrap();
-        assert_eq!((view.scale, view.picture()), (1.5, (1920, 1080)));
         let view = View::drawn(2560, 1440, 1.0).unwrap();
-        assert_eq!((view.width, view.height), (2560, 1440));
+        assert_eq!((view.scale, view.picture()), (1.0, (2560, 1440)));
+        let view = View::drawn(1920, 1080, 2.0).unwrap();
+        assert_eq!((view.scale, view.picture()), (2.0, (3840, 2160)));
+        let view = View::drawn(5120, 2880, 1.0).unwrap();
+        assert_eq!((view.width, view.height), (5120, 2880));
         assert!(view.pixels() <= MAX_PIXELS && view.pixels() > MAX_PIXELS * 99 / 100);
         let mut drawn = 0;
         for width in (1..5000).step_by(97) {

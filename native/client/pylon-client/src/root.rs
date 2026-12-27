@@ -1073,26 +1073,37 @@ fn gpui_key_to_key_name(raw: &str) -> Option<KeyName> {
         "insert" => "Insert".into(),
         "home" => "Home".into(),
         "end" => "End".into(),
-        "pageup" => "PageUp".into(),
-        "pagedown" => "PageDown".into(),
+        "pageup" | "prior" | "page_up" => "PageUp".into(),
+        "pagedown" | "next" | "page_down" => "PageDown".into(),
         "up" => "Up".into(),
         "down" => "Down".into(),
         "left" => "Left".into(),
         "right" => "Right".into(),
-        "capslock" => "CapsLock".into(),
-        "numlock" => "NumLock".into(),
-        "scrolllock" => "ScrollLock".into(),
-        "printscreen" => "PrintScreen".into(),
+        "add" | "kp_add" | "numadd" => "numadd".into(),
+        "subtract" | "kp_subtract" | "numsub" => "numsub".into(),
+        "multiply" | "kp_multiply" | "nummult" => "nummult".into(),
+        "divide" | "kp_divide" | "numdiv" => "numdiv".into(),
+        "decimal" | "kp_decimal" | "separator" | "kp_separator" | "numdec" => "numdec".into(),
+        "capslock" | "caps_lock" => "CapsLock".into(),
+        "numlock" | "num_lock" => "NumLock".into(),
+        "scrolllock" | "scroll_lock" => "ScrollLock".into(),
+        "printscreen" | "print" | "sys_req" => "PrintScreen".into(),
         "control" | "ctrl" => "Ctrl".into(),
         "alt" => "Alt".into(),
         "'" | "\"" => "\"".into(),
-        "volumeup" => "VolumeUp".into(),
-        "volumedown" => "VolumeDown".into(),
-        "volumemute" => "VolumeMute".into(),
-        "mediaplaypause" => "MediaPlayPause".into(),
-        "mediastop" => "MediaStop".into(),
-        "medianexttrack" => "MediaNextTrack".into(),
-        "mediaprevioustrack" => "MediaPreviousTrack".into(),
+        "volumeup" | "xf86audioraisevolume" => "VolumeUp".into(),
+        "volumedown" | "xf86audiolowervolume" => "VolumeDown".into(),
+        "volumemute" | "xf86audiomute" => "VolumeMute".into(),
+        "mediaplaypause" | "xf86audioplay" | "xf86audiopause" => "MediaPlayPause".into(),
+        "mediastop" | "xf86audiostop" => "MediaStop".into(),
+        "medianexttrack" | "xf86audionext" => "MediaNextTrack".into(),
+        "mediaprevioustrack" | "xf86audioprev" => "MediaPreviousTrack".into(),
+        k if k.starts_with("kp_") && k.len() == 4 && k.as_bytes()[3].is_ascii_digit() => {
+            format!("num{}", &k[3..]).into()
+        }
+        k if k.starts_with("num") && k.len() == 4 && k.as_bytes()[3].is_ascii_digit() => {
+            k.to_owned().into()
+        }
         k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphabetic() => k.to_ascii_uppercase().into(),
         k if k.len() > 1 && k.starts_with('f') && k[1..].bytes().all(|b| b.is_ascii_digit()) => {
             k.to_ascii_uppercase().into()
@@ -2264,5 +2275,84 @@ mod tests {
         });
         assert_eq!(step, Follow::Toggle);
         assert!(!app.read_with(cx, |a, _| a.model().wants_fullscreen()));
+    }
+
+    #[test]
+    fn gpui_key_to_key_name_maps_linux_xkb_numpad_lock_and_media_keys() {
+        for (raw, expected) in [
+            ("multiply", "nummult"),
+            ("subtract", "numsub"),
+            ("add", "numadd"),
+            ("divide", "numdiv"),
+            ("decimal", "numdec"),
+            ("kp_7", "num7"),
+            ("num7", "num7"),
+            ("caps_lock", "CapsLock"),
+            ("num_lock", "NumLock"),
+            ("scroll_lock", "ScrollLock"),
+            ("print", "PrintScreen"),
+            ("xf86audioraisevolume", "VolumeUp"),
+            ("xf86audiolowervolume", "VolumeDown"),
+            ("xf86audiomute", "VolumeMute"),
+            ("xf86audioplay", "MediaPlayPause"),
+            ("xf86audiostop", "MediaStop"),
+            ("xf86audionext", "MediaNextTrack"),
+            ("xf86audioprev", "MediaPreviousTrack"),
+        ] {
+            assert_eq!(
+                gpui_key_to_key_name(raw),
+                KeyName::parse(expected),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn linux_numpad_operator_keys_trigger_focused_mute_and_deafen(cx: &mut gpui::TestAppContext) {
+        let mut model = connected_in_call_model();
+        let mut settings = (*model.core.settings).clone();
+        settings.keys = KeySettings {
+            mute: KeyCombo::parse("nummult"),
+            deafen: KeyCombo::parse("numsub"),
+            talk: None,
+        };
+        let _ = model.event(ClientEvent::Settings(Arc::new(settings)), Instant::now());
+
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let _ = pylon_ui::init(cx);
+            let app = cx.new(|cx| ClientApp::new_for_test(model, cx));
+            RootView::new(app, Arc::new(Mutex::new(FrameStats::default())), window, cx)
+        });
+        let app = root.read_with(cx, |r, _| r.app().clone());
+        cx.update(|window, cx| {
+            let fh = root.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.run_until_parked();
+
+        // GPUI Linux emits "multiply" / "subtract" for KP_Multiply / KP_Subtract.
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "multiply".into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.model().core.call.muted));
+
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "subtract".into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.model().core.call.deafened));
     }
 }

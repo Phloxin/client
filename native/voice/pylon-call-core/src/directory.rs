@@ -9,13 +9,14 @@ use std::{
 
 use pylon_call_api::{
     ChannelInfo, ChannelKind, ClientInfo, Directory as ApiDirectory,
-    IncomingRing as ApiIncomingRing, Presence, Rings as ApiRings, StreamInfo, VoiceInfo,
+    IncomingRing as ApiIncomingRing, Presence, Rings as ApiRings, StreamInfo, VoiceChangeReason,
+    VoiceInfo,
 };
 use pylon_voice_signal::{
     Snowflake,
     events::{
         CallRingEnded, Channel, ChannelChat, ChannelType, PresenceStatus, Ready, ReadyRing,
-        ReadyStream, VoiceState, find_callable_channel,
+        ReadyStream, VoiceState, VoiceStateChangeReason, VoiceStateUpdate, find_callable_channel,
     },
 };
 use serde_json::Value;
@@ -31,12 +32,38 @@ pub type DirectorySink = Arc<dyn Fn(Arc<ApiDirectory>) + Send + Sync>;
 /// Callback invoked whenever the incoming or outgoing DM call rings change.
 pub type RingsSink = Arc<dyn Fn(ApiRings) + Send + Sync>;
 
+/// A client's voice channel change captured from a `VoiceStateUpdate` dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceTransition {
+    pub client: Snowflake,
+    pub from: Option<Snowflake>,
+    pub to: Option<Snowflake>,
+    pub reason: Option<VoiceChangeReason>,
+}
+
+/// Callback invoked whenever a `VoiceStateUpdate` changes a client's voice channel.
+pub type VoiceTransitionSink = Arc<dyn Fn(VoiceTransition) + Send + Sync>;
+
 /// Summary of what changed after applying a server event or local ring action to `Directory`.
 #[derive(Debug, Default)]
 pub struct DirectoryChanges {
     pub directory_changed: bool,
     pub rings_changed: bool,
     pub ring_notes: Vec<RingNotification>,
+    pub voice_transition: Option<VoiceTransition>,
+}
+
+fn map_voice_change_reason(reason: VoiceStateChangeReason) -> Option<VoiceChangeReason> {
+    match reason {
+        VoiceStateChangeReason::SelfAction => Some(VoiceChangeReason::SelfAction),
+        VoiceStateChangeReason::Moved => Some(VoiceChangeReason::Moved),
+        VoiceStateChangeReason::KickedChannel => Some(VoiceChangeReason::KickedChannel),
+        VoiceStateChangeReason::KickedServer => Some(VoiceChangeReason::KickedServer),
+        VoiceStateChangeReason::Banned => Some(VoiceChangeReason::Banned),
+        VoiceStateChangeReason::ConnectionLost => Some(VoiceChangeReason::ConnectionLost),
+        VoiceStateChangeReason::ChannelDeleted => Some(VoiceChangeReason::ChannelDeleted),
+        VoiceStateChangeReason::Unknown => None,
+    }
 }
 
 /// Authoritative server directory and DM ring tracker that outlives individual calls.
@@ -153,6 +180,7 @@ impl Directory {
             directory_changed: true,
             rings_changed,
             ring_notes,
+            voice_transition: None,
         }
     }
 
@@ -165,6 +193,26 @@ impl Directory {
         self_channel: Option<&Snowflake>,
     ) -> DirectoryChanges {
         let rings_before = self.build_rings();
+        let voice_transition = if event == "VoiceStateUpdate" {
+            serde_json::from_value::<VoiceStateUpdate>(data.clone())
+                .ok()
+                .and_then(|upd| {
+                    let from = self
+                        .snapshot
+                        .voice_states
+                        .get(&upd.state.client_id)
+                        .and_then(|vs| vs.channel_id.clone());
+                    let to = upd.state.channel_id;
+                    (from != to).then(|| VoiceTransition {
+                        client: upd.state.client_id,
+                        from,
+                        to,
+                        reason: upd.reason.and_then(map_voice_change_reason),
+                    })
+                })
+        } else {
+            None
+        };
         let mut directory_changed = self.snapshot.apply_dispatch_changed(event, data);
         let mut ring_notes = Vec::new();
         match event {
@@ -203,6 +251,7 @@ impl Directory {
             directory_changed,
             rings_changed,
             ring_notes,
+            voice_transition,
         }
     }
 
@@ -225,6 +274,7 @@ impl Directory {
             directory_changed: false,
             rings_changed,
             ring_notes,
+            voice_transition: None,
         }
     }
 
@@ -246,6 +296,7 @@ impl Directory {
             directory_changed: false,
             rings_changed,
             ring_notes,
+            voice_transition: None,
         }
     }
 
@@ -261,6 +312,7 @@ impl Directory {
             directory_changed: false,
             rings_changed,
             ring_notes,
+            voice_transition: None,
         }
     }
 
@@ -281,6 +333,7 @@ impl Directory {
             directory_changed: false,
             rings_changed,
             ring_notes,
+            voice_transition: None,
         }
     }
 
@@ -297,6 +350,7 @@ impl Directory {
             directory_changed: false,
             rings_changed,
             ring_notes,
+            voice_transition: None,
         }
     }
 

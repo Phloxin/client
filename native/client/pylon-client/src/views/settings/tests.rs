@@ -620,6 +620,94 @@ fn keys_tab_captures_clears_and_surfaces_warnings(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn keys_tab_captures_linux_numpad_operators_rejects_unparseable_and_tracks_capturing_key(
+    cx: &mut TestAppContext,
+) {
+    let (host, view, cx) = open_settings(true, cx);
+    host.update(cx, |h, cx| {
+        h.act(Action::SelectSettingsTab(SettingsTab::Keys), cx);
+    });
+    cx.run_until_parked();
+
+    let (mute_cap, deafen_cap) = view.read_with(cx, |v, cx| {
+        let k = v.keys_tab.read(cx);
+        (
+            k.capture_entity(KeyAction::Mute),
+            k.capture_entity(KeyAction::Deafen),
+        )
+    });
+
+    let press = |cx: &mut VisualTestContext, key: &str| {
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+    };
+
+    // Start capturing Mute -> model.ui.capturing_key tracks it.
+    cx.update(|window, cx| window.focus(&mute_cap.read(cx).focus_handle(cx), cx));
+    press(cx, "enter");
+    assert_eq!(
+        host.read_with(cx, |h, _| h.model.ui.capturing_key),
+        Some(KeyAction::Mute)
+    );
+
+    // An unparseable key is ignored instead of leaving stale unpersisted text in the field.
+    press(cx, "!");
+    assert!(mute_cap.read_with(cx, |c, _| c.is_capturing()));
+    assert_eq!(
+        mute_cap.read_with(cx, |c, _| c.combo().map(str::to_string)),
+        None
+    );
+    assert_eq!(
+        host.read_with(cx, |h, _| h.model.ui.capturing_key),
+        Some(KeyAction::Mute)
+    );
+
+    // Wayland/XKB KP_Multiply arrives from GPUI as "multiply" -> saved as nummult.
+    press(cx, "multiply");
+    assert_eq!(
+        host.read_with(cx, |h, _| h.model.core.settings.keys.mute.clone()),
+        KeyCombo::parse("nummult")
+    );
+    assert_eq!(host.read_with(cx, |h, _| h.model.ui.capturing_key), None);
+    assert_eq!(
+        mute_cap.read_with(cx, |c, _| c.combo().map(str::to_string)),
+        Some("nummult".to_string())
+    );
+
+    // Wayland/XKB KP_Subtract arrives from GPUI as "subtract" -> saved as numsub.
+    cx.update(|window, cx| window.focus(&deafen_cap.read(cx).focus_handle(cx), cx));
+    press(cx, "enter");
+    assert_eq!(
+        host.read_with(cx, |h, _| h.model.ui.capturing_key),
+        Some(KeyAction::Deafen)
+    );
+    press(cx, "subtract");
+    assert_eq!(
+        host.read_with(cx, |h, _| h.model.core.settings.keys.deafen.clone()),
+        KeyCombo::parse("numsub")
+    );
+    assert_eq!(host.read_with(cx, |h, _| h.model.ui.capturing_key), None);
+
+    // Cancelling with Escape clears model.ui.capturing_key too.
+    press(cx, "enter");
+    assert_eq!(
+        host.read_with(cx, |h, _| h.model.ui.capturing_key),
+        Some(KeyAction::Deafen)
+    );
+    press(cx, "escape");
+    assert_eq!(host.read_with(cx, |h, _| h.model.ui.capturing_key), None);
+    assert!(!deafen_cap.read_with(cx, |c, _| c.is_capturing()));
+}
+
+#[gpui::test]
 fn a_sound_volume_changed_elsewhere_after_a_drag_shows_on_the_page(cx: &mut TestAppContext) {
     let (host, view, cx) = open_settings(false, cx);
     cx.simulate_resize(size(px(900.0), px(4000.0)));

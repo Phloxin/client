@@ -754,16 +754,20 @@ fn apply_notification_settings(
 
 /// Maps an Electron `sounds.js` notification row ID to its native [`NotificationRow`].
 ///
-/// The 6 Electron-only rows without a native equivalent return `None` and are dropped silently.
+/// The 2 Electron-only rows without a native equivalent return `None` and are dropped silently.
 pub fn map_electron_notification_row(electron_id: &str) -> Option<NotificationRow> {
     use Cue::*;
     use NotificationRow::{DirectMessage, Mention, Sound};
 
     match electron_id {
         "channel_switched" => Some(Sound(ChannelSwitched)),
+        "you_were_moved" => Some(Sound(YouWereMoved)),
         "you_kicked_channel" => Some(Sound(TakenOut)),
         "neutral_switched_tocurrentchannel" => Some(Sound(SomeoneJoined)),
         "neutral_switched_awayfromcurrentchannel" => Some(Sound(SomeoneLeft)),
+        "neutral_moved_tocurrentchannel" => Some(Sound(SomeoneMovedIn)),
+        "neutral_moved_awayfromcurrentchannel" => Some(Sound(SomeoneMovedOut)),
+        "neutral_connection_connectionlost_currentchannel" => Some(Sound(SomeoneConnectionLost)),
         "mic_muted" => Some(Sound(MicMuted)),
         "mic_activated" => Some(Sound(MicUnmuted)),
         "sound_muted" => Some(Sound(SoundMuted)),

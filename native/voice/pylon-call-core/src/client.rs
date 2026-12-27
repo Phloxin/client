@@ -1108,6 +1108,15 @@ impl ClientState {
         link.set_rings_sink(Some(Arc::new(move |rings| {
             events_rings(ClientEvent::Rings(rings));
         })));
+        let events_voice = Arc::clone(&self.events);
+        link.set_voice_transition_sink(Some(Arc::new(move |transition| {
+            events_voice(ClientEvent::VoiceTransition {
+                client: transition.client,
+                from: transition.from,
+                to: transition.to,
+                reason: transition.reason,
+            });
+        })));
         let link_state_tx = self.link_state_tx.clone();
         link.set_link_state_sink(Some(Arc::new(move |state| {
             let _ = link_state_tx.send((epoch, state));
@@ -2603,10 +2612,10 @@ impl ClientState {
         };
 
         if joined_once && !matches!(post_call, PostCall::Shutdown(_)) {
-            let by = if user_left || matches!(call_end, CallEnd::Left | CallEnd::SignedOut) {
-                ChangedBy::Us
-            } else {
+            let by = if matches!(call_end, CallEnd::TakenOut) {
                 ChangedBy::Moderator
+            } else {
+                ChangedBy::Us
             };
             self.emit(ClientEvent::ChannelChanged {
                 from: Some(active_channel.clone()),

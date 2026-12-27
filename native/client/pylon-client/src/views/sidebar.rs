@@ -1166,18 +1166,33 @@ impl SidebarView {
         let mut elements = Vec::new();
         let mut last_section: Option<PeopleSection> = None;
         let nobody_else = people.is_empty();
+        let (mut online_count, mut offline_count) = (0usize, 0usize);
+        for person in &people {
+            match person.section {
+                PeopleSection::Online => online_count += 1,
+                PeopleSection::Offline => offline_count += 1,
+                _ => {}
+            }
+        }
 
         for (idx, person) in people.into_iter().enumerate() {
             if last_section != Some(person.section) {
                 last_section = Some(person.section);
-                let header = match person.section {
-                    PeopleSection::InCall => "In a call",
-                    PeopleSection::Groups => "Groups",
-                    PeopleSection::Online => "Online",
-                    PeopleSection::Offline => "Offline",
+                let (header, count) = match person.section {
+                    PeopleSection::InCall => ("In a call", None),
+                    PeopleSection::Groups => ("Groups", None),
+                    PeopleSection::Online => {
+                        ("Online", Some(("people-online-count", online_count)))
+                    }
+                    PeopleSection::Offline => {
+                        ("Offline", Some(("people-offline-count", offline_count)))
+                    }
                 };
                 elements.push(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::SPACE_1))
                         .px(px(theme::SPACE_2))
                         .pt(px(if idx == 0 { 2.0 } else { 10.0 }))
                         .pb(px(4.0))
@@ -1185,6 +1200,16 @@ impl SidebarView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_3())
                         .child(header)
+                        .when_some(count, |el, (selector, n)| {
+                            el.child(
+                                div()
+                                    .debug_selector(move || selector.to_string())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_features(theme::tabular_nums())
+                                    .text_color(theme::text_muted())
+                                    .child(n.to_string()),
+                            )
+                        })
                         .into_any_element(),
                 );
             }

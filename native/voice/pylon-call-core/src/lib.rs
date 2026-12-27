@@ -69,7 +69,7 @@ pub use client::{
     run_client_with_lifecycle, run_client_with_video_device,
     run_client_with_video_device_and_program,
 };
-pub use directory::{Directory, DirectoryChanges, DirectorySink, RingsSink};
+pub use directory::{Directory, DirectoryChanges, DirectorySink, RingsSink, VoiceTransition, VoiceTransitionSink};
 pub use event_bus::{BusConfig, BusEvent, BusSnapshot, EventBus, EventBusSender};
 pub use pylon_call_api::{
     CallEnd, CallPhase, CallQuality, ChangedBy, Cue, DeviceEntry, Listing, Notice, RemoteVideo,

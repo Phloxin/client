@@ -323,7 +323,7 @@ fn which(system: &dyn System, device: &CameraDevice) -> Result<Option<String>, S
             let first = cameras.into_iter().next();
             first
                 .map(|camera| Some(camera.id))
-                .ok_or_else(|| "there is no camera".into())
+                .ok_or_else(|| "No Camera Detected.".into())
         }
     }
 }

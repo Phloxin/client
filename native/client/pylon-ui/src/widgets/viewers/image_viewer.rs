@@ -7,8 +7,9 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase,
     FocusHandle, Focusable, FontWeight, Instant, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Role, ScrollEvent, SharedString,
-    Size, Stateful, Task, Window, canvas, div, img, point, prelude::*, px, rgba, size, white,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, Role, ScrollEvent,
+    SharedString, Size, Stateful, Task, Window, canvas, div, img, point, prelude::*, px, rgba,
+    size, white,
 };
 
 use super::attachment::PictureState;
@@ -16,7 +17,7 @@ use super::controls::{is_click, keep_tab_inside};
 use super::geometry::{ZoomPan, fit, wheel_factor};
 use crate::emoji_text::emoji_text;
 use crate::icons::Icon;
-use crate::motion::{DARK_GROUND, Moves, Pace, SPRING_SOFT, appears, motion_switches, moves};
+use crate::motion::{Curve, DARK_GROUND, Moves, Pace, motion_switches, moves};
 use crate::theme;
 use crate::widgets::tooltip::PylonTooltipExt;
 
@@ -27,6 +28,12 @@ const SLIDE: Duration = Duration::from_millis(140);
 const SLIDE_DISTANCE: f32 = 24.0;
 /// Wheel travel of one line, so that a notch of three lines zooms as far as it does in a browser.
 const WHEEL_LINE: f32 = 100.0 / 3.0;
+/// The picture's share of its fitted size when it begins opening and when it finishes closing.
+const OPEN_SCALE: f32 = 0.96;
+const EXIT_SCALE: f32 = 0.95;
+/// The scrim dissolves a little slower than the picture, so the picture is gone before the ground.
+const SCRIM_EXIT: Pace = Pace::Curve(Duration::from_millis(220), Curve(0.4, 0.0, 0.2, 1.0));
+const PICTURE_EXIT: Pace = Pace::Curve(Duration::from_millis(180), Curve(0.4, 0.0, 1.0, 1.0));
 
 const SCRIM: u32 = 0x000000e0;
 const PLATE: u32 = 0x00000080;
@@ -134,6 +141,7 @@ pub enum ImageViewerEvent {
 }
 
 type Handler = Rc<dyn Fn(&ImageViewerEvent, &mut Window, &mut App)>;
+type OnDone = Box<dyn FnOnce(&mut App)>;
 
 /// A press of the left button that is still down.
 #[derive(Clone, Copy)]
@@ -152,8 +160,18 @@ struct Stops {
     next: FocusHandle,
 }
 
+/// The state held while the viewer fades out after being dismissed.
+struct Closing {
+    since: Instant,
+    scrim_from: f32,
+    picture_scale_from: f32,
+    picture_opacity_from: f32,
+    on_done: Option<OnDone>,
+}
+
 /// The body of an overlay that fills the window. The owner makes one to open it, draws it above
-/// everything else, and drops it on [`ImageViewerEvent::Close`].
+/// everything else, and on [`ImageViewerEvent::Close`] either drops it or calls
+/// [`ImageViewer::fade_out`] to let it dissolve before dropping it.
 pub struct ImageViewer {
     item: ImageItem,
     on_event: Option<Handler>,
@@ -176,6 +194,8 @@ pub struct ImageViewer {
     arrivals: usize,
     /// When it was drawn first.
     opened: Option<Instant>,
+    /// Set once [`Self::fade_out`] begins dismissing the viewer.
+    closing: Option<Closing>,
 }
 
 impl ImageViewer {
@@ -207,6 +227,7 @@ impl ImageViewer {
             slide: None,
             arrivals: 0,
             opened: None,
+            closing: None,
         };
         viewer.wait_for_picture(cx);
         viewer
@@ -262,10 +283,51 @@ impl ImageViewer {
 
     /// Gives the keyboard focus back and tells the owner to take the viewer away.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing.is_some() {
+            return;
+        }
         if let Some(focus) = self.return_focus.clone() {
             window.focus(&focus, cx);
         }
         self.emit(ImageViewerEvent::Close, window, cx);
+    }
+
+    /// Dissolves the viewer out while letting clicks and keys pass straight through to what lies
+    /// under it, then calls `on_done` once the fade has finished. Returns `false` when motion is
+    /// off or nothing visible was drawn yet, so the owner drops the viewer at once.
+    pub fn fade_out(
+        &mut self,
+        on_done: impl FnOnce(&mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(closing) = &self.closing {
+            return closing.on_done.is_some();
+        }
+        if !moves(Moves::Overlays, cx) {
+            return false;
+        }
+        let Some(opened) = self.opened else {
+            return false;
+        };
+        let now = cx.background_executor().now();
+        let elapsed = now.saturating_duration_since(opened);
+        let (at, _) = DARK_GROUND.opacity.at(elapsed);
+        if at <= 0.0 {
+            return false;
+        }
+        let opacity = at.clamp(0.0, 1.0);
+        self.press = None;
+        self.loader = None;
+        self.slide = None;
+        self.closing = Some(Closing {
+            since: now,
+            scrim_from: opacity,
+            picture_scale_from: OPEN_SCALE + (1.0 - OPEN_SCALE) * at,
+            picture_opacity_from: opacity,
+            on_done: Some(Box::new(on_done)),
+        });
+        cx.notify();
+        true
     }
 
     fn emit(&self, event: ImageViewerEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -447,33 +509,95 @@ impl ImageViewer {
         }
     }
 
-    /// The share of its size the picture has while the viewer opens, and its opacity.
-    fn opening(&mut self, window: &Window, cx: &App) -> (f32, f32) {
-        const FROM: f32 = 0.96;
+    /// Scrim opacity, picture scale, and picture opacity for this frame. `None` once a fade-out
+    /// has finished and nothing more should be drawn.
+    fn frame_motion(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<(f32, f32, f32)> {
         let now = cx.background_executor().now();
+        if let Some(closing) = &mut self.closing {
+            if !moves(Moves::Overlays, cx) {
+                if let Some(on_done) = closing.on_done.take() {
+                    window.defer(cx, move |_, cx| on_done(cx));
+                }
+                return None;
+            }
+            let elapsed = now.saturating_duration_since(closing.since);
+            let (scrim_gone, scrim_moving) = SCRIM_EXIT.at(elapsed);
+            let (pic_gone, pic_moving) = PICTURE_EXIT.at(elapsed);
+            if !scrim_moving && !pic_moving {
+                if let Some(on_done) = closing.on_done.take() {
+                    window.defer(cx, move |_, cx| on_done(cx));
+                }
+                return None;
+            }
+            window.request_animation_frame();
+            let scrim = (closing.scrim_from * (1.0 - scrim_gone)).clamp(0.0, 1.0);
+            let picture_scale =
+                closing.picture_scale_from + (EXIT_SCALE - closing.picture_scale_from) * pic_gone;
+            let picture_opacity = (closing.picture_opacity_from * (1.0 - pic_gone)).clamp(0.0, 1.0);
+            return Some((scrim, picture_scale, picture_opacity));
+        }
+
         let opened = *self.opened.get_or_insert(now);
         if !moves(Moves::Overlays, cx) {
-            return (1.0, 1.0);
+            return Some((1.0, 1.0, 1.0));
         }
-        let (at, moving) = Pace::Spring(SPRING_SOFT).at(now.saturating_duration_since(opened));
+        let elapsed = now.saturating_duration_since(opened);
+        // Share the 180 ms ease-out curve with the scrim: a spring's long tail crawls through the
+        // last pixel after the scrim has settled, producing a visible 1px snap on integer bounds.
+        let (at, moving) = DARK_GROUND.opacity.at(elapsed);
         if moving {
             window.request_animation_frame();
         }
-        (FROM + (1.0 - FROM) * at, at.clamp(0.0, 1.0))
+        let opacity = at.clamp(0.0, 1.0);
+        Some((opacity, OPEN_SCALE + (1.0 - OPEN_SCALE) * at, opacity))
     }
 
-    fn render_picture(&mut self, window: &Window, cx: &App) -> Option<AnyElement> {
-        let (share, opacity) = self.opening(window, cx);
+    fn render_picture(
+        &self,
+        share: f32,
+        opacity: f32,
+        closing: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        if closing && opacity <= 0.0 {
+            return None;
+        }
         // Told by the program, or by the switches where there are any.
-        let slides = self.motion && (motion_switches(cx).is_none() || moves(Moves::Overlays, cx));
+        let slides = !closing
+            && self.motion
+            && (motion_switches(cx).is_none() || moves(Moves::Overlays, cx));
         let (stage, fitted) = self.layout(window);
         let whole = self.view.picture(stage.center(), fitted?);
         let image = self.image_for(f32::from(whole.size.width), window)?;
-        let beside = whole.center() - stage.center();
-        let picture = Bounds::centered_at(
-            stage.center() + beside.map(|by| by * share),
-            whole.size.map(|side| side * share),
-        );
+        let picture = if (share - 1.0).abs() < f32::EPSILON {
+            whole
+        } else if self.view.is_at_rest() {
+            // Inset the rest box by whole device pixels on opposite edges together so GPUI's
+            // layout/paint pixel snapping never shifts the picture's center by 1px mid-scale.
+            let scale = window.scale_factor();
+            let snap = |v: Pixels| (f32::from(window.pixel_snap(v)) * scale).round();
+            let (left, top) = (snap(whole.left()), snap(whole.top()));
+            let (right, bottom) = (snap(whole.right()), snap(whole.bottom()));
+            let max_dx = (((right - left) - 1.0) * 0.5).floor().max(0.0);
+            let max_dy = (((bottom - top) - 1.0) * 0.5).floor().max(0.0);
+            let dx = ((right - left) * (1.0 - share) * 0.5)
+                .round()
+                .clamp(0.0, max_dx);
+            let dy = ((bottom - top) * (1.0 - share) * 0.5)
+                .round()
+                .clamp(0.0, max_dy);
+            Bounds::from_corners(
+                point(px((left + dx) / scale), px((top + dy) / scale)),
+                point(px((right - dx) / scale), px((bottom - dy) / scale)),
+            )
+        } else {
+            let beside = whole.center() - stage.center();
+            Bounds::centered_at(
+                stage.center() + beside.map(|by| by * share),
+                whole.size.map(|side| side * share),
+            )
+        };
         let place = picture.origin - stage.origin;
         let element = div()
             .debug_selector(|| "image-viewer-picture".into())
@@ -483,7 +607,14 @@ impl ImageViewer {
             .w(picture.size.width)
             .h(picture.size.height)
             .when(opacity < 1.0, |el| el.opacity(opacity))
-            .child(img(image).id("picture").size_full());
+            // `picture` already carries the exact aspect ratio of `item.size`; `Fill` avoids a
+            // sub-pixel shift when an integer-rounded preview/fitted copy swaps in.
+            .child(
+                img(image)
+                    .id("picture")
+                    .size_full()
+                    .object_fit(ObjectFit::Fill),
+            );
         Some(match self.slide.filter(|_| slides) {
             Some((way, arrival)) => element
                 .with_animation(
@@ -537,13 +668,13 @@ impl ImageViewer {
         )
     }
 
-    fn render_caption(&self) -> impl IntoElement + use<> {
+    fn render_caption(&self, closing: bool) -> impl IntoElement + use<> {
         div()
             .absolute()
             .top(px(16.0))
             .left(px(16.0))
             .max_w(gpui::relative(0.5))
-            .occlude()
+            .when(!closing, |el| el.occlude())
             .flex()
             .flex_col()
             .px(px(12.0))
@@ -569,36 +700,65 @@ impl ImageViewer {
             }))
     }
 
-    fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_controls(&self, closing: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let stops = &self.stops;
         let moved = !self.view.is_at_rest();
-        let download =
-            plate_button("download", Icon::Download, "Download", &stops.download).map(|button| {
-                if self.downloading {
-                    disabled(button)
+        let download = plate_button(
+            "download",
+            Icon::Download,
+            "Download",
+            (!closing).then_some(&stops.download),
+        )
+        .map(|button| {
+            if self.downloading {
+                if closing {
+                    button.opacity(0.4)
                 } else {
-                    lit(button).on_click(cx.listener(|viewer, _, window, cx| {
-                        viewer.emit(ImageViewerEvent::Download, window, cx);
-                    }))
+                    disabled(button)
                 }
-            });
-        let reset = plate_button("reset", Icon::ZoomReset, "Reset zoom", &stops.reset)
-            .pylon_tooltip("Reset zoom")
-            .map(|button| {
-                if moved {
+            } else if closing {
+                button
+            } else {
+                lit(button).on_click(cx.listener(|viewer, _, window, cx| {
+                    viewer.emit(ImageViewerEvent::Download, window, cx);
+                }))
+            }
+        });
+        let reset = plate_button(
+            "reset",
+            Icon::ZoomReset,
+            "Reset zoom",
+            (!closing).then_some(&stops.reset),
+        )
+        .when(!closing, |button| button.pylon_tooltip("Reset zoom"))
+        .map(|button| {
+            if moved {
+                if closing {
+                    button
+                } else {
                     lit(button)
                         .on_click(cx.listener(|viewer, _, window, cx| viewer.reset(window, cx)))
-                } else {
-                    disabled(button)
                 }
-            });
-        let close = lit(plate_button("close", Icon::X, "Close", &stops.close))
-            .on_click(cx.listener(|viewer, _, window, cx| viewer.close(window, cx)));
+            } else if closing {
+                button.opacity(0.4)
+            } else {
+                disabled(button)
+            }
+        });
+        let close = plate_button(
+            "close",
+            Icon::X,
+            "Close",
+            (!closing).then_some(&stops.close),
+        )
+        .when(!closing, |button| {
+            lit(button).on_click(cx.listener(|viewer, _, window, cx| viewer.close(window, cx)))
+        });
         div()
             .absolute()
             .top(px(16.0))
             .right(px(16.0))
-            .occlude()
+            .when(!closing, |el| el.occlude())
             .flex()
             .gap(px(8.0))
             .child(download)
@@ -606,7 +766,12 @@ impl ImageViewer {
             .child(close)
     }
 
-    fn render_arrow(&self, to: GalleryMove, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_arrow(
+        &self,
+        to: GalleryMove,
+        closing: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let back = to == GalleryMove::Previous;
         let (id, icon, label, focus, possible) = if back {
             let focus = &self.stops.previous;
@@ -638,25 +803,26 @@ impl ImageViewer {
             .items_center()
             .child(
                 // It keeps the focus at an end of the set, so that it is there on the way back.
-                plate_button(id, icon, label, focus)
+                plate_button(id, icon, label, (!closing).then_some(focus))
                     .size(px(44.0))
                     .rounded_full()
-                    .occlude()
-                    .pylon_tooltip(label)
+                    .when(!closing, |button| button.occlude().pylon_tooltip(label))
                     .map(|button| {
                         if possible {
-                            lit(button)
+                            if closing { button } else { lit(button) }
                         } else {
                             button.opacity(0.3)
                         }
                     })
-                    .on_click(
-                        cx.listener(move |viewer, _, window, cx| viewer.step(to, window, cx)),
-                    ),
+                    .when(!closing, |button| {
+                        button.on_click(
+                            cx.listener(move |viewer, _, window, cx| viewer.step(to, window, cx)),
+                        )
+                    }),
             )
     }
 
-    fn render_counter(&self) -> Option<impl IntoElement + use<>> {
+    fn render_counter(&self, closing: bool) -> Option<impl IntoElement + use<>> {
         let (place, count) = self.item.position.filter(|_| self.item.gallery)?;
         Some(
             div()
@@ -669,7 +835,7 @@ impl ImageViewer {
                 .child(
                     div()
                         .debug_selector(|| "image-viewer-counter".into())
-                        .occlude()
+                        .when(!closing, |el| el.occlude())
                         .px(px(12.0))
                         .py(px(4.0))
                         .rounded_full()
@@ -737,7 +903,7 @@ fn plate_button(
     id: &'static str,
     icon: Icon,
     label: &'static str,
-    focus: &FocusHandle,
+    focus: Option<&FocusHandle>,
 ) -> Stateful<gpui::Div> {
     let side = if matches!(icon, Icon::ChevronLeft | Icon::ChevronRight) {
         22.0
@@ -749,7 +915,6 @@ fn plate_button(
         .debug_selector(|| format!("image-viewer-{id}"))
         .role(Role::Button)
         .aria_label(label)
-        .track_focus(focus)
         .size(px(36.0))
         .rounded(px(theme::RADIUS_MD))
         .flex()
@@ -758,7 +923,10 @@ fn plate_button(
         .bg(rgba(PLATE))
         .border_2()
         .border_color(gpui::transparent_black())
-        .focus_visible(|style| style.bg(rgba(PLATE_LIT)).border_color(theme::focus_ring()))
+        .when_some(focus, |el, focus| {
+            el.track_focus(focus)
+                .focus_visible(|style| style.bg(rgba(PLATE_LIT)).border_color(theme::focus_ring()))
+        })
         .child(icon.render(px(side), white()))
 }
 
@@ -801,6 +969,11 @@ impl Focusable for ImageViewer {
 
 impl Render for ImageViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some((scrim_opacity, picture_scale, picture_opacity)) = self.frame_motion(window, cx)
+        else {
+            return div().into_any_element();
+        };
+        let closing = self.closing.is_some();
         // The window may have become smaller since the picture was moved.
         if let (_, Some(fitted)) = self.layout(window) {
             self.view = self.view.within_reach(fitted);
@@ -812,22 +985,25 @@ impl Render for ImageViewer {
             (true, false) => CursorStyle::OpenHand,
             (false, _) => CursorStyle::Arrow,
         };
-        let picture = self.render_picture(window, cx);
-        let viewer = div()
+        let picture = self.render_picture(picture_scale, picture_opacity, closing, window, cx);
+        div()
             .id("image-viewer")
             .debug_selector(|| "image-viewer".into())
             .role(Role::Dialog)
             .aria_label(self.item.name.clone())
-            .track_focus(&self.focus)
             .absolute()
             .inset_0()
             .size_full()
-            .occlude()
             .bg(rgba(SCRIM))
-            .cursor(cursor)
-            .capture_key_down(cx.listener(Self::on_key))
-            .on_scroll(cx.listener(Self::on_wheel))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
+            .when(scrim_opacity < 1.0, |el| el.opacity(scrim_opacity))
+            .when(!closing, |el| {
+                el.track_focus(&self.focus)
+                    .occlude()
+                    .cursor(cursor)
+                    .capture_key_down(cx.listener(Self::on_key))
+                    .on_scroll(cx.listener(Self::on_wheel))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
+            })
             .child(
                 div()
                     .absolute()
@@ -839,14 +1015,14 @@ impl Render for ImageViewer {
                     .children(picture),
             )
             .children(self.render_status())
-            .child(self.render_caption())
-            .child(self.render_controls(cx))
+            .child(self.render_caption(closing))
+            .child(self.render_controls(closing, cx))
             .when(self.item.gallery, |el| {
-                el.child(self.render_arrow(GalleryMove::Previous, cx))
-                    .child(self.render_arrow(GalleryMove::Next, cx))
-                    .children(self.render_counter())
+                el.child(self.render_arrow(GalleryMove::Previous, closing, cx))
+                    .child(self.render_arrow(GalleryMove::Next, closing, cx))
+                    .children(self.render_counter(closing))
             })
-            .child(self.render_tracker(cx));
-        appears(viewer, "ground-appears", DARK_GROUND, Moves::Overlays)
+            .when(!closing, |el| el.child(self.render_tracker(cx)))
+            .into_any_element()
     }
 }

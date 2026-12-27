@@ -84,10 +84,18 @@ pub(super) fn pointer_moved<V: HasChrome>(view: &mut V, cx: &mut Context<V>) {
 
 /// The box the controls are in, in the top right corner.
 pub(super) fn pill() -> Div {
+    pill_box().top(px(8.0)).right(px(8.0))
+}
+
+/// The box the controls are in, in the bottom right corner (used for YouTube players so they do
+/// not overlap YouTube's top-right overlay icons).
+pub(super) fn pill_bottom_right() -> Div {
+    pill_box().bottom(px(8.0)).right(px(8.0))
+}
+
+fn pill_box() -> Div {
     div()
         .absolute()
-        .top(px(8.0))
-        .right(px(8.0))
         .p(px(3.0))
         .flex()
         .items_center()

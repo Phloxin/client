@@ -174,4 +174,12 @@ pub enum Cue {
     ActivityCardShuffle,
     /// One is played onto the pile.
     ActivityCardPlace,
+    /// A moderator moved us to another channel.
+    YouWereMoved,
+    /// A moderator moved somebody into our channel.
+    SomeoneMovedIn,
+    /// A moderator moved somebody out of our channel.
+    SomeoneMovedOut,
+    /// Somebody in our channel lost connection.
+    SomeoneConnectionLost,
 }

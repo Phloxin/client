@@ -725,7 +725,7 @@ fn a_camera_that_does_not_open_is_told_of_with_the_reason() {
     type Fails = fn(&str, &Tell) -> Result<(), String>;
     let (lists, opens): (Lists, Fails) = (|| Ok(vec!["a"]), |_, _| Ok(()));
     let cases: [(Lists, Fails, &str); 5] = [
-        (|| Ok(vec![]), opens, "there is no camera"),
+        (|| Ok(vec![]), opens, "No Camera Detected."),
         (|| Err("no service".into()), opens, "no service"),
         (lists, |_, _| Err("in use".into()), "in use"),
         (

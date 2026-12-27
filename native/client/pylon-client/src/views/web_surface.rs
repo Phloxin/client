@@ -808,7 +808,33 @@ impl Render for WebSurfaceView {
                     Some(Arc::clone(&frame.image))
                 });
                 if let Some(image) = image {
-                    let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+                    let scale = window.scale_factor().max(1.0);
+                    let img_px = image.size(0);
+                    let img_w = i32::from(img_px.width) as f32 / scale;
+                    let img_h = i32::from(img_px.height) as f32 / scale;
+                    // Snap to exact physical texels when the frame matches the current view size
+                    // so GPUI does not bilinearly blur text across a subpixel fractional edge.
+                    let paint_bounds = if (img_w - f32::from(bounds.size.width)).abs() <= 1.0
+                        && (img_h - f32::from(bounds.size.height)).abs() <= 1.0
+                    {
+                        Bounds::new(
+                            gpui::point(
+                                px((f32::from(bounds.origin.x) * scale).round() / scale),
+                                px((f32::from(bounds.origin.y) * scale).round() / scale),
+                            ),
+                            gpui::size(px(img_w), px(img_h)),
+                        )
+                    } else {
+                        bounds
+                    };
+                    let _ = window.paint_image(
+                        paint_bounds,
+                        paint_bounds,
+                        Corners::default(),
+                        image,
+                        0,
+                        false,
+                    );
                 }
             },
         )

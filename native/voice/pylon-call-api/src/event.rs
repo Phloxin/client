@@ -44,6 +44,13 @@ pub enum ClientEvent {
         to: Option<ChannelId>,
         by: ChangedBy,
     },
+    /// A client's voice channel membership changed, with the server's transition reason when known.
+    VoiceTransition {
+        client: ClientId,
+        from: Option<ChannelId>,
+        to: Option<ChannelId>,
+        reason: Option<VoiceChangeReason>,
+    },
     /// Result of fetching a client's avatar image (`None` when the fetch failed or was empty).
     Avatar {
         client: ClientId,
@@ -209,6 +216,18 @@ pub enum ChangedBy {
     Us,
     Moderator,
     Recovery,
+}
+
+/// Why a client's voice channel membership changed, as reported by `VoiceStateUpdate.reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceChangeReason {
+    SelfAction,
+    Moved,
+    KickedChannel,
+    KickedServer,
+    Banned,
+    ConnectionLost,
+    ChannelDeleted,
 }
 
 /// One picture in the call. It keeps its key through codec changes and reconnects.

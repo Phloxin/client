@@ -1577,7 +1577,13 @@ fn prefs_translates_all_electron_keys_across_versions_and_preserves_defaults() {
         s.notifications.sounds.get(&NotificationRow::Mention),
         Some(&SoundState::Pinned)
     );
-    assert_eq!(s.notifications.sounds.len(), 4);
+    assert_eq!(
+        s.notifications
+            .sounds
+            .get(&NotificationRow::Sound(Cue::YouWereMoved)),
+        Some(&SoundState::Off)
+    );
+    assert_eq!(s.notifications.sounds.len(), 5);
 
     assert_eq!(
         s.notifications
@@ -1731,6 +1737,19 @@ fn prefs_maps_all_legacy_themes_all_notification_rows_and_settings_version_gate(
             "neutral_banned_server_currentchannel",
             NotificationRow::Sound(Cue::SomeoneBanned),
         ),
+        ("you_were_moved", NotificationRow::Sound(Cue::YouWereMoved)),
+        (
+            "neutral_moved_tocurrentchannel",
+            NotificationRow::Sound(Cue::SomeoneMovedIn),
+        ),
+        (
+            "neutral_moved_awayfromcurrentchannel",
+            NotificationRow::Sound(Cue::SomeoneMovedOut),
+        ),
+        (
+            "neutral_connection_connectionlost_currentchannel",
+            NotificationRow::Sound(Cue::SomeoneConnectionLost),
+        ),
         ("dm_received", NotificationRow::DirectMessage),
         ("mentioned", NotificationRow::Mention),
     ];
@@ -1741,14 +1760,7 @@ fn prefs_maps_all_legacy_themes_all_notification_rows_and_settings_version_gate(
             "{electron_id}"
         );
     }
-    for dropped in [
-        "neutral_connection_connectionlost_currentchannel",
-        "neutral_moved_tocurrentchannel",
-        "neutral_moved_awayfromcurrentchannel",
-        "you_were_moved",
-        "servergroup_assigned",
-        "servergroup_revoked",
-    ] {
+    for dropped in ["servergroup_assigned", "servergroup_revoked"] {
         assert_eq!(map_electron_notification_row(dropped), None, "{dropped}");
     }
 

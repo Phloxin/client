@@ -277,8 +277,6 @@ struct Pending {
     done: Option<String>,
     /// The editor that is saving.
     editor: Option<(ChannelId, ChannelField)>,
-    /// It takes somebody out of the call we are in.
-    from_our_call: bool,
 }
 
 /// What is asked for when it comes to the front.
@@ -726,15 +724,10 @@ impl ClientModel {
         if self.is_asking(|out| *out == kept) {
             return false;
         }
-        let from_our_call = matches!(&ask, AdminAsk::Move { client, channel: None }
-        if self.active_channel().is_some_and(|ours| {
-            self.core.directory.voice.get(client).is_some_and(|v| &v.channel == ours)
-        }));
         let pending = Pending {
             done: self.success(&ask),
             ask: kept,
             editor,
-            from_our_call,
         };
         let req_id = self.chat.request();
         if !self.chat.send(ChatCommand::Admin {
@@ -1037,12 +1030,7 @@ impl ClientModel {
         result: Result<AdminAnswer, RequestError>,
         now: Instant,
     ) {
-        let Pending {
-            ask,
-            done,
-            editor,
-            from_our_call,
-        } = pending;
+        let Pending { ask, done, editor } = pending;
         if let Some(loads) = self.loading_of(&ask) {
             *loads = false;
         }
@@ -1050,7 +1038,7 @@ impl ClientModel {
             self.editor_answered(editor, result.is_ok());
         }
         match result {
-            Ok(answer) => self.on_admin_taken(&ask, answer, done, from_our_call, now),
+            Ok(answer) => self.on_admin_taken(&ask, answer, done, now),
             Err(error) => self.on_admin_refused(&ask, &error, now),
         }
         for page in std::mem::take(&mut self.admin.again) {
@@ -1090,7 +1078,6 @@ impl ClientModel {
         ask: &AdminAsk,
         answer: AdminAnswer,
         done: Option<String>,
-        from_our_call: bool,
         now: Instant,
     ) {
         let server_now = self.server_now(now);
@@ -1104,7 +1091,6 @@ impl ClientModel {
             AdminAsk::EditChannel { .. }
             | AdminAsk::SetOverwrite { .. }
             | AdminAsk::RemoveOverwrite { .. } => Some(Cue::ChannelEdited),
-            AdminAsk::Move { .. } if from_our_call => Some(Cue::SomeoneKickedChannel),
             _ => None,
         };
         if let Some(cue) = cue {

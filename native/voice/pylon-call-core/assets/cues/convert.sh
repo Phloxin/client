@@ -145,6 +145,10 @@ clip activity_card_deal activity_card_deal
 clip activity_card_slide activity_card_slide
 clip activity_card_shuffle activity_card_shuffle
 clip activity_card_place activity_card_place
+clip you_were_moved you_were_moved
+clip someone_moved_in neutral_moved_tocurrentchannel
+clip someone_moved_out neutral_moved_awayfromcurrentchannel
+clip someone_connection_lost neutral_connection_connectionlost_currentchannel
 
 for pack in default tts; do
   cat "$here/$pack"/*.wav | wc -c | awk -v pack="$pack" '{ print pack ": " $1 " bytes" }'

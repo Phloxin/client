@@ -5,7 +5,8 @@ use std::time::Instant;
 use pylon_call_api::{
     AccountState, CallPhase, CallState, ChangedBy, ChannelId, ClientCommand, ClientId, Cue,
     DeviceState, DeviceTrouble, Directory, Encryption, EventLink, NativeSettings, Notice,
-    RemoteVideo, Rings, ShareState, SignInError, TileKey, VideoSource, WatchState,
+    RemoteVideo, Rings, ShareState, SignInError, TileKey, VideoSource, VoiceChangeReason,
+    WatchState,
 };
 
 use crate::chat::desk::cue_for_own_removal;
@@ -99,6 +100,49 @@ impl ClientModel {
                 changed.insert(Changed::SIDEBAR | Changed::CALL_BAR | Changed::BANNER);
             }
         }
+    }
+
+    /// Handles an incremental peer voice channel transition emitted ahead of `Directory`, playing
+    /// the reason-specific cue and updating `prev_channel_members` so the subsequent `Directory`
+    /// diff does not double-chime. Returns `(active_channel, client)` when a peer entered our call.
+    pub(crate) fn on_voice_transition(
+        &mut self,
+        client: ClientId,
+        from: Option<ChannelId>,
+        to: Option<ChannelId>,
+        reason: Option<VoiceChangeReason>,
+        commands: &mut Vec<ClientCommand>,
+    ) -> Option<(ChannelId, ClientId)> {
+        let active_ch = self.active_channel()?.clone();
+        if self.self_id() == Some(&client) {
+            return None;
+        }
+        let Some((prev_ch, prev_set)) = &mut self.prev_channel_members else {
+            return None;
+        };
+        if *prev_ch != active_ch {
+            return None;
+        }
+
+        let entering = to.as_ref() == Some(&active_ch) && from.as_ref() != Some(&active_ch);
+        let leaving = from.as_ref() == Some(&active_ch) && to.as_ref() != Some(&active_ch);
+        if !entering && !leaving {
+            return None;
+        }
+
+        if entering {
+            prev_set.insert(client.clone());
+        } else {
+            prev_set.remove(&client);
+        }
+
+        if let Some(cue) =
+            cues::cue_for_peer_voice_transition(&active_ch, from.as_ref(), to.as_ref(), reason)
+        {
+            self.emit_cue(cue, commands);
+        }
+
+        entering.then_some((active_ch, client))
     }
 
     /// Returns who came into the channel whose call we are in, if we are in one.
@@ -330,10 +374,13 @@ impl ClientModel {
             }
         }
 
-        // Drop stale picture sizes for removed tiles.
+        // Drop stale picture sizes for removed tiles and remote tiles whose sink was torn down.
         let me = self.self_id().cloned();
         self.host.video.sizes.retain(|tile, _| {
-            next_tiles.contains(tile) || me.as_ref().is_some_and(|id| id == &tile.client)
+            videos
+                .iter()
+                .any(|rv| &rv.tile == tile && rv.sink.is_some())
+                || me.as_ref().is_some_and(|id| id == &tile.client)
         });
 
         // Close tile menu or viewer list if its tile disappeared.

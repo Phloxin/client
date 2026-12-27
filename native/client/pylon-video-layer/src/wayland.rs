@@ -133,6 +133,16 @@ const WINDOW_FRAME_LIMIT: Duration = Duration::from_millis(250);
 /// How long the layer's thread sleeps when nothing happens.
 const MOST_SLEEP: Duration = Duration::from_millis(100);
 
+/// Delay before re-attaching a kept picture after a viewport-only destination resize.
+/// Live streams (30/60 fps) attach a fresh frame before this elapses and cancel it; frozen or
+/// still streams re-attach a buffer so compositors such as Hyprland update the subsurface extent
+/// when `wp_viewport.set_destination` changes without a new buffer.
+const RESIZE_REATTACH_DELAY: Duration = Duration::from_millis(35);
+
+/// A primed tile's initial probe box is at most a few pixels; jumping from that to a real tile
+/// re-attaches immediately instead of waiting for `RESIZE_REATTACH_DELAY`.
+const PRIMED_EXTENT_MAX: i32 = 8;
+
 /// A picture held by the thread's `NewestPictures` and, while the compositor has its buffer, by
 /// its `BufferCache`. One thread has them all: the lock is what makes the handle one that may be
 /// moved to it, and is never waited for.
@@ -207,9 +217,13 @@ struct TileSurface {
     applied_source: Option<SourceCrop>,
     /// Of the buffer that is attached.
     attached: Option<Attached>,
+    /// Destination `(width, height)` when the currently attached buffer was last attached.
+    buffer_dst: Option<(i32, i32)>,
     /// True when the requested crop fell outside the attached pre-cropped buffer and the video
     /// thread should re-convert the retained picture.
     crop_dirty: bool,
+    /// When to re-attach the kept picture if no new frame arrived after a destination resize.
+    resize_reattach_at: Option<Instant>,
     last_visible: Option<Rect>,
     /// The sink whose picture is attached.
     showing: Option<SinkId>,
@@ -231,7 +245,9 @@ impl TileSurface {
     fn detach(&mut self) {
         self.ended = None;
         self.attached = None;
+        self.buffer_dst = None;
         self.crop_dirty = false;
+        self.resize_reattach_at = None;
         if self.showing.take().is_some() {
             self.surface.attach(None, 0, 0);
             self.surface.commit();
@@ -497,7 +513,9 @@ impl Shared {
                     applied_dst: None,
                     applied_source: None,
                     attached: None,
+                    buffer_dst: None,
                     crop_dirty: false,
+                    resize_reattach_at: None,
                     last_visible: None,
                     showing: None,
                     ended: None,
@@ -582,6 +600,15 @@ impl Shared {
         let tiles = self.tiles.values().chain(&self.leaving);
         let waiting = tiles.flat_map(|t| [t.ended, t.held.map(|held| held.since)]);
         waiting.flatten().min()
+    }
+
+    /// Earliest pending resize re-attach deadline across visible tiles.
+    fn next_reattach(&self) -> Option<Instant> {
+        self.tiles
+            .values()
+            .filter(|t| t.seen())
+            .filter_map(|t| t.resize_reattach_at)
+            .min()
     }
 
     /// `sink` is gone. The picture of it on the screen stays until the window has the tile without
@@ -671,6 +698,23 @@ impl Shared {
         if crop_dirty {
             t.crop_dirty = true;
         }
+        let mut wake_reattach = false;
+        let dst_size = (dst.width, dst.height);
+        if t.buffer_dst != Some(dst_size) {
+            let now = Instant::now();
+            let from_primed = t
+                .buffer_dst
+                .is_some_and(|(w, h)| w <= PRIMED_EXTENT_MAX || h <= PRIMED_EXTENT_MAX);
+            if from_primed {
+                t.resize_reattach_at = Some(now);
+                wake_reattach = true;
+            } else if t.resize_reattach_at.is_none() {
+                t.resize_reattach_at = Some(now + RESIZE_REATTACH_DELAY);
+                wake_reattach = true;
+            }
+        } else {
+            t.resize_reattach_at = None;
+        }
         let source = t
             .source_of(crop)
             .filter(|source| t.applied_source != Some(*source));
@@ -678,7 +722,7 @@ impl Shared {
             t.set_source(source);
         }
         if !resized && source.is_none() {
-            return crop_dirty;
+            return crop_dirty || wake_reattach;
         }
         // Another part of the picture where it already is leaves the window's hole as it is, and
         // waits for nothing.
@@ -687,9 +731,10 @@ impl Shared {
             if let Some(frame) = frame {
                 t.hold(frame, Instant::now());
             }
+            t.surface.damage(0, 0, dst.width, dst.height);
             t.surface.commit();
         }
-        crop_dirty
+        crop_dirty || wake_reattach
     }
 
     /// Takes the picture off `tile`, if it has one, at the window's next frame.
@@ -710,11 +755,13 @@ impl Shared {
         self.tiles.get_mut(self.sink_to_tile.get(&sink)?)
     }
 
-    fn view(&self, sink: SinkId) -> TileView {
+    fn view(&self, sink: SinkId, now: Instant) -> TileView {
         let tile = self.sink_to_tile.get(&sink);
         match tile.and_then(|tile| self.tiles.get(tile)) {
             Some(t) if t.seen() => TileView::Seen {
-                empty: t.showing != Some(sink) || t.crop_dirty,
+                empty: t.showing != Some(sink)
+                    || t.crop_dirty
+                    || t.resize_reattach_at.is_some_and(|at| at <= now),
             },
             _ => TileView::Unseen,
         }
@@ -743,12 +790,19 @@ impl Shared {
             };
             let was_showing = t.showing.is_some();
             let resized = t.apply_destination(dst);
+            // Re-send `set_destination` alongside `attach` when re-attaching after a viewport-only
+            // resize so compositors like Hyprland update the subsurface bounding box atomically.
+            if !resized && t.buffer_dst != Some((dst.width, dst.height)) {
+                t.viewport.set_destination(dst.width, dst.height);
+            }
             t.last_visible = Some(visible);
             t.surface.attach(Some(buffer), 0, 0);
             t.surface
                 .damage_buffer(0, 0, attached.size.0 as i32, attached.size.1 as i32);
             t.attached = Some(attached);
+            t.buffer_dst = Some((dst.width, dst.height));
             t.crop_dirty = false;
+            t.resize_reattach_at = None;
             t.set_source(t.source_of(crop).unwrap_or(attached.whole));
             if let Some((presentation, meta)) = feedback {
                 presentation.feedback(&t.surface, &qh, meta);
@@ -1873,8 +1927,9 @@ fn run_wayland_loop(
         // line; the newest ones are shown once it reads again.
         if !socket_full {
             let due = {
+                let now = Instant::now();
                 let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                pictures.due(Instant::now(), |sink| s.view(sink))
+                pictures.due(now, |sink| s.view(sink, now))
             };
             for due in due {
                 let Some(picture) = pictures.picture(due.sink).cloned() else {
@@ -1943,8 +1998,14 @@ fn run_wayland_loop(
         }
 
         let sleep = {
+            let now = Instant::now();
             let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            longest_sleep(s.oldest_waiting(), Instant::now())
+            let mut sleep = longest_sleep(s.oldest_waiting(), now);
+            if let Some(at) = s.next_reattach() {
+                let wait = at.saturating_duration_since(now) + Duration::from_millis(1);
+                sleep = sleep.min(wait);
+            }
+            sleep
         };
         let Some(guard) = queue.prepare_read() else {
             continue;
@@ -5401,6 +5462,88 @@ mod tests {
     }
 
     #[test]
+    fn primed_frozen_tile_reattaches_buffer_immediately_when_moved_to_stage_size() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(160, 90);
+        let primed = TilePlacement {
+            rect: LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: 2.0,
+            },
+            scale: 1.0,
+            visible: true,
+            z_order: -1,
+            fit: ScaleFit::Contain,
+            part: Part::WHOLE,
+        };
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, primed);
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("primed picture is attached", || {
+            !compositor.attached(0).is_empty()
+        });
+        window_draws(&layer);
+        let from = compositor.seen();
+
+        // Move the frozen tile from the 2x2 primed rect to a full stage tile without sending a new
+        // frame: it must immediately re-attach a buffer alongside set_destination so compositors
+        // like Hyprland update the subsurface extent.
+        layer.place(TILE, placed(true));
+        until("buffer re-attached at full stage size", || {
+            !compositor.attached(from).is_empty()
+        });
+        window_draws(&layer);
+        let on_screen = compositor.on_screen(0);
+        assert!(
+            on_screen.size.0 >= 1000 && on_screen.size.1 >= 600,
+            "{on_screen:?}"
+        );
+    }
+
+    #[test]
+    fn frozen_tile_reattaches_buffer_after_growing_from_grid_to_focused() {
+        let (layer, mut compositor) = software_layer(|_| {});
+        let mut source = Source::new(160, 90);
+        let grid = TilePlacement {
+            rect: LogicalRect {
+                x: 16.0,
+                y: 16.0,
+                width: 480.0,
+                height: 270.0,
+            },
+            scale: 1.0,
+            visible: true,
+            z_order: 0,
+            fit: ScaleFit::Contain,
+            part: Part::WHOLE,
+        };
+        layer.bind_sink(TILE, SINK);
+        layer.place(TILE, grid);
+        layer.send_frame(source.picture(SINK), Instant::now());
+        until("grid picture is attached", || {
+            !compositor.attached(0).is_empty()
+        });
+        window_draws(&layer);
+        compositor.frames_shown();
+        let from = compositor.seen();
+
+        // Grow to focused size without sending a new video frame.
+        layer.place(TILE, placed(true));
+        window_draws(&layer);
+        compositor.frames_shown();
+        until("kept buffer re-attached after resize delay", || {
+            !compositor.attached(from).is_empty()
+        });
+        let on_screen = compositor.on_screen(0);
+        assert!(
+            on_screen.size.0 >= 1000 && on_screen.size.1 >= 600,
+            "{on_screen:?}"
+        );
+    }
+
+    #[test]
     fn shutdown_destroys_bound_globals_on_the_wire() {
         let (layer, mut compositor) = software_layer(|_| {});
         layer.shutdown();
@@ -5722,7 +5865,9 @@ mod tests {
             applied_dst: None,
             applied_source: None,
             attached: None,
+            buffer_dst: None,
             crop_dirty: false,
+            resize_reattach_at: None,
             last_visible: None,
             showing: None,
             ended: None,

@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,15 +17,23 @@ const LOADER: &str = "image-viewer-loader";
 /// What is behind the viewer, with a control of its own that had the keyboard.
 struct Host {
     behind: FocusHandle,
+    behind_clicks: Rc<Cell<u32>>,
     viewer: Option<Entity<ImageViewer>>,
     heard: Heard<ImageViewerEvent>,
 }
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let clicks = self.behind_clicks.clone();
         div()
             .size_full()
-            .child(div().track_focus(&self.behind).size(px(20.0)))
+            .child(
+                div()
+                    .id("behind-control")
+                    .track_focus(&self.behind)
+                    .size(px(120.0))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+            )
             .children(self.viewer.clone())
     }
 }
@@ -43,6 +53,7 @@ fn open(cx: &mut TestAppContext, item: ImageItem) -> Open<'_> {
         window.focus(&behind, cx);
         Host {
             behind,
+            behind_clicks: Rc::new(Cell::new(0)),
             viewer: None,
             heard: Heard::default(),
         }
@@ -422,8 +433,8 @@ fn a_picture_grows_into_its_place_while_the_viewer_opens(cx: &mut TestAppContext
     let coming = drawn(cx);
     assert!(coming.size.width > first.size.width && coming.size.width < px(900.0));
     assert_eq!(coming.center().x, first.center().x);
-    frame(1000, cx);
-    frame(16, cx);
+    // Finishes cleanly with the 180 ms scrim fade without a long trailing settle.
+    assert!(frame(120, cx));
     assert_eq!(drawn(cx).size, size(px(900.0), px(675.0)));
     assert!(!frame(16, cx));
 }
@@ -447,5 +458,126 @@ fn a_picture_stands_at_once_and_a_step_does_not_slide_when_dialogs_do_not_move(
     viewer.update(cx, |viewer, cx| viewer.set_item(stepped("two"), cx));
     cx.run_until_parked();
     assert_eq!(drawn(cx), place);
+    assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+}
+
+#[gpui::test]
+fn a_closing_viewer_fades_out_without_blocking_what_lies_behind_it(cx: &mut TestAppContext) {
+    use crate::motion::{MotionSwitches, set_motion};
+    cx.update(|cx| set_motion(MotionSwitches::ALL_ON, cx));
+    let (host, viewer, _, cx) = open(cx, ready("one"));
+    let frame = |later, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(later));
+        let asked = cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        asked > 0
+    };
+    // Let the open animation come to rest.
+    frame(1000, cx);
+    frame(16, cx);
+    assert!(!frame(16, cx));
+    assert_eq!(bounds(cx, PICTURE).size.width, px(900.0));
+
+    // Start fading out while keeping the viewer mounted until on_done fires.
+    let owner = host.clone();
+    let id = viewer.entity_id();
+    let fading = cx.update(|_, cx| {
+        viewer.update(cx, |viewer, cx| {
+            viewer.fade_out(
+                move |cx| {
+                    owner.update(cx, |host, cx| {
+                        if host.viewer.as_ref().is_some_and(|v| v.entity_id() == id) {
+                            host.viewer = None;
+                            cx.notify();
+                        }
+                    });
+                },
+                cx,
+            )
+        })
+    });
+    assert!(fading);
+    cx.run_until_parked();
+
+    // Clicks pass straight through to the control behind the fading overlay.
+    let clicks = host.read_with(cx, |host, _| host.behind_clicks.clone());
+    cx.simulate_click(at(40.0, 40.0), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(clicks.get(), 1);
+
+    // Mid-way through the picture's 180 ms exit, it has shrunk toward 95% (855 px) without drift.
+    assert!(frame(90, cx));
+    let shrinking = bounds(cx, PICTURE);
+    assert!(shrinking.size.width < px(900.0) && shrinking.size.width > px(855.0));
+    assert_eq!(shrinking.center(), at(500.0, 400.0));
+
+    // At 180 ms, the picture is gone while the scrim finishes its last 40 ms.
+    assert!(frame(90, cx));
+    assert!(cx.debug_bounds(PICTURE).is_none());
+    assert!(cx.debug_bounds("image-viewer").is_some());
+
+    // At 220 ms, the scrim finishes, on_done drops the viewer, and no more frames are asked.
+    assert!(frame(40, cx));
+    assert!(!is_open(&host, cx));
+    assert!(cx.debug_bounds("image-viewer").is_none());
+    assert!(!frame(16, cx));
+}
+
+#[gpui::test]
+fn a_viewer_closed_mid_open_fades_out_from_where_it_is(cx: &mut TestAppContext) {
+    use crate::motion::{MotionSwitches, set_motion};
+    cx.update(|cx| set_motion(MotionSwitches::ALL_ON, cx));
+    let (host, viewer, _, cx) = open(cx, ready("one"));
+    let frame = |later, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(later));
+        let asked = cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        asked > 0
+    };
+    assert!(frame(40, cx));
+    let mid_open = bounds(cx, PICTURE).size.width;
+    assert!(mid_open > px(864.0) && mid_open < px(900.0));
+
+    let owner = host.clone();
+    let fading = cx.update(|_, cx| {
+        viewer.update(cx, |viewer, cx| {
+            viewer.fade_out(
+                move |cx| {
+                    owner.update(cx, |host, cx| {
+                        host.viewer = None;
+                        cx.notify();
+                    });
+                },
+                cx,
+            )
+        })
+    });
+    assert!(fading);
+    cx.run_until_parked();
+    assert!(frame(90, cx));
+    assert!(bounds(cx, PICTURE).size.width < mid_open);
+
+    assert!(frame(130, cx));
+    assert!(!is_open(&host, cx));
+    assert!(!frame(16, cx));
+}
+
+#[gpui::test]
+fn fade_out_is_skipped_when_overlay_motion_is_off(cx: &mut TestAppContext) {
+    use crate::motion::{MotionSwitches, set_motion};
+    cx.update(|cx| {
+        set_motion(
+            MotionSwitches {
+                overlays: false,
+                ..MotionSwitches::ALL_ON
+            },
+            cx,
+        );
+    });
+    let (_, viewer, _, cx) = open(cx, ready("one"));
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    let fading = cx.update(|_, cx| viewer.update(cx, |viewer, cx| viewer.fade_out(|_| {}, cx)));
+    assert!(!fading);
     assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
 }

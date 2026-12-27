@@ -53,7 +53,8 @@ use pylon_voice_signal::{
     StreamKey, Ticket, Verdict, VoiceChannelState, classify_close, decode_frame,
     events::{
         self, Channel, ChannelType, ErrorData, EventFrame, PresenceStatus, Ready, StreamWatching,
-        VoiceState, VoiceTicket, VoiceTicketError, is_ticket_request_op, op, voice_socket_url,
+        VoiceState, VoiceStateChangeReason, VoiceStateUpdate, VoiceTicket, VoiceTicketError,
+        is_ticket_request_op, op, voice_socket_url,
         voice_ticket_error,
     },
     life::{self, ESTABLISH_TIMEOUT, RESUME_TIMEOUT},
@@ -82,7 +83,7 @@ use crate::{
     cues::CueClips,
     debug_stats::DebugNews,
     dial,
-    directory::{Directory, DirectoryChanges, DirectorySink, RingsSink},
+    directory::{Directory, DirectoryChanges, DirectorySink, RingsSink, VoiceTransitionSink},
     e2ee::{Call, Effect},
     emit,
     event_bus::{BusConfig, BusEvent, EventBus},
@@ -556,6 +557,7 @@ pub(crate) struct Link {
     pub(crate) current_channel: Option<Snowflake>,
     pub(crate) on_directory: Option<DirectorySink>,
     pub(crate) on_rings: Option<RingsSink>,
+    pub(crate) on_voice_transition: Option<VoiceTransitionSink>,
     pub(crate) on_link_state: Option<LinkStateSink>,
     pub(crate) bus_terminal: Option<BusTerminal>,
     pub(crate) ui_events: Option<CallEventSink>,
@@ -3027,17 +3029,30 @@ impl VoiceSession {
     /// Confirms a channel move (from `VoiceStateUpdate`, `ChannelSnapshot`, or fresh `Ready`):
     /// clears old channel media, ends own share/camera, updates `pending_switch` only when the
     /// target matches, and emits `ChannelChanged`, `ChannelSwitched`, and the updated `CallPhase`.
-    fn confirm_channel_move(&mut self, link: &mut Link, new_ch: Snowflake) {
+    fn confirm_channel_move(
+        &mut self,
+        link: &mut Link,
+        new_ch: Snowflake,
+        reason: Option<VoiceStateChangeReason>,
+    ) {
         let old = self.channel.clone();
-        let by = if self
+        let matched_pending = self
             .pending_switch
             .as_ref()
-            .is_some_and(|sw| sw.target == new_ch)
-        {
+            .is_some_and(|sw| sw.target == new_ch);
+        if matched_pending {
             self.pending_switch = None;
-            ChangedBy::Us
-        } else {
-            ChangedBy::Moderator
+        }
+        let by = match reason {
+            Some(VoiceStateChangeReason::Moved) => ChangedBy::Moderator,
+            Some(VoiceStateChangeReason::SelfAction) => ChangedBy::Us,
+            _ => {
+                if matched_pending {
+                    ChangedBy::Us
+                } else {
+                    ChangedBy::Moderator
+                }
+            }
         };
         self.taken_out = None;
         self.channel = new_ch.clone();
@@ -3435,7 +3450,7 @@ impl VoiceSession {
                     if let Some(new_ch) = &in_voice
                         && *new_ch != self.channel
                     {
-                        self.confirm_channel_move(link, new_ch.clone());
+                        self.confirm_channel_move(link, new_ch.clone(), None);
                         return self.events_back(link).await;
                     }
                     if in_voice.as_ref() != Some(&self.channel) {
@@ -3675,9 +3690,12 @@ impl VoiceSession {
         };
         match ev_name {
             "VoiceStateUpdate" => {
-                let Ok(state) = serde_json::from_value::<VoiceState>(frame.data.clone()) else {
+                let Ok(update) = serde_json::from_value::<VoiceStateUpdate>(frame.data.clone())
+                else {
                     return Ok(());
                 };
+                let state = update.state;
+                let reason = update.reason;
                 if state.client_id == self.me {
                     info!(
                         channel = ?state.channel_id.as_ref().map(Snowflake::as_str),
@@ -3686,6 +3704,7 @@ impl VoiceSession {
                         self_deaf = state.self_deaf,
                         server_mute = state.server_mute,
                         server_deaf = state.server_deaf,
+                        reason = ?reason,
                         "the backend's voice state for us"
                     );
                     if state.server_mute != self.server_mute
@@ -3714,6 +3733,29 @@ impl VoiceSession {
                                 );
                                 return Ok(());
                             }
+                            match reason {
+                                Some(VoiceStateChangeReason::ChannelDeleted) => {
+                                    link.declared = false;
+                                    return Err(Fault::Fatal(CallEnd::ChannelGone));
+                                }
+                                Some(VoiceStateChangeReason::KickedServer) => {
+                                    link.declared = false;
+                                    return Err(Fault::Fatal(CallEnd::Kicked));
+                                }
+                                Some(VoiceStateChangeReason::Banned) => {
+                                    link.declared = false;
+                                    return Err(Fault::Fatal(CallEnd::Banned));
+                                }
+                                Some(VoiceStateChangeReason::SelfAction) => {
+                                    link.declared = false;
+                                    return Err(Fault::Fatal(CallEnd::Left));
+                                }
+                                Some(VoiceStateChangeReason::KickedChannel) => {
+                                    link.declared = false;
+                                    return Err(Fault::Fatal(CallEnd::TakenOut));
+                                }
+                                _ => {}
+                            }
                             // Wait 3 s for a more specific voice close code (kicked/banned/replaced),
                             // or wait until the active outage finishes if a recovery is running.
                             if self.outage.is_some() {
@@ -3726,8 +3768,8 @@ impl VoiceSession {
                             return Ok(());
                         }
                         Some(new_ch) if new_ch != self.channel => {
-                            info!(from = %self.channel, to = %new_ch, "voice channel changed");
-                            self.confirm_channel_move(link, new_ch);
+                            info!(from = %self.channel, to = %new_ch, reason = ?reason, "voice channel changed");
+                            self.confirm_channel_move(link, new_ch, reason);
                         }
                         Some(_) => {
                             self.taken_out = None;
@@ -4565,7 +4607,7 @@ impl VoiceSession {
         let diff = self.state.apply_snapshot(snapshot);
         let moved = previous.is_some_and(|previous| previous != snapshot.channel_id);
         if moved && snapshot.channel_id != self.channel {
-            self.confirm_channel_move(link, snapshot.channel_id.clone());
+            self.confirm_channel_move(link, snapshot.channel_id.clone(), None);
         }
         info!(
             channel = %snapshot.channel_id,
@@ -4723,6 +4765,7 @@ impl Link {
             current_channel: None,
             on_directory: None,
             on_rings: None,
+            on_voice_transition: None,
             on_link_state: None,
             bus_terminal: None,
             ui_events: None,
@@ -4756,6 +4799,10 @@ impl Link {
 
     pub(crate) fn set_rings_sink(&mut self, sink: Option<RingsSink>) {
         self.on_rings = sink;
+    }
+
+    pub(crate) fn set_voice_transition_sink(&mut self, sink: Option<VoiceTransitionSink>) {
+        self.on_voice_transition = sink;
     }
 
     pub(crate) fn set_link_state_sink(&mut self, sink: Option<LinkStateSink>) {
@@ -4895,6 +4942,11 @@ impl Link {
 
     /// Delivers directory and ring slice updates produced by `Directory` mutations.
     pub(crate) fn emit_directory_changes(&self, changes: DirectoryChanges) {
+        if let Some(transition) = changes.voice_transition
+            && let Some(sink) = &self.on_voice_transition
+        {
+            sink(transition);
+        }
         if changes.directory_changed
             && let Some(sink) = &self.on_directory
         {

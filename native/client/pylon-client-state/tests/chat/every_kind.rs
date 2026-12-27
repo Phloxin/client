@@ -114,8 +114,8 @@ kinds!(UpdaterAction, updater_kind, UPDATER_ACTIONS:
     CheckForUpdates DownloadUpdate RestartAndInstall DismissLaunchPrompt OpenReleaseNotes DismissApplyErrorBanner);
 kinds!(ClientEvent, call_event_kind, CALL_EVENTS:
     Account Directory Call Video Speaking LocalSound LocalTalking Quality Encryption Rings Devices
-    Settings Share Camera ShareSources SoundApps MicLevel TileStats DebugStats ChannelChanged Avatar Notice
-    VideoOutputLost Heartbeat Ended);
+    Settings Share Camera ShareSources SoundApps MicLevel TileStats DebugStats ChannelChanged
+    VoiceTransition Avatar Notice VideoOutputLost Heartbeat Ended);
 kinds!(ChatEvent, chat_event_kind, CHAT_EVENTS:
     SessionOpened SessionClosed ServerLimits ServerProbed AccountAuthReady AccountAuthFailed
     PasswordChanged ReadyChat ExtrasSynced ExtraChanged NewUserJoined MemberKicked MemberBanned
@@ -2166,6 +2166,16 @@ fn every_event_of_the_call_core() {
                 by: ChangedBy::Us,
             },
             everywhere,
+        ),
+        case(
+            at_general,
+            ClientEvent::VoiceTransition {
+                client: id(MIA),
+                from: Some(id(GENERAL)),
+                to: Some(id(GAMES)),
+                reason: None,
+            },
+            C::EMPTY,
         ),
         case(
             at_general,

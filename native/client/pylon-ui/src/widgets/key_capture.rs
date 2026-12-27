@@ -79,6 +79,18 @@ impl KeyCaptureModel {
         shift: bool,
         platform: bool,
     ) -> KeyCaptureOutcome {
+        self.handle_key_with(key, ctrl, alt, shift, platform, |_| true)
+    }
+
+    pub fn handle_key_with(
+        &mut self,
+        key: &str,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        platform: bool,
+        accept: impl FnOnce(&str) -> bool,
+    ) -> KeyCaptureOutcome {
         if self.disabled || !self.capturing {
             return KeyCaptureOutcome::Ignored;
         }
@@ -102,6 +114,9 @@ impl KeyCaptureModel {
                 "alt" => "Alt".to_string(),
                 _ => return KeyCaptureOutcome::Ignored,
             };
+            if !accept(&formatted) {
+                return KeyCaptureOutcome::Ignored;
+            }
             self.combo = Some(formatted.clone());
             self.capturing = false;
             return KeyCaptureOutcome::Captured(formatted);
@@ -127,6 +142,9 @@ impl KeyCaptureModel {
         parts.push(main_key);
 
         let formatted = parts.join("+");
+        if !accept(&formatted) {
+            return KeyCaptureOutcome::Ignored;
+        }
         self.combo = Some(formatted.clone());
         self.capturing = false;
         KeyCaptureOutcome::Captured(formatted)
@@ -148,12 +166,35 @@ fn normalize_key_name(key: &str) -> Option<String> {
         "insert" => "Insert".to_string(),
         "home" => "Home".to_string(),
         "end" => "End".to_string(),
-        "pageup" => "PageUp".to_string(),
-        "pagedown" => "PageDown".to_string(),
+        "pageup" | "prior" | "page_up" => "PageUp".to_string(),
+        "pagedown" | "next" | "page_down" => "PageDown".to_string(),
         "up" => "Up".to_string(),
         "down" => "Down".to_string(),
         "left" => "Left".to_string(),
         "right" => "Right".to_string(),
+        "add" | "kp_add" | "numadd" => "numadd".to_string(),
+        "subtract" | "kp_subtract" | "numsub" => "numsub".to_string(),
+        "multiply" | "kp_multiply" | "nummult" => "nummult".to_string(),
+        "divide" | "kp_divide" | "numdiv" => "numdiv".to_string(),
+        "decimal" | "kp_decimal" | "separator" | "kp_separator" | "numdec" => "numdec".to_string(),
+        "capslock" | "caps_lock" => "CapsLock".to_string(),
+        "numlock" | "num_lock" => "NumLock".to_string(),
+        "scrolllock" | "scroll_lock" => "ScrollLock".to_string(),
+        "printscreen" | "print" | "sys_req" => "PrintScreen".to_string(),
+        "'" | "\"" => "\"".to_string(),
+        "volumeup" | "xf86audioraisevolume" => "VolumeUp".to_string(),
+        "volumedown" | "xf86audiolowervolume" => "VolumeDown".to_string(),
+        "volumemute" | "xf86audiomute" => "VolumeMute".to_string(),
+        "mediaplaypause" | "xf86audioplay" | "xf86audiopause" => "MediaPlayPause".to_string(),
+        "mediastop" | "xf86audiostop" => "MediaStop".to_string(),
+        "medianexttrack" | "xf86audionext" => "MediaNextTrack".to_string(),
+        "mediaprevioustrack" | "xf86audioprev" => "MediaPreviousTrack".to_string(),
+        k if k.starts_with("kp_") && k.len() == 4 && k.as_bytes()[3].is_ascii_digit() => {
+            format!("num{}", &k[3..])
+        }
+        k if k.starts_with("num") && k.len() == 4 && k.as_bytes()[3].is_ascii_digit() => {
+            k.to_string()
+        }
         k if k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit()) && k.len() > 1 => {
             k.to_ascii_uppercase()
         }
@@ -168,12 +209,16 @@ fn normalize_key_name(key: &str) -> Option<String> {
 }
 
 type ComboCallback = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
+type CaptureStateCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type ComboAccept = Rc<dyn Fn(&str) -> bool>;
 
 /// Focusable keybind capture field showing the current combo or `"Press keys… (Esc to cancel)"`.
 pub struct KeyCapture {
     pub focus_handle: FocusHandle,
     pub model: KeyCaptureModel,
     on_change: Option<ComboCallback>,
+    on_capture_change: Option<CaptureStateCallback>,
+    accept: Option<ComboAccept>,
 }
 
 impl KeyCapture {
@@ -182,6 +227,8 @@ impl KeyCapture {
             focus_handle: cx.focus_handle(),
             model: KeyCaptureModel::new(combo),
             on_change: None,
+            on_capture_change: None,
+            accept: None,
         }
     }
 
@@ -200,6 +247,16 @@ impl KeyCapture {
         cb: impl Fn(Option<String>, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_change = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_capture_change(mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_capture_change = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn accept(mut self, predicate: impl Fn(&str) -> bool + 'static) -> Self {
+        self.accept = Some(Rc::new(predicate));
         self
     }
 
@@ -224,6 +281,13 @@ impl KeyCapture {
         if let Some(cb) = &self.on_change {
             let cb = cb.clone();
             cb(self.model.combo.clone(), window, cx);
+        }
+    }
+
+    fn emit_capture_change(&self, capturing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = &self.on_capture_change {
+            let cb = cb.clone();
+            cb(capturing, window, cx);
         }
     }
 }
@@ -287,34 +351,47 @@ impl Render for KeyCapture {
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus_handle, cx);
+                        let was_capturing = this.model.capturing;
                         if this.model.start_capture() {
+                            if !was_capturing {
+                                this.emit_capture_change(true, window, cx);
+                            }
                             cx.notify();
                         }
                     }),
                 )
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                     if !this.model.capturing {
-                        if matches!(e.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        if !e.is_held && matches!(e.keystroke.key.as_str(), "enter" | "space" | " ")
+                        {
                             cx.stop_propagation();
-                            this.model.start_capture();
-                            cx.notify();
+                            if this.model.start_capture() {
+                                this.emit_capture_change(true, window, cx);
+                                cx.notify();
+                            }
                         }
                         return;
                     }
                     cx.stop_propagation();
+                    if e.is_held {
+                        return;
+                    }
                     let mods = e.keystroke.modifiers;
-                    match this.model.handle_key(
+                    let accept = this.accept.clone();
+                    match this.model.handle_key_with(
                         &e.keystroke.key,
                         mods.control,
                         mods.alt,
                         mods.shift,
                         mods.platform,
+                        |raw| accept.as_ref().is_none_or(|f| f(raw)),
                     ) {
                         KeyCaptureOutcome::Captured(_) => {
                             this.emit_change(window, cx);
                             cx.notify();
                         }
                         KeyCaptureOutcome::Cancelled => {
+                            this.emit_capture_change(false, window, cx);
                             cx.notify();
                         }
                         KeyCaptureOutcome::Ignored => {}
@@ -393,6 +470,49 @@ mod tests {
 
         assert!(m.clear());
         assert_eq!(m.display_label(), "Unassigned");
+    }
+
+    #[test]
+    fn normalizes_linux_xkb_numpad_lock_and_media_keys_and_respects_accept() {
+        let mut m = KeyCaptureModel::new(None);
+        for (raw, expected) in [
+            ("multiply", "nummult"),
+            ("subtract", "numsub"),
+            ("add", "numadd"),
+            ("divide", "numdiv"),
+            ("decimal", "numdec"),
+            ("kp_0", "num0"),
+            ("num5", "num5"),
+            ("caps_lock", "CapsLock"),
+            ("num_lock", "NumLock"),
+            ("scroll_lock", "ScrollLock"),
+            ("print", "PrintScreen"),
+            ("'", "\""),
+            ("xf86audioraisevolume", "VolumeUp"),
+            ("xf86audiolowervolume", "VolumeDown"),
+            ("xf86audiomute", "VolumeMute"),
+            ("xf86audioplay", "MediaPlayPause"),
+            ("xf86audiostop", "MediaStop"),
+            ("xf86audionext", "MediaNextTrack"),
+            ("xf86audioprev", "MediaPreviousTrack"),
+        ] {
+            m.start_capture();
+            assert_eq!(
+                m.handle_key(raw, false, false, false, false),
+                KeyCaptureOutcome::Captured(expected.to_string()),
+                "raw={raw}"
+            );
+        }
+
+        // Rejected keys must stay in capture mode without clobbering the previous combo.
+        m.combo = Some("nummult".to_string());
+        m.start_capture();
+        assert_eq!(
+            m.handle_key_with("!", false, false, false, false, |_| false),
+            KeyCaptureOutcome::Ignored
+        );
+        assert!(m.capturing);
+        assert_eq!(m.combo.as_deref(), Some("nummult"));
     }
 
     #[gpui::test]

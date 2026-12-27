@@ -55,24 +55,48 @@ pub(crate) struct KeysTabView {
 
 impl KeysTabView {
     pub(crate) fn new(backend: SettingsBackend, is_wayland: bool, cx: &mut Context<Self>) -> Self {
-        let keys = backend.model(cx).core.settings.keys.clone();
+        let (keys, capturing_key) = {
+            let model = backend.model(cx);
+            (model.core.settings.keys.clone(), model.ui.capturing_key)
+        };
 
         let make_capture = |action: KeyAction, cx: &mut Context<Self>| {
             let initial = combo_for(&keys, action);
             let backend_cb = backend.clone();
+            let backend_cap = backend.clone();
             cx.new(|cx| {
-                KeyCapture::new(initial, cx).on_change(move |next, _window, cx| match next {
-                    Some(raw) => {
-                        if let Some(combo) = parse_captured_combo(&raw) {
-                            let mut keys = backend_cb.model(cx).core.settings.keys.clone();
-                            set_combo(&mut keys, action, Some(combo));
-                            backend_cb.act(Action::SetKeys(keys), cx);
+                let mut capture = KeyCapture::new(initial, cx)
+                    .accept(|raw| parse_captured_combo(raw).is_some())
+                    .on_capture_change(move |capturing, _window, cx| {
+                        let current = backend_cap.model(cx).ui.capturing_key;
+                        if capturing {
+                            if current != Some(action) {
+                                backend_cap.act(Action::StartKeyCapture(action), cx);
+                            }
+                        } else if current == Some(action) {
+                            backend_cap.act(Action::CancelKeyCapture, cx);
                         }
-                    }
-                    None => {
-                        backend_cb.act(Action::ClearKey(action), cx);
-                    }
-                })
+                    })
+                    .on_change(move |next, _window, cx| match next {
+                        Some(raw) => {
+                            if let Some(combo) = parse_captured_combo(&raw) {
+                                if backend_cb.model(cx).ui.capturing_key == Some(action) {
+                                    backend_cb.act(Action::KeyCaptured(combo), cx);
+                                } else {
+                                    let mut keys = backend_cb.model(cx).core.settings.keys.clone();
+                                    set_combo(&mut keys, action, Some(combo));
+                                    backend_cb.act(Action::SetKeys(keys), cx);
+                                }
+                            } else if backend_cb.model(cx).ui.capturing_key == Some(action) {
+                                backend_cb.act(Action::CancelKeyCapture, cx);
+                            }
+                        }
+                        None => {
+                            backend_cb.act(Action::ClearKey(action), cx);
+                        }
+                    });
+                capture.model.capturing = capturing_key == Some(action);
+                capture
             })
         };
 
@@ -97,16 +121,28 @@ impl KeysTabView {
     }
 
     fn sync_from_model(&mut self, cx: &mut Context<Self>) {
-        let keys = self.backend.model(cx).core.settings.keys.clone();
+        let (keys, capturing_key) = {
+            let model = self.backend.model(cx);
+            (model.core.settings.keys.clone(), model.ui.capturing_key)
+        };
         for (action, entity) in [
             (KeyAction::Mute, &self.mute_capture),
             (KeyAction::Deafen, &self.deafen_capture),
             (KeyAction::Talk, &self.talk_capture),
         ] {
             let desired = combo_for(&keys, action);
+            let desired_capturing = capturing_key == Some(action);
             entity.update(cx, |field, cx| {
+                let mut dirty = false;
+                if field.model.capturing != desired_capturing {
+                    field.model.capturing = desired_capturing;
+                    dirty = true;
+                }
                 if !field.model.capturing && field.model.combo != desired {
                     field.model.combo = desired;
+                    dirty = true;
+                }
+                if dirty {
                     cx.notify();
                 }
             });

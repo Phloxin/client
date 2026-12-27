@@ -16,7 +16,7 @@ use pylon_client_state::{
 use pylon_ui::{Icon, icon, theme};
 
 use super::{
-    chrome::{Chrome, HasChrome, glyph, pill, pointer_moved},
+    chrome::{Chrome, HasChrome, glyph, pill_bottom_right, pointer_moved},
     connection::ViewApp,
 };
 
@@ -199,7 +199,7 @@ impl Render for PlayerView {
             .child(slot(&self.app, player, Some(window.viewport_size()), cx))
             .children(chrome.map(|opacity| {
                 let place = Place::Window(self.host);
-                pill()
+                pill_bottom_right()
                     .opacity(opacity)
                     .debug_selector(|| "player-controls".to_string())
                     .children(controls(&self.app, place, &video, is_fullscreen))

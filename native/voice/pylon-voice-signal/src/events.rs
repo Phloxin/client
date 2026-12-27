@@ -309,6 +309,22 @@ pub fn is_ticket_request_op(op: Option<u32>) -> bool {
     matches!(op, Some(op::REQUEST_VOICE_TICKET | op::VOICE_STATE_UPDATE))
 }
 
+/// Why a client's voice channel membership changed in a `VoiceStateUpdate` dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceStateChangeReason {
+    #[serde(rename = "self")]
+    SelfAction,
+    Moved,
+    KickedChannel,
+    KickedServer,
+    Banned,
+    ConnectionLost,
+    ChannelDeleted,
+    #[serde(other)]
+    Unknown,
+}
+
 /// A client's voice state, in Ready and in the VoiceStateUpdate dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct VoiceState {
@@ -321,6 +337,16 @@ pub struct VoiceState {
     pub server_deaf: bool,
     /// Whether a voice node session is carrying the client's media.
     pub connected: bool,
+}
+
+/// A `VoiceStateUpdate` dispatch payload: the resulting `VoiceState` plus the optional channel
+/// transition `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct VoiceStateUpdate {
+    #[serde(flatten)]
+    pub state: VoiceState,
+    #[serde(default)]
+    pub reason: Option<VoiceStateChangeReason>,
 }
 
 /// What kind of channel it is.

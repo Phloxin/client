@@ -775,6 +775,50 @@ fn tile_visual_states_cover_unwatched_loading_playing_paused_refused_failed_and_
     );
 }
 
+#[test]
+fn stopping_watch_clears_stale_picture_size_so_rewatching_waits_for_first_frame() {
+    let mut h = Harness::new();
+    h.sign_in_online(id(1), "example.com");
+    h.event(ClientEvent::Directory(sample_directory()));
+    h.connect_call(id(100));
+
+    h.event(ClientEvent::Video(vec![remote_video(
+        2,
+        VideoSource::Screen,
+        WatchState::Yes,
+    )]));
+    h.host(HostChange::PictureSize(screen(2), (1920, 1080)));
+    assert_eq!(
+        h.model.stage_tiles(h.now)[0].visual,
+        TileVisualState::Playing
+    );
+
+    // Stop watching: sink is torn down and stale PictureSize is dropped.
+    h.event(ClientEvent::Video(vec![remote_video(
+        2,
+        VideoSource::Screen,
+        WatchState::No,
+    )]));
+    assert!(!h.model.host.video.sizes.contains_key(&screen(2)));
+    assert_eq!(
+        h.model.stage_tiles(h.now)[0].visual,
+        TileVisualState::Unwatched
+    );
+
+    // Re-watching starts in Waiting until the new sink delivers a frame.
+    h.event(ClientEvent::Video(vec![remote_video(
+        2,
+        VideoSource::Screen,
+        WatchState::Yes,
+    )]));
+    assert_eq!(
+        h.model.stage_tiles(h.now)[0].visual,
+        TileVisualState::Waiting {
+            show_loading: false
+        }
+    );
+}
+
 // ── Zoom ───────────────────────────────────────────────────────────────────
 
 /// The zoom as the web client keeps it: a scale, and where in pixels of the tile the upper left

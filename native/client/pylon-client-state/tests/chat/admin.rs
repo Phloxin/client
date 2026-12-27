@@ -664,16 +664,18 @@ fn what_changes_nothing_is_not_asked() {
 }
 
 #[test]
-fn taking_somebody_out_of_our_own_channel_has_a_sound() {
+fn taking_somebody_out_of_our_own_channel_waits_for_voice_transition_cue() {
     let out_of_voice = AdminAsk::Move {
         client: id(MIA),
         channel: None,
     };
-    for (ours, sound) in [(GENERAL, vec![Cue::SomeoneKickedChannel]), (GAMES, vec![])] {
+    for ours in [GENERAL, GAMES] {
         let mut desk = with_a_group();
         desk.join(ours);
+        // The REST response itself does not chime; VoiceStateUpdate(kicked_channel) cues everyone
+        // in the channel (including the kicker) without double-chiming.
         let out = done(&mut desk, out_of_voice.clone(), Ok(AdminAnswer::Done));
-        assert_eq!(cues(&out), sound);
+        assert!(cues(&out).is_empty());
     }
 }
 

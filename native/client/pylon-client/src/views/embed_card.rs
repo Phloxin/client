@@ -28,7 +28,7 @@ use crate::{
     app::PictureState,
     views::{
         attachment_inline::attachments::{self, calls},
-        chrome::pill,
+        chrome::pill_bottom_right,
         connection::ViewApp,
         media, player,
     },
@@ -314,7 +314,7 @@ fn render_player(place: &Place, cx: &App) -> Option<AnyElement> {
         .child(player::slot(place.app, player, None, cx))
         .when(hovered, |el| {
             el.child(
-                pill()
+                pill_bottom_right()
                     .debug_selector(|| "embed-player-controls".to_string())
                     .children(player::controls(
                         place.app,

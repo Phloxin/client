@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use pylon_call_api::{
     AccountState, CallPhase, CallState, ChangedBy, ClientEvent, Cue, EventLink, IncomingRing,
-    KeyAction, NativeSettings, Notice, Rings, ShareState, StoredInputMode, VideoSource, WatchState,
+    KeyAction, NativeSettings, Notice, Rings, ShareState, StoredInputMode, VideoSource,
+    VoiceChangeReason, WatchState,
 };
 use pylon_client_state::{Action, KeySource};
 
@@ -33,13 +34,13 @@ fn own_channel_changes_play_switched_taken_out_or_silence() {
     });
     assert_eq!(cues_from(&out.commands), vec![Cue::ChannelSwitched]);
 
-    // Moderator move -> ChannelSwitched.
+    // Moderator move -> YouWereMoved.
     let out = h.event(ClientEvent::ChannelChanged {
         from: Some(id(101)),
         to: Some(id(100)),
         by: ChangedBy::Moderator,
     });
-    assert_eq!(cues_from(&out.commands), vec![Cue::ChannelSwitched]);
+    assert_eq!(cues_from(&out.commands), vec![Cue::YouWereMoved]);
 
     // Recovery -> silent.
     let out = h.event(ClientEvent::ChannelChanged {
@@ -94,6 +95,105 @@ fn others_entering_and_leaving_our_channel_play_join_and_leave_cues() {
     dir.voice.remove(&id(3));
     let out = h.event(ClientEvent::Directory(Arc::new(dir)));
     assert_eq!(cues_from(&out.commands), vec![Cue::SomeoneLeft]);
+}
+
+#[test]
+fn peer_voice_transitions_play_reason_specific_cues_without_double_chime() {
+    let mut h = Harness::new();
+    h.sign_in_online(id(1), "example.com");
+
+    let mut dir = (*sample_directory()).clone();
+    h.event(ClientEvent::Directory(Arc::new(dir.clone())));
+    h.connect_call(id(100));
+
+    // Peer 2 moved into our channel -> SomeoneMovedIn, followed by Directory without double chime.
+    let out = h.event(ClientEvent::VoiceTransition {
+        client: id(2),
+        from: Some(id(101)),
+        to: Some(id(100)),
+        reason: Some(VoiceChangeReason::Moved),
+    });
+    assert_eq!(cues_from(&out.commands), vec![Cue::SomeoneMovedIn]);
+    dir.voice.insert(id(2), voice_info(id(100)));
+    let out = h.event(ClientEvent::Directory(Arc::new(dir.clone())));
+    assert!(cues_from(&out.commands).is_empty());
+
+    // Peer 2 moved out of our channel -> SomeoneMovedOut.
+    let out = h.event(ClientEvent::VoiceTransition {
+        client: id(2),
+        from: Some(id(100)),
+        to: Some(id(101)),
+        reason: Some(VoiceChangeReason::Moved),
+    });
+    assert_eq!(cues_from(&out.commands), vec![Cue::SomeoneMovedOut]);
+    dir.voice.insert(id(2), voice_info(id(101)));
+    let out = h.event(ClientEvent::Directory(Arc::new(dir.clone())));
+    assert!(cues_from(&out.commands).is_empty());
+
+    // Peer 3 joins, then kicked from channel -> SomeoneKickedChannel.
+    let out = h.event(ClientEvent::VoiceTransition {
+        client: id(3),
+        from: None,
+        to: Some(id(100)),
+        reason: Some(VoiceChangeReason::SelfAction),
+    });
+    assert_eq!(cues_from(&out.commands), vec![Cue::SomeoneJoined]);
+    dir.voice.insert(id(3), voice_info(id(100)));
+    assert!(cues_from(&h.event(ClientEvent::Directory(Arc::new(dir.clone()))).commands).is_empty());
+
+    let out = h.event(ClientEvent::VoiceTransition {
+        client: id(3),
+        from: Some(id(100)),
+        to: None,
+        reason: Some(VoiceChangeReason::KickedChannel),
+    });
+    assert_eq!(cues_from(&out.commands), vec![Cue::SomeoneKickedChannel]);
+    dir.voice.remove(&id(3));
+    assert!(cues_from(&h.event(ClientEvent::Directory(Arc::new(dir.clone()))).commands).is_empty());
+
+    // Peer 4 joins, then loses connection -> SomeoneConnectionLost.
+    let _ = h.event(ClientEvent::VoiceTransition {
+        client: id(4),
+        from: None,
+        to: Some(id(100)),
+        reason: Some(VoiceChangeReason::SelfAction),
+    });
+    dir.voice.insert(id(4), voice_info(id(100)));
+    h.event(ClientEvent::Directory(Arc::new(dir.clone())));
+
+    let out = h.event(ClientEvent::VoiceTransition {
+        client: id(4),
+        from: Some(id(100)),
+        to: None,
+        reason: Some(VoiceChangeReason::ConnectionLost),
+    });
+    assert_eq!(cues_from(&out.commands), vec![Cue::SomeoneConnectionLost]);
+    dir.voice.remove(&id(4));
+    assert!(cues_from(&h.event(ClientEvent::Directory(Arc::new(dir.clone()))).commands).is_empty());
+
+    // Peer 5 kicked/banned from server -> VoiceTransition stays silent (ClientKicked/Banned handles it).
+    for reason in [VoiceChangeReason::KickedServer, VoiceChangeReason::Banned] {
+        let _ = h.event(ClientEvent::VoiceTransition {
+            client: id(5),
+            from: None,
+            to: Some(id(100)),
+            reason: Some(VoiceChangeReason::SelfAction),
+        });
+        dir.voice.insert(id(5), voice_info(id(100)));
+        h.event(ClientEvent::Directory(Arc::new(dir.clone())));
+
+        let out = h.event(ClientEvent::VoiceTransition {
+            client: id(5),
+            from: Some(id(100)),
+            to: None,
+            reason: Some(reason),
+        });
+        assert!(cues_from(&out.commands).is_empty());
+        dir.voice.remove(&id(5));
+        assert!(
+            cues_from(&h.event(ClientEvent::Directory(Arc::new(dir.clone()))).commands).is_empty()
+        );
+    }
 }
 
 #[test]

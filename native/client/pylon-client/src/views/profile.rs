@@ -317,15 +317,37 @@ impl ProfileTabView {
             ImageViewer::new(item, window, cx).on_event(move |event, _, cx| {
                 let _ = this.update(cx, |this, cx| match event {
                     ImageViewerEvent::Download => this.save_picture(cx),
-                    ImageViewerEvent::Close => {
-                        this.viewer = None;
-                        cx.notify();
-                    }
+                    ImageViewerEvent::Close => this.close_viewer(cx),
                     ImageViewerEvent::Step(_) => {}
                 });
             })
         }));
         cx.notify();
+    }
+
+    fn close_viewer(&mut self, cx: &mut Context<Self>) {
+        let Some(viewer) = self.viewer.clone() else {
+            return;
+        };
+        let id = viewer.entity_id();
+        let this = cx.weak_entity();
+        let fading = viewer.update(cx, |viewer, cx| {
+            viewer.fade_out(
+                move |cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.viewer.as_ref().is_some_and(|v| v.entity_id() == id) {
+                            this.viewer = None;
+                            cx.notify();
+                        }
+                    });
+                },
+                cx,
+            )
+        });
+        if !fading {
+            self.viewer = None;
+            cx.notify();
+        }
     }
 
     /// Asks where to save the picture, and saves it there.

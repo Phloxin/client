@@ -46,6 +46,8 @@ use crate::{
 pub struct ViewersView {
     app: ViewApp,
     shown: Option<Shown>,
+    /// A picture viewer dissolving out after closing, while clicks pass through underneath it.
+    leaving: Option<Entity<ImageViewer>>,
     /// What had the keyboard before the viewer opened.
     focus_before: Option<FocusHandle>,
     selection: Option<MarkdownSelection>,
@@ -174,18 +176,14 @@ impl ViewersView {
         Self {
             app,
             shown: None,
+            leaving: None,
             focus_before: None,
             selection: None,
         }
     }
 
-    /// Takes the viewer away. If the user did not close it by its own means, the keyboard is still
-    /// with it and goes back here.
-    fn drop_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(shown) = self.shown.take() else {
-            return;
-        };
-        let focus = match &shown {
+    fn restore_focus(&mut self, shown: &Shown, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = match shown {
             Shown::Picture(shown) => shown.viewer.focus_handle(cx),
             Shown::File(shown) => shown.viewer.focus_handle(cx),
         };
@@ -193,6 +191,43 @@ impl ViewersView {
             && focus.contains_focused(window, cx)
         {
             window.focus(&before, cx);
+        }
+    }
+
+    /// Takes the viewer away at once, dropping any fade-out under way.
+    fn drop_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leaving = None;
+        if let Some(shown) = self.shown.take() {
+            self.restore_focus(&shown, window, cx);
+        }
+    }
+
+    /// Closes the open viewer, letting a picture viewer fade out when overlay motion is on.
+    fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shown) = self.shown.take() else {
+            return;
+        };
+        self.restore_focus(&shown, window, cx);
+        if let Shown::Picture(shown) = shown {
+            let viewer = shown.viewer;
+            let id = viewer.entity_id();
+            let me = cx.weak_entity();
+            let fading = viewer.update(cx, |viewer, cx| {
+                viewer.fade_out(
+                    move |cx| {
+                        let _ = me.update(cx, |view, cx| {
+                            if view.leaving.as_ref().is_some_and(|v| v.entity_id() == id) {
+                                view.leaving = None;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    cx,
+                )
+            });
+            if fading {
+                self.leaving = Some(viewer);
+            }
         }
     }
 
@@ -557,12 +592,13 @@ impl Render for ViewersView {
         match self.app.read_model(cx, wanted) {
             Some(Wanted::Picture(picture)) => self.sync_picture(picture, window, cx),
             Some(Wanted::File(file)) => self.sync_file(file, window, cx),
-            None => self.drop_viewer(window, cx),
+            None => self.close_viewer(window, cx),
         }
-        let viewer = match &self.shown {
-            Some(Shown::Picture(shown)) => shown.viewer.clone().into_any_element(),
-            Some(Shown::File(shown)) => shown.viewer.clone().into_any_element(),
-            None => return div().into_any_element(),
+        let viewer = match (&self.shown, &self.leaving) {
+            (Some(Shown::Picture(shown)), _) => shown.viewer.clone().into_any_element(),
+            (Some(Shown::File(shown)), _) => shown.viewer.clone().into_any_element(),
+            (None, Some(leaving)) => leaving.clone().into_any_element(),
+            (None, None) => return div().into_any_element(),
         };
         deferred(
             div()

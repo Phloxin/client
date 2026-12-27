@@ -95,7 +95,7 @@ fn in_order(mut found: Vec<(CameraInfo, bool)>) -> Vec<CameraInfo> {
 }
 
 pub(super) fn open_camera(id: &str, events: impl Fn(CameraEvent) + Send + Sync + 'static) -> Result<Box<dyn Camera>, Error> {
-    let way = way()?.ok_or_else(|| error("there is no camera"))?;
+    let way = way()?.ok_or_else(|| error("No Camera Detected."))?;
     let slot = Arc::new(Slot::default());
     let (opened, answer) = mpsc::channel();
     let thread = std::thread::Builder::new()
