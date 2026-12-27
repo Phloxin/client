@@ -341,7 +341,7 @@ if [ "$run_containers" -eq 1 ]; then
       # Simulate Electron 0.1.8 updater sequence: dpkg -i followed by apt-get install -f -y.
       dpkg -i "/dist/'"$(basename "$deb")"'" || apt-get install -f -y -qq
 
-      status=$(dpkg-query -W -f="${Status}\n" pylon 2>/dev/null || true)
+      status=$(dpkg-query -W -f="\${Status}\n" pylon 2>/dev/null || true)
       [ "$status" = "install ok installed" ] || { echo "FAIL: pylon not installed after upgrade: $status" >&2; exit 1; }
       [ "$(readlink -f /usr/bin/pylon)" = "/opt/Pylon/pylon" ] || { echo "FAIL: /usr/bin/pylon symlink wrong" >&2; exit 1; }
       [ ! -e /opt/Pylon/resources/app.asar ] || { echo "FAIL: leftover Electron app.asar" >&2; exit 1; }
