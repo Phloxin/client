@@ -102,29 +102,55 @@ export function nextVoiceRebuildKind(
 }
 
 // Decides what cue, if any, our own channel_id change deserves:
-// 'channel_switched', 'you_kicked_channel', or null for no sound.
+// 'channel_switched', 'you_were_moved', 'you_kicked_channel', or null for no sound.
 //
 // While a rebuild is happening, our channel briefly reports as empty and then
 // gets set back, which is not a real kick or switch and should stay silent.
-// Only an actual channel switch the user asked for should play its cue. An
-// outage rebuild stays silent here since its own "back online" cue is played
-// elsewhere.
+// An outage rebuild stays silent here since its own "back online" cue is played
+// elsewhere. When the server sends `reason`, it is authoritative; when omitted
+// (older servers), fall back to `selfDeclaredChannel`.
 export function selfChannelChime({
   oldChannelId,
   newChannelId,
   awaitingRejoin,
   rebuildKind,
-  selfDeclaredChannel
+  selfDeclaredChannel,
+  reason
 }) {
   if (oldChannelId === newChannelId) return null
   if (awaitingRejoin == null) {
-    if (newChannelId != null) return 'channel_switched'
-    // A voluntary leave declares channel_id null first, so selfDeclaredChannel
-    // is already null there and this stays silent.
+    if (newChannelId != null) {
+      return reason === 'moved' ? 'you_were_moved' : 'channel_switched'
+    }
+    if (reason !== undefined) {
+      return reason === 'kicked_channel' ? 'you_kicked_channel' : null
+    }
+    // Legacy server fallback: a voluntary leave declares channel_id null first,
+    // so selfDeclaredChannel is already null there and this stays silent.
     return selfDeclaredChannel != null ? 'you_kicked_channel' : null
   }
   if (rebuildKind === 'intentional' && oldChannelId != null && newChannelId != null) {
-    return 'channel_switched'
+    return reason === 'moved' ? 'you_were_moved' : 'channel_switched'
+  }
+  return null
+}
+
+// Decides what cue, if any, another client's channel_id change deserves relative
+// to the channel we are currently in.
+export function peerChannelChime({ myChannelId, oldChannelId, newChannelId, reason }) {
+  if (myChannelId == null || oldChannelId === newChannelId) return null
+  if (newChannelId === myChannelId && oldChannelId !== myChannelId) {
+    return reason === 'moved'
+      ? 'neutral_moved_tocurrentchannel'
+      : 'neutral_switched_tocurrentchannel'
+  }
+  if (oldChannelId === myChannelId && newChannelId !== myChannelId) {
+    if (reason === 'moved') return 'neutral_moved_awayfromcurrentchannel'
+    if (reason === 'kicked_channel') return 'neutral_kicked_channel_awayfromcurrentchannel'
+    if (reason === 'connection_lost') return 'neutral_connection_connectionlost_currentchannel'
+    // Server kicks and bans play their own dedicated cue from ClientKicked / ClientBanned.
+    if (reason === 'kicked_server' || reason === 'banned') return null
+    return 'neutral_switched_awayfromcurrentchannel'
   }
   return null
 }

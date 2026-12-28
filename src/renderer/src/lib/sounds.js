@@ -249,15 +249,8 @@ const EVENT_SOUND = {
   'stream-stop': 'stream_stopped'
 }
 
-// Sounds with no playback trigger wired yet — the events that would fire them
-// aren't distinguishable server-side, so Settings flags them as "not wired".
-// Remove an id from here the moment its trigger is wired in Main/SideBar.
-export const UNWIRED_SOUNDS = new Set([
-  'neutral_connection_connectionlost_currentchannel',
-  'neutral_moved_tocurrentchannel',
-  'neutral_moved_awayfromcurrentchannel',
-  'you_were_moved'
-])
+// Sounds with no playback trigger wired yet — Settings flags these as "not wired".
+export const UNWIRED_SOUNDS = new Set()
 
 // Filename shown as a sound's title in Settings (null if the pack lacks it).
 export function getSoundFilename(packId, soundId) {

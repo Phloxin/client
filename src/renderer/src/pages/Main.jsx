@@ -208,6 +208,7 @@ import {
   isDmMoveFirstHalf,
   isVoiceRecoveryReady,
   nextVoiceRebuildKind,
+  peerChannelChime,
   selfChannelChime
 } from '../lib/voiceRecoveryState'
 import { EVERYONE_ROLE_ID, permBit, toBits, viewChannelOverride } from '../lib/permissions'
@@ -3291,12 +3292,6 @@ function Main() {
           jsonInit('PATCH', { channel_id: channelId })
         )
         await throwIfError(res)
-        // Clearing their channel (channel_id null) is a kick from it. If they were
-        // in our channel, that's "someone was kicked from your channel". Only we,
-        // the kicker, can tell this from a normal leave, so it only chimes for us.
-        if (channelId == null && current?.channel_id === selfChannelIdRef.current) {
-          playUiSound('neutral_kicked_channel_awayfromcurrentchannel')
-        }
       } catch (err) {
         showError(`Failed to move user: ${err.message}`, err)
       }
@@ -3958,9 +3953,9 @@ function Main() {
           setConnectionStatus('connected')
         }
 
-        // Join/leave chimes. For ourselves: a move into a channel is a "join",
-        // dropping out (channel_id null) is a "leave". For others: only sound
-        // when they enter or leave the channel we're currently in.
+        // Join/leave/move chimes. For ourselves: let the helper decide what cue
+        // (if any) this transition deserves. For others: only sound when they
+        // enter or leave the channel we're currently in.
         const myChannel = selfChannelIdRef.current
         if (isSelf) {
           // A voice rebuild can briefly report us out of voice and back in,
@@ -3971,19 +3966,24 @@ function Main() {
             newChannelId,
             awaitingRejoin: awaitingRejoinRef.current,
             rebuildKind: voiceRebuildKindRef.current,
-            selfDeclaredChannel
+            selfDeclaredChannel,
+            reason: data.reason
           })
           if (cue) playUiSound(cue)
         } else if (myChannel != null) {
+          const cue = peerChannelChime({
+            myChannelId: myChannel,
+            oldChannelId,
+            newChannelId,
+            reason: data.reason
+          })
+          if (cue) playUiSound(cue)
           if (newChannelId === myChannel && oldChannelId !== myChannel) {
-            playUiSound('channel-join')
             const joined = channelsRef.current.find((c) => c.id === myChannel)
             notifyOs('neutral_switched_tocurrentchannel', {
               key: 'channel-join',
               title: channelJoinTitle(previous?.name, joined?.name)
             })
-          } else if (oldChannelId === myChannel && newChannelId !== myChannel) {
-            playUiSound('channel-leave')
           }
         }
         return

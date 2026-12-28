@@ -9,6 +9,7 @@ import {
   nextAudioConsumeRetryDelay,
   nextMicPublishRetryDelay,
   nextVoiceRebuildKind,
+  peerChannelChime,
   selfChannelChime,
   shouldFallBackToDefaultInput,
   shouldKickVoiceReconnect,
@@ -235,6 +236,106 @@ test('an outage rebuild leaves every channel change silent', () => {
   )
   assert.equal(
     selfChannelChime({ ...outage, oldChannelId: 'a', newChannelId: 'b', selfDeclaredChannel: 'a' }),
+    null
+  )
+})
+
+test('self channel chimes respect explicit VoiceStateUpdate reasons', () => {
+  const idle = { awaitingRejoin: null, rebuildKind: null }
+  assert.equal(
+    selfChannelChime({
+      ...idle,
+      oldChannelId: 'a',
+      newChannelId: 'b',
+      selfDeclaredChannel: 'a',
+      reason: 'moved'
+    }),
+    'you_were_moved'
+  )
+  assert.equal(
+    selfChannelChime({
+      ...idle,
+      oldChannelId: 'a',
+      newChannelId: 'b',
+      selfDeclaredChannel: 'a',
+      reason: 'self'
+    }),
+    'channel_switched'
+  )
+  assert.equal(
+    selfChannelChime({
+      ...idle,
+      oldChannelId: 'a',
+      newChannelId: null,
+      selfDeclaredChannel: 'a',
+      reason: 'kicked_channel'
+    }),
+    'you_kicked_channel'
+  )
+  for (const reason of ['self', 'channel_deleted', 'connection_lost', 'kicked_server', 'banned']) {
+    assert.equal(
+      selfChannelChime({
+        ...idle,
+        oldChannelId: 'a',
+        newChannelId: null,
+        selfDeclaredChannel: 'a',
+        reason
+      }),
+      null,
+      `reason=${reason} should not play you_kicked_channel`
+    )
+  }
+  // Intentional rebuild caused by a moderator move still cues you_were_moved.
+  assert.equal(
+    selfChannelChime({
+      awaitingRejoin: 'b',
+      rebuildKind: 'intentional',
+      oldChannelId: 'a',
+      newChannelId: 'b',
+      selfDeclaredChannel: 'a',
+      reason: 'moved'
+    }),
+    'you_were_moved'
+  )
+})
+
+test('peer channel chimes distinguish joins, leaves, moves, kicks, and connection loss', () => {
+  const inA = { myChannelId: 'a' }
+  assert.equal(
+    peerChannelChime({ ...inA, oldChannelId: null, newChannelId: 'a', reason: 'self' }),
+    'neutral_switched_tocurrentchannel'
+  )
+  assert.equal(
+    peerChannelChime({ ...inA, oldChannelId: 'b', newChannelId: 'a', reason: 'moved' }),
+    'neutral_moved_tocurrentchannel'
+  )
+  assert.equal(
+    peerChannelChime({ ...inA, oldChannelId: 'a', newChannelId: 'b', reason: 'self' }),
+    'neutral_switched_awayfromcurrentchannel'
+  )
+  assert.equal(
+    peerChannelChime({ ...inA, oldChannelId: 'a', newChannelId: 'b', reason: 'moved' }),
+    'neutral_moved_awayfromcurrentchannel'
+  )
+  assert.equal(
+    peerChannelChime({ ...inA, oldChannelId: 'a', newChannelId: null, reason: 'kicked_channel' }),
+    'neutral_kicked_channel_awayfromcurrentchannel'
+  )
+  assert.equal(
+    peerChannelChime({ ...inA, oldChannelId: 'a', newChannelId: null, reason: 'connection_lost' }),
+    'neutral_connection_connectionlost_currentchannel'
+  )
+  assert.equal(
+    peerChannelChime({ ...inA, oldChannelId: 'a', newChannelId: null, reason: 'kicked_server' }),
+    null
+  )
+  assert.equal(
+    peerChannelChime({ ...inA, oldChannelId: 'a', newChannelId: null, reason: 'banned' }),
+    null
+  )
+  // Activity in unrelated channels stays silent.
+  assert.equal(
+    peerChannelChime({ ...inA, oldChannelId: 'b', newChannelId: 'c', reason: 'moved' }),
     null
   )
 })
