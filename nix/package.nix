@@ -210,7 +210,9 @@ buildNpmPackage {
     install -Dm644 ${mediaEngine}/share/licenses/pylon-media-host/libopus-COPYING \
       $appDir/media-engine/licenses/libopus-COPYING
 
-    install -Dm644 resources/icon.png $out/share/icons/hicolor/512x512/apps/pylon.png
+    for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
+      install -Dm644 "build/icons/$size.png" "$out/share/icons/hicolor/$size/apps/pylon.png"
+    done
 
     # Add libva for hardware video, mark the app as packaged, and bake in the
     # screen-share switches chosen at build time
