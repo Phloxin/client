@@ -1,0 +1,9 @@
+[package]
+name = "pylon-emoji"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The emoji table (categories, names, search words) and the test for emoji-only text. std only.
+
+[dependencies]

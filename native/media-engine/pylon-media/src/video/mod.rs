@@ -9,17 +9,40 @@
 // only by their tests.
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "capture")), allow(dead_code))]
 mod bucket;
-// On Windows some of them (filter graphs, devices opened by name, frames contexts) have no user.
-#[cfg(feature = "encode")]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// The decoder: software through libavcodec, hardware through VA-API or D3D11VA.
+#[cfg(feature = "decode")]
+pub mod decode;
+// The presenter: presentation timing, lip sync and hand-out to the frame output.
+#[cfg(feature = "decode")]
+pub mod present;
+// A call's watched video wired together: each sink's decoding, the one presenter, what each
+// follows, its failures and its figures, for a program that owns the output.
+#[cfg(feature = "decode")]
+pub mod watch;
+// Cameras and the source that sends one.
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "capture"))]
+pub mod camera;
+// Which window a share moves to when the shared one is replaced.
+#[cfg(feature = "capture")]
+pub mod follow;
+// Encoding on the CPU: pictures in memory, their conversion and libopenh264.
+pub mod software;
+// The encoder's and the decoder's raw FFmpeg calls. On Windows some of them (filter graphs, devices
+// opened by name, frames contexts) have no user, and a build with only `decode` uses just the
+// decoder's.
+#[cfg(feature = "ffmpeg")]
+#[cfg_attr(any(not(target_os = "linux"), not(feature = "encode")), allow(dead_code))]
 mod ffi;
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
 mod font;
 // The preview's JPEG encoder, shared by the Linux and Windows makers.
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "encode"))]
 mod jpeg;
-#[cfg(all(target_os = "linux", feature = "encode"))]
+// With `decode` alone only its VA half that hands pictures out.
+#[cfg(all(target_os = "linux", any(feature = "encode", feature = "decode")))]
 mod linux;
+// How long encoding takes, and what gives way when it takes too long.
+mod load;
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "encode")), allow(dead_code))]
 mod pattern;
 // The worker and its slot are used by the Linux and Windows encoders, elsewhere by their tests.
@@ -38,8 +61,12 @@ mod stages;
 // its tests.
 #[cfg_attr(not(all(any(target_os = "linux", target_os = "windows"), feature = "capture")), allow(dead_code))]
 mod timing;
-#[cfg(all(target_os = "windows", feature = "encode"))]
+// With `decode` alone only the decoder's D3D11 device and the textures it hands pictures out in.
+#[cfg(all(target_os = "windows", any(feature = "encode", feature = "decode")))]
 mod windows;
+// Portable encoder pool-reuse and capture callback-gate rules used on Windows, tested everywhere.
+#[cfg_attr(not(all(target_os = "windows", any(feature = "encode", feature = "capture"))), allow(dead_code))]
+mod windows_policy;
 
 use std::{
     collections::VecDeque,
@@ -54,6 +81,7 @@ use crate::{
 
 pub use pattern::PatternKind;
 pub use preview::{Preview, PreviewEvent, PreviewPicture, PreviewRequest};
+use load::{EncodeLoad, Turn};
 use preview::PreviewRate;
 
 #[cfg(all(target_os = "linux", feature = "capture"))]
@@ -77,6 +105,15 @@ pub fn h264_high_encode_available() -> bool {
 pub use self::windows::{D3d11Encoder, D3d11Frame, PatternProducer, pattern_source};
 #[cfg(all(target_os = "windows", feature = "capture"))]
 pub use self::windows::capture;
+// What a share is sent with, each system's own.
+#[cfg(all(target_os = "linux", feature = "encode"))]
+pub use linux::share;
+#[cfg(all(target_os = "windows", feature = "encode"))]
+pub use self::windows::share;
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "encode"))]
+pub use share::share_codecs;
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "capture"))]
+pub use share::share_source;
 
 /// What the pipeline needs from a raw frame.
 pub trait RawFrame: Send {
@@ -135,6 +172,32 @@ pub struct EncoderConfig {
     pub filler: bool,
 }
 
+/// Which encoder a share is made with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderChoice {
+    /// The GPU's.
+    Hardware,
+    /// libopenh264 on the CPU.
+    Software,
+}
+
+/// The encoder in use, as the statistics name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderInfo {
+    pub name: &'static str,
+    /// Whether it runs on the GPU.
+    pub hardware: bool,
+}
+
+/// How long one frame kept its encoder busy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncodeCost {
+    /// All of it: reading the picture, converting and encoding it.
+    pub total: Duration,
+    /// The part of `total` that a smaller encoded picture would not save.
+    pub fixed: Duration,
+}
+
 /// What turns raw frames into H264.
 pub trait FrameEncoder: Send {
     type Frame;
@@ -182,6 +245,16 @@ pub trait FrameEncoder: Send {
     /// error when this encoder cannot encode `codec` here, the encoder then being as it was.
     fn set_codec(&mut self, codec: crate::VideoCodec) -> Result<(), Error> {
         Err(Error::Media(format!("this encoder cannot change to {}", codec.name())))
+    }
+    /// What the frame encoded last cost, for an encoder on the CPU: when that is too much, the
+    /// picture's size and the frame rate give way (`load.rs`). `None` for one that is not to give
+    /// way to its own time.
+    fn cost(&self) -> Option<EncodeCost> {
+        None
+    }
+    /// What the statistics call this encoder, `None` for one that does not say.
+    fn info(&self) -> Option<EncoderInfo> {
+        None
     }
 }
 
@@ -279,27 +352,53 @@ impl OutputMeter {
         if now.saturating_duration_since(since) < OUTPUT_WINDOW {
             return None;
         }
-        let bytes: u64 = self
-            .frames
-            .iter()
-            .filter(|(at, _, _)| now.saturating_duration_since(*at) < OUTPUT_WINDOW)
-            .map(|(_, bytes, _)| bytes)
-            .sum();
-        Some(bytes * 8 * 1000 / OUTPUT_WINDOW.as_millis() as u64)
+        let mut count = 0usize;
+        let mut first_at = now;
+        let mut last_at = now;
+        let mut all_bytes = 0u64;
+        let mut bytes_after_first = 0u64;
+        for &(at, bytes, _) in &self.frames {
+            if now.saturating_duration_since(at) >= OUTPUT_WINDOW {
+                continue;
+            }
+            if count == 0 {
+                first_at = at;
+            } else {
+                bytes_after_first += bytes;
+            }
+            last_at = at;
+            all_bytes += bytes;
+            count += 1;
+        }
+        let over_window = all_bytes * 8 * 1000 / OUTPUT_WINDOW.as_millis() as u64;
+        if count >= 2 {
+            let span = now.max(last_at).saturating_duration_since(first_at);
+            if !span.is_zero() {
+                let over_span = ((bytes_after_first as f64 * 8.0) / span.as_secs_f64()).round() as u64;
+                return Some(over_span.min(over_window));
+            }
+        }
+        Some(over_window)
     }
 
-    fn asked_bps(&self) -> Option<u64> {
-        if self.frames.is_empty() {
-            return None;
+    fn asked_bps(&self, now: Instant) -> Option<u64> {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for &(at, _, asked) in &self.frames {
+            if now.saturating_duration_since(at) >= OUTPUT_WINDOW {
+                continue;
+            }
+            sum = sum.saturating_add(asked);
+            count += 1;
         }
-        Some(self.frames.iter().map(|(_, _, asked)| asked).sum::<u64>() / self.frames.len() as u64)
+        (count > 0).then(|| sum / count)
     }
 
     /// What to ask the encoder for so that its output meets `target`: scaled down by how much
     /// it produced over what it was asked for, never above `target` nor below 0.7 of it.
     fn bitrate_for(&self, now: Instant, target: u64) -> u64 {
         let lowest = (target as f64 * LOWEST_SHARE).round() as u64;
-        match (self.output_bps(now), self.asked_bps()) {
+        match (self.output_bps(now), self.asked_bps(now)) {
             (Some(output), Some(asked)) if output > 0 => {
                 let scaled = target as f64 * asked as f64 / output as f64;
                 (scaled.round() as u64).clamp(lowest, target)
@@ -315,8 +414,9 @@ const DIVISORS: [u32; 6] = [1, 2, 3, 4, 6, 10];
 /// scale at its floor.
 const OVER_SHARE: f64 = 1.15;
 const STEP_UP_AFTER: Duration = Duration::from_secs(1);
-/// N steps down after the output has met the target for `STEP_DOWN_AFTER` with the scale above
-/// `ROOM_SHARE`.
+/// N steps down after the output has stayed within `MET_SHARE` of the target for
+/// `STEP_DOWN_AFTER` with the scale above `ROOM_SHARE`.
+const MET_SHARE: f64 = 1.05;
 const ROOM_SHARE: f64 = 0.85;
 const STEP_DOWN_AFTER: Duration = Duration::from_secs(3);
 
@@ -335,9 +435,16 @@ impl Cadence {
         DIVISORS[self.index]
     }
 
-    /// Whether the next frame from the producer is one to encode.
+    /// Whether the next frame from the producer is one to encode: `keep_one_in` this cadence's
+    /// own N.
+    #[cfg(test)]
     fn keep(&mut self) -> bool {
-        let keep = self.seen.is_multiple_of(u64::from(self.divisor()));
+        self.keep_one_in(self.divisor())
+    }
+
+    /// Whether the next frame from the producer is one to encode when one in `divisor` is.
+    fn keep_one_in(&mut self, divisor: u32) -> bool {
+        let keep = self.seen.is_multiple_of(u64::from(divisor));
         self.seen += 1;
         keep
     }
@@ -367,7 +474,7 @@ impl Cadence {
             if now.saturating_duration_since(since) >= STEP_UP_AFTER && self.index + 1 < DIVISORS.len() {
                 self.step(1);
             }
-        } else if (output as f64) <= target && scale > ROOM_SHARE {
+        } else if (output as f64) <= target * MET_SHARE && scale > ROOM_SHARE {
             self.over_since = None;
             let since = *self.met_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= STEP_DOWN_AFTER && self.index > 0 {
@@ -389,6 +496,18 @@ impl Cadence {
         tracing::info!(from, to = self.divisor(), "frame rate divisor");
     }
 
+    /// Resets N back to 1 when the encoder has been idle for `STEP_DOWN_AFTER`.
+    fn relax_idle(&mut self) {
+        if self.index > 0 {
+            let from = self.divisor();
+            self.index = 0;
+            self.over_since = None;
+            self.met_since = None;
+            self.seen = 0;
+            tracing::info!(from, to = self.divisor(), "frame rate divisor relaxed while idle");
+        }
+    }
+
     /// Its timers start afresh, N stays.
     fn restart(&mut self) {
         self.over_since = None;
@@ -408,11 +527,18 @@ pub(crate) const FLOOR_AV1: f64 = 0.020;
 /// One rung down after the target has been under what the size needs for this long.
 const UNDER_FOR: Duration = Duration::from_secs(2);
 /// One rung up after the target has been at or over `ROOM_OVER` times what the size of the rung
-/// above needs for `ROOM_FOR`.
+/// above needs for `ROOM_FOR`. The quarter is what keeps a link that carries just that size from
+/// taking the picture up and down.
 const ROOM_OVER: f64 = 1.25;
 const ROOM_FOR: Duration = Duration::from_secs(5);
-/// At most one size change this often, up or down.
+/// When the target is at least `ROOM_OVER_WIDE` times what a larger size needs, headroom is
+/// decisive rather than marginal, so the step up uses shorter hold and spacing timers.
+const ROOM_OVER_WIDE: f64 = 1.5;
+const ROOM_FOR_WIDE: Duration = Duration::from_secs(2);
+/// At most one size change this often, down or on marginal upward headroom.
 const SIZE_SPACING: Duration = Duration::from_secs(5);
+/// Shorter spacing for a decisive upward step (`target >= ROOM_OVER_WIDE * needed`).
+const SIZE_SPACING_UP_WIDE: Duration = Duration::from_secs(2);
 
 /// The bits per second `size` needs at `fps` with `floor` bits per pixel.
 fn needed(size: (u32, u32), fps: f64, floor: f64) -> f64 {
@@ -436,17 +562,29 @@ struct SizeLadder {
     under_since: Option<Instant>,
     /// Since when the output has been over the target with the scale at its floor.
     over_since: Option<Instant>,
-    /// Since when there has been room for the size of the rung above.
-    room_since: Option<Instant>,
+    /// Since when there has been room for each rung above the one in force.
+    room_since: [Option<Instant>; RUNGS.len()],
+    /// Since when there has been wide headroom (`ROOM_OVER_WIDE * needed`) for each rung above.
+    wide_room_since: [Option<Instant>; RUNGS.len()],
     /// When the last change was decided.
     changed: Option<Instant>,
     steps_down: u64,
     steps_up: u64,
-    /// The share's maximum bitrate, set by the pipeline before each turn, `None` when not known.
+    /// The most the share is ever to send, set by the pipeline before each turn, `None` when not
+    /// known.
     max: Option<u64>,
+    /// The most it may send now, as `max`.
+    cap: Option<u64>,
 }
 
 impl SizeLadder {
+    /// Takes over what the share may send, as it is now.
+    fn bounded_by(&mut self, control: &SourceControl) {
+        let set = |bps: u64| Some(bps).filter(|&bps| bps > 0);
+        self.max = set(control.max_bitrate());
+        self.cap = set(control.bitrate_cap());
+    }
+
     /// The rung to step down to: the first below the one in force that makes the picture
     /// smaller (a rung that would not is skipped).
     fn below(&self, sizes: &[(u32, u32); 3]) -> Option<usize> {
@@ -454,6 +592,7 @@ impl SizeLadder {
     }
 
     /// The rung to step up to: the nearest above the one in force that makes the picture larger.
+    #[cfg(test)]
     fn above(&self, sizes: &[(u32, u32); 3]) -> Option<usize> {
         (0..self.rung).rev().find(|&i| area(sizes[i]) > area(sizes[self.rung]))
     }
@@ -463,9 +602,11 @@ impl SizeLadder {
         self.below(sizes).is_none()
     }
 
-    /// What the target must reach for a step up to `size`: `ROOM_OVER` times what it needs,
-    /// at most the share's maximum. `None` when it needs more than the maximum: never stepped up
-    /// to.
+    /// What the target must reach for a step up to `size`: `ROOM_OVER` times what it needs, at most
+    /// the share's maximum, since the target never goes over that and a low one would keep the
+    /// picture small for ever. Only that one, which stays where it is: the cap in force moves with
+    /// the link, and lowered to it any cap just over the bare need would be room. `None` when it
+    /// needs more than the maximum: never stepped up to.
     fn room(&self, size: (u32, u32), fps: f64, floor: f64) -> Option<f64> {
         let need = needed(size, fps, floor);
         match self.max {
@@ -475,17 +616,90 @@ impl SizeLadder {
         }
     }
 
-    /// The rate the transport is to sustain with padding toward the step up: what the room check
-    /// asks of the size of the rung above, 0 with no rung above or none that may be stepped up to.
+    /// The rate the transport is to sustain with padding toward a step up: the room check for the
+    /// highest rung above the one in force whose bare need fits within the cap in force and whose
+    /// room check is allowed by `max`. 0 with no such rung.
     fn sustain(&self, sizes: &[(u32, u32); 3], fps: f64, floor: f64) -> u64 {
-        self.above(sizes).and_then(|up| self.room(sizes[up], fps, floor)).map_or(0, |room| room.round() as u64)
+        let current_area = area(sizes[self.rung]);
+        let carried = |size| self.cap.is_none_or(|cap| needed(size, fps, floor) <= cap as f64);
+        (0..self.rung)
+            .filter(|&i| area(sizes[i]) > current_area && carried(sizes[i]))
+            .find_map(|i| self.room(sizes[i], fps, floor))
+            .map_or(0, |room| room.round() as u64)
     }
 
     /// Its timers start afresh, the rung stays.
     fn restart(&mut self) {
         self.under_since = None;
         self.over_since = None;
-        self.room_since = None;
+        self.room_since = [None; RUNGS.len()];
+        self.wide_room_since = [None; RUNGS.len()];
+    }
+
+    /// Clears only the step-down timers, keeping upward room progress intact across an upward
+    /// encoder reopen.
+    fn restart_down(&mut self) {
+        self.under_since = None;
+        self.over_since = None;
+    }
+
+    /// Tracks how long there has been normal and wide headroom for each rung above the one in
+    /// force, at the full frame rate and under the share's maximum.
+    fn update_room(&mut self, now: Instant, sizes: &[(u32, u32); 3], fps: f64, floor: f64, target_f: f64, divisor: u32) {
+        let current_area = area(sizes[self.rung]);
+        // `sizes` has one entry per rung.
+        for (i, &size) in sizes.iter().enumerate() {
+            let normal = i < self.rung
+                && area(size) > current_area
+                && divisor == 1
+                && self.room(size, fps, floor).is_some_and(|room| target_f >= room);
+            if normal {
+                self.room_since[i].get_or_insert(now);
+                if target_f >= ROOM_OVER_WIDE * needed(size, fps, floor) {
+                    self.wide_room_since[i].get_or_insert(now);
+                } else {
+                    self.wide_room_since[i] = None;
+                }
+            } else {
+                self.room_since[i] = None;
+                self.wide_room_since[i] = None;
+            }
+        }
+    }
+
+    fn spaced(&self, now: Instant, spacing: Duration) -> bool {
+        self.changed.is_none_or(|at| now.saturating_duration_since(at) >= spacing)
+    }
+
+    /// The highest rung above the one in force whose headroom has held long enough and satisfied
+    /// its spacing requirement.
+    fn ready_step_up(&self, now: Instant, sizes: &[(u32, u32); 3]) -> Option<usize> {
+        let current_area = area(sizes[self.rung]);
+        let normal_spaced = self.spaced(now, SIZE_SPACING);
+        let wide_spaced = self.spaced(now, SIZE_SPACING_UP_WIDE);
+        (0..self.rung).find(|&i| {
+            if area(sizes[i]) <= current_area {
+                return false;
+            }
+            let normal = normal_spaced
+                && self.room_since[i].is_some_and(|s| now.saturating_duration_since(s) >= ROOM_FOR);
+            let wide = wide_spaced
+                && self.wide_room_since[i].is_some_and(|s| now.saturating_duration_since(s) >= ROOM_FOR_WIDE);
+            normal || wide
+        })
+    }
+
+    /// Applies an upward step to `to`, clearing timers for `to` and below while preserving room
+    /// progress already accumulated toward higher rungs (`0..to`).
+    fn step_up_to(&mut self, to: usize, now: Instant) {
+        self.steps_up += 1;
+        self.rung = to;
+        self.changed = Some(now);
+        self.restart_down();
+        for i in to..RUNGS.len() {
+            self.room_since[i] = None;
+            self.wide_room_since[i] = None;
+        }
     }
 
     /// After an encoded frame: the rung to change to, if one is due. `sizes` are the sizes the
@@ -507,7 +721,6 @@ impl SizeLadder {
         let target_f = target as f64;
         let held = |since: Option<Instant>, d: Duration| since.is_some_and(|s| now.saturating_duration_since(s) >= d);
         let below = self.below(sizes);
-        let above = self.above(sizes);
 
         // The target under what the size in force needs.
         if below.is_some() && target_f < needed(sizes[self.rung], fps, floor) {
@@ -523,34 +736,45 @@ impl SizeLadder {
                 self.over_since = None;
             }
         }
-        // Room for the size above, at the full frame rate, under the share's maximum.
-        match above.and_then(|up| self.room(sizes[up], fps, floor)) {
-            Some(room) if divisor == 1 && target_f >= room => {
-                self.room_since.get_or_insert(now);
-            }
-            _ => self.room_since = None,
-        }
+        self.update_room(now, sizes, fps, floor, target_f, divisor);
 
-        // A change the spacing holds back waits for its end, if its condition still holds.
-        if self.changed.is_some_and(|at| now.saturating_duration_since(at) < SIZE_SPACING) {
-            return None;
+        // Step-downs always observe `SIZE_SPACING`; upward steps observe `SIZE_SPACING` for
+        // marginal headroom and `SIZE_SPACING_UP_WIDE` for wide headroom inside `ready_step_up`.
+        if let Some(down) = below.filter(|_| {
+            self.spaced(now, SIZE_SPACING)
+                && (held(self.under_since, UNDER_FOR) || held(self.over_since, STEP_UP_AFTER))
+        }) {
+            self.steps_down += 1;
+            tracing::info!(from = ?sizes[self.rung], to = ?sizes[down], cap = ?RUNGS[down], target, "picture size step");
+            self.rung = down;
+            self.changed = Some(now);
+            self.restart();
+            return Some(down);
         }
-        let to = match (below, above) {
-            (Some(down), _) if held(self.under_since, UNDER_FOR) || held(self.over_since, STEP_UP_AFTER) => {
-                self.steps_down += 1;
-                down
-            }
-            (_, Some(up)) if held(self.room_since, ROOM_FOR) => {
-                self.steps_up += 1;
-                up
-            }
-            _ => return None,
-        };
-        tracing::info!(from = ?sizes[self.rung], to = ?sizes[to], cap = ?RUNGS[to], target, "picture size step");
-        self.rung = to;
-        self.changed = Some(now);
-        self.restart();
-        Some(to)
+        let up = self.ready_step_up(now, sizes)?;
+        tracing::info!(from = ?sizes[self.rung], to = ?sizes[up], cap = ?RUNGS[up], target, "picture size step");
+        self.step_up_to(up, now);
+        Some(up)
+    }
+
+    /// Step-up-only ladder turn while the screen is still: lets a BWE recovery lift the cap
+    /// without down-stepping on transient idle dips.
+    fn update_idle(
+        &mut self,
+        now: Instant,
+        sizes: &[(u32, u32); 3],
+        fps: f64,
+        floor: f64,
+        target: u64,
+        divisor: u32,
+    ) -> Option<usize> {
+        self.under_since = None;
+        self.over_since = None;
+        self.update_room(now, sizes, fps, floor, target as f64, divisor);
+        let up = self.ready_step_up(now, sizes)?;
+        tracing::info!(from = ?sizes[self.rung], to = ?sizes[up], cap = ?RUNGS[up], target, "picture size step while idle");
+        self.step_up_to(up, now);
+        Some(up)
     }
 }
 
@@ -615,6 +839,9 @@ pub struct VideoPipeline<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> {
     intervals: FrameIntervals,
     /// The picture's size giving way first, when the share asked for it.
     ladder: SizeLadder,
+    /// The size and the frame rate giving way to the time encoding takes. The smaller size and the
+    /// lower rate of this and of what the link asks for (`ladder`, `cadence`) are in force.
+    load: EncodeLoad,
     /// The size the encoder ran at after the frame encoded last.
     running: Option<(u32, u32)>,
     sent_last: Option<Instant>,
@@ -649,6 +876,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
             preview_new: false,
             intervals: FrameIntervals::default(),
             ladder: SizeLadder::default(),
+            load: EncodeLoad::default(),
             running: None,
             sent_last: None,
             sustained: (0, 0),
@@ -665,18 +893,62 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         }
     }
 
-    /// The sizes the newest frame is encoded at under each rung and the codec's bits per pixel,
-    /// `None` when the share did not ask for the size to give way or the encoder has no ladder.
+    /// The rung in force: the lower of the link's and the encode time's.
+    fn rung(&self) -> usize {
+        self.ladder.rung.max(self.load.rung())
+    }
+
+    /// The frame rate divisor in force: the larger of the link's and the encode time's.
+    fn divisor(&self) -> u32 {
+        self.cadence.divisor().max(self.load.divisor())
+    }
+
+    /// The sizes the newest frame is encoded at under each rung, none larger than the encode time
+    /// allows, and the codec's bits per pixel. So no rung above looks larger than what the CPU
+    /// encodes, and nothing is padded toward one. `None` when the share did not ask for the size to
+    /// give way or the encoder has no ladder.
     fn ladder_sizes(&self) -> Option<([(u32, u32); 3], f64)> {
         if !self.ladder.on {
             return None;
         }
         let floor = self.encoder.size_floor()?;
         let mut sizes = [(0, 0); 3];
-        for (size, cap) in sizes.iter_mut().zip(RUNGS) {
-            *size = self.encoder.size_under(cap)?;
+        for (rung, size) in sizes.iter_mut().enumerate() {
+            *size = self.encoder.size_under(RUNGS[rung.max(self.load.rung())])?;
         }
         Some((sizes, floor))
+    }
+
+    /// After a frame was encoded: the size or the frame rate gives way when encoding takes too
+    /// long, or comes back. `opened`: the frame was the first of an encoder just opened, whose time
+    /// holds the opening.
+    fn load_turn(&mut self, now: Instant, opened: bool, interval: Duration) {
+        let Some(cost) = self.encoder.cost() else {
+            return;
+        };
+        if opened {
+            self.load.restart();
+            return;
+        }
+        let (rung, divisor) = (self.rung(), self.divisor());
+        let turn = Turn {
+            now,
+            cost,
+            interval,
+            divisor,
+            rung,
+            // All the same for an encoder that does not say: only the frame rate gives way then.
+            sizes: RUNGS.map(|cap| self.encoder.size_under(cap).unwrap_or_default()),
+            motion: self.ladder.on,
+        };
+        self.load.update(&turn);
+        if self.rung() != rung {
+            self.encoder.set_size_cap(RUNGS[self.rung()]);
+        }
+        if self.divisor() != divisor {
+            // The new cadence starts on the next frame.
+            self.cadence.seen = 0;
+        }
     }
 
     /// Takes up what the preview asks for, and offers it the kept frame for the first picture
@@ -708,7 +980,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
 
     /// When a skipped frame may be encoded: one in N of the producer's rate after the last.
     fn skipped_due(&self, now: Instant, interval: Duration) -> Instant {
-        self.last_encoded.map_or(now, |at| at + interval * self.cadence.divisor())
+        self.last_encoded.map_or(now, |at| at + interval * self.divisor())
     }
 
     /// How long the producer may wait for a new frame: an interval to look at requests, or less
@@ -747,6 +1019,8 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         self.keys = KeyFrames::default();
         self.meter = OutputMeter::default();
         self.cadence.restart();
+        self.cadence.seen = 0;
+        self.last_encoded = None;
         self.ladder.restart();
         self.last_skipped = self.last.is_some();
     }
@@ -756,6 +1030,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
     fn encoder_did_not_open(&mut self, control: &SourceControl, error: Error) {
         tracing::warn!(%error, stream = self.stream, "the encoder did not open, nothing is sent until another codec is asked for");
         self.encoder_failed = true;
+        self.sustain(control, self.ladder.rung, 0);
         control.encoder_failed(self.stream, error.to_string());
     }
 
@@ -787,7 +1062,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
             self.skip(frame);
             return Ok(true);
         }
-        if !self.cadence.keep() {
+        if !self.cadence.keep_one_in(self.divisor()) {
             control.update_report(|r| r.frames_skipped_rate += 1);
             self.skip(frame);
             return Ok(true);
@@ -823,7 +1098,33 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         if self.last_encoded.is_none_or(|at| now.saturating_duration_since(at) >= SUSTAIN_IDLE) {
             self.sustain(control, self.ladder.rung, 0);
         }
+        if !self.last_skipped {
+            // The last encoded picture before a still screen may have arrived inside the preview
+            // rate interval; offer it once the interval elapses.
+            self.preview_encoded();
+        }
         let target = control.target_bitrate();
+        // Content slower than the share's rate has an idle turn between any two of its frames, and
+        // that is no still screen: the loops' times under and over the target go on through it.
+        let still = self.last_encoded.is_some_and(|at| now.saturating_duration_since(at) >= STEP_DOWN_AFTER);
+        if still {
+            self.load.restart();
+        }
+        if still && self.cadence.divisor() > 1 {
+            self.cadence.relax_idle();
+            let divisor = self.divisor();
+            control.update_report(|r| r.frame_rate_divisor = Some(divisor));
+        }
+        if still && let Some((sizes, floor)) = self.ladder_sizes() {
+            let fps = 1.0 / interval.as_secs_f64();
+            self.ladder.bounded_by(control);
+            if let Some(rung) = self.ladder.update_idle(now, &sizes, fps, floor, target, self.cadence.divisor()) {
+                self.encoder.set_size_cap(RUNGS[rung.max(self.load.rung())]);
+                self.cadence.restart();
+                let steps_up = self.ladder.steps_up;
+                control.update_report(|r| r.size_steps_up = steps_up);
+            }
+        }
         if self.last.is_some() && !backlogged(control.queued_bytes(), target) {
             let skipped = self.last_skipped && now >= self.skipped_due(now, interval);
             let resize = self.encoder.resize_due().is_some_and(|at| now >= at);
@@ -893,7 +1194,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         let now = Instant::now();
         let bitrate = self.meter.bitrate_for(now, target);
         let began = Instant::now();
-        let divisor = self.cadence.divisor();
+        let divisor = self.divisor();
         // What counts as a long gap for this frame: the divisor it was encoded under.
         let (interval, in_force) = (self.producer.interval(), divisor);
         let encoded = match encode(&mut self.encoder, bitrate, divisor) {
@@ -909,7 +1210,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         let Some((packet, key)) = encoded else {
             return Ok(true);
         };
-        self.encoded_in_codec = true;
+        let first = !std::mem::replace(&mut self.encoded_in_codec, true);
         let encode_ms = began.elapsed().as_secs_f64() * 1000.0;
         let done = Instant::now();
         self.last_encoded = Some(done);
@@ -918,12 +1219,19 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         let running = self.encoder.running_size();
         if self.ladder.on && self.running.is_some() && running != self.running {
             // A new size starts the loops afresh, its key frame and the old size's frames
-            // do not count against it.
+            // do not count against it. Preserve upward room progress across an upward reopen so
+            // stepping 540p -> 720p does not reset the timer toward 1080p.
             self.meter = OutputMeter::default();
             self.cadence.restart();
-            self.ladder.restart();
+            let grew = previous.zip(running).is_some_and(|(from, to)| area(to) > area(from));
+            if grew {
+                self.ladder.restart_down();
+            } else {
+                self.ladder.restart();
+            }
         }
         self.running = running;
+        self.load_turn(done, first || running != previous, interval);
         let output = self.meter.output_bps(done);
         let scale = if target > 0 { bitrate as f64 / target as f64 } else { 1.0 };
         let ladder = self.ladder_sizes();
@@ -932,10 +1240,9 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
         self.cadence.update_with(done, output, target, scale, may_slow);
         if let Some((sizes, floor)) = ladder {
             let fps = 1.0 / interval.as_secs_f64();
-            // The share's maximum, 0 when the engine did not set one.
-            self.ladder.max = Some(control.max_bitrate()).filter(|&max| max > 0);
+            self.ladder.bounded_by(control);
             if let Some(rung) = self.ladder.update(done, &sizes, fps, floor, target, output, scale, self.cadence.divisor()) {
-                self.encoder.set_size_cap(RUNGS[rung]);
+                self.encoder.set_size_cap(RUNGS[rung.max(self.load.rung())]);
                 // The time over the target was the old size's.
                 self.cadence.restart();
             }
@@ -943,7 +1250,8 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
             let sustain = self.ladder.sustain(&sizes, fps, floor);
             self.sustain(control, self.ladder.rung, sustain);
         }
-        let divisor = self.cadence.divisor();
+        let divisor = self.divisor();
+        let info = self.encoder.info();
         let (steps_down, steps_up) = (self.ladder.steps_down, self.ladder.steps_up);
         control.update_report(|r| {
             r.encoder_bitrate_bps = Some(bitrate);
@@ -955,6 +1263,11 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
             r.key_frames_forced += u64::from(forced);
             r.key_frames_repeated += u64::from(kept);
             r.encode_ms.push(encode_ms);
+            if let Some(info) = info {
+                r.encoder = Some(info.name);
+                r.hardware = Some(info.hardware);
+                r.layers = Some(1);
+            }
         });
         if packet.key && !key {
             if previous.is_some() && running.is_some() && running != previous {
@@ -979,6 +1292,7 @@ impl<P: FrameProducer, E: FrameEncoder<Frame = P::Frame>> VideoPipeline<P, E> {
             key: packet.key,
             capture_time,
             stream: self.stream,
+            layer: 0,
         };
         let pushed = sink.push(frame);
         if pushed.is_ok() {
@@ -1069,7 +1383,7 @@ mod tests {
         assert_eq!(meter.bitrate_for(t, 8_000_000), 8_000_000);
         // 60 frames a second of 20,000 bytes asked at 8 Mbps: 9.6 Mbps out.
         for n in 0..=60u64 {
-            meter.record(t + Duration::from_micros(n * 16_667), 20_000, 8_000_000);
+            meter.record(t + Duration::from_nanos(n * 1_000_000_000 / 60), 20_000, 8_000_000);
         }
         let now = t + Duration::from_millis(1000);
         assert_eq!(meter.output_bps(now), Some(9_600_000));
@@ -1077,15 +1391,273 @@ mod tests {
         // Never below 0.7 of the target.
         let mut meter = OutputMeter::default();
         for n in 0..=60u64 {
-            meter.record(t + Duration::from_micros(n * 16_667), 50_000, 8_000_000);
+            meter.record(t + Duration::from_nanos(n * 1_000_000_000 / 60), 50_000, 8_000_000);
         }
         assert_eq!(meter.bitrate_for(now, 8_000_000), 5_600_000);
         // A quiet encoder is asked for the target, never more.
         let mut meter = OutputMeter::default();
         for n in 0..=60u64 {
-            meter.record(t + Duration::from_micros(n * 16_667), 100, 8_000_000);
+            meter.record(t + Duration::from_nanos(n * 1_000_000_000 / 60), 100, 8_000_000);
         }
         assert_eq!(meter.bitrate_for(now, 3_000_000), 3_000_000);
+    }
+
+    #[test]
+    fn meter_has_no_window_aliasing_across_divisors_or_jitter() {
+        let target = 2_000_000u64;
+        let base_interval_ns = 1_000_000_000u64 / 60; // 16_666_666 ns (integer truncation)
+        for &div in &DIVISORS {
+            let t = Instant::now();
+            let mut meter = OutputMeter::default();
+            let period_ns = base_interval_ns * u64::from(div);
+            // Exact bytes per frame for `target` at this period.
+            let bytes = ((target as f64 / 8.0) * (period_ns as f64 / 1e9)).round() as u64;
+            let frames = (3_000_000_000 / period_ns) + 1;
+            for n in 0..frames {
+                let at = t + Duration::from_nanos(n * period_ns);
+                meter.record(at, bytes, target);
+                if let Some(out) = meter.output_bps(at) {
+                    let ratio = out as f64 / target as f64;
+                    assert!(
+                        (0.99..=1.01).contains(&ratio),
+                        "div={div} n={n}: out={out} target={target} ratio={ratio:.4}"
+                    );
+                }
+            }
+        }
+
+        // Idle for 990 ms then 2 frames 1 ms apart must not report a false 1 ms spike.
+        let t = Instant::now();
+        let mut meter = OutputMeter::default();
+        meter.record(t, 10_000, target);
+        meter.record(t + Duration::from_millis(1500), 10_000, target);
+        meter.record(t + Duration::from_millis(1501), 10_000, target);
+        let out = meter.output_bps(t + Duration::from_millis(1501)).unwrap();
+        assert_eq!(out, 160_000, "two 10 KB frames in 1 s window = 160 kbps");
+    }
+
+    #[test]
+    fn meter_excludes_expired_asked_bitrate_entries_from_bitrate_scaling() {
+        let t = Instant::now();
+        let mut meter = OutputMeter::default();
+        // Old entries outside the window at `now = t + 1200 ms`, asked at 2 Mbps.
+        for n in 0..10u64 {
+            meter.record(t + Duration::from_millis(n * 10), 1_000, 2_000_000);
+        }
+        // Single recent entry inside `[t + 200 ms, t + 1200 ms]`, asked at 8 Mbps, producing 10 Mbps.
+        meter.record(t + Duration::from_millis(500), 1_250_000, 8_000_000);
+        let now = t + Duration::from_millis(1200);
+        assert_eq!(meter.output_bps(now), Some(10_000_000));
+        // With only in-window asked entries (8 Mbps) and output 10 Mbps, target 10 Mbps scales to 8 Mbps.
+        assert_eq!(meter.bitrate_for(now, 10_000_000), 8_000_000);
+    }
+
+    #[test]
+    fn failed_encoder_open_clears_sustain_bitrate() {
+        use crate::VideoCodec::H264High;
+        let mut encoder = Codecs::new(H264High);
+        encoder.refuses = vec![H264High];
+        let mut pipeline = VideoPipeline::new(Frames(2), encoder);
+        let control = SourceControl::default();
+        control.set_target_bitrate(2_000_000);
+        pipeline.sustain(&control, 1, 4_665_600);
+        assert_eq!(control.sustain_bitrate(), 4_665_600);
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(control.sustain_bitrate(), 0);
+    }
+
+    #[test]
+    fn codec_change_resets_cadence_phase_and_encodes_initial_keyframe_immediately_when_slowed() {
+        use crate::VideoCodec::{H264, H264High};
+        let mut pipeline = VideoPipeline::new(Script(VecDeque::from(vec![true, false, true])), Codecs::new(H264High));
+        pipeline.cadence.index = 2; // divisor = 3
+        pipeline.cadence.seen = 1; // mid-phase: next frame would be skipped without reset
+        let control = SourceControl::default();
+        control.set_target_bitrate(1_000_000);
+        let (sink, frames, _) = frame_channel(16);
+        // Prime `last` and `last_encoded` with a recent timestamp.
+        pipeline.cadence.seen = 0;
+        assert!(pipeline.step(&sink, &control).unwrap());
+        let _ = frames.try_iter().count();
+        assert_eq!(pipeline.cadence.seen, 1);
+
+        // Request a codec change while divisor = 3 and last_encoded is just now.
+        control.want_codec(H264, 1);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.cadence.seen, 0);
+        // On the idle turn immediately after, the new codec's kept keyframe must not be delayed
+        // by `interval * divisor`.
+        assert_eq!(
+            streams(&frames),
+            vec![(1, true, "H264".into())],
+            "new codec keyframe must not wait for the previous codec's cadence interval"
+        );
+    }
+
+    #[test]
+    fn cadence_steps_down_within_vbr_tolerance_without_flapping() {
+        let t = Instant::now();
+        let ms = |v: u64| t + Duration::from_millis(v);
+        let mut cadence = Cadence { index: 2, ..Cadence::default() }; // divisor = 3
+        // Quick Sync 1.01x and mild VBR variance up to 1.05x still allow stepping down.
+        cadence.update(ms(0), Some(1_040_000), 1_000_000, 0.96);
+        cadence.update(ms(1500), Some(1_050_000), 1_000_000, 0.95);
+        cadence.update(ms(2999), Some(1_020_000), 1_000_000, 0.98);
+        assert_eq!(cadence.divisor(), 3);
+        cadence.update(ms(3000), Some(1_030_000), 1_000_000, 0.97);
+        assert_eq!(cadence.divisor(), 2);
+        // Output above MET_SHARE resets the step-down streak.
+        cadence.update(ms(4000), Some(1_020_000), 1_000_000, 0.98);
+        cadence.update(ms(5500), Some(1_080_000), 1_000_000, 0.92);
+        cadence.update(ms(7000), Some(1_020_000), 1_000_000, 0.98);
+        assert_eq!(cadence.divisor(), 2);
+        cadence.update(ms(10_000), Some(1_020_000), 1_000_000, 0.98);
+        assert_eq!(cadence.divisor(), 1);
+    }
+
+    #[test]
+    fn ladder_jumps_directly_to_highest_rung_with_sustained_room() {
+        let t = Instant::now();
+        let ms = |v: u64| t + Duration::from_millis(v);
+        // With wide 1080p headroom (8 Mbps >= 1.5x of 3.73 Mbps), jump straight from 540p to 1080p in 2 s.
+        let mut l = SizeLadder { on: true, rung: 2, ..SizeLadder::default() };
+        assert_eq!(l.update(ms(0), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(1999), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(2000), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), Some(0));
+        assert_eq!((l.rung, l.steps_up), (0, 1));
+
+        // With marginal 1080p headroom (5 Mbps, in [1.25x, 1.5x) of 3.73 Mbps) that is wide for 720p:
+        // step to 720p in 2 s (preserving 1080p's timer), then 1080p after the 5 s marginal spacing.
+        let mut l = SizeLadder { on: true, rung: 2, ..SizeLadder::default() };
+        assert_eq!(l.update(ms(0), &HD, 60.0, FLOOR_H264, 5_000_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(2000), &HD, 60.0, FLOOR_H264, 5_000_000, Some(1_000_000), 1.0, 1), Some(1));
+        assert_eq!(l.update(ms(6999), &HD, 60.0, FLOOR_H264, 5_000_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(7000), &HD, 60.0, FLOOR_H264, 5_000_000, Some(1_000_000), 1.0, 1), Some(0));
+
+        // Brief spike to 1080p room at 4.9 s after marginal 720p room held from 0 s: step to 720p, not 1080p.
+        let mut l = SizeLadder { on: true, rung: 2, ..SizeLadder::default() };
+        assert_eq!(l.update(ms(0), &HD, 60.0, FLOOR_H264, 2_200_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(4900), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(5000), &HD, 60.0, FLOOR_H264, 8_000_000, Some(1_000_000), 1.0, 1), Some(1));
+    }
+
+    #[test]
+    fn wide_headroom_steps_up_fast_and_preserves_higher_rung_timer_across_steps() {
+        let t = Instant::now();
+        let ms = |v: u64| t + Duration::from_millis(v);
+        let mut l = SizeLadder { on: true, rung: 2, ..SizeLadder::default() };
+        // At t=0: wide headroom for 720p (>= 2.49M), not yet for 1080p.
+        assert_eq!(l.update(ms(0), &HD, 60.0, FLOOR_H264, 3_000_000, Some(1_000_000), 1.0, 1), None);
+        // At t=1 s: wide headroom for 1080p (>= 5.60M) begins.
+        assert_eq!(l.update(ms(1000), &HD, 60.0, FLOOR_H264, 6_000_000, Some(1_000_000), 1.0, 1), None);
+        // At t=2 s: 720p steps up after 2 s, preserving 1080p's wide_room_since (started at t=1 s).
+        assert_eq!(l.update(ms(2000), &HD, 60.0, FLOOR_H264, 6_000_000, Some(1_000_000), 1.0, 1), Some(1));
+        assert_eq!(l.room_since[0], Some(ms(1000)));
+        assert_eq!(l.wide_room_since[0], Some(ms(1000)));
+        assert_eq!(l.room_since[1], None);
+        // Spacing for wide upward steps is 2 s: not ready at 3.999 s, steps to 1080p at 4.0 s.
+        assert_eq!(l.update(ms(3999), &HD, 60.0, FLOOR_H264, 6_000_000, Some(1_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(4000), &HD, 60.0, FLOOR_H264, 6_000_000, Some(1_000_000), 1.0, 1), Some(0));
+        // Step-down still waits the full 5 s SIZE_SPACING after a wide step-up.
+        assert_eq!(l.update(ms(4500), &HD, 60.0, FLOOR_H264, 2_000_000, Some(2_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(8999), &HD, 60.0, FLOOR_H264, 2_000_000, Some(2_000_000), 1.0, 1), None);
+        assert_eq!(l.update(ms(9000), &HD, 60.0, FLOOR_H264, 2_000_000, Some(2_000_000), 1.0, 1), Some(1));
+    }
+
+    #[test]
+    fn upward_encoder_reopen_preserves_higher_rung_room_timers() {
+        let mut pipeline = VideoPipeline::new(Frames(10), Laddered::new(1_000));
+        pipeline.set_degrade(crate::Degrade::Size);
+        let control = SourceControl::default();
+        // Start at 540p.
+        control.set_target_bitrate(1_000_000);
+        pipeline.ladder.rung = 2;
+        pipeline.encoder.cap = RUNGS[2];
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.running, Some((960, 540)));
+
+        // Simulate stepping up to 720p while 1080p room has already been held for 1 s.
+        let earlier = Instant::now() - Duration::from_secs(1);
+        pipeline.ladder.rung = 1;
+        pipeline.ladder.room_since[0] = Some(earlier);
+        pipeline.ladder.wide_room_since[0] = Some(earlier);
+        pipeline.encoder.set_size_cap(RUNGS[1]);
+        control.set_target_bitrate(20_000_000);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.running, Some((1280, 720)));
+        assert_eq!(pipeline.ladder.room_since[0], Some(earlier));
+        assert_eq!(pipeline.ladder.wide_room_since[0], Some(earlier));
+    }
+
+    #[test]
+    fn idle_pipeline_relaxes_divisor_and_steps_ladder_up_on_still_screen() {
+        let encoder = Laddered::new(20_000);
+        let caps = encoder.caps.clone();
+        // One frame, then still screen.
+        let mut pipeline = VideoPipeline::new(
+            Script(VecDeque::from(vec![true, false, false, false])),
+            encoder,
+        );
+        pipeline.set_degrade(crate::Degrade::Size);
+        let control = SourceControl::default();
+        // Script's interval is 5 ms (200 fps): 1080p room is ~15.55 Mbps.
+        control.set_target_bitrate(20_000_000);
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        // Simulate having been knocked down to 540p with divisor = 3, then going still for > 3 s.
+        pipeline.ladder.rung = 2;
+        pipeline.encoder.cap = RUNGS[2];
+        pipeline.cadence.index = 2;
+        pipeline.last_encoded = Some(Instant::now() - Duration::from_secs(4));
+        // First idle turn relaxes divisor to 1 and starts room_since timers.
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.cadence.divisor(), 1);
+        assert!(pipeline.ladder.room_since[0].is_some());
+        // Backdate room_since by ROOM_FOR so the next idle turn steps straight up to 1080p.
+        pipeline.ladder.room_since[0] = Some(Instant::now() - ROOM_FOR);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.ladder.rung, 0);
+        assert_eq!(*caps.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn the_size_steps_down_for_content_slower_than_the_shares_rate() {
+        // A frame, then a turn with nothing new, over and over: 30 fps content in a 60 fps share.
+        let encoder = Laddered::new(1_000);
+        let caps = encoder.caps.clone();
+        let mut pipeline = VideoPipeline::new(Script(VecDeque::from(vec![true, false, true])), encoder);
+        pipeline.set_degrade(crate::Degrade::Size);
+        let control = SourceControl::default();
+        // Under what 1080p needs at the script's 200 frames a second (12.4 Mbps), over 720p's 5.5.
+        control.set_target_bitrate(6_000_000);
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert!(pipeline.ladder.under_since.is_some());
+        // That has gone on for long enough; the turn between two frames does not start it afresh.
+        pipeline.ladder.under_since = Some(Instant::now() - UNDER_FOR);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert!(caps.lock().unwrap().is_empty());
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(*caps.lock().unwrap(), vec![Some((1280, 720))]);
+    }
+
+    #[test]
+    fn a_still_screen_forgets_the_time_under_and_over_the_target() {
+        let mut pipeline = VideoPipeline::new(Script(VecDeque::from(vec![true, false, false])), Laddered::new(1_000));
+        pipeline.set_degrade(crate::Degrade::Size);
+        let control = SourceControl::default();
+        control.set_target_bitrate(6_000_000);
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        let long_ago = Some(Instant::now() - Duration::from_secs(10));
+        (pipeline.ladder.under_since, pipeline.ladder.over_since) = (long_ago, long_ago);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!((pipeline.ladder.under_since, pipeline.ladder.over_since), (long_ago, long_ago));
+        pipeline.last_encoded = Some(Instant::now() - STEP_DOWN_AFTER);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!((pipeline.ladder.under_since, pipeline.ladder.over_since), (None, None));
     }
 
     #[test]
@@ -1256,11 +1828,15 @@ mod tests {
 
     #[test]
     fn the_rate_sustained_is_what_the_step_up_needs_and_none_on_the_top_rung() {
-        // 0 on the top rung, below it 1.25 times what the size of the rung above needs.
+        // 0 on the top rung; below it, 1.25 times what the highest carried rung above needs.
         let on = |rung| SizeLadder { on: true, rung, ..SizeLadder::default() };
         assert_eq!(on(0).sustain(&HD, 60.0, FLOOR_H264), 0);
         assert_eq!(on(1).sustain(&HD, 60.0, FLOOR_H264), 4_665_600);
-        assert_eq!(on(2).sustain(&HD, 60.0, FLOOR_H264), 2_073_600);
+        // Without a cap, rung 2 targets 1080p directly; with a cap only covering 720p it targets 720p.
+        assert_eq!(on(2).sustain(&HD, 60.0, FLOOR_H264), 4_665_600);
+        assert_eq!(SizeLadder { on: true, rung: 2, cap: Some(2_000_000), ..SizeLadder::default() }.sustain(&HD, 60.0, FLOOR_H264), 2_073_600);
+        assert_eq!(SizeLadder { on: true, rung: 2, cap: Some(4_000_000), ..SizeLadder::default() }.sustain(&HD, 60.0, FLOOR_H264), 4_665_600);
+        assert_eq!(SizeLadder { on: true, rung: 2, cap: Some(1_500_000), ..SizeLadder::default() }.sustain(&HD, 60.0, FLOOR_H264), 0);
         assert_eq!(on(1).sustain(&HD, 60.0, FLOOR_AV1), 3_110_400);
         // A rung that does not make the picture smaller is skipped on the way up too: 1280x720
         // content at 540p pads toward 720p, at 720p it is full size and pads for nothing.
@@ -1673,6 +2249,31 @@ mod tests {
     }
 
     #[test]
+    fn preview_receives_last_frame_after_screen_goes_still() {
+        // 7 pictures 5 ms apart, then nothing new: simulates a window switch or page turn.
+        let encoder = Previewing::default();
+        let offers = encoder.offers.clone();
+        let mut pipeline = VideoPipeline::new(Pictures { frames: 7, handed: 0, still: false }, encoder);
+        let preview = Preview::new(|_| {});
+        pipeline.attach_preview(preview.clone());
+        preview.request(PreviewRequest { fps: 5, max_width: 480, max_height: 270 }).unwrap();
+        let control = SourceControl::default();
+        control.set_target_bitrate(1_000_000);
+        let (sink, _frames, _) = frame_channel(64);
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(2) {
+            assert!(pipeline.step(&sink, &control).unwrap());
+        }
+        let offers = offers.lock().unwrap().clone();
+        assert_eq!(
+            offers.last(),
+            Some(&7),
+            "encoded {}, offered {offers:?}",
+            pipeline.encoder.encoded,
+        );
+    }
+
+    #[test]
     fn a_preview_asked_before_the_first_frame_gets_it_then_follows_new_frames_at_its_rate() {
         let encoder = Previewing::default();
         let offers = encoder.offers.clone();
@@ -1755,10 +2356,12 @@ mod tests {
         key_next: bool,
         /// What it was told about speed.
         speed: Arc<Mutex<Vec<bool>>>,
+        /// What it says each frame cost.
+        cost: Option<EncodeCost>,
     }
     impl Laddered {
         fn new(bytes: usize) -> Self {
-            Laddered { cap: None, running: None, bytes, caps: Arc::default(), key_next: false, speed: Arc::default() }
+            Laddered { cap: None, running: None, bytes, caps: Arc::default(), key_next: false, speed: Arc::default(), cost: None }
         }
     }
     impl FrameEncoder for Laddered {
@@ -1793,6 +2396,14 @@ mod tests {
 
         fn prefer_speed(&mut self, speed: bool) {
             self.speed.lock().unwrap().push(speed);
+        }
+
+        fn cost(&self) -> Option<EncodeCost> {
+            self.cost
+        }
+
+        fn set_codec(&mut self, _codec: crate::VideoCodec) -> Result<(), Error> {
+            Ok(())
         }
     }
 
@@ -1885,8 +2496,8 @@ mod tests {
         assert!(pipeline.step(&sink, &control).unwrap());
         assert_eq!(pipeline.cadence.divisor(), 2);
         assert_eq!(control.take_report().encoded_size, Some((960, 540)));
-        // At 540p (and slowed) the rate the step up to 720p needs.
-        assert_eq!(control.sustain_bitrate(), toward(HD[1]));
+        // At 540p (and slowed) without a cap it targets the highest rung above (1080p).
+        assert_eq!(control.sustain_bitrate(), toward(HD[0]));
     }
 
     #[test]
@@ -2279,6 +2890,55 @@ mod tests {
         assert_eq!(run(&mut l, 400, max), Some(1));
     }
 
+    /// `seconds` of a 1080p60 share that may send `cap(second)` now and 10 Mbps at most, with
+    /// an estimate well over both, from its lowest rung: the ladder, and how often the size changed.
+    fn under_a_cap(seconds: u64, cap: impl Fn(u64) -> f64) -> (SizeLadder, u64) {
+        let start = Instant::now();
+        let control = SourceControl::default();
+        let mut ladder = SizeLadder { on: true, rung: 2, ..SizeLadder::default() };
+        for frame in 0..60 * seconds {
+            let cap = cap(frame / 60) as u64;
+            control.set_max_bitrate(10_000_000, cap);
+            ladder.bounded_by(&control);
+            ladder.update(start + Duration::from_millis(frame * 1000 / 60), &HD, 60.0, FLOOR_H264, cap, Some(cap), 1.0, 1);
+        }
+        let changes = ladder.steps_down + ladder.steps_up;
+        (ladder, changes)
+    }
+
+    #[test]
+    fn under_a_cap_that_follows_the_link_a_step_up_needs_a_quarter_more_than_the_larger_picture() {
+        let need = needed(HD[1], 60.0, FLOOR_H264);
+        for (room, rung) in [(1.02, 2), (1.24, 2), (1.26, 1)] {
+            let (ladder, _) = under_a_cap(60, |_| need * room);
+            assert_eq!(ladder.rung, rung, "a cap of {room} times the need");
+        }
+        // Not only just over the smaller size's need, but so for the largest too.
+        let need = needed(HD[0], 60.0, FLOOR_H264);
+        for (room, rung) in [(1.02, 1), (1.26, 0)] {
+            let (ladder, _) = under_a_cap(60, |_| need * room);
+            assert_eq!(ladder.rung, rung, "a cap of {room} times the need of the largest");
+        }
+    }
+
+    #[test]
+    fn a_cap_that_moves_by_3_percent_around_what_a_size_needs_does_not_change_the_size_again_and_again() {
+        for size in [HD[0], HD[1]] {
+            let need = needed(size, 60.0, FLOOR_H264);
+            let (ladder, changes) = under_a_cap(120, |second| need * if second % 15 < 10 { 1.015 } else { 0.985 });
+            assert!(changes <= 2, "{changes} changes of size in two minutes around {size:?}, {ladder:?}");
+        }
+    }
+
+    #[test]
+    fn padding_toward_a_larger_picture_waits_for_a_cap_that_covers_what_it_needs() {
+        let need = needed(HD[1], 60.0, FLOOR_H264);
+        for (room, toward) in [(0.98, 0.0), (1.02, ROOM_OVER)] {
+            let (ladder, _) = under_a_cap(1, |_| need * room);
+            assert_eq!(ladder.sustain(&HD, 60.0, FLOOR_H264), (toward * need).round() as u64, "a cap of {room} times the need");
+        }
+    }
+
     #[test]
     fn a_still_picture_sustains_nothing_until_the_next_frame() {
         // Script's frames are 5 ms apart, so the ladder works at 200 frames a second.
@@ -2335,5 +2995,195 @@ mod tests {
         assert_eq!(control.sustain_bitrate(), 0);
         pipeline.sustain(&control, 2, 1_070_000);
         assert_eq!(control.sustain_bitrate(), 1_070_000);
+    }
+
+    fn costs(ms: u64) -> Option<EncodeCost> {
+        Some(EncodeCost { total: Duration::from_millis(ms), fixed: Duration::ZERO })
+    }
+
+    /// A share of 16 ms frames on a link with room for everything, its encoder open, each frame of
+    /// which costs `ms`.
+    fn encoding_for(ms: u64, degrade: crate::Degrade) -> (VideoPipeline<Frames, Laddered>, SourceControl, FrameSink, std::sync::mpsc::Receiver<EncodedFrame>) {
+        let mut pipeline = VideoPipeline::new(Frames(100), Laddered::new(1_000));
+        pipeline.set_degrade(degrade);
+        pipeline.encoder.cost = costs(ms);
+        let control = SourceControl::default();
+        control.set_target_bitrate(20_000_000);
+        let (sink, frames, _) = frame_channel(256);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        (pipeline, control, sink, frames)
+    }
+
+    /// The encoding time has been over for long enough: the next frame is the one that steps.
+    fn over_for_long(load: &mut EncodeLoad) {
+        load.over = Some((Instant::now() - Duration::from_secs(2), 100));
+    }
+
+    #[test]
+    fn a_motion_share_encoded_too_slowly_is_encoded_smaller() {
+        let (mut pipeline, control, sink, _frames) = encoding_for(16, crate::Degrade::Size);
+        let caps = pipeline.encoder.caps.clone();
+        // The first frame's cost holds the encoder's opening: it does not count.
+        assert_eq!(pipeline.load.over, None);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert!(pipeline.load.over.is_some() && caps.lock().unwrap().is_empty());
+        over_for_long(&mut pipeline.load);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(*caps.lock().unwrap(), [Some((1280, 720))]);
+        // The next frame opens the encoder at that size, and it does not count either.
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.load.over, None);
+        let report = control.take_report();
+        assert_eq!((report.encoded_size, report.frame_rate_divisor), (Some((1280, 720)), Some(1)));
+        // Those are steps on a tight link, and this was none.
+        assert_eq!((report.size_steps_down, report.size_steps_up), (0, 0));
+    }
+
+    #[test]
+    fn a_detail_share_encoded_too_slowly_sends_fewer_frames() {
+        let (mut pipeline, control, sink, frames) = encoding_for(16, crate::Degrade::Rate);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        over_for_long(&mut pipeline.load);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(control.take_report().frame_rate_divisor, Some(2));
+        assert_eq!(frames.try_iter().count(), 3);
+        // From the next frame on one in two.
+        for _ in 0..6 {
+            assert!(pipeline.step(&sink, &control).unwrap());
+        }
+        assert_eq!(frames.try_iter().count(), 3);
+        let report = control.take_report();
+        assert_eq!((report.encoded_size, report.frames_skipped_rate), (Some((1920, 1080)), 3));
+        assert!(pipeline.encoder.caps.lock().unwrap().is_empty());
+        // The link asks for fewer still: that counts.
+        pipeline.cadence.index = 3;
+        assert_eq!(pipeline.divisor(), 4);
+    }
+
+    #[test]
+    fn nothing_is_padded_toward_a_size_that_encoding_has_no_time_for() {
+        let (mut pipeline, control, sink, _frames) = encoding_for(16, crate::Degrade::Size);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        over_for_long(&mut pipeline.load);
+        for _ in 0..2 {
+            assert!(pipeline.step(&sink, &control).unwrap());
+        }
+        assert_eq!(pipeline.running, Some((1280, 720)));
+        assert_eq!(control.sustain_bitrate(), 0);
+        // The link would have the same 720p, with 1080p above it: still nothing.
+        pipeline.ladder.rung = 1;
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(control.sustain_bitrate(), 0);
+        // With the load gone only the link is in the way of 1080p, and that is padded toward.
+        pipeline.load = EncodeLoad::default();
+        assert!(pipeline.step(&sink, &control).unwrap());
+        let fps = 1.0 / Duration::from_millis(16).as_secs_f64();
+        assert_eq!(control.sustain_bitrate(), (ROOM_OVER * needed(HD[0], fps, FLOOR_H264)).round() as u64);
+    }
+
+    #[test]
+    fn the_smaller_of_the_links_size_and_the_encoding_times_is_in_force() {
+        let (mut pipeline, control, sink, _frames) = encoding_for(16, crate::Degrade::Size);
+        let caps = pipeline.encoder.caps.clone();
+        assert!(pipeline.step(&sink, &control).unwrap());
+        over_for_long(&mut pipeline.load);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        // At 720p it has the time, and none for 1080p.
+        pipeline.encoder.cost = costs(8);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.running, Some((1280, 720)));
+        // The link falls under what 720p needs: 540p.
+        control.set_target_bitrate(1_000_000);
+        pipeline.ladder.under_since = Some(Instant::now() - UNDER_FOR);
+        for _ in 0..2 {
+            assert!(pipeline.step(&sink, &control).unwrap());
+        }
+        assert_eq!(pipeline.running, Some((960, 540)));
+        // It recovers, for 1080p too: 720p.
+        control.set_target_bitrate(20_000_000);
+        pipeline.ladder.changed = Some(Instant::now() - SIZE_SPACING);
+        pipeline.ladder.room_since = [Some(Instant::now() - ROOM_FOR); 3];
+        for _ in 0..2 {
+            assert!(pipeline.step(&sink, &control).unwrap());
+        }
+        assert_eq!(pipeline.running, Some((1280, 720)));
+        assert_eq!(*caps.lock().unwrap(), [RUNGS[1], RUNGS[2], RUNGS[1]]);
+    }
+
+    #[test]
+    fn an_encoder_that_does_not_say_what_a_frame_costs_never_gives_way_to_it() {
+        let mut pipeline = VideoPipeline::new(Frames(1), Laddered::new(1_000));
+        pipeline.set_degrade(crate::Degrade::Size);
+        // Ten minutes of frames that come 100 ms apart where 16 were asked for.
+        let start = Instant::now();
+        for n in 0..6_000 {
+            pipeline.load_turn(start + Duration::from_millis(100) * n, false, Duration::from_millis(16));
+        }
+        assert_eq!((pipeline.rung(), pipeline.divisor()), (0, 1));
+        assert!(pipeline.encoder.caps.lock().unwrap().is_empty());
+        // The same with 100 ms said for each.
+        pipeline.encoder.cost = costs(100);
+        for n in 0..6_000 {
+            pipeline.load_turn(start + Duration::from_millis(100) * n, false, Duration::from_millis(16));
+        }
+        assert_eq!((pipeline.rung(), pipeline.divisor()), (2, 10));
+    }
+
+    #[test]
+    fn a_still_screen_forgets_the_time_that_encoding_was_over_and_keeps_what_gave_way() {
+        let mut pipeline = VideoPipeline::new(Script(VecDeque::from(vec![true, true, true, false, false])), Laddered::new(1_000));
+        pipeline.set_degrade(crate::Degrade::Rate);
+        // Of the script's 5 ms: over, and one in two once that has lasted.
+        pipeline.encoder.cost = costs(5);
+        let control = SourceControl::default();
+        control.set_target_bitrate(20_000_000);
+        let (sink, _frames, _) = frame_channel(16);
+        for _ in 0..2 {
+            assert!(pipeline.step(&sink, &control).unwrap());
+        }
+        over_for_long(&mut pipeline.load);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!(pipeline.divisor(), 2);
+        over_for_long(&mut pipeline.load);
+        // A turn with nothing new is no still screen.
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert!(pipeline.load.over.is_some());
+        pipeline.last_encoded = Some(Instant::now() - STEP_DOWN_AFTER);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!((pipeline.load.over, pipeline.divisor()), (None, 2));
+    }
+
+    #[test]
+    fn another_codec_starts_the_encoding_time_afresh() {
+        let (mut pipeline, control, sink, _frames) = encoding_for(16, crate::Degrade::Size);
+        assert!(pipeline.step(&sink, &control).unwrap());
+        over_for_long(&mut pipeline.load);
+        control.want_codec(crate::VideoCodec::H264High, 1);
+        // The first frame in it, which does not count, whatever the old codec's cost.
+        assert!(pipeline.step(&sink, &control).unwrap());
+        assert_eq!((pipeline.load.over, pipeline.load.rung()), (None, 0));
+        assert!(pipeline.encoder.caps.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_report_names_the_encoder_of_a_pipeline_that_says_which_it_is() {
+        struct Named;
+        impl FrameEncoder for Named {
+            type Frame = TestFrame;
+            fn encode(&mut self, _frame: &TestFrame, _bitrate: u64, _divisor: u32, key: bool) -> Result<Packet, Error> {
+                Ok(Packet { data: vec![0, 0, 0, 1, 0x65], key })
+            }
+            fn info(&self) -> Option<EncoderInfo> {
+                Some(EncoderInfo { name: "named", hardware: false })
+            }
+        }
+        let control = SourceControl::default();
+        let (sink, _frames, _) = frame_channel(16);
+        assert!(VideoPipeline::new(Frames(1), Calls::default()).step(&sink, &control).unwrap());
+        let report = control.take_report();
+        assert_eq!((report.encoder, report.hardware, report.layers), (None, None, None));
+        assert!(VideoPipeline::new(Frames(1), Named).step(&sink, &control).unwrap());
+        let report = control.take_report();
+        assert_eq!((report.encoder, report.hardware, report.layers), (Some("named"), Some(false), Some(1)));
     }
 }

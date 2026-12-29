@@ -1,12 +1,49 @@
+/* eslint-disable react/prop-types -- The renderer does not use runtime PropTypes. */
 import { useState, useEffect } from 'react'
 import { IconMicrophone, IconHeadphones } from '@tabler/icons-react'
 import VolumeGateMeter from './VolumeGateMeter'
 import SettingsToggleRow from './SettingsToggleRow'
+import { deviceMenu, deviceName, storedDevice } from './nativeVoiceAudio'
+import { useNativeVoiceMic } from './useNativeVoiceMic'
+
+// The keys a native voice device choice is stored under, apart from the browser's (whose ids
+// are Chromium's own and mean nothing to the voice process): the OS's device id, and its name
+// for when the device is not there to name itself.
+const NATIVE_DEVICE_KEYS = {
+  input: { list: 'inputs', id: 'nativeInputDeviceId', name: 'nativeInputDeviceName' },
+  output: { list: 'outputs', id: 'nativeOutputDeviceId', name: 'nativeOutputDeviceName' }
+}
+
+// One device menu of the voice process's lists (nativeVoiceAudio.js deviceMenu).
+function NativeDeviceSelect({ menu, value, onChange }) {
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value)}>
+      {menu.options.map((option) => (
+        <option key={option.value} value={option.value}>
+          {option.label}
+        </option>
+      ))}
+    </select>
+  )
+}
+
+// Under a native device menu while its stored device is not in the voice process's list.
+function UnavailableDeviceNote() {
+  return (
+    <p className="settings-section-desc" style={{ marginTop: 8 }}>
+      This device is unavailable right now, so your default device is used until it comes back.
+    </p>
+  )
+}
 
 function AudioSettings({ micSettings, updateMicSettings }) {
   const [audioDevices, setAudioDevices] = useState([])
   const [outputDevices, setOutputDevices] = useState([])
   const [draftSettings, setDraftSettings] = useState(micSettings)
+  // With native voice on, the device menus list the voice process's devices and the meter and
+  // Test Mic run on it; otherwise everything below is the browser's, as before.
+  const nativeVoice = useNativeVoiceMic(draftSettings)
+  const nativeLists = nativeVoice.shownMode === 'native'
 
   useEffect(() => {
     const getDevices = async () => {
@@ -33,6 +70,29 @@ function AudioSettings({ micSettings, updateMicSettings }) {
   const updateDraft = (changes) => {
     setDraftSettings((prev) => ({ ...prev, ...changes }))
   }
+
+  const nativeMenu = (side) => {
+    const keys = NATIVE_DEVICE_KEYS[side]
+    return deviceMenu(
+      nativeVoice.devices?.[keys.list] ?? null,
+      draftSettings[keys.id],
+      draftSettings[keys.name]
+    )
+  }
+
+  // A native device chosen: its id, and its name from the list (or the one already stored with
+  // it, for a stored device that is not there); none for the default.
+  const chooseNativeDevice = (side, id) => {
+    const keys = NATIVE_DEVICE_KEYS[side]
+    const name =
+      deviceName(nativeVoice.devices?.[keys.list], id, {
+        id: draftSettings[keys.id],
+        name: draftSettings[keys.name]
+      }) ?? deviceName(null, id, { id: micSettings[keys.id], name: micSettings[keys.name] })
+    updateDraft({ [keys.id]: id, [keys.name]: name })
+  }
+  const nativeOutputMenu = nativeLists ? nativeMenu('output') : null
+  const nativeInputMenu = nativeLists ? nativeMenu('input') : null
 
   const isDirty = JSON.stringify(draftSettings) !== JSON.stringify(micSettings)
 
@@ -66,18 +126,27 @@ function AudioSettings({ micSettings, updateMicSettings }) {
           </p>
           <div className="settings-select-row">
             <IconHeadphones size={18} stroke={2} />
-            <select
-              value={draftSettings.outputDeviceId || 'default'}
-              onChange={(e) => updateDraft({ outputDeviceId: e.target.value })}
-            >
-              <option value="default">Default Device</option>
-              {outputDevices.map((device) => (
-                <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Audio Output ${device.deviceId.slice(0, 8)}`}
-                </option>
-              ))}
-            </select>
+            {nativeOutputMenu ? (
+              <NativeDeviceSelect
+                menu={nativeOutputMenu}
+                value={storedDevice(draftSettings.nativeOutputDeviceId)}
+                onChange={(id) => chooseNativeDevice('output', id)}
+              />
+            ) : (
+              <select
+                value={draftSettings.outputDeviceId || 'default'}
+                onChange={(e) => updateDraft({ outputDeviceId: e.target.value })}
+              >
+                <option value="default">Default Device</option>
+                {outputDevices.map((device) => (
+                  <option key={device.deviceId} value={device.deviceId}>
+                    {device.label || `Audio Output ${device.deviceId.slice(0, 8)}`}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
+          {nativeOutputMenu?.unavailable && <UnavailableDeviceNote />}
         </div>
 
         <div className="settings-section">
@@ -109,18 +178,27 @@ function AudioSettings({ micSettings, updateMicSettings }) {
           <label>Input Device</label>
           <div className="settings-select-row">
             <IconMicrophone size={18} stroke={2} />
-            <select
-              value={draftSettings.deviceId || 'default'}
-              onChange={(e) => updateDraft({ deviceId: e.target.value })}
-            >
-              <option value="default">Default Device</option>
-              {audioDevices.map((device) => (
-                <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Audio Input ${device.deviceId.slice(0, 8)}`}
-                </option>
-              ))}
-            </select>
+            {nativeInputMenu ? (
+              <NativeDeviceSelect
+                menu={nativeInputMenu}
+                value={storedDevice(draftSettings.nativeInputDeviceId)}
+                onChange={(id) => chooseNativeDevice('input', id)}
+              />
+            ) : (
+              <select
+                value={draftSettings.deviceId || 'default'}
+                onChange={(e) => updateDraft({ deviceId: e.target.value })}
+              >
+                <option value="default">Default Device</option>
+                {audioDevices.map((device) => (
+                  <option key={device.deviceId} value={device.deviceId}>
+                    {device.label || `Audio Input ${device.deviceId.slice(0, 8)}`}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
+          {nativeInputMenu?.unavailable && <UnavailableDeviceNote />}
         </div>
 
         <SettingsToggleRow
@@ -143,6 +221,9 @@ function AudioSettings({ micSettings, updateMicSettings }) {
               ' Enable the volume gate above to apply this during calls.'}
           </p>
           <VolumeGateMeter
+            mode={nativeVoice.mode}
+            session={nativeVoice.session}
+            inCall={nativeVoice.inCall}
             gateEnabled={draftSettings.useVolumeGate}
             threshold={draftSettings.volumeGateThreshold}
             onThresholdChange={(value) => updateDraft({ volumeGateThreshold: value })}

@@ -1,0 +1,19 @@
+{
+  "archived": false,
+  "channel_icon": "",
+  "description": null,
+  "id": "394220114653741056",
+  "last_message_id": null,
+  "name": "",
+  "overwrites": [],
+  "owner_id": null,
+  "parent_id": null,
+  "participant_ids": [
+    "390935916929089536",
+    "390935935388221440"
+  ],
+  "position": null,
+  "root_message_id": null,
+  "type": "dm",
+  "user_limit": null
+}

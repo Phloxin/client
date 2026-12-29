@@ -1,0 +1,82 @@
+{
+  "mid": "2",
+  "codecs": [
+    {
+      "mimeType": "video/VP9",
+      "payloadType": 103,
+      "clockRate": 90000,
+      "parameters": {
+        "profile-id": 0
+      },
+      "rtcpFeedback": [
+        {
+          "type": "transport-cc",
+          "parameter": ""
+        },
+        {
+          "type": "ccm",
+          "parameter": "fir"
+        },
+        {
+          "type": "nack",
+          "parameter": ""
+        },
+        {
+          "type": "nack",
+          "parameter": "pli"
+        }
+      ]
+    },
+    {
+      "mimeType": "video/rtx",
+      "payloadType": 104,
+      "clockRate": 90000,
+      "parameters": {
+        "apt": 103
+      },
+      "rtcpFeedback": []
+    }
+  ],
+  "headerExtensions": [
+    {
+      "uri": "urn:ietf:params:rtp-hdrext:sdes:mid",
+      "id": 1,
+      "encrypt": false
+    },
+    {
+      "uri": "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+      "id": 4,
+      "encrypt": false
+    },
+    {
+      "uri": "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+      "id": 5,
+      "encrypt": false
+    },
+    {
+      "uri": "urn:3gpp:video-orientation",
+      "id": 8,
+      "encrypt": false
+    },
+    {
+      "uri": "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay",
+      "id": 10,
+      "encrypt": false
+    }
+  ],
+  "encodings": [
+    {
+      "ssrc": 214573429,
+      "rtx": {
+        "ssrc": 214573430
+      },
+      "scalabilityMode": "L3T3_KEY",
+      "maxBitrate": 2500000
+    }
+  ],
+  "rtcp": {
+    "cname": "TP/1lfT1ePi5/nWq",
+    "reducedSize": true
+  },
+  "msid": "03dae6be-20ee-4774-b49f-a7c2ff742ec2 3661ae1e-73ab-4cc4-89d6-ad61b2c5df4c"
+}

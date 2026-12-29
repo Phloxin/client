@@ -8,6 +8,7 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [dependencies]
+audio-capture-core = { path = "../audio-capture-core" }
 napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-derive = "3"
 
@@ -17,12 +18,3 @@ napi-build = "2"
 [profile.release]
 lto = true
 strip = "symbols"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libspa = "0.10.0"
-libspa-sys = "0.10.0"
-pipewire = { version = "0.10.0", features = ["v0_3_44"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_Security"] }
-windows-core = "0.62.2"

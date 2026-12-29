@@ -1,5 +1,11 @@
 import { createContext, useContext, useState, useEffect } from 'react'
-import { setOutputDevice, setMasterVolume, setStreamAttenuation } from '../lib/soup'
+import {
+  setOutputDevice,
+  setMasterVolume,
+  setStreamAttenuation,
+  setNativeInputDevice,
+  setNativeOutputDevice
+} from '../lib/soup'
 import {
   setSoundStateMap,
   setToastStateMap,
@@ -7,6 +13,7 @@ import {
   setActiveSoundpack,
   setSoundVolume
 } from '../lib/sounds'
+import { setBadgeEnabled } from '../lib/attention'
 import { setOsNotifyPrefs } from '../lib/osNotifications'
 import { applyAppearanceSettings, applyAnimationSettings, UI_FONTS } from '../lib/uiSettings'
 import { prefersReducedMotion } from '../lib/animation'
@@ -41,6 +48,13 @@ const DEFAULT_SETTINGS = {
   hifiVoice: false,
   outputDeviceId: 'default',
   outputVolume: 100,
+  // The devices native voice uses (lib/soup/nativeVoice.js), apart from deviceId and
+  // outputDeviceId above, which are Chromium's own ids and mean nothing to the voice process:
+  // the OS's device ids ('default' follows the OS's default), each with the device's name
+  // (nativeInputDeviceName, nativeOutputDeviceName, absent for the default) so that a device
+  // that is not there can still be named. A choice made for one path is not carried to the other.
+  nativeInputDeviceId: 'default',
+  nativeOutputDeviceId: 'default',
   // Stream attenuation lowers watched streams' audio while someone talks. Off
   // until the user switches it on, so nothing changes on update. The amount is
   // the percent to lower by, 50 (-12 dB) so that switching it on does something
@@ -254,10 +268,32 @@ export function SettingsProvider({ children }) {
   )
   const [osNotifyState, setOsNotifyStateObj] = useState(() => loadSaved('osNotifyState', {}))
 
-  // Mirror both into the (non-React) desktop-notification gate, on load and on change.
+  // The unread count on the taskbar icon, and the taskbar button flashing for a DM,
+  // mention, poke or call (both absent = on).
+  const [unreadBadge, setUnreadBadgeState] = useState(
+    () => localStorage.getItem('unreadBadge') !== 'false'
+  )
+  const [taskbarFlash, setTaskbarFlashState] = useState(
+    () => localStorage.getItem('taskbarFlash') !== 'false'
+  )
+
+  // Mirror them into the (non-React) modules that act on them, on load and on change.
   useEffect(() => {
-    setOsNotifyPrefs({ enabled: osNotifyEnabled, rows: osNotifyState })
-  }, [osNotifyEnabled, osNotifyState])
+    setOsNotifyPrefs({ enabled: osNotifyEnabled, rows: osNotifyState, flash: taskbarFlash })
+  }, [osNotifyEnabled, osNotifyState, taskbarFlash])
+  useEffect(() => {
+    setBadgeEnabled(unreadBadge)
+  }, [unreadBadge])
+
+  const setUnreadBadge = (on) => {
+    localStorage.setItem('unreadBadge', on ? 'true' : 'false')
+    setUnreadBadgeState(!!on)
+  }
+
+  const setTaskbarFlash = (on) => {
+    localStorage.setItem('taskbarFlash', on ? 'true' : 'false')
+    setTaskbarFlashState(!!on)
+  }
 
   const setOsNotifyEnabled = (enabled) => {
     localStorage.setItem('osNotifyEnabled', enabled ? 'true' : 'false')
@@ -316,6 +352,20 @@ export function SettingsProvider({ children }) {
     setSoundOutputDevice(device)
   }, [micSettings.outputDeviceId])
 
+  // Native voice's own choice of devices (the OS's device ids), which soup moves a native call
+  // to (neither is a capture setting the browser path's republish sees); on load and on change,
+  // as above. The output's name goes with it, for Chromium's own sounds to follow by label.
+  useEffect(() => {
+    setNativeInputDevice({ id: micSettings.nativeInputDeviceId || 'default' }).catch(() => {})
+  }, [micSettings.nativeInputDeviceId])
+
+  useEffect(() => {
+    setNativeOutputDevice({
+      id: micSettings.nativeOutputDeviceId || 'default',
+      name: micSettings.nativeOutputDeviceName ?? null
+    }).catch(() => {})
+  }, [micSettings.nativeOutputDeviceId, micSettings.nativeOutputDeviceName])
+
   useEffect(() => {
     setMasterVolume((micSettings.outputVolume ?? 100) / 100)
   }, [micSettings.outputVolume])
@@ -362,6 +412,10 @@ export function SettingsProvider({ children }) {
         setOsNotifyEnabled,
         osNotifyState,
         setOsNotifyState,
+        unreadBadge,
+        setUnreadBadge,
+        taskbarFlash,
+        setTaskbarFlash,
         soundpack,
         setSoundpack,
         soundVolume,

@@ -2,7 +2,12 @@ import { useState, useEffect } from 'react'
 import { IconAlertTriangle, IconCircleCheck, IconDownload } from '@tabler/icons-react'
 import BitrateWaveSlider from './BitrateWaveSlider'
 import SettingsToggleRow from './SettingsToggleRow'
-import { resetCameraCodecPreference, resetScreenCodecPreference } from '../lib/soup'
+import {
+  nativeVoiceSettingChanged,
+  resetCameraCodecPreference,
+  resetScreenCodecPreference
+} from '../lib/soup'
+import { nativeVoiceStatus } from '../lib/soup/nativeVoice'
 import {
   NATIVE_SHARE_BITRATE_STOPS_MBPS,
   NATIVE_SHARE_DEFAULT_BITRATE_MBPS,
@@ -17,9 +22,14 @@ const supportsIdleInhibitor = window.api?.platform === 'win32' || window.api?.pl
 // values instead of null — otherwise the async load flashes the `?? fallback`
 // state for a frame before it resolves. Updated on every successful load/toggle.
 let cachedSettings = null
-// Whether main said the native screen share's row belongs here (Windows or Wayland, and a
-// sidecar binary): asked at each mount, cached like the settings above.
+// Whether main said a native screen share can work here (Windows or Wayland, and a sidecar
+// binary), which is when the bitrate limit row belongs: asked at each mount, cached like the
+// settings above.
 let cachedNativeShareShown = null
+// Main's word on native voice (lib/soup/nativeVoice.js nativeVoiceStatus): whether the native
+// media row belongs here (Windows or Linux, and a sidecar binary) and PYLON_NATIVE_VOICE as
+// given. Asked at each mount, cached like the settings above.
+let cachedNativeVoiceStatus = null
 
 // Persists one main-process setting and keeps the module cache in step with it.
 function saveAppSetting(key, value) {
@@ -27,18 +37,38 @@ function saveAppSetting(key, value) {
   window.electron?.ipcRenderer?.send('set-app-settings', { [key]: value })
 }
 
-// Advanced settings: hardware acceleration, keep system awake and diagnostic logs, then the two
-// native share rows under a "Screen Share" heading, shown only where main says the native share
-// can work.
+// What the "Native Media" row says while PYLON_NATIVE_VOICE decides voice in place of the switch
+// (main/nativeVoiceSetting.js: on, off, or any other value, which is off); null while it does not.
+function nativeVoiceOverrideNote(override) {
+  if (override === 'on') {
+    return 'PYLON_NATIVE_VOICE=on is set, so native voice is on whatever this switch says.'
+  }
+  if (override === 'off') {
+    return 'PYLON_NATIVE_VOICE=off is set, so native voice is off whatever this switch says.'
+  }
+  if (override === 'invalid') {
+    return 'PYLON_NATIVE_VOICE is set to something other than on or off, so native voice is off whatever this switch says.'
+  }
+  return null
+}
+
+// Advanced settings: hardware acceleration, keep system awake and diagnostic logs, then the
+// native media row and the native share bitrate limit under a "Media" heading. The row is shown
+// where main says native voice or a native share can work; the limit only where a native share
+// can.
 //   - Hardware acceleration: a Chromium startup flag the MAIN process applies
 //     before app 'ready', so it's persisted main-side and needs a relaunch.
 //   - Keep system awake: a power-save blocker main starts/stops on the fly.
-//   - Native screen share: main reads it at each share (main/mediaEngine.js), so it applies
-//     to the next share with no relaunch.
+//   - Native media: the one switch for a call's voice, the audio settings' microphone, received
+//     video, share sound and screen shares, through the native media engine (nativeMedia in
+//     app-settings.json; PYLON_NATIVE_VOICE and PYLON_NATIVE_SHARE override their own part).
+//     Main reads it at each share (main/mediaEngine.js) and at each start of a voice process;
+//     changed during a call, soup moves the call's voice to the other path without a leave, so
+//     no relaunch. A share already running keeps its path until it is restarted.
 //   - Native share bitrate limit: the most a native share may send, a slider over the
 //     stops in lib/nativeShareBitrate.js (nativeShareMaxBitrateMbps in app-settings.json,
 //     absent means the default). Main passes it on in the media engine's status at each
-//     share, so it applies to the next share. Usable only while the native share is on.
+//     share, so it applies to the next share. Usable only while native media is on.
 function AdvancedSettings() {
   // Seed from the cache so a remount shows the right state immediately; null
   // only on the very first mount, before the main process has ever answered.
@@ -50,13 +80,14 @@ function AdvancedSettings() {
   const [preventSleep, setPreventSleep] = useState(
     cachedSettings ? cachedSettings.preventSleep === true : null
   )
-  const [nativeShare, setNativeShare] = useState(
-    cachedSettings ? cachedSettings.nativeScreenShare === true : null
+  const [nativeMedia, setNativeMedia] = useState(
+    cachedSettings ? cachedSettings.nativeMedia === true : null
   )
   const [nativeShareLimit, setNativeShareLimit] = useState(
     nativeShareLimitMbps(cachedSettings?.nativeShareMaxBitrateMbps)
   )
   const [nativeShareShown, setNativeShareShown] = useState(cachedNativeShareShown === true)
+  const [nativeVoiceInfo, setNativeVoiceInfo] = useState(cachedNativeVoiceStatus)
   const [diagnosticsAvailable, setDiagnosticsAvailable] = useState(false)
   const [exportStatus, setExportStatus] = useState('idle')
   const [exportError, setExportError] = useState('')
@@ -72,7 +103,7 @@ function AdvancedSettings() {
         setHwAccel(enabled)
         setAppliedHwAccel(enabled)
         setPreventSleep(settings?.preventSleep === true)
-        setNativeShare(settings?.nativeScreenShare === true)
+        setNativeMedia(settings?.nativeMedia === true)
         setNativeShareLimit(nativeShareLimitMbps(settings?.nativeShareMaxBitrateMbps))
       })
       .catch((error) => {
@@ -81,7 +112,7 @@ function AdvancedSettings() {
         setHwAccel(true)
         setAppliedHwAccel(true)
         setPreventSleep(false)
-        setNativeShare(false)
+        setNativeMedia(false)
         setNativeShareLimit(NATIVE_SHARE_DEFAULT_BITRATE_MBPS)
       })
     return () => {
@@ -100,6 +131,18 @@ function AdvancedSettings() {
       .catch((error) => {
         console.error('[AdvancedSettings] Failed to ask about the native screen share:', error)
       })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    // Answers all off when main cannot be asked, so the row stays hidden.
+    nativeVoiceStatus().then((status) => {
+      cachedNativeVoiceStatus = status
+      if (!cancelled) setNativeVoiceInfo(status)
+    })
     return () => {
       cancelled = true
     }
@@ -126,16 +169,22 @@ function AdvancedSettings() {
     window.electron?.ipcRenderer?.send('set-idle-inhibitor', enabled)
   }
 
-  const toggleNativeShare = (enabled) => {
-    setNativeShare(enabled)
-    saveAppSetting('nativeScreenShare', enabled)
+  const toggleNativeMedia = (enabled) => {
+    setNativeMedia(enabled)
+    saveAppSetting('nativeMedia', enabled)
+    // Soup moves a call's voice to the path main's status now asks for, without a leave.
+    nativeVoiceSettingChanged().catch((error) => {
+      console.error('[AdvancedSettings] Native voice could not follow the setting:', error)
+    })
   }
+  const nativeMediaShown = nativeVoiceInfo?.settingShown === true || nativeShareShown
+  const nativeVoiceNote = nativeVoiceOverrideNote(nativeVoiceInfo?.override)
 
   const changeNativeShareLimit = (mbps) => {
     setNativeShareLimit(mbps)
     saveAppSetting('nativeShareMaxBitrateMbps', mbps)
   }
-  const nativeShareLimitDisabled = nativeShare !== true
+  const nativeShareLimitDisabled = nativeMedia !== true
 
   const toggleHwAccel = (enabled) => {
     setHwAccel(enabled)
@@ -257,53 +306,59 @@ function AdvancedSettings() {
         )}
       </div>
 
-      {nativeShareShown && (
+      {nativeMediaShown && (
         <>
           <div className="theme-switcher-header">
-            <h3>Screen Share</h3>
+            <h3>Media</h3>
           </div>
 
           <div className="settings-panel-group">
             <SettingsToggleRow
-              id="native-share-toggle"
-              label="Native Screen Share (Experimental)"
-              checked={nativeShare ?? false}
-              disabled={nativeShare == null}
-              onChange={toggleNativeShare}
+              id="native-media-toggle"
+              label="Native Media (Experimental)"
+              checked={nativeMedia ?? false}
+              disabled={nativeMedia == null}
+              onChange={toggleNativeMedia}
             >
               <p className="settings-section-desc">
-                Captures and encodes your screen with Pylon's own native encoder instead of the
-                browser's, which can keep the frame rate up while a game is using the GPU. If it
-                cannot start, the share falls back to the standard method automatically. If you are
-                already streaming, restart the stream for the change to take effect.
+                Handles your voice, received video and screen shares with Pylon&apos;s own native
+                engine instead of the browser&apos;s, and falls back to the standard method
+                automatically wherever something cannot run natively. Changing this during a call
+                switches your voice over without leaving it, and the streams you are watching move
+                over too, with a short freeze. If you are already streaming, restart the stream for
+                the change to take effect. Your microphone and speaker are chosen separately for
+                each method in Audio settings.
               </p>
+              {nativeVoiceNote && <p className="settings-section-desc">{nativeVoiceNote}</p>}
             </SettingsToggleRow>
 
-            <div
-              className={`settings-section native-share-bitrate${
-                nativeShareLimitDisabled ? ' is-disabled' : ''
-              }`}
-            >
-              <label htmlFor="native-share-bitrate-slider">Native Share Bitrate Limit</label>
-              <p className="settings-section-desc">
-                The most your native screen share may send. Lower it if your game lags or loses
-                packets while you share; raise it for a sharper picture on a fast upload. Keep it
-                under about two thirds of your upload speed. If you are already streaming, restart
-                the stream for the change to take effect.
-              </p>
-              <div className="settings-volume-row native-share-bitrate-row">
-                <BitrateWaveSlider
-                  id="native-share-bitrate-slider"
-                  stops={NATIVE_SHARE_BITRATE_STOPS_MBPS}
-                  value={nativeShareLimit}
-                  defaultValue={NATIVE_SHARE_DEFAULT_BITRATE_MBPS}
-                  unit="Mbps"
-                  disabled={nativeShareLimitDisabled}
-                  onChange={changeNativeShareLimit}
-                />
-                <span className="settings-volume-value">{nativeShareLimit} Mbps</span>
+            {nativeShareShown && (
+              <div
+                className={`settings-section native-share-bitrate${
+                  nativeShareLimitDisabled ? ' is-disabled' : ''
+                }`}
+              >
+                <label htmlFor="native-share-bitrate-slider">Native Share Bitrate Limit</label>
+                <p className="settings-section-desc">
+                  The most your native screen share may send. Lower it if your game lags or loses
+                  packets while you share; raise it for a sharper picture on a fast upload. Keep it
+                  under about two thirds of your upload speed. If you are already streaming, restart
+                  the stream for the change to take effect.
+                </p>
+                <div className="settings-volume-row native-share-bitrate-row">
+                  <BitrateWaveSlider
+                    id="native-share-bitrate-slider"
+                    stops={NATIVE_SHARE_BITRATE_STOPS_MBPS}
+                    value={nativeShareLimit}
+                    defaultValue={NATIVE_SHARE_DEFAULT_BITRATE_MBPS}
+                    unit="Mbps"
+                    disabled={nativeShareLimitDisabled}
+                    onChange={changeNativeShareLimit}
+                  />
+                  <span className="settings-volume-value">{nativeShareLimit} Mbps</span>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </>
       )}

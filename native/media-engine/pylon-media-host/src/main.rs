@@ -1,11 +1,23 @@
 // The sidecar: a host program starts it and drives one `pylon_media::Engine` with JSON lines on
-// stdin and stdout (PROTOCOL.md). Logs go to stderr, stdout carries nothing but the protocol.
+// stdin and stdout (PROTOCOL.md), or, in a build with the `voice` feature, the voice of a call
+// (`voice`). Logs go to stderr, stdout carries nothing but the protocol.
 //
 //   pylon-media-host [--insecure-plain] [--test-hooks]
 //
 // PYLON_MEDIA_LOG sets the log filter (default `info`).
 
+#[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+mod frames;
 mod protocol;
+#[cfg(all(feature = "video", target_os = "linux"))]
+mod test_source;
+#[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+mod video;
+#[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+mod voice;
+#[cfg(test)]
+mod voice_host_tests;
+mod voice_protocol;
 
 use std::{
     io::{BufRead, Write},
@@ -14,16 +26,18 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pylon_media::{
     CloseReason, Engine, Event, FileSource, OpenParams, PreviewFrame, PreviewTap, Source, SyntheticSource, VideoCodec,
+    audio::AudioSource,
     video::{Preview, PreviewEvent},
 };
+use serde_json::Value;
 
-use protocol::{ParseError, PreviewMode, Reply, Request, SourceSpec};
+use protocol::{AudioMode, ParseError, PreviewMode, Reply, Request, SourceSpec};
 
 #[cfg(all(feature = "capture", any(target_os = "linux", target_os = "windows")))]
 use pylon_media::video::capture::{CaptureEvent, ScreenCapture};
@@ -60,6 +74,9 @@ enum Input {
     /// A frame of the stream preview, with the generation of the tap it came through.
     /// Plaintext video: never logged.
     PreviewFrame(u64, PreviewFrame),
+    /// What the voice's sessions and audio tell.
+    #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+    Voice(voice::VoiceInput),
 }
 
 /// What the sharer's preview reports. No `Debug`: it holds the picture.
@@ -99,17 +116,140 @@ enum SourceKind {
 }
 
 impl SourceKind {
-    /// Why a change from `from` to `to` cannot be made, `None` when it can.
-    fn refuses(self, from: VideoCodec, to: VideoCodec) -> Option<String> {
+    /// Why a change from `from` to `to` cannot be made, `None` when it can; `codecs` what `hello`
+    /// said this sidecar encodes.
+    fn refuses(self, from: VideoCodec, to: VideoCodec, codecs: &[&str]) -> Option<String> {
         match self {
             SourceKind::Bitstream(name) if (from == VideoCodec::Av1) != (to == VideoCodec::Av1) => {
                 Some(format!("the {name} source sends its {} as it is, it cannot change to {}", from.name(), to.name()))
             }
             SourceKind::Bitstream(_) => None,
-            SourceKind::Encoder if !hello_codecs().contains(&to.name()) => Some(format!("this sidecar cannot encode {} here", to.name())),
+            SourceKind::Encoder if !codecs.contains(&to.name()) => Some(format!("this sidecar cannot encode {} here", to.name())),
             SourceKind::Encoder => None,
         }
     }
+}
+
+/// What `hello` says of the GPU: the codecs encoded (`codecs`), and what is decoded and whether
+/// pictures can be handed out (`video`, in a sidecar that hands them out here).
+#[derive(Clone, Debug, PartialEq)]
+struct GpuAnswers {
+    codecs: Vec<&'static str>,
+    video: Option<voice_protocol::VideoHello>,
+}
+
+/// How `hello` asks the GPU: the encoder's checks (`codecs`), then, in a sidecar that hands
+/// pictures out here, the decode probe (`video`), in that order on one thread.
+#[derive(Clone, Copy)]
+struct GpuQuestions {
+    codecs: fn() -> Vec<&'static str>,
+    video: Option<fn() -> voice_protocol::VideoHello>,
+}
+
+impl GpuQuestions {
+    /// The GPU's questions asked: the encoder's checks and the decode probe.
+    fn asked() -> GpuQuestions {
+        GpuQuestions::of(hello_codecs, video_hello)
+    }
+
+    /// The encoder's checks `codecs`, then the decode probe `video` where pictures are handed out.
+    fn of(codecs: fn() -> Vec<&'static str>, video: fn() -> voice_protocol::VideoHello) -> GpuQuestions {
+        GpuQuestions { codecs, video: VIDEO_OUT.then_some(video) }
+    }
+
+    /// For tests that must not touch the GPU: nothing asked, H264 alone encoded, every codec said to
+    /// be decoded in software and surfaces to be made. A video sink that gets past every check
+    /// opens the GPU all the same.
+    fn without_the_gpu() -> GpuQuestions {
+        GpuQuestions::of(|| vec![VideoCodec::H264.name()], decoded_in_software)
+    }
+}
+
+/// Every codec decoded in software, and surfaces made: what a sidecar asked without the GPU says.
+fn decoded_in_software() -> voice_protocol::VideoHello {
+    let software = |codec: &'static str| voice_protocol::CodecDecode { codec, hardware: false, software: true };
+    voice_protocol::VideoHello { decode: ["H264", "H264High", "VP9", "AV1"].map(software).to_vec(), surfaces: true }
+}
+
+/// One answer of `hello`'s GPU questions, handed back as it comes.
+enum GpuAnswer {
+    Codecs(Vec<&'static str>),
+    Video(voice_protocol::VideoHello),
+}
+
+/// How long `hello` waits for the GPU's answers: a driver that hangs while it is opened must not
+/// hold `hello`, and with it native voice (the app waits 10 s for it).
+const HELLO_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The GPU's answers for `hello`: `questions` asked in turn on a thread of their own, each answer
+/// taken as it comes, all of them waited for at most `within`. One that has not come by then is
+/// said as a machine without a GPU says it (`codecs` H264 alone; `video` no hardware, no surfaces),
+/// the thread left behind. So a decode probe that hangs leaves the encoder's codecs, and an encoder
+/// check that hangs leaves both unanswered, the probe coming after it.
+fn gpu_answers(questions: GpuQuestions, within: Duration) -> GpuAnswers {
+    let until = Instant::now() + within;
+    let (told, answers) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("pylon-media-host gpu questions".into()).spawn(move || {
+        if told.send(GpuAnswer::Codecs((questions.codecs)())).is_ok()
+            && let Some(video) = questions.video
+        {
+            let _ = told.send(GpuAnswer::Video(video()));
+        }
+    });
+    let (mut codecs, mut video) = (None, None);
+    match spawned {
+        Err(error) => tracing::error!(%error, "no thread for the GPU's questions"),
+        Ok(_) => {
+            while codecs.is_none() || (questions.video.is_some() && video.is_none()) {
+                match answers.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(GpuAnswer::Codecs(answer)) => codecs = Some(answer),
+                    Ok(GpuAnswer::Video(answer)) => video = Some(answer),
+                    Err(_) => {
+                        tracing::error!(
+                            ms = within.as_millis() as u64,
+                            encoder = codecs.is_some(),
+                            probe = video.is_some(),
+                            "the GPU's questions did not all come back in time: what did not is said as without a GPU"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    GpuAnswers {
+        codecs: codecs.unwrap_or_else(|| vec![VideoCodec::H264.name()]),
+        video: questions.video.map(|_| video.unwrap_or_else(voice_protocol::VideoHello::unanswered)),
+    }
+}
+
+/// Whether this sidecar receives pictures in its voice process and hands them out here.
+#[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+const VIDEO_OUT: bool = VOICE && frames::PICTURES_HANDED_OUT;
+#[cfg(not(all(feature = "video", any(target_os = "linux", target_os = "windows"))))]
+const VIDEO_OUT: bool = false;
+
+/// `hello.video`, from the decode probe in the layout the frame channel's pictures have.
+#[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+fn video_hello() -> voice_protocol::VideoHello {
+    use pylon_media::{
+        RecvCodec,
+        video::decode::{SurfaceLayout, probe},
+    };
+    let probe = probe(SurfaceLayout::Linear);
+    let decode = probe
+        .decode
+        .iter()
+        // No H265 stream is received yet.
+        .filter(|support| support.codec != RecvCodec::H265)
+        .map(|support| voice_protocol::CodecDecode { codec: support.codec.name(), hardware: support.hardware, software: support.software })
+        .collect();
+    voice_protocol::VideoHello { decode, surfaces: probe.surfaces }
+}
+
+#[cfg(not(all(feature = "video", any(target_os = "linux", target_os = "windows"))))]
+fn video_hello() -> voice_protocol::VideoHello {
+    voice_protocol::VideoHello::unanswered()
 }
 
 struct Host<W: FnMut(&str) -> bool> {
@@ -121,6 +261,10 @@ struct Host<W: FnMut(&str) -> bool> {
     open_tried: bool,
     engine: Option<Engine>,
     source: Option<Box<dyn Source>>,
+    /// The audio's source, when the open gave its RTP parameters, until the first `start`.
+    audio_source: Option<Box<dyn AudioSource>>,
+    /// The audio was started and has not ended.
+    audio_running: bool,
     started: bool,
     /// The codec of the stream being sent, and what the session's source may change it to.
     codec: VideoCodec,
@@ -144,11 +288,35 @@ struct Host<W: FnMut(&str) -> bool> {
     /// Armed on the first decision to exit, `None` in tests.
     exit_watchdog: Option<Duration>,
     exiting: bool,
+    /// The voice of a call, idle until `open_voice` or `open_voice_preview`.
+    #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+    voice: voice::Voice,
+    /// Where pictures go: the host's window, once `frame_channel` named it.
+    #[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+    frame_channel: frames::FrameChannel,
+    /// The synthetic picture sources of the test hooks, made at their first request.
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    test_sources: Option<test_source::TestSources>,
+    /// What `hello` said this sidecar encodes.
+    codecs: Vec<&'static str>,
+    /// How `hello` asks the GPU, and how long it waits for the answers.
+    gpu_questions: GpuQuestions,
+    hello_deadline: Duration,
 }
 
 impl<W: FnMut(&str) -> bool> Host<W> {
     fn new(flags: Flags, write: W, inputs: Sender<Input>) -> Self {
         Host {
+            #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+            voice: voice::Voice::new(flags, inputs.clone()),
+            #[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+            frame_channel: frames::FrameChannel::new(),
+            #[cfg(all(feature = "video", target_os = "linux"))]
+            test_sources: None,
+            codecs: vec![VideoCodec::H264.name()],
+            // A test asks no GPU.
+            gpu_questions: if cfg!(test) { GpuQuestions::without_the_gpu() } else { GpuQuestions::asked() },
+            hello_deadline: HELLO_DEADLINE,
             exit_watchdog: None,
             exiting: false,
             flags,
@@ -159,6 +327,8 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             open_tried: false,
             engine: None,
             source: None,
+            audio_source: None,
+            audio_running: false,
             started: false,
             codec: VideoCodec::H264,
             source_kind: None,
@@ -218,6 +388,74 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         }
         // After the engine, whose source takes frames from it. Closes the portal's session.
         self.capture = None;
+        #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+        self.voice.close();
+        #[cfg(all(feature = "video", target_os = "linux"))]
+        if let Some(sources) = &mut self.test_sources {
+            sources.close();
+        }
+        // The window learns at once that no more pictures come.
+        #[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+        self.frame_channel.close();
+    }
+
+    /// `frame_channel` and the requests of the synthetic picture sources, answered here; `None`
+    /// for any other line.
+    #[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+    fn video_line(&mut self, line: &str) -> Option<Next> {
+        const SOURCE_REQUESTS: [&str; 3] = ["test_video_source", "test_video_source_stop", "test_video_source_stats"];
+        let value: Value = serde_json::from_str(line).ok()?;
+        let object = value.as_object().filter(|o| o.len() == 1)?;
+        let (name, body) = object.iter().next()?;
+        if name != "frame_channel" && !SOURCE_REQUESTS.contains(&name.as_str()) {
+            return None;
+        }
+        if !self.hello {
+            return Some(self.error("hello must come first"));
+        }
+        if name == "frame_channel" {
+            if !frames::PICTURES_HANDED_OUT {
+                return Some(self.error(frames::NOT_HERE));
+            }
+            let Some(target) = frames::target(body) else {
+                return Some(self.error(frames::BODY_REFUSAL));
+            };
+            return Some(match self.frame_channel.connect(&target) {
+                Ok(()) => {
+                    tracing::info!("frame channel connected");
+                    Next::Continue
+                }
+                Err(e) => self.error(format!("frame_channel: {e}")),
+            });
+        }
+        if !self.flags.test_hooks {
+            return Some(self.error(format!("{name} is refused without --test-hooks")));
+        }
+        self.test_source_request(name, body)
+    }
+
+    /// A request of the synthetic picture sources, test hooks on.
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    fn test_source_request(&mut self, name: &str, body: &Value) -> Option<Next> {
+        let (channel, started_at) = (self.frame_channel.clone(), self.started_at);
+        let sources = self.test_sources.get_or_insert_with(|| test_source::TestSources::new(channel, started_at));
+        Some(match sources.request(name, body) {
+            Ok(Some(answer)) => {
+                if (self.write)(&answer) {
+                    Next::Continue
+                } else {
+                    self.host_gone()
+                }
+            }
+            Ok(None) => Next::Continue,
+            Err(message) => self.error(message),
+        })
+    }
+
+    /// No synthetic picture source where no picture is handed out.
+    #[cfg(all(feature = "video", not(target_os = "linux")))]
+    fn test_source_request(&mut self, name: &str, _body: &Value) -> Option<Next> {
+        Some(self.error(format!("{name}: pictures are not handed out on this system")))
     }
 
     /// Stops the engine, writes `closed` while it still can, and exits with `code`.
@@ -240,8 +478,16 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         if line.trim().is_empty() {
             return Next::Continue;
         }
+        #[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+        if let Some(next) = self.video_line(line) {
+            return next;
+        }
         let request = match protocol::parse(line) {
             Ok(request) => request,
+            // A share's request in a voice process is refused before its fields are read.
+            Err(ParseError::Invalid { name, .. }) if self.hello && self.is_voice() && voice_protocol::SHARE_ONLY.contains(&name.as_str()) => {
+                return self.error(format!("{name}: not in a voice process"));
+            }
             // A malformed `open` is a failed open, which ends the process like any other.
             Err(ParseError::Invalid { name, message }) if name == "open" && self.hello && !self.open_tried => {
                 self.open_tried = true;
@@ -265,11 +511,27 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                     if self.flags.test_hooks {
                         sources.push("synthetic");
                     }
+                    let answers = gpu_answers(self.gpu_questions, self.hello_deadline);
+                    self.codecs = answers.codecs.clone();
+                    self.pictures(answers.video.clone());
+                    if VOICE {
+                        // The share's fields, and what this sidecar's voice takes.
+                        return self.go_on(Reply::Voice(voice_protocol::Message::Hello {
+                            protocol: protocol::PROTOCOL,
+                            engine: env!("CARGO_PKG_VERSION"),
+                            codecs: answers.codecs,
+                            sources,
+                            audio_backends: pylon_media::audio::CAPTURE_BACKEND.into_iter().collect(),
+                            voice: voice_protocol::HELLO,
+                            video: answers.video,
+                        }));
+                    }
                     self.go_on(Reply::Hello {
                         protocol: protocol::PROTOCOL,
                         engine: env!("CARGO_PKG_VERSION"),
-                        codecs: hello_codecs(),
+                        codecs: answers.codecs,
                         sources,
+                        audio_backends: pylon_media::audio::CAPTURE_BACKEND.into_iter().collect(),
                     })
                 }
                 Request::Hello { protocol } => self.fatal(format!("protocol {protocol} is not spoken here, only {}", protocol::PROTOCOL)),
@@ -277,7 +539,23 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             };
         }
 
+        if let Some(name) = share_only(&request)
+            && self.is_voice()
+        {
+            return self.error(format!("{name}: not in a voice process"));
+        }
         match request {
+            Request::Voice(request) => self.voice_request(request.name, request.body),
+            #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+            Request::Start {} if self.is_voice() => {
+                let steps = self.voice.start();
+                self.voice_steps(steps)
+            }
+            #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+            Request::Key(key) if self.is_voice() => {
+                let steps = self.voice.key(&key);
+                self.voice_steps(steps)
+            }
             Request::Hello { .. } => self.error("hello was already answered"),
             Request::Capture(protocol::Capture::Screen(screen)) => {
                 if self.open_tried {
@@ -312,7 +590,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                 match result {
                     Ok(()) => {
                         self.started = true;
-                        Next::Continue
+                        self.start_audio()
                     }
                     Err(e) => self.error(format!("start: {e}")),
                 }
@@ -347,8 +625,91 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                 }
                 self.with_engine("test_drop_media", |engine| engine.drop_media_packets(count))
             }
+            Request::TestEndAudio {} => {
+                if !self.flags.test_hooks {
+                    return self.error("test_end_audio is refused without --test-hooks");
+                }
+                if self.engine.is_none() {
+                    return self.error("test_end_audio before opened");
+                }
+                if !self.audio_running {
+                    return self.error("test_end_audio: no audio is running");
+                }
+                // The engine ends it as a failed source, which says `audio_error`.
+                self.audio_running = false;
+                self.with_engine("test_end_audio", |engine| engine.fail_audio("test: audio ended"))
+            }
             Request::Close {} => self.finish("close", 0),
         }
+    }
+
+    /// Tells the voice where a call's pictures go, when `hello` said `video`.
+    #[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+    fn pictures(&mut self, hello: Option<voice_protocol::VideoHello>) {
+        let (channel, epoch) = (self.frame_channel.clone(), self.started_at);
+        self.voice.set_pictures(hello.map(|hello| video::Pictures { hello, channel, epoch }));
+    }
+
+    #[cfg(not(all(feature = "video", any(target_os = "linux", target_os = "windows"))))]
+    fn pictures(&mut self, _hello: Option<voice_protocol::VideoHello>) {}
+
+    /// Whether `capture` or `open` made this a share process.
+    fn is_share(&self) -> bool {
+        self.capture_tried || self.open_tried
+    }
+
+    /// Whether `open_voice` or `open_voice_preview` made this a voice process.
+    fn is_voice(&self) -> bool {
+        #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+        return self.voice.is_open();
+        #[cfg(not(all(feature = "voice", any(target_os = "linux", target_os = "windows"))))]
+        false
+    }
+
+    /// A voice request: refused in a share process and in a sidecar without voice, as
+    /// PROTOCOL.md says ("Voice processes and share processes", "Finding voice").
+    fn voice_request(&mut self, name: &'static str, body: Value) -> Next {
+        if self.is_share() {
+            return self.error(format!("{name}: not in a share process"));
+        }
+        #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+        {
+            let steps = self.voice.request(name, body);
+            self.voice_steps(steps)
+        }
+        #[cfg(not(all(feature = "voice", any(target_os = "linux", target_os = "windows"))))]
+        {
+            drop(body);
+            let message = format!("{name}: this sidecar has no voice");
+            if matches!(name, "open_voice" | "open_voice_preview") { self.fatal(message) } else { self.error(message) }
+        }
+    }
+
+    /// What the voice's sessions and audio tell.
+    #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+    fn voice_input(&mut self, input: voice::VoiceInput) -> Next {
+        let steps = self.voice.input(input);
+        self.voice_steps(steps)
+    }
+
+    /// Writes and does what the voice says, in order, until one of them exits.
+    #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+    fn voice_steps(&mut self, steps: Vec<voice::Step>) -> Next {
+        for step in steps {
+            let next = match step {
+                voice::Step::Say(message) => self.go_on(Reply::Voice(*message)),
+                voice::Step::Refuse { message, sink } => {
+                    tracing::warn!(%message, sink, "error");
+                    self.go_on(Reply::Voice(voice_protocol::Message::Error { message, fatal: false, sink }))
+                }
+                voice::Step::Fatal(message) => self.fatal(message),
+                voice::Step::Finish(reason, code) => self.finish(reason, code),
+            };
+            if let Next::Exit(code) = next {
+                return Next::Exit(code);
+            }
+        }
+        Next::Continue
     }
 
     /// Runs request `name` on the opened engine. Before `opened`, or when `call` fails, an error
@@ -377,6 +738,20 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         if codec == VideoCodec::Av1 && cfg!(target_os = "windows") {
             return self.fatal(format!("open: {} is not supported on Windows, only H264", codec.name()));
         }
+        // The audio asked for, when this sidecar can have it; the engine then says whether the
+        // router takes it. Audio that cannot be had is never fatal: `opened` says why and the video
+        // opens without it. The tone and the pattern's flash keep to one epoch. Its system time is
+        // read beside it, for a test to put the epoch on its own clock.
+        let epoch_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+        let epoch = Instant::now();
+        let (audio_params, audio_source, audio_refused, flash) = match open.audio.map(|asked| self.audio_source_for(asked, epoch)) {
+            None => (None, None, None, None),
+            Some(Ok((audio, source))) => (Some(audio.params), Some(source), None, (audio.mode == AudioMode::Tone).then_some(epoch)),
+            Some(Err(why)) => {
+                tracing::warn!(%why, "no audio, the video opens without it");
+                (None, None, Some(why), None)
+            }
+        };
         // Only the pattern and the screen have a picture to preview, and an encoder.
         let (preview_refused, source_kind) = match &open.source {
             SourceSpec::File { .. } => (Some("the file source has no picture to preview"), SourceKind::Bitstream("file")),
@@ -404,7 +779,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                     Err(e) => return self.fatal(format!("open: source: {e}")),
                 }
             }
-            SourceSpec::Pattern(pattern) => match pattern_source(&pattern, open.video.max_bitrate, codec) {
+            SourceSpec::Pattern(pattern) => match pattern_source(&pattern, open.video.max_bitrate, codec, flash) {
                 Ok(source) => source,
                 Err(e) => return self.fatal(format!("open: source: {e}")),
             },
@@ -430,6 +805,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             transport: open.transport,
             e2ee,
             video: open.video.to_params(),
+            audio: audio_params,
         };
         // Made nothing until asked, on Linux and Windows.
         let preview = preview_refused.is_none()
@@ -443,13 +819,50 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         self.preview_refused = preview_refused;
         self.engine = Some(engine);
         self.source = Some(source);
+        // Started with the video, when the engine took the audio.
+        self.audio_source = audio_source.filter(|_| opened.audio_rtp_parameters.is_some());
         self.codec = codec;
         self.source_kind = Some(source_kind);
         forward(events, self.inputs.clone());
         self.go_on(Reply::Opened {
             dtls_parameters: opened.dtls_parameters,
             rtp_parameters: opened.rtp_parameters,
+            audio_rtp_parameters: opened.audio_rtp_parameters,
+            audio_error: audio_refused.or(opened.audio_error),
+            // Only the tone has an epoch, and only under the test hooks.
+            tone_epoch_unix_ms: flash.map(|_| epoch_unix_ms),
         })
+    }
+
+    /// The source of the audio `asked` for, with what the engine needs, or why this sidecar cannot
+    /// have it (`opened.audio_error`). Nothing is captured before `start`.
+    fn audio_source_for(&self, asked: Value, epoch: Instant) -> Result<(protocol::Audio, Box<dyn AudioSource>), String> {
+        let audio = protocol::Audio::parse(asked)?;
+        let source = match audio.mode {
+            AudioMode::Tone if !self.flags.test_hooks => return Err("audio: the tone is refused without --test-hooks".into()),
+            AudioMode::Tone => tone_source(epoch, Duration::from_millis(audio.delay_ms.into()))?,
+            mode => captured_audio_source(mode, &audio.targets, audio.exclude_pid)?,
+        };
+        Ok((audio, source))
+    }
+
+    /// Starts the audio with the video's first `start`, when the open gave it. One that cannot
+    /// start ends the audio alone, as the engine's own audio failures do.
+    fn start_audio(&mut self) -> Next {
+        let (Some(engine), Some(source)) = (self.engine.as_mut(), self.audio_source.take()) else {
+            return Next::Continue;
+        };
+        match engine.start_audio(source) {
+            Ok(()) => {
+                self.audio_running = true;
+                Next::Continue
+            }
+            Err(e) => {
+                let message = format!("audio: {e}");
+                tracing::warn!(%message, "audio failed");
+                self.go_on(Reply::AudioError { message })
+            }
+        }
     }
 
     /// Ends the stream being sent and makes the next in `codec`, answered with `codec_set`; its
@@ -460,7 +873,7 @@ impl<W: FnMut(&str) -> bool> Host<W> {
         let (Some(engine), Some(kind)) = (self.engine.as_ref(), self.source_kind) else {
             return self.error("set_codec before opened");
         };
-        if let Some(refused) = kind.refuses(self.codec, codec) {
+        if let Some(refused) = kind.refuses(self.codec, codec, &self.codecs) {
             return self.error(format!("set_codec: {refused}"));
         }
         match engine.set_codec(codec) {
@@ -482,6 +895,12 @@ impl<W: FnMut(&str) -> bool> Host<W> {
             Event::Stats(stats) => self.go_on(Reply::Stats(stats)),
             Event::Error { message, fatal } => self.go_on(Reply::Error { message, fatal }),
             Event::EncoderFailed { codec, message } => self.go_on(Reply::EncoderFailed { codec: codec.name(), message }),
+            // The engine has ended the audio and logged why; the video goes on.
+            Event::AudioFailed { message } => {
+                self.audio_running = false;
+                self.audio_source = None;
+                self.go_on(Reply::AudioError { message })
+            }
             Event::Closed(reason) => {
                 // The engine stopped by itself: the transport is gone or a fatal error came first.
                 let (reason, code) = match reason {
@@ -490,6 +909,11 @@ impl<W: FnMut(&str) -> bool> Host<W> {
                     CloseReason::Error => ("error", 1),
                 };
                 self.finish(reason, code)
+            }
+            // Only an engine opened for a call gives these, and the sidecar opens none.
+            Event::Call(news) => {
+                tracing::warn!(?news, "news of a call from an engine that is in none");
+                Next::Continue
             }
         }
     }
@@ -588,6 +1012,23 @@ fn preview_codec(codec: VideoCodec) -> &'static str {
     }
 }
 
+/// Whether this sidecar carries voice: built with the `voice` feature, on Linux or Windows.
+const VOICE: bool = cfg!(all(feature = "voice", any(target_os = "linux", target_os = "windows")));
+
+/// The name of a request only a share process takes.
+fn share_only(request: &Request) -> Option<&'static str> {
+    match request {
+        Request::Capture(_) => Some("capture"),
+        Request::Open(_) => Some("open"),
+        Request::SetMaxBitrate { .. } => Some("set_max_bitrate"),
+        Request::SetCodec { .. } => Some("set_codec"),
+        Request::Preview(_) => Some("preview"),
+        Request::TestDropMedia { .. } => Some("test_drop_media"),
+        Request::TestEndAudio {} => Some("test_end_audio"),
+        _ => None,
+    }
+}
+
 /// What `hello.codecs` says: H264 always, H264High after it and AV1 after that when this build on
 /// this machine encodes them.
 fn hello_codecs() -> Vec<&'static str> {
@@ -601,19 +1042,44 @@ fn hello_codecs() -> Vec<&'static str> {
     codecs
 }
 
-/// The pattern source, or why there is none in this build.
+/// The test tone from `epoch` on, each packet pushed `delay` after its capture time, or why there is
+/// none in this build.
+#[cfg(feature = "audio")]
+fn tone_source(epoch: Instant, delay: Duration) -> Result<Box<dyn AudioSource>, String> {
+    Ok(Box::new(pylon_media::audio::ToneAudioSource::new(epoch).delayed(delay)))
+}
+
+#[cfg(not(feature = "audio"))]
+fn tone_source(_epoch: Instant, _delay: Duration) -> Result<Box<dyn AudioSource>, String> {
+    Err("audio: the tone needs a sidecar built with the audio feature".into())
+}
+
+/// The OS's audio in `mode`, or why there is none in this build or on this system.
+#[cfg(feature = "capture")]
+fn captured_audio_source(mode: AudioMode, targets: &[String], exclude_pid: Option<u32>) -> Result<Box<dyn AudioSource>, String> {
+    let mode = pylon_media::audio::CaptureMode::parse(mode.name(), Some(targets), exclude_pid).map_err(|e| format!("audio: {e}"))?;
+    Ok(Box::new(pylon_media::audio::CapturedAudioSource::new(mode)))
+}
+
+#[cfg(not(feature = "capture"))]
+fn captured_audio_source(mode: AudioMode, _targets: &[String], _exclude_pid: Option<u32>) -> Result<Box<dyn AudioSource>, String> {
+    Err(format!("audio: {} needs a sidecar built with the capture feature", mode.name()))
+}
+
+/// The pattern source, flashing from `flash` on when it is given, or why there is none in this
+/// build.
 #[cfg(all(feature = "encode", any(target_os = "linux", target_os = "windows")))]
-fn pattern_source(pattern: &protocol::Pattern, max_bitrate: u64, codec: VideoCodec) -> Result<Box<dyn Source>, String> {
+fn pattern_source(pattern: &protocol::Pattern, max_bitrate: u64, codec: VideoCodec, flash: Option<Instant>) -> Result<Box<dyn Source>, String> {
     let kind = match pattern.kind {
         protocol::PatternKind::Screen => pylon_media::video::PatternKind::Screen,
         protocol::PatternKind::Stress => pylon_media::video::PatternKind::Stress,
     };
-    pylon_media::video::pattern_source(pattern.width, pattern.height, pattern.fps, pattern.still, kind, max_bitrate, codec)
+    pylon_media::video::pattern_source(pattern.width, pattern.height, pattern.fps, pattern.still, kind, max_bitrate, codec, flash)
         .map_err(|e| e.to_string())
 }
 
 #[cfg(not(all(feature = "encode", any(target_os = "linux", target_os = "windows"))))]
-fn pattern_source(_pattern: &protocol::Pattern, _max_bitrate: u64, _codec: VideoCodec) -> Result<Box<dyn Source>, String> {
+fn pattern_source(_pattern: &protocol::Pattern, _max_bitrate: u64, _codec: VideoCodec, _flash: Option<Instant>) -> Result<Box<dyn Source>, String> {
     if cfg!(feature = "encode") {
         return Err("the pattern source is not implemented on this system".into());
     }
@@ -655,7 +1121,7 @@ fn start_capture(screen: protocol::ScreenCapture, inputs: Sender<Input>) -> Resu
         protocol::CaptureTarget::Monitor { x, y } => CaptureTarget::Monitor { x, y },
     });
     let send = callback_sender(inputs);
-    ScreenCapture::start(target, screen.max_fps, move |event| {
+    ScreenCapture::start_on_any_adapter(target, screen.max_fps, move |event| {
         let news = match event {
             CaptureEvent::Ready(info) => CaptureNews::Ready(Reply::CaptureReady {
                 width: info.width,
@@ -683,10 +1149,25 @@ fn start_capture(_screen: protocol::ScreenCapture, _inputs: Sender<Input>) -> Re
 }
 
 /// The screen source over a ready capture.
-#[cfg(all(feature = "capture", any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(feature = "capture", target_os = "linux"))]
 fn screen_source(capture: &ScreenCapture, screen: &protocol::Screen, max_bitrate: u64, codec: VideoCodec) -> Result<Box<dyn Source>, String> {
     pylon_media::video::capture::capture_source(capture, screen.fps, screen.max_width, screen.max_height, max_bitrate, codec)
         .map_err(|e| e.to_string())
+}
+
+/// The screen source over a ready capture, falling back to software encoding on GPUs without a
+/// hardware encoder.
+#[cfg(all(feature = "capture", target_os = "windows"))]
+fn screen_source(capture: &ScreenCapture, screen: &protocol::Screen, max_bitrate: u64, codec: VideoCodec) -> Result<Box<dyn Source>, String> {
+    use pylon_media::video::{EncoderChoice, share_source};
+    match share_source(capture, screen.fps, screen.max_width, screen.max_height, max_bitrate, codec, EncoderChoice::Hardware) {
+        Ok(source) => Ok(source),
+        Err(error) => {
+            tracing::warn!(%error, codec = codec.name(), "no hardware encoder for screen share, falling back to software");
+            share_source(capture, screen.fps, screen.max_width, screen.max_height, max_bitrate, codec, EncoderChoice::Software)
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 #[cfg(not(all(feature = "capture", any(target_os = "linux", target_os = "windows"))))]
@@ -843,6 +1324,7 @@ fn main() {
         .with_ansi(false)
         .with_env_filter(filter)
         .init();
+    pylon_media::memory::return_large_blocks_to_the_system();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         crypto = pylon_media::CRYPTO_BACKEND,
@@ -859,24 +1341,50 @@ fn main() {
     // Priority without elevation, a no-op off Windows.
     pylon_media::priority::process();
 
+    // The loop runs on a thread of its own with a stack that is enough: opening the voice builds
+    // its processing chain on it, which in a debug build takes more than the megabyte Windows
+    // gives the main thread.
+    let looping = std::thread::Builder::new().name("pylon-media-host main loop".into()).stack_size(LOOP_STACK).spawn(move || run(flags));
+    let code = match looping.map(std::thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        Ok(Err(_)) => 101,
+        Err(error) => {
+            eprintln!("pylon-media-host: no thread for the main loop: {error}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+/// The stack of the thread the requests are handled on.
+const LOOP_STACK: usize = 16 << 20;
+
+/// Reads the lines and everything the sessions tell, handles each in turn, until one of them
+/// exits: the exit status.
+fn run(flags: Flags) -> i32 {
     let (inputs, receiver) = mpsc::channel();
     read_stdin(inputs.clone());
     let mut host = Host::new(flags, write_stdout, inputs);
     host.exit_watchdog = Some(EXIT_WATCHDOG);
-    let code = loop {
+    // A test of the protocol that must not touch the GPU says so (PROTOCOL.md, "Test devices").
+    if flags.test_hooks && std::env::var("PYLON_MEDIA_TEST_GPU").is_ok_and(|v| v == "none") {
+        host.gpu_questions = GpuQuestions::without_the_gpu();
+    }
+    loop {
         let next = match receiver.recv() {
             Ok(Input::Line(line)) => host.line(&line),
             Ok(Input::Engine(event)) => host.engine_event(event),
             Ok(Input::Capture(news)) => host.capture_news(news),
             Ok(Input::Preview(news)) => host.preview_news(news),
             Ok(Input::PreviewFrame(generation, frame)) => host.preview_frame(generation, frame),
+            #[cfg(all(feature = "voice", any(target_os = "linux", target_os = "windows")))]
+            Ok(Input::Voice(input)) => host.voice_input(input),
             Ok(Input::EndOfInput) | Err(_) => host.end_of_input(),
         };
         if let Next::Exit(code) = next {
             break code;
         }
-    };
-    std::process::exit(code);
+    }
 }
 
 #[cfg(test)]
@@ -968,11 +1476,23 @@ mod tests {
             json!(["file"])
         };
         assert_eq!(lines.borrow()[1]["hello"]["sources"], sources);
-        // H264High and AV1 only where this build on this machine encodes them, in that order.
+        // The OS's audio capture where this build has one, nothing else (not the tone).
+        let audio_backends = if cfg!(all(feature = "capture", target_os = "linux")) {
+            json!(["pipewire"])
+        } else if cfg!(all(feature = "capture", target_os = "windows")) {
+            json!(["wasapi-process-loopback"])
+        } else {
+            json!([])
+        };
+        assert_eq!(lines.borrow()[1]["hello"]["audio_backends"], audio_backends);
+        // A test asks the GPU nothing: H264 alone.
+        assert_eq!(lines.borrow()[1]["hello"]["codecs"], json!(["H264"]));
+        // What the encoder's checks say: H264High and AV1 only where this build on this machine
+        // encodes them, in that order.
         let high = pylon_media::video::h264_high_encode_available();
         let av1 = pylon_media::video::av1_encode_available();
         let codecs: Vec<&str> = [Some("H264"), high.then_some("H264High"), av1.then_some("AV1")].into_iter().flatten().collect();
-        assert_eq!(lines.borrow()[1]["hello"]["codecs"], json!(codecs));
+        assert_eq!(hello_codecs(), codecs);
         if !cfg!(feature = "encode") {
             // A build without an encoder.
             assert_eq!(codecs, ["H264"]);
@@ -1156,6 +1676,266 @@ mod tests {
         open.to_string()
     }
 
+    /// The test data's router with the node's 48 kHz stereo Opus.
+    fn router_with_opus() -> Value {
+        let mut caps = testdata_caps();
+        caps["codecs"].as_array_mut().unwrap().push(json!({
+            "kind": "audio",
+            "mimeType": "audio/opus",
+            "preferredPayloadType": 111,
+            "clockRate": 48000,
+            "channels": 2,
+            "parameters": { "stereo": 1, "useinbandfec": 1, "usedtx": 1, "maxaveragebitrate": 128000, "maxplaybackrate": 48000 },
+            "rtcpFeedback": [ { "type": "nack", "parameter": "" }, { "type": "transport-cc", "parameter": "" } ],
+        }));
+        caps
+    }
+
+    /// An `open` of a file source on `caps` in the clear, with `audio` as given (left out for
+    /// `None`), and the file.
+    fn open_with_audio(stem: &str, caps: &Value, audio: Option<Value>) -> (String, std::path::PathBuf) {
+        let path = idr_file(stem);
+        let mut open = open_clear(caps, json!({ "file": { "path": path, "fps": 30 } }));
+        if let Some(audio) = audio {
+            open["open"]["audio"] = audio;
+        }
+        (open.to_string(), path)
+    }
+
+    #[test]
+    fn an_open_without_audio_is_answered_as_before() {
+        let _serial = serial();
+        for audio in [None, Some(Value::Null)] {
+            let (mut host, lines) = greeted(BOTH_FLAGS);
+            let (open, path) = open_with_audio("no-audio", &router_with_opus(), audio);
+            let next = host.line(&open);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+            let opened = lines.borrow()[1]["opened"].as_object().unwrap().clone();
+            assert_eq!(opened.keys().collect::<Vec<_>>(), ["dtls_parameters", "rtp_parameters", "t_ms"]);
+            assert!(host.audio_source.is_none());
+            assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+            assert_eq!(lines.borrow().len(), 2, "{:?}", lines.borrow().last());
+            assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+        }
+    }
+
+    #[test]
+    fn audio_that_cannot_be_had_is_an_audio_error_in_opened_and_the_video_opens() {
+        let _serial = serial();
+        let hooks = BOTH_FLAGS;
+        let plain = Flags { insecure_plain: true, test_hooks: false };
+        let tone = json!({ "mode": "tone" });
+        let mut cases = vec![
+            (plain, router_with_opus(), tone.clone(), "audio: the tone is refused without --test-hooks".to_string()),
+            (hooks, router_with_opus(), json!({ "mode": "mic" }), "audio: the mode is not app, system, system-exclude-self or tone".into()),
+            (hooks, router_with_opus(), json!("system"), "audio: the fields do not fit the message".into()),
+            (hooks, router_with_opus(), json!({ "mode": "app", "targets": [] }), "audio: app needs at least one target".into()),
+            (hooks, router_with_opus(), json!({ "mode": "system", "delay_ms": 29 }), "audio: delay_ms is only for the tone".into()),
+            (hooks, router_with_opus(), json!({ "mode": "tone", "delay_ms": 500 }), "audio: delay_ms 500 is not in 0 to 100".into()),
+        ];
+        // What the build and the system cannot do.
+        if cfg!(feature = "audio") {
+            // The engine's own: a router without Opus, a bitrate or a packet length it does not take.
+            cases.push((hooks, testdata_caps(), tone.clone(), "router has no 48 kHz stereo Opus".into()));
+            cases.push((hooks, router_with_opus(), json!({ "mode": "tone", "bitrate": 8000 }), "audio bitrate 8000 is not in 16000 to 510000".into()));
+            cases.push((hooks, router_with_opus(), json!({ "mode": "tone", "ptime_ms": 40 }), "audio ptime 40 ms is not 10 or 20".into()));
+        } else {
+            cases.push((hooks, router_with_opus(), tone.clone(), "audio: the tone needs a sidecar built with the audio feature".into()));
+        }
+        if !cfg!(feature = "capture") {
+            for mode in ["app", "system", "system-exclude-self"] {
+                cases.push((hooks, router_with_opus(), json!({ "mode": mode, "targets": ["4321"] }), format!("audio: {mode} needs a sidecar built with the capture feature")));
+            }
+        } else if !cfg!(any(target_os = "linux", target_os = "windows")) {
+            cases.push((hooks, router_with_opus(), json!({ "mode": "system" }), "audio: capture mode 'system' is not supported by this build".into()));
+        }
+        for (flags, caps, audio, why) in cases {
+            let (mut host, lines) = greeted(flags);
+            let (open, path) = open_with_audio("audio-refused", &caps, Some(audio.clone()));
+            let next = host.line(&open);
+            std::fs::remove_file(&path).unwrap();
+            // Never fatal: the video opened, the audio says why not.
+            assert_eq!(exit_code(next), None, "{audio}: {:?}", lines.borrow().last());
+            let opened = lines.borrow()[1]["opened"].clone();
+            assert_eq!(opened["audio_error"], why.as_str(), "{audio}");
+            assert!(opened.get("audio_rtp_parameters").is_none(), "{audio}: {opened}");
+            // The epoch is told whenever the tone was taken, even when the router refused it
+            // (the pattern flashes on it); never otherwise.
+            let tone_taken = flags.test_hooks && audio["mode"] == "tone" && cfg!(feature = "audio") && !why.starts_with("audio: ");
+            assert_eq!(opened.get("tone_epoch_unix_ms").is_some_and(Value::is_f64), tone_taken, "{audio}: {opened}");
+            assert!(opened["rtp_parameters"]["encodings"][0]["ssrc"].as_u64().is_some());
+            assert!(host.audio_source.is_none());
+            // The video starts, and nothing is said of audio.
+            assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+            assert_eq!(lines.borrow().len(), 2, "{:?}", lines.borrow().last());
+            assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+        }
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn the_tone_is_opened_with_the_video_and_started_with_it() {
+        let _serial = serial();
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        let (open, path) = open_with_audio("tone", &router_with_opus(), Some(json!({ "mode": "tone", "bitrate": 96000, "ptime_ms": 10, "delay_ms": 29 })));
+        let unix_ms = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0;
+        let before = unix_ms();
+        let next = host.line(&open);
+        let after = unix_ms();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        let opened = lines.borrow()[1]["opened"].clone();
+        assert!(opened.get("audio_error").is_none(), "{opened}");
+        // The epoch on the system clock, taken while the open was handled, with its fraction.
+        let epoch = opened["tone_epoch_unix_ms"].as_f64().expect("the tone's epoch");
+        assert!(before <= epoch && epoch <= after, "{before} {epoch} {after}");
+        let audio = &opened["audio_rtp_parameters"];
+        assert_eq!(audio["mid"], "a0");
+        assert_eq!(audio["codecs"][0]["mimeType"], "audio/opus");
+        assert_eq!(audio["codecs"][0]["parameters"]["maxaveragebitrate"], 96_000);
+        assert_eq!(audio["codecs"][0]["parameters"]["ptime"], 10);
+        // One CNAME for the video and the audio.
+        assert_eq!(audio["rtcp"]["cname"], opened["rtp_parameters"]["rtcp"]["cname"]);
+        assert!(host.audio_source.is_some());
+        // The first `start` starts both; nothing more is said.
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert!(host.audio_source.is_none());
+        assert_eq!(lines.borrow().len(), 2, "{:?}", lines.borrow().last());
+        // A codec change and its start leave the audio as it is.
+        assert_eq!(exit_code(host.line(r#"{"set_codec": {"codec": "H264"}}"#)), None);
+        assert_eq!(lines.borrow()[2]["codec_set"]["rtp_parameters"]["rtcp"]["cname"], audio["rtcp"]["cname"]);
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert_eq!(lines.borrow().len(), 3, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    /// Opened, never started: nothing is captured before `start`.
+    #[cfg(all(feature = "capture", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn the_os_audio_modes_are_opened_with_the_video() {
+        let _serial = serial();
+        for audio in [
+            json!({ "mode": "app", "targets": ["4321"] }),
+            json!({ "mode": "system" }),
+            json!({ "mode": "system-exclude-self", "exclude_pid": 4210 }),
+            json!({ "mode": "system-exclude-self" }),
+        ] {
+            let (mut host, lines) = greeted(Flags::default());
+            let mut open: Value = serde_json::from_str(&open_with_audio("os-audio", &router_with_opus(), Some(audio.clone())).0).unwrap();
+            // As the app sends it: encrypted, bound to the stream.
+            open["open"]["e2ee"] = e2ee();
+            let path = std::path::PathBuf::from(open["open"]["source"]["file"]["path"].as_str().unwrap());
+            let next = host.line(&open.to_string());
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(exit_code(next), None, "{audio}: {:?}", lines.borrow().last());
+            let opened = lines.borrow()[1]["opened"].clone();
+            assert!(opened.get("audio_error").is_none(), "{audio}: {opened}");
+            assert_eq!(opened["audio_rtp_parameters"]["mid"], "a0", "{audio}");
+            // Only the tone has an epoch to tell.
+            assert!(opened.get("tone_epoch_unix_ms").is_none(), "{audio}: {opened}");
+            assert!(host.audio_source.is_some());
+            assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+        }
+    }
+
+    const TEST_END_AUDIO: &str = r#"{"test_end_audio": {}}"#;
+
+    #[test]
+    fn ending_the_audio_is_a_test_hook_for_running_audio_only() {
+        let _serial = serial();
+        // Without the flag, refused as test_drop_media is, not fatal.
+        let (mut host, lines) = greeted(Flags { insecure_plain: true, test_hooks: false });
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[1]["error"]["message"], "test_end_audio is refused without --test-hooks");
+        assert_eq!(lines.borrow()[1]["error"]["fatal"], false);
+
+        // With it: before opened, and opened without audio.
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[1]["error"]["message"], "test_end_audio before opened");
+        let (open, path) = open_with_audio("end-audio-none", &router_with_opus(), None);
+        let next = host.line(&open);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[3]["error"], json!({"message": "test_end_audio: no audio is running", "fatal": false, "t_ms": lines.borrow()[3]["error"]["t_ms"]}));
+        assert!(host.engine.is_some());
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn ending_the_running_audio_goes_through_the_engine_and_once() {
+        let _serial = serial();
+        // The host's inputs kept, for the engine's own events.
+        let lines = Lines::default();
+        let sink = lines.clone();
+        let write = move |line: &str| {
+            sink.borrow_mut().push(serde_json::from_str(line).unwrap());
+            true
+        };
+        let (inputs, engine_inputs) = mpsc::channel();
+        let mut host = Host::new(BOTH_FLAGS, write, inputs);
+        host.line(HELLO);
+        let (open, path) = open_with_audio("end-audio", &router_with_opus(), Some(json!({ "mode": "tone" })));
+        let next = host.line(&open);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        assert!(lines.borrow()[1]["opened"].get("audio_rtp_parameters").is_some());
+        // Not running before `start`.
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[2]["error"]["message"], "test_end_audio: no audio is running");
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        // Handed to the engine: no answer here, the engine's `audio_error` follows.
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow().len(), 3, "{:?}", lines.borrow().last());
+        // Once.
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[3]["error"]["message"], "test_end_audio: no audio is running");
+        // The engine ends the audio and says so itself; the host passes that on as it comes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let failed = loop {
+            match engine_inputs.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Input::Engine(event @ Event::AudioFailed { .. })) => break event,
+                Ok(Input::Engine(Event::Closed(reason))) => panic!("closed: {reason:?}"),
+                Ok(_) => {}
+                Err(error) => panic!("the engine did not end the audio: {error}"),
+            }
+        };
+        assert_eq!(failed, Event::AudioFailed { message: "test: audio ended".into() });
+        assert_eq!(exit_code(host.engine_event(failed)), None);
+        assert_eq!(lines.borrow()[4]["audio_error"]["message"], "test: audio ended");
+        // Only once.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!engine_inputs.try_iter().any(|input| matches!(input, Input::Engine(Event::AudioFailed { .. }))));
+        assert_eq!(exit_code(host.line(TEST_END_AUDIO)), None);
+        assert_eq!(lines.borrow()[5]["error"]["message"], "test_end_audio: no audio is running");
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    #[test]
+    fn an_audio_failure_is_reported_and_the_share_goes_on() {
+        let _serial = serial();
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        let (open, path) = open_with_audio("audio-failed", &router_with_opus(), None);
+        let next = host.line(&open);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(exit_code(next), None, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"start": {}}"#)), None);
+        // As the engine reports it.
+        let failed = Event::AudioFailed { message: "audio capture: pipewire connect: Creation failed".into() };
+        assert_eq!(exit_code(host.engine_event(failed)), None);
+        let line = lines.borrow()[2].clone();
+        assert_eq!(line["audio_error"]["message"], "audio capture: pipewire connect: Creation failed");
+        assert_eq!(line["audio_error"].as_object().unwrap().keys().collect::<Vec<_>>(), ["message", "t_ms"]);
+        assert!(host.engine.is_some());
+        assert_eq!(exit_code(host.line(r#"{"set_max_bitrate": {"bps": 4000000}}"#)), None);
+        assert_eq!(lines.borrow().len(), 3, "{:?}", lines.borrow().last());
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
     #[test]
     fn set_codec_before_opened_or_unparsed_is_refused_and_not_fatal() {
         let _serial = serial();
@@ -1261,15 +2041,16 @@ mod tests {
 
     #[test]
     fn an_encoder_source_changes_only_to_a_codec_hello_lists() {
-        let codecs = hello_codecs();
-        for codec in [VideoCodec::H264, VideoCodec::H264High, VideoCodec::Av1] {
-            let refused = SourceKind::Encoder.refuses(VideoCodec::H264, codec);
-            assert_eq!(refused.is_none(), codecs.contains(&codec.name()), "{codec:?}: {refused:?}");
+        for codecs in [vec!["H264"], vec!["H264", "H264High"], vec!["H264", "H264High", "AV1"]] {
+            for codec in [VideoCodec::H264, VideoCodec::H264High, VideoCodec::Av1] {
+                let refused = SourceKind::Encoder.refuses(VideoCodec::H264, codec, &codecs);
+                assert_eq!(refused.is_none(), codecs.contains(&codec.name()), "{codec:?}: {refused:?}");
+            }
         }
         let file = SourceKind::Bitstream("file");
-        assert_eq!(file.refuses(VideoCodec::H264High, VideoCodec::H264), None);
-        assert_eq!(file.refuses(VideoCodec::Av1, VideoCodec::Av1), None);
-        assert!(file.refuses(VideoCodec::Av1, VideoCodec::H264).is_some());
+        assert_eq!(file.refuses(VideoCodec::H264High, VideoCodec::H264, &["H264"]), None);
+        assert_eq!(file.refuses(VideoCodec::Av1, VideoCodec::Av1, &["H264"]), None);
+        assert!(file.refuses(VideoCodec::Av1, VideoCodec::H264, &["H264", "AV1"]).is_some());
     }
 
     #[test]
@@ -1546,6 +2327,50 @@ mod tests {
         drop(events);
         forward_events(events_rx, inputs);
         assert_eq!(engine_events(&inputs_rx), vec![Event::Closed(CloseReason::Requested)]);
+    }
+
+    #[cfg(all(feature = "video", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn frame_channel_waits_for_hello_and_a_name_it_cannot_reach_is_an_error_the_process_survives() {
+        let (mut host, lines) = make(Flags::default());
+        let last = |lines: &Lines| lines.borrow().last().cloned().unwrap();
+        assert_eq!(exit_code(host.line(r#"{"frame_channel": {"name": "pylon-frames-x"}}"#)), None);
+        assert_eq!(last(&lines)["error"]["message"], "hello must come first");
+        host.line(HELLO);
+        let secret = json!({"name": "pylon-frames-x", "secret": "0123456789abcdef0123456789abcdef"});
+        if !frames::PICTURES_HANDED_OUT {
+            // Where no picture is handed out, every frame_channel is refused with one text.
+            for body in [json!({"name": "pylon-frames-x"}), secret] {
+                assert_eq!(exit_code(host.line(&json!({ "frame_channel": body }).to_string())), None);
+                assert_eq!(last(&lines)["error"], json!({"message": frames::NOT_HERE, "fatal": false, "t_ms": last(&lines)["error"]["t_ms"]}));
+            }
+        } else {
+            // A secret is the other system's: here a body other than one name.
+            for body in [json!({}), json!({"name": 3}), json!({"name": "a", "other": 1}), secret] {
+                assert_eq!(exit_code(host.line(&json!({ "frame_channel": body }).to_string())), None);
+                assert_eq!(last(&lines)["error"]["message"], frames::BODY_REFUSAL);
+            }
+            assert_eq!(frames::BODY_REFUSAL, "frame_channel: the body is {\"name\": <the host's socket name>}");
+            assert_eq!(exit_code(host.line(r#"{"frame_channel": {"name": "with space"}}"#)), None);
+            assert_eq!(last(&lines)["error"]["message"], "frame_channel: not a frame channel name");
+            assert_eq!(exit_code(host.line(r#"{"frame_channel": {"name": "pylon-frames-nobody-listens-here"}}"#)), None);
+            let error = last(&lines);
+            assert!(error["error"]["message"].as_str().unwrap().starts_with("frame_channel: "), "{error}");
+            assert_eq!(error["error"]["fatal"], false);
+        }
+        // The test sources stay behind the test hooks.
+        assert_eq!(exit_code(host.line(r#"{"test_video_source_stats": {}}"#)), None);
+        assert_eq!(last(&lines)["error"]["message"], "test_video_source_stats is refused without --test-hooks");
+        assert_eq!(exit_code(host.line(r#"{"close": {}}"#)), Some(0));
+    }
+
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    #[test]
+    fn the_test_video_source_stats_answer_carries_t_ms_as_every_message_of_the_sidecar_does() {
+        let (mut host, lines) = greeted(BOTH_FLAGS);
+        assert_eq!(exit_code(host.line(r#"{"test_video_source_stats": {}}"#)), None);
+        let answer = lines.borrow().last().cloned().unwrap();
+        assert!(answer["test_video_source_stats"]["t_ms"].is_number(), "{answer}");
     }
 
     #[test]

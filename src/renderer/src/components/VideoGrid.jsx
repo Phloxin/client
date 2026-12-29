@@ -180,6 +180,19 @@ function StreamPausedOverlay({ compact = false, isSelf = false }) {
   )
 }
 
+// The stream could not be received and was closed; watching it tries again.
+// eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
+function StreamFailedOverlay({ compact = false }) {
+  return (
+    <div className={`self-preview-paused failed${compact ? ' compact' : ''}`} aria-hidden="true">
+      <div>
+        <strong>Stream failed</strong>
+        {!compact && <span>Watch it to try again</span>}
+      </div>
+    </div>
+  )
+}
+
 // A theatre rail participant. Its own component so a speaking ring flip
 // redraws only this chip.
 // eslint-disable-next-line react/prop-types -- The renderer does not use runtime PropTypes.
@@ -870,6 +883,9 @@ function VideoGrid({
             <IconPlayerPlayFilled size={compact ? 18 : 32} />
           </button>
         )}
+        {/* The stream failed and was closed: said over its placeholder until it is watched
+            again. */}
+        {isStopped(s) && s.failed && <StreamFailedOverlay compact={compact} />}
         {/* Why the picture is frozen — only worth saying over an actual picture.
             With the stream closed the placeholder avatar already explains the
             lack of one, and the overlay just lands on top of it. */}

@@ -7,6 +7,7 @@ import {
   normalizeAttenuation,
   rampPlan
 } from '../streamAttenuation'
+import { createNativePlayout, matchChromiumOutput, nativeStreamState } from './nativePlayout'
 
 let getRemoteConsumers = () => new Map()
 // (stream, { audioContext, sourceNode, onTalkingChange }) -> stop. Handed in by
@@ -140,7 +141,8 @@ function watchPlaybackContext(context) {
 
 function hasLiveRemoteAudio() {
   for (const entry of getRemoteConsumers().values()) {
-    if (entry.kind === 'audio') return true
+    // A stream's sound the native call plays has no graph here.
+    if (entry.kind === 'audio' && !entry.native) return true
   }
   return false
 }
@@ -220,7 +222,9 @@ function checkPlayback() {
 // outside the graph and keep their tracks; buildAudioGraph creates the
 // context (with the selected sink) on first use.
 function replacePlaybackContext(previous) {
-  const entries = [...getRemoteConsumers().values()].filter((entry) => entry.kind === 'audio')
+  const entries = [...getRemoteConsumers().values()].filter(
+    (entry) => entry.kind === 'audio' && !entry.native
+  )
   for (const entry of entries) teardownAudioGraph(entry)
   playbackContext = null
   previous.close().catch(() => {})
@@ -241,14 +245,17 @@ function replacePlaybackContext(previous) {
 // Running on the default output because the selected one was missing when the
 // context was made. Move back once it's enumerated again.
 function returnToSelectedOutput(context) {
-  if (outputDeviceId === 'default' || context.sinkId === outputDeviceId) return
-  if (!availableOutputIds?.has(outputDeviceId)) return
+  const selected = effectiveOutputId()
+  if (selected === 'default' || context.sinkId === selected) return
+  if (!availableOutputIds?.has(selected)) return
   applyOutputDeviceToContext()
 }
 
 subscribeDeviceChange((ids) => {
   if (ids) availableOutputIds = ids.outputIds
   playbackReplacedSinceDeviceChange = false
+  // The native output's namesake may have come or gone.
+  if (outputFollow?.label) void resolveFollowedOutput()
   if (playbackContext) schedulePlaybackCheck()
 })
 
@@ -267,27 +274,131 @@ export function playbackDiagnostics() {
 // uses '' for the system default (unlike HTMLMediaElement which takes 'default').
 function applyOutputDeviceToContext() {
   if (playbackContext && typeof playbackContext.setSinkId === 'function') {
-    const sinkId = outputDeviceId === 'default' ? '' : outputDeviceId
+    const deviceId = effectiveOutputId()
+    const sinkId = deviceId === 'default' ? '' : deviceId
     const context = playbackContext
     context
       .setSinkId(sinkId)
       // The success case is logged too: a sink binding that silently succeeded
       // against a device that later vanished looks identical in an export to
       // one that was never applied.
-      .then(() => console.warn(`[Soup] context setSinkId ${shortDeviceId(outputDeviceId)} applied`))
+      .then(() => console.warn(`[Soup] context setSinkId ${shortDeviceId(deviceId)} applied`))
       .catch((err) =>
-        console.error(`[Soup] context setSinkId ${shortDeviceId(outputDeviceId)} failed:`, err)
+        console.error(`[Soup] context setSinkId ${shortDeviceId(deviceId)} failed:`, err)
       )
   }
 }
 
-configureMediaDevices({ getSelectedOutputId: () => outputDeviceId })
+configureMediaDevices({ getSelectedOutputId: () => effectiveOutputId() })
 
 // Routes playback to the chosen output device. Pass 'default' (or empty) for
 // the system default.
 export function setOutputDevice(deviceId) {
   outputDeviceId = deviceId || 'default'
   applyOutputDeviceToContext()
+  // While Chromium follows the native output, whoever routes Chromium's other sounds by this
+  // choice right after this call is overruled again (the settings do so in the same turn).
+  if (outputFollow) queueMicrotask(notifyOutputRoute)
+}
+
+// ─── Chromium's sounds while native voice plays ─────────────────
+// With native voice on, the others' voices play in the voice process on the OS device the
+// settings name (nativeOutputDeviceId, with its label). What Chromium still plays (stream audio
+// here, the UI's sounds through onChromiumOutputChange) follows it to the Chromium output of the
+// same label, or to Chromium's default output when there is none. Chromium's own output choice
+// (setOutputDevice) is kept for when native voice is off again.
+//   null: Chromium's own choice; { label }: the native output's label (null for the OS default)
+let outputFollow = null
+// The Chromium output the label resolved to, and how (matchChromiumOutput's match and the
+// Chromium label it took), for the log and the test hooks.
+let followedOutputId = 'default'
+let followedMatch = null
+let followResolution = 0
+let notifiedOutputId = null
+const outputRouteListeners = createListeners('output route')
+
+function effectiveOutputId() {
+  return outputFollow ? followedOutputId : outputDeviceId
+}
+
+function notifyOutputRoute() {
+  const deviceId = effectiveOutputId()
+  notifiedOutputId = deviceId
+  outputRouteListeners.notify(deviceId)
+}
+
+async function resolveFollowedOutput() {
+  const follow = outputFollow
+  const resolution = ++followResolution
+  let found = matchChromiumOutput([], follow?.label)
+  if (follow?.label) {
+    try {
+      found = matchChromiumOutput(await navigator.mediaDevices.enumerateDevices(), follow.label)
+    } catch (err) {
+      console.warn('[Soup] enumerating outputs for the native output failed:', err)
+      found = { deviceId: 'default', match: 'enumerate-failed', chromiumLabel: null }
+    }
+  }
+  if (resolution !== followResolution || outputFollow !== follow) return
+  const changedMatch = found.match !== followedMatch?.match
+  followedMatch = found
+  if (found.deviceId === followedOutputId && notifiedOutputId === found.deviceId) {
+    if (changedMatch) {
+      console.log(
+        `[Soup] Chromium's sounds stay on ${shortDeviceId(found.deviceId)} (${found.match})`
+      )
+    }
+    return
+  }
+  followedOutputId = found.deviceId
+  // The matched label is logged so that an export tells a match by name from none.
+  console.log(
+    `[Soup] Chromium's sounds follow the native output: ${shortDeviceId(found.deviceId)} ` +
+      `(${found.match}${found.chromiumLabel ? `: "${found.chromiumLabel}"` : ''})`
+  )
+  applyOutputDeviceToContext()
+  notifyOutputRoute()
+}
+
+// `follow`: null for Chromium's own output choice, or { label } (the native output's label, null
+// or '' for the OS default) to follow the native output by label.
+export function setChromiumOutputFollow(follow) {
+  const next = follow ? { label: typeof follow.label === 'string' ? follow.label : null } : null
+  if (next?.label === outputFollow?.label && (next == null) === (outputFollow == null)) return
+  outputFollow = next
+  followedMatch = null
+  followResolution++
+  if (!next) {
+    console.log(`[Soup] Chromium's sounds follow its own output choice again`)
+    applyOutputDeviceToContext()
+    notifyOutputRoute()
+    return
+  }
+  // Chromium's own choice may have changed while not following (setOutputDevice and the UI's
+  // sounds are routed by the settings then): the first resolution applies and tells its route.
+  notifiedOutputId = null
+  void resolveFollowedOutput()
+}
+
+// `cb(deviceId)` (a Chromium output id or 'default') each time the output Chromium's sounds
+// should use changes because of the native output. Returns the unsubscribe.
+export function onChromiumOutputChange(cb) {
+  return outputRouteListeners.subscribe(cb)
+}
+
+// The route for the test hooks: { following (whether Chromium follows the native output), label
+// (the native output's OS name, null for the OS default), deviceId (the Chromium output used),
+// match (how the label matched, matchChromiumOutput's, null while not following or resolving),
+// chromiumLabel (the label of the Chromium output it matched) }.
+export function chromiumOutputRoute() {
+  const resolved = outputFollow ? followedMatch : null
+  return {
+    following: outputFollow != null,
+    label: outputFollow?.label ?? null,
+    deviceId: effectiveOutputId(),
+    match: resolved?.match ?? null,
+    chromiumLabel: resolved?.chromiumLabel ?? null
+  }
 }
 
 // Sets the master output volume (0..1) applied on top of the per-client mic
@@ -345,9 +456,82 @@ export function applyAllAudioState() {
     }
     rampGainTo(entry.gain, gain)
   }
+  if (nativePlayout.attached) syncNativeState()
   // Every build, deafen and override change ends here, and each can change who
   // is heard talking.
   syncAttenuation()
+}
+
+// ─── The others' voices in the native voice process ─────────────
+// While a native call plays the others' microphones (soup/nativeVoiceCall.js), the same stored
+// settings reach its process instead of a GainNode: each person's volume and mute (set_stream,
+// and add_sink for a new sink), the output volume and deafen (set_output); only changes are
+// written. Its remote_talking stands in for the talking detectors, which have no track to tap.
+const nativePlayout = createNativePlayout()
+
+function syncNativeState() {
+  nativePlayout.sync({
+    volume: masterVolume,
+    deafened: soundMuted,
+    stateOf: (clientId) => nativeStreamState(clientAudioOverrides.get(clientId)),
+    // A stream's sound: the sharer's stream volume and mute; the output volume is the process's
+    // on top, and deafen does not reach it.
+    streamStateOf: (clientId) => nativeStreamState(streamAudioOverrides.get(clientId))
+  })
+}
+
+// `target`: { sinks() -> iterable of { clientId }, streamSinks() -> iterable of { sinkNode,
+// clientId }, setStream(params), setOutput(params), setSinkAudio(params), setStreamBus(params) }
+// of the native call that plays the others' microphones and the streams' sounds it receives now;
+// null when none does. Attaching writes the output, every person's state and every stream sound's
+// state to it once, and the stream bus when attenuation has it down.
+export function setNativePlayout(target) {
+  if (target) {
+    nativePlayout.attach(target)
+    syncNativeState()
+  } else {
+    nativePlayout.detach()
+  }
+  applyStreamDuck()
+}
+
+// The native call's sinks changed (one added or gone): a new person gets their state, a person
+// gone stops counting for the duck.
+export function nativeSinksChanged() {
+  if (!nativePlayout.attached) return
+  syncNativeState()
+  applyStreamDuck()
+}
+
+// A person's volume and mute as add_sink takes them ({ gain, muted }).
+export function nativeStreamStateFor(clientId) {
+  return nativeStreamState(clientAudioOverrides.get(clientId == null ? null : String(clientId)))
+}
+
+// A sharer's stream volume and mute as add_sink takes them for a stream's sound ({ gain, muted }).
+export function nativeStreamSoundStateFor(clientId) {
+  return nativeStreamState(streamAudioOverrides.get(clientId == null ? null : String(clientId)))
+}
+
+// A stream's sound the native call now plays was added with `state` (add_sink carried it).
+export function nativeStreamSoundAdded(sinkNode, state) {
+  nativePlayout.streamSinkAdded(sinkNode, state)
+  nativeSinksChanged()
+}
+
+// The output volume (0..1) for a native call's open.
+export function playbackOutputVolume() {
+  return masterVolume
+}
+
+// remote_talking from the native call's process.
+export function setNativeRemoteTalking(clientId, talking) {
+  if (nativePlayout.setTalking(clientId, talking)) applyStreamDuck()
+}
+
+// The client ids the native call's process last said are talking (test hooks).
+export function nativeRemoteTalking() {
+  return nativePlayout.talkingClients()
 }
 
 // ─── Stream attenuation ──────────────────────────────────────────
@@ -393,6 +577,7 @@ function remoteTalkers() {
   for (const entry of getRemoteConsumers().values()) {
     if (isMicEntry(entry)) talkers.push({ clientId: entry.clientId, talking: !!entry.talking })
   }
+  if (nativePlayout.attached) talkers.push(...nativePlayout.talkers(detectorsNeeded(attenuation)))
   return talkers
 }
 
@@ -417,6 +602,9 @@ function currentDuckTarget() {
 // which creates and resumes one: without a bus there is nothing to duck, and
 // the next stream's bus starts at the right gain.
 function applyStreamDuck() {
+  // The native call's bus carries the sounds of the streams it plays; it moves whether or not one
+  // plays now, so that the next starts at the right gain.
+  if (nativePlayout.attached) nativePlayout.setBus(currentDuckTarget())
   // A dropped or replaced context's bus would keep the closed context alive.
   if (streamBus && streamBus.context !== playbackContext) streamBus = null
   if (!streamBus) return
@@ -502,6 +690,8 @@ export function getAttenuationSnapshot() {
     selfTalking,
     target: currentDuckTarget(),
     busGain: bus ? bus.node.gain.value : null,
+    // The native call's bus: the gain last scheduled for it, or null without a native call.
+    nativeBusTarget: nativePlayout.attached ? nativePlayout.busTarget : null,
     talkers: remoteTalkers()
   }
 }
@@ -665,10 +855,10 @@ function createListeners(label) {
         listeners.delete(cb)
       }
     },
-    notify() {
+    notify(...args) {
       for (const cb of listeners) {
         try {
-          cb()
+          cb(...args)
         } catch (err) {
           console.error(`[Soup] ${label} listener failed:`, err)
         }

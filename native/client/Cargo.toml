@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "pylon-client",
+    "pylon-client-host",
+    "pylon-client-state",
+    "pylon-emoji",
+    "pylon-global-keys",
+    "pylon-highlight",
+    "pylon-markdown",
+    "pylon-native-viewer",
+    "pylon-ui",
+    "pylon-video-layer",
+]
+exclude = ["vendor/gpui"]
+
+[profile.dev.build-override]
+opt-level = 2
+
+[profile.release]
+debug = false
+panic = "unwind"
+
+[profile.release.build-override]
+opt-level = 2
+
+[patch.crates-io]
+str0m = { path = "../media-engine/vendor/str0m" }

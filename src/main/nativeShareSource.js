@@ -1,5 +1,6 @@
-// Which source a native screen share uses, from PYLON_NATIVE_SHARE and the "Native screen
-// share" setting. Kept apart from mediaEngine.js, which imports Electron, so it can be tested.
+// Which source a native screen share uses, from PYLON_NATIVE_SHARE and the native media
+// switch (nativeMediaSetting.js). Kept apart from mediaEngine.js, which imports Electron, so it
+// can be tested.
 //
 // PYLON_NATIVE_SHARE wins when it is set:
 //   screen                         the real screen, on Wayland and Windows only
@@ -18,7 +19,7 @@ export function nativeShareSettingApplies({ platform, sessionType }) {
 //   env         the value of PYLON_NATIVE_SHARE (undefined when unset)
 //   platform    process.platform
 //   sessionType XDG_SESSION_TYPE
-//   setting     the stored setting (true only when on)
+//   setting     the native media switch as stored (true only when on)
 export function nativeShareSource({ env, platform, sessionType, setting, isAbsolute }) {
   const raw = typeof env === 'string' ? env.trim() : ''
   const screen = nativeShareSettingApplies({ platform, sessionType }) ? { screen: true } : null

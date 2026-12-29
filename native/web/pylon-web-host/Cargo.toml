@@ -1,0 +1,47 @@
+[package]
+name = "pylon-web-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# What the client draws web pages with: it starts the helper process when the first page is opened,
+# gives it back when none is, and hands pictures, sound and messages between a page and whoever
+# shows it. Knows nothing of the interface toolkit and nothing of the browser engine, so everything
+# here builds without the engine's files.
+
+[dependencies]
+pylon-activities-api = { path = "../../activities/pylon-activities-api" }
+pylon-activities-bundles = { path = "../../activities/pylon-activities-bundles" }
+# For the place a page's sound goes to (`ProgramFeed`).
+pylon-voice-audio = { path = "../../voice/pylon-voice-audio" }
+pylon-web-ipc = { path = "../pylon-web-ipc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+# The tests and the measurements look at the helper's processes from outside.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+# A stand-in for the helper, for the tests of its start, its end and its failures.
+[[bin]]
+name = "pylon-web-fake-helper"
+path = "fake-helper/main.rs"
+test = false
+doc = false

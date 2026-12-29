@@ -22,6 +22,9 @@ pub struct EncodedFrame {
     /// The stream it was made for: 0, then the one each codec change names
     /// (`SourceControl::take_codec_wanted`). The engine sends only the current stream's frames.
     pub stream: u64,
+    /// Which of the source's simulcast layers it is of, the lowest first. 0 for a source with
+    /// one.
+    pub layer: u8,
 }
 
 /// Something that produces encoded frames on its own thread.
@@ -74,6 +77,61 @@ pub struct SourceReport {
     pub size_steps_up: u64,
     /// A screen capture's own counters.
     pub capture: Option<CaptureReport>,
+    /// The name of the encoder in use, `None` for a source that does not say.
+    pub encoder: Option<&'static str>,
+    /// Whether that encoder runs on the GPU, `None` as above.
+    pub hardware: Option<bool>,
+    /// How many simulcast layers are encoded now, `None` as above.
+    pub layers: Option<u8>,
+}
+
+impl SourceReport {
+    /// Adds what `before` counted in all, a source this one took the place of. What the source is
+    /// now (its bitrate, size, encoder) and a capture's own counters stay this one's.
+    pub(crate) fn count(&mut self, before: &SourceReport) {
+        self.frames_skipped_backlog += before.frames_skipped_backlog;
+        self.frames_skipped_rate += before.frames_skipped_rate;
+        self.key_frames_forced += before.key_frames_forced;
+        self.key_frames_repeated += before.key_frames_repeated;
+        self.frame_gaps_long += before.frame_gaps_long;
+        self.size_steps_down += before.size_steps_down;
+        self.size_steps_up += before.size_steps_up;
+    }
+}
+
+/// Minimum bitrate worth encoding the large simulcast layer at (half of its 800 kbps floor).
+/// Below this, 720p30 software encoding produces oversized minimum-QP frames that fill the send
+/// queue and starve the small layer.
+pub(crate) const LARGE_MIN_ENCODE_BPS: u64 = 400_000;
+
+/// How the target bitrate is divided between a source's layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LayerSplit {
+    /// One layer, 0, gets all of it.
+    #[default]
+    Only,
+    /// Two: the small one, 0, first, up to its cap; the large one, 1, the rest up to its own,
+    /// `None` while it is shed or while the remainder is below `LARGE_MIN_ENCODE_BPS`.
+    Both { small: u64, large: Option<u64> },
+    /// Of two only the large one, 1, is sent.
+    LargeAlone,
+}
+
+impl LayerSplit {
+    fn of(self, target: u64) -> [Option<u64>; 2] {
+        match self {
+            LayerSplit::Only => [Some(target), None],
+            LayerSplit::Both { small, large } => {
+                let small = small.min(target);
+                let large = large.and_then(|large| {
+                    let bps = large.min(target - small);
+                    (bps >= LARGE_MIN_ENCODE_BPS).then_some(bps)
+                });
+                [Some(small), large]
+            }
+            LayerSplit::LargeAlone => [None, Some(target)],
+        }
+    }
 }
 
 /// What a screen capture counts, in all.
@@ -97,11 +155,18 @@ pub struct SourceControl {
     target_bps: AtomicU64,
     /// The rate the transport is to sustain with padding, 0 for none.
     sustain_bps: AtomicU64,
-    /// The share's maximum bitrate, 0 until the engine sets it.
+    /// The most the share is ever to send, 0 until the engine sets it.
     max_bps: AtomicU64,
+    /// The most it may send now, 0 as above.
+    cap_bps: AtomicU64,
+    split: Mutex<LayerSplit>,
     key_frame_wanted: AtomicBool,
     stop: AtomicBool,
     queued_bytes: AtomicU64,
+    /// Per-layer send-queue bytes when reported by a two-layer transport, and whether those
+    /// per-layer counts are populated (false when only `set_queued_bytes` was called).
+    layer_queued_bytes: [AtomicU64; 2],
+    has_layer_queued_bytes: AtomicBool,
     report: Mutex<SourceReport>,
     failed: AtomicBool,
     failure: Mutex<Option<String>>,
@@ -120,6 +185,21 @@ impl SourceControl {
         self.target_bps.load(Ordering::Relaxed)
     }
 
+    /// The bitrate to encode each layer at (`EncodedFrame::layer` 0 and 1), `None` for one that is
+    /// not to be encoded. Together never over `target_bitrate`; if what remains for the large layer
+    /// is below `LARGE_MIN_ENCODE_BPS` it is suppressed (`None`) so the small layer is not starved.
+    /// A source with one layer has it all on layer 0.
+    pub fn layer_bitrates(&self) -> [Option<u64>; 2] {
+        let split = self.split.lock().map(|split| *split).unwrap_or_default();
+        split.of(self.target_bitrate())
+    }
+
+    pub(crate) fn set_layer_split(&self, split: LayerSplit) {
+        if let Ok(mut now) = self.split.lock() {
+            *now = split;
+        }
+    }
+
     /// True once after a key frame was asked for.
     pub fn take_key_frame_wanted(&self) -> bool {
         self.key_frame_wanted.swap(false, Ordering::Relaxed)
@@ -134,6 +214,18 @@ impl SourceControl {
         self.queued_bytes.load(Ordering::Relaxed)
     }
 
+    /// Bytes waiting in the send queue of simulcast `layer` (0 or 1), falling back to total
+    /// `queued_bytes()` when per-layer counts are not separately populated.
+    pub fn layer_queued_bytes(&self, layer: usize) -> u64 {
+        if self.has_layer_queued_bytes.load(Ordering::Relaxed) {
+            self.layer_queued_bytes
+                .get(layer)
+                .map_or(0, |b| b.load(Ordering::Relaxed))
+        } else {
+            self.queued_bytes()
+        }
+    }
+
     /// Asks the transport to sustain `bps` in all, media and padding, 0 for none.
     pub fn set_sustain_bitrate(&self, bps: u64) {
         self.sustain_bps.store(bps, Ordering::Relaxed);
@@ -144,13 +236,22 @@ impl SourceControl {
         self.sustain_bps.load(Ordering::Relaxed)
     }
 
-    /// The share's maximum bitrate (set at open and by `set_max_bitrate`), 0 when not set.
+    /// The most the share is ever to send, whatever the link has room for: what the person allows
+    /// and its picture is worth. 0 when not set. What it may send now can be less
+    /// (`bitrate_cap`).
     pub fn max_bitrate(&self) -> u64 {
         self.max_bps.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn set_max_bitrate(&self, bps: u64) {
-        self.max_bps.store(bps, Ordering::Relaxed);
+    /// The most the share may send now, 0 when not set. In a call that is its part of the uplink,
+    /// which moves with the link; otherwise `max_bitrate`.
+    pub fn bitrate_cap(&self) -> u64 {
+        self.cap_bps.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_max_bitrate(&self, limit: u64, cap: u64) {
+        self.max_bps.store(limit, Ordering::Relaxed);
+        self.cap_bps.store(cap, Ordering::Relaxed);
     }
 
     /// Changes what the source reports.
@@ -160,7 +261,8 @@ impl SourceControl {
         }
     }
 
-    /// The source cannot go on. The engine reports `message` as fatal and stops.
+    /// The source cannot go on. The engine reports `message` as fatal and stops; in a call it tells
+    /// `message` and waits for another source.
     pub fn fail(&self, message: impl Into<String>) {
         if let Ok(mut failure) = self.failure.lock() {
             failure.get_or_insert(message.into());
@@ -223,7 +325,15 @@ impl SourceControl {
     }
 
     pub(crate) fn set_queued_bytes(&self, bytes: u64) {
+        self.has_layer_queued_bytes.store(false, Ordering::Relaxed);
         self.queued_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_layer_queued_bytes(&self, layers: [u64; 2]) {
+        self.layer_queued_bytes[0].store(layers[0], Ordering::Relaxed);
+        self.layer_queued_bytes[1].store(layers[1], Ordering::Relaxed);
+        self.has_layer_queued_bytes.store(true, Ordering::Relaxed);
+        self.queued_bytes.store(layers[0].saturating_add(layers[1]), Ordering::Relaxed);
     }
 
     pub(crate) fn set_target_bitrate(&self, bps: u64) {
@@ -297,7 +407,7 @@ pub(crate) fn wait_until(at: Instant, control: &SourceControl) -> bool {
         if now >= at {
             return true;
         }
-        std::thread::sleep((at - now).min(Duration::from_millis(10)));
+        crate::wait::sleep_for((at - now).min(Duration::from_millis(10)));
     }
 }
 
@@ -399,6 +509,7 @@ impl Source for FileSource {
                 key: self.keys[index],
                 capture_time: at,
                 stream,
+                layer: 0,
             };
             if sink.push(frame) == Err(PushError::Closed) {
                 return;
@@ -469,6 +580,7 @@ impl Source for SyntheticSource {
                 key,
                 capture_time: at,
                 stream,
+                layer: 0,
             };
             if sink.push(frame) == Err(PushError::Closed) {
                 return;
@@ -502,12 +614,61 @@ mod tests {
     #[test]
     fn full_sink_counts_drops() {
         let (sink, receiver, dropped) = frame_channel(1);
-        let frame = EncodedFrame { data: vec![], key: false, capture_time: Instant::now(), stream: 0 };
+        let frame = EncodedFrame { data: vec![], key: false, capture_time: Instant::now(), stream: 0, layer: 0 };
         assert_eq!(sink.push(frame.clone()), Ok(()));
         assert_eq!(sink.push(frame.clone()), Err(PushError::Full));
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         drop(receiver);
         assert_eq!(sink.push(frame), Err(PushError::Closed));
+    }
+
+    #[test]
+    fn the_target_goes_to_the_small_layer_first_and_the_rest_to_the_large_one_within_their_caps() {
+        let control = SourceControl::default();
+        control.set_target_bitrate(5_000_000);
+        // One layer has it all.
+        assert_eq!(control.layer_bitrates(), [Some(5_000_000), None]);
+        control.set_layer_split(LayerSplit::Both { small: 300_000, large: Some(2_500_000) });
+        for (target, split) in [
+            (5_000_000, [Some(300_000), Some(2_500_000)]),
+            (2_800_000, [Some(300_000), Some(2_500_000)]),
+            (1_100_000, [Some(300_000), Some(800_000)]),
+            (700_000, [Some(300_000), Some(400_000)]),
+            (699_999, [Some(300_000), None]),
+            (530_000, [Some(300_000), None]),
+            (300_000, [Some(300_000), None]),
+            (120_000, [Some(120_000), None]),
+            (0, [Some(0), None]),
+        ] {
+            control.set_target_bitrate(target);
+            assert_eq!(control.layer_bitrates(), split, "{target}");
+        }
+        // The large one shed: its share is not the small one's.
+        control.set_target_bitrate(1_100_000);
+        control.set_layer_split(LayerSplit::Both { small: 300_000, large: None });
+        assert_eq!(control.layer_bitrates(), [Some(300_000), None]);
+        control.set_layer_split(LayerSplit::LargeAlone);
+        assert_eq!(control.layer_bitrates(), [None, Some(1_100_000)]);
+    }
+
+    #[test]
+    fn a_report_goes_on_from_what_the_source_before_counted_in_all() {
+        let before = SourceReport {
+            frames_skipped_backlog: 1,
+            frames_skipped_rate: 2,
+            key_frames_forced: 3,
+            key_frames_repeated: 4,
+            frame_gaps_long: 5,
+            size_steps_down: 6,
+            size_steps_up: 7,
+            encoder: Some("the one before"),
+            encode_ms: vec![1.0],
+            ..SourceReport::default()
+        };
+        let mut report = SourceReport { frames_skipped_backlog: 10, encoder: Some("this one"), encoded_size: Some((640, 360)), ..SourceReport::default() };
+        report.count(&before);
+        let expected = SourceReport { frames_skipped_backlog: 11, encoder: Some("this one"), encoded_size: Some((640, 360)), encode_ms: vec![], ..before };
+        assert_eq!(report, expected);
     }
 
     #[test]

@@ -41,14 +41,14 @@ use ::windows::{
     core::{IInspectable, Interface, factory},
 };
 
-use super::{CaptureEvent, CaptureInfo, CaptureTarget, Events, Shared, State, failed, finish};
+use super::{CaptureEvent, CaptureInfo, CaptureTarget, Events, Shared, failed, finish};
 use crate::video::{
-    timing::CaptureClock,
     windows::{D3d11Frame, Hold, device::Device},
+    windows_policy::{CallbackGate, capture_frame_size},
 };
 
-/// The pool's buffers: one being encoded, one kept, one waiting, one for Windows to draw.
-const BUFFERS: i32 = 4;
+/// The pool's buffers: headroom for encoding, held/shown frames, waiting, and Windows drawing.
+const BUFFERS: i32 = 6;
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 /// Without a first frame this long after the start, `Ready` goes out anyway (as on Linux).
 const READY_WITHOUT_FRAME: Duration = Duration::from_secs(3);
@@ -252,6 +252,7 @@ struct Live {
     events: Events,
     ready_sent: AtomicBool,
     outstanding: Arc<Outstanding>,
+    callback_gate: CallbackGate,
 }
 
 impl Live {
@@ -277,6 +278,7 @@ impl Live {
 
 /// The running capture's objects.
 struct Started {
+    device: Arc<Device>,
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -290,6 +292,9 @@ impl Started {
     /// nothing more is delivered. The pool stays open for the frames the pipeline still holds.
     fn stop_delivering(&self) {
         let removed = (self.pool.RemoveFrameArrived(self.arrived), self.item.RemoveClosed(self.closed));
+        // Wait for any in-flight free-threaded callback to exit and prevent new ones from entering
+        // before closing the session or waiting on outstanding frames and closing the pool.
+        self.live.callback_gate.stop();
         let session = self.session.Close();
         tracing::debug!(?removed, ?session, "capture stopped delivering");
     }
@@ -333,6 +338,12 @@ pub(super) fn run(resolved: Resolved, max_fps: Option<u32>, shared: Arc<Shared>,
     };
     let began = Instant::now();
     while !shared.stop.load(Ordering::Relaxed) && !shared.state.lock().map_or(true, |state| state.ended) {
+        // SAFETY: plain COM call on the live D3D11 device.
+        if let Err(error) = unsafe { started.device.device.GetDeviceRemovedReason() } {
+            let message = format!("the GPU device on {} was removed during capture: {error}", started.device.adapter);
+            failed(&shared, &events, message);
+            break;
+        }
         if began.elapsed() >= READY_WITHOUT_FRAME && !started.live.ready_sent.load(Ordering::Relaxed) {
             tracing::warn!("no frame since the capture started, ready without one");
             started.live.ready(false);
@@ -438,7 +449,13 @@ fn start(resolved: Resolved, max_fps: Option<u32>, shared: &Arc<Shared>, events:
         if let Ok(mut started) = shared.started.lock() {
             *started = Some((device.clone(), (info.width, info.height)));
         }
-        let live = Arc::new(Live { info, events: events.clone(), ready_sent: AtomicBool::new(false), outstanding: Arc::default() });
+        let live = Arc::new(Live {
+            info,
+            events: events.clone(),
+            ready_sent: AtomicBool::new(false),
+            outstanding: Arc::default(),
+            callback_gate: CallbackGate::default(),
+        });
 
         let arrived = {
             let shared = shared.clone();
@@ -466,45 +483,73 @@ fn start(resolved: Resolved, max_fps: Option<u32>, shared: &Arc<Shared>, events:
         let closed = item.Closed(&closed).map_err(|e| winrt("Closed", e))?;
         session.StartCapture().map_err(|e| winrt("StartCapture", e))?;
         tracing::info!(source, width = size.Width, height = size.Height, buffers = BUFFERS, "capture started");
-        Ok(Started { item, pool, session, arrived, closed, live })
+        Ok(Started { device, item, pool, session, arrived, closed, live })
     }
 }
 
 /// The capture's clock and the gaps between the pool's frames, owned by the frame handler.
+/// Maintains a committed clock and a tentative next state so frames replaced before being taken
+/// never advance capture timestamps into the future.
 #[derive(Default)]
 struct Clock {
-    times: CaptureClock,
+    committed_last: Option<Instant>,
+    committed_untimed: u64,
+    tentative_last: Option<Instant>,
+    tentative_untimed: u64,
     /// Whether the first frame's clock was logged.
     logged: bool,
     last_arrival: Option<Instant>,
 }
 
-/// What `Clock::stamp` gives the state: the counts of untimed frames and of late gaps, and
-/// the longest gap.
-struct Counts {
-    untimed: u64,
-    late_gap: bool,
-    gap: Duration,
-}
-
 impl Clock {
-    /// The capture time of a frame that arrived at `arrived`, shown by the compositor at
-    /// `composed` (with how far ahead of the arrival that is, in ms), or why there is no
-    /// compositor time.
-    fn stamp(&mut self, arrived: Instant, composed: Result<(Instant, f64), String>) -> (Instant, Counts) {
-        let untimed = self.times.untimed;
-        let at = self.times.stamp(arrived, composed.as_ref().ok().map(|(at, _)| *at));
+    fn record_arrival(&mut self, arrived: Instant, composed: &Result<(Instant, f64), String>) -> (bool, Duration) {
         if !self.logged {
             self.logged = true;
-            let clock = if self.times.untimed == untimed { "SystemRelativeTime" } else { "arrival" };
-            match &composed {
+            let clock = if composed.is_ok() { "SystemRelativeTime" } else { "arrival" };
+            match composed {
                 Ok((_, ahead_ms)) => tracing::info!(clock, ahead_ms, "capture clock"),
                 Err(why) => tracing::info!(clock, %why, "capture clock"),
             }
         }
         let gap = self.last_arrival.map_or(Duration::ZERO, |last| arrived.saturating_duration_since(last));
         self.last_arrival = Some(arrived);
-        (at, Counts { untimed: self.times.untimed, late_gap: gap > LATE_GAP, gap })
+        (gap > LATE_GAP, gap)
+    }
+
+    /// Stamps a pending frame against the committed clock. When `previous_taken` is true, the
+    /// prior tentative state is committed first; when false, the prior pending frame was dropped
+    /// and its tentative advance is discarded.
+    fn stamp_pending(
+        &mut self,
+        arrived: Instant,
+        composed: Option<Instant>,
+        previous_taken: bool,
+    ) -> (Instant, u64) {
+        const MAX_BEFORE: Duration = Duration::from_secs(1);
+        const MAX_AFTER: Duration = Duration::from_millis(50);
+        const STEP: Duration = Duration::from_millis(1);
+        if previous_taken {
+            if let Some(last) = self.tentative_last.take() {
+                self.committed_last = Some(last);
+            }
+            self.committed_untimed = self.tentative_untimed;
+        }
+        let mut untimed = self.committed_untimed;
+        let mut at = match composed {
+            Some(c) if c + MAX_BEFORE >= arrived && c <= arrived + MAX_AFTER => c,
+            _ => {
+                untimed += 1;
+                arrived
+            }
+        };
+        if let Some(last) = self.committed_last
+            && at < last + STEP
+        {
+            at = last + STEP;
+        }
+        self.tentative_last = Some(at);
+        self.tentative_untimed = untimed;
+        (at, untimed)
     }
 }
 
@@ -539,6 +584,9 @@ fn composed_at(arrived: Instant, composed: i64, now: i64) -> Result<(Instant, f6
 /// replaced and counted as dropped. Every frame is stamped by the compositor's clock, also
 /// one replaced later.
 fn frames(pool: &Direct3D11CaptureFramePool, device: &IDirect3DDevice, pool_size: &Mutex<SizeInt32>, clock: &Mutex<Clock>, shared: &Shared, live: &Live) {
+    let Some(_gate) = live.callback_gate.enter() else {
+        return;
+    };
     while let Ok(frame) = pool.TryGetNextFrame() {
         let arrived = Instant::now();
         let times = clock_of(&frame);
@@ -547,20 +595,23 @@ fn frames(pool: &Direct3D11CaptureFramePool, device: &IDirect3DDevice, pool_size
             tracing::trace!(composed, ahead_us = (composed - now) / 10, "capture frame");
         }
         let composed = times.and_then(|(composed, now)| composed_at(arrived, composed, now));
-        let Ok((capture_time, counts)) = clock.lock().map(|mut clock| clock.stamp(arrived, composed)) else {
+        let composed_instant = composed.as_ref().ok().map(|(at, _)| *at);
+        let Ok((late_gap, gap)) = clock.lock().map(|mut clock| clock.record_arrival(arrived, &composed)) else {
             return;
         };
-        let count = |state: &mut State| {
-            state.untimed = counts.untimed;
-            state.late_gaps += u64::from(counts.late_gap);
-            state.longest_gap = state.longest_gap.max(counts.gap);
-        };
-        match frame_of(frame, capture_time, pool, device, pool_size, live) {
-            Ok(Some(frame)) => {
+        match frame_of(frame, arrived, pool, device, pool_size, live) {
+            Ok(Some(mut frame)) => {
                 live.ready(true);
                 let replaced = match shared.state.lock() {
                     Ok(mut state) if !state.ended => {
-                        count(&mut state);
+                        let previous_taken = state.pending.is_none();
+                        if let Ok(mut clock) = clock.lock() {
+                            let (capture_time, untimed) = clock.stamp_pending(arrived, composed_instant, previous_taken);
+                            frame.capture_time = capture_time;
+                            state.untimed = untimed;
+                        }
+                        state.late_gaps += u64::from(late_gap);
+                        state.longest_gap = state.longest_gap.max(gap);
                         state.delivered += 1;
                         let replaced = state.pending.replace(frame);
                         state.dropped += u64::from(replaced.is_some());
@@ -574,7 +625,8 @@ fn frames(pool: &Direct3D11CaptureFramePool, device: &IDirect3DDevice, pool_size
             }
             other => {
                 if let Ok(mut state) = shared.state.lock() {
-                    count(&mut state);
+                    state.late_gaps += u64::from(late_gap);
+                    state.longest_gap = state.longest_gap.max(gap);
                 }
                 if let Err(error) = other {
                     tracing::warn!(%error, "capture frame skipped");
@@ -617,10 +669,11 @@ fn frame_of(
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: a valid texture and description.
     unsafe { texture.GetDesc(&mut desc) };
-    // The picture is the content, never more than the texture (a window that grew before the
-    // pool was remade).
-    let width = (content.Width as u32).min(desc.Width);
-    let height = (content.Height as u32).min(desc.Height);
+    // Drop pre-recreate frames smaller than ContentSize so upward resizes never emit a clipped
+    // corner frame; down-resizes (content <= texture) continue without dropping.
+    let Some((width, height)) = capture_frame_size((content.Width, content.Height), (desc.Width, desc.Height)) else {
+        return Ok(None);
+    };
     Ok(Some(D3d11Frame { texture, width, height, capture_time, hold: Some(Hold(Box::new(Returned::new(frame, &live.outstanding)))) }))
 }
 
@@ -656,5 +709,21 @@ mod tests {
         for bad in ["", "-1", "fast", "inf", "NaN"] {
             assert_eq!(MinUpdate::from_text(Some(bad)), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn dropped_high_rate_frames_do_not_advance_the_capture_clock() {
+        let mut clock = Clock::default();
+        let start = Instant::now();
+        let mut pending_taken = true;
+        let mut last_stamped = start;
+        for i in 0..2000u64 {
+            let arrived = start + Duration::from_micros(i * 500);
+            let (at, _) = clock.stamp_pending(arrived, Some(arrived), pending_taken);
+            last_stamped = at;
+            pending_taken = i % 33 == 32;
+        }
+        let last_arrived = start + Duration::from_micros(1999 * 500);
+        assert!(last_stamped <= last_arrived + Duration::from_millis(1), "stamped {last_stamped:?} drifted past {last_arrived:?}");
     }
 }

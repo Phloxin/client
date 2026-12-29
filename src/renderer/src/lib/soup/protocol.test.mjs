@@ -7,6 +7,7 @@ import test from 'node:test'
 import {
   CloseAction,
   CloseCode,
+  CloseSocket,
   Direction,
   EVENT_TYPES,
   ErrorCode,
@@ -940,7 +941,7 @@ test('transport descriptors map snake_case keys only', () => {
   assert.equal(mapTransportParams(null), null)
 })
 
-test('one close-code table for both sockets, by action', () => {
+test('the close-code table, by action on the event socket', () => {
   // The numbers are the server's utils::CloseCode.
   assert.deepEqual(
     [
@@ -961,8 +962,8 @@ test('one close-code table for both sockets, by action', () => {
     [1001, 4000, 4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4009, 4010, 4011]
   )
   const action = (code) => classifyClose(code).action
-  // A dropped connection resumes: /ws its event stream, /voice its session. A
-  // rate limit close backs off like any drop.
+  // A dropped connection, a shutdown, a missed heartbeat, a server error or a
+  // rate limit: the event socket resumes its event stream after a backoff.
   for (const code of [1001, 4005, 4010, 4011, 1006, 1005, 1000, undefined, null]) {
     assert.equal(action(code), CloseAction.Resume, `code ${code}`)
   }
@@ -980,6 +981,33 @@ test('one close-code table for both sockets, by action', () => {
   assert.equal(action(4000), CloseAction.Update)
   assert.equal(classifyClose(4004).name, 'Replaced')
   assert.equal(classifyClose(4999).name, null)
+})
+
+test('every close the voice node sends is classified as a new session (Fresh), never a resume or a reauth', () => {
+  const voice = (code) => classifyClose(code, CloseSocket.Voice)
+  // A shutdown, a missed heartbeat (never sent there), a server error, a rate
+  // limit: only the event socket resumes after these.
+  for (const code of [1001, 4005, 4010, 4011]) {
+    assert.equal(voice(code).action, CloseAction.Fresh, `code ${code}`)
+    assert.equal(classifyClose(code, CloseSocket.Events).action, CloseAction.Resume)
+  }
+  // 4002 on /voice: no first frame within the node's 30 s, which a new ticket
+  // and a prompt Identify answer. It is no refused token.
+  assert.equal(voice(4002).name, 'IdentifyTimeout')
+  assert.equal(voice(4002).action, CloseAction.Fresh)
+  assert.equal(classifyClose(4002).action, CloseAction.Reauth)
+  // The rest mean the same on both sockets.
+  for (const code of [4000, 4001, 4003, 4004, 4006, 4007, 4008, 4009, 4999]) {
+    assert.deepEqual(voice(code), classifyClose(code), `code ${code}`)
+  }
+  // A drop without a close is the one way the node holds the session.
+  for (const code of [1006, 1005, 1000, undefined, null]) {
+    assert.equal(voice(code).action, CloseAction.Resume, `code ${code}`)
+  }
+  // Nothing the node sends asks for a resume, or for a reauth the voice socket has no answer to.
+  for (const code of [1001, 4000, 4001, 4002, 4003, 4004, 4006, 4008, 4009, 4010, 4011]) {
+    assert.ok(![CloseAction.Resume, CloseAction.Reauth].includes(voice(code).action), `${code}`)
+  }
 })
 
 test('ticket refusals are told apart by their code', () => {

@@ -1,0 +1,20 @@
+[package]
+name = "pylon-voice-capture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The microphone's processing between the capture and the encoder, as one object with no I/O,
+# no threads and no clock of its own: echo cancellation, gain control and the "standard" noise
+# suppressor from `sonora` (a Rust port of WebRTC's audio processing), the "AI" noise suppression
+# from `nnnoiseless` (RNNoise), and the Electron client's own level reading, gate and speaking
+# decisions. The only crate that knows the two libraries, so replacing either is a change in here.
+#
+# sonora has no default features (its one feature, `examples`, pulls in audio devices and is
+# never on); it brings sonora-aec3, -agc2, -ns, -common-audio, -fft, -simd and `tracing`, which it
+# uses on its setup and error paths only. nnnoiseless's default features (`bin`, `dasp`: its
+# command-line tool and resampling helpers) are off; what stays is the network with its weights,
+# `easyfft` (on `rustfft`) and `once_cell`.
+[dependencies]
+sonora = { version = "=0.3.0", default-features = false }
+nnnoiseless = { version = "=0.5.2", default-features = false }

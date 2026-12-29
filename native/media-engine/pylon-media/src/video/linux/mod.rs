@@ -1,19 +1,36 @@
 // The video pipeline's Linux half: raw frames as DMA-BUFs, libavcodec's VA-API encoder, the
-// pattern producer's upload, and screen capture through the desktop portal and PipeWire.
+// pattern producer's upload, and screen capture through the desktop portal and PipeWire. A build
+// with `decode` and without `encode` has only the VA half that hands pictures out (va.rs).
+#![cfg_attr(not(feature = "encode"), allow(dead_code, unused_imports))]
 
 #[cfg(feature = "capture")]
 pub mod capture;
+#[cfg(feature = "encode")]
 mod encoder;
+#[cfg(feature = "decode")]
+pub(crate) mod nvdec;
+#[cfg(feature = "encode")]
+pub(crate) mod nvenc;
+#[cfg(feature = "encode")]
 mod pattern;
+#[cfg(feature = "encode")]
 mod preview;
-mod va;
+#[cfg(feature = "encode")]
+pub mod share;
+pub(crate) mod va;
+#[cfg(feature = "decode")]
+pub(crate) mod va_vpp;
 
 use std::{os::fd::OwnedFd, time::Instant};
 
 use super::{EncoderConfig, PatternKind, RawFrame, VideoPipeline};
 use crate::{Error, VideoCodec, source::Source};
 
+#[cfg(feature = "encode")]
 pub use encoder::VaapiEncoder;
+#[cfg(feature = "encode")]
+pub use nvenc::NvencEncoder;
+#[cfg(feature = "encode")]
 pub use pattern::PatternProducer;
 
 /// One memory object of a DMA-BUF frame.
@@ -32,6 +49,15 @@ pub struct DmaBufPlane {
     pub pitch: usize,
 }
 
+/// Optional crop region inside a DMA-BUF frame (e.g., from `SPA_META_VideoCrop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// A raw frame on the GPU, as a capture would hand it over.
 #[derive(Debug)]
 pub struct DmaBufFrame {
@@ -41,6 +67,7 @@ pub struct DmaBufFrame {
     pub fourcc: u32,
     pub objects: Vec<DmaBufObject>,
     pub planes: Vec<DmaBufPlane>,
+    pub crop: Option<DmaBufCrop>,
     pub capture_time: Instant,
 }
 
@@ -50,7 +77,10 @@ impl RawFrame for DmaBufFrame {
     }
 }
 
-/// The pattern source of the protocol: a test pattern through the hardware encoder of `codec`.
+/// The pattern source of the protocol: a test pattern through the hardware encoder of `codec`,
+/// with the flash from `flash`'s epoch on when it is given.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "encode")]
 pub fn pattern_source(
     width: u32,
     height: u32,
@@ -59,8 +89,32 @@ pub fn pattern_source(
     kind: PatternKind,
     max_bitrate: u64,
     codec: VideoCodec,
+    flash: Option<Instant>,
 ) -> Result<Box<dyn Source>, Error> {
-    let producer = PatternProducer::new(width, height, fps, still, kind)?;
+    if nvenc::is_nvidia_gpu() {
+        if !nvenc::encode_available(codec) {
+            return Err(Error::Media(format!("no encoder for {} on this NVIDIA GPU", codec.name())));
+        }
+        let mut producer = crate::video::software::MemoryPattern::new(width, height, fps, still, kind)?;
+        if let Some(epoch) = flash {
+            producer.flash_from(epoch);
+        }
+        let encoder = NvencEncoder::new(
+            EncoderConfig {
+                width,
+                height,
+                fps,
+                start_bitrate: max_bitrate,
+                filler: false,
+            },
+            codec,
+        )?;
+        return Ok(Box::new(VideoPipeline::new(producer, encoder)));
+    }
+    let mut producer = PatternProducer::new(width, height, fps, still, kind)?;
+    if let Some(epoch) = flash {
+        producer.flash_from(epoch);
+    }
     let encoder = VaapiEncoder::with_codec(
         EncoderConfig {
             width,
@@ -76,23 +130,33 @@ pub fn pattern_source(
 
 /// Whether this build on this machine encodes AV1: FFmpeg has `av1_vaapi` and the driver an AV1
 /// Profile 0 encode config. No encoder is opened. Asked once per process.
+#[cfg(feature = "encode")]
 pub fn av1_encode_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| encode_available(VideoCodec::Av1, "AV1"))
 }
 
-/// Whether this build on this machine encodes H264 High: FFmpeg has `h264_vaapi` and the driver
-/// an H264 High encode config. No encoder is opened. Asked once per process.
+/// Whether this build on this machine encodes H264 High: FFmpeg has `h264_vaapi` (or `h264_nvenc`
+/// on an NVIDIA GPU unless disabled via `PYLON_MEDIA_NVENC`) and the driver an H264 High encode
+/// config. No encoder is opened. Asked once per process.
+#[cfg(feature = "encode")]
 pub fn h264_high_encode_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| encode_available(VideoCodec::H264High, "H264 High"))
 }
 
-/// Whether FFmpeg has the VA-API encoder of `codec` and the driver an encode config for it, the
-/// latter logged as `label`.
+/// Whether FFmpeg has the hardware encoder of `codec` and the driver supports it, logged as
+/// `label`. On NVIDIA's proprietary driver VA-API is skipped and `h264_nvenc` is used by default
+/// (disable with `PYLON_MEDIA_NVENC=0`/`off`/`false`).
+#[cfg(feature = "encode")]
 fn encode_available(codec: VideoCodec, label: &str) -> bool {
     use ffmpeg_sys_next as ff;
     super::ffi::quiet_logs();
+    if nvenc::is_nvidia_gpu() {
+        let available = nvenc::encode_available(codec);
+        tracing::info!(available, "{label} encode (nvenc)");
+        return available;
+    }
     if encoder::check_encoder(codec).is_err() {
         return false;
     }
@@ -108,7 +172,7 @@ pub fn fourcc_text(fourcc: u32) -> String {
     String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encode"))]
 mod tests {
     use super::*;
     use crate::{

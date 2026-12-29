@@ -14,14 +14,29 @@ crypto-rust = ["str0m/rust-crypto"]
 # (shell.nix). On Windows libavcodec's Quick Sync or NVENC encoder fed D3D11 textures. Needs
 # FFmpeg 9 with nvenc-reconfig-no-idr.patch (FFMPEG_DIR, windows/ffmpeg.md) and LLVM's libclang
 # (LIBCLANG_PATH). The pipeline's portable parts build without it.
-encode = ["dep:ffmpeg-sys-next", "dep:windows"]
+encode = ["ffmpeg", "dep:windows"]
+# The video pipeline's decoder: libavcodec's own H264 and VP9 and libdav1d for AV1 in software,
+# VA-API on Linux and D3D11VA on Windows in hardware. Needs FFmpeg 9 built with those decoders
+# (nix/ffmpeg-pylon.nix, which the dev shell and the app's package link) and clang for the bindings;
+# on Linux libva too, which it asks what the driver decodes. On Windows also the D3D11 device
+# pictures are decoded on (the `windows` crate). No capture.
+decode = ["ffmpeg", "dep:windows"]
+# The raw FFmpeg bindings and the owners around them (video/ffi.rs), shared by encode, decode and files.
+ffmpeg = ["dep:ffmpeg-sys-next"]
+# In-process playback of untrusted audio and video files in software through libavformat (custom
+# reader only, no file or network protocols) and libswresample.
+files = ["ffmpeg", "ffmpeg-sys-next/avformat", "ffmpeg-sys-next/swresample"]
 # Screen capture: on Linux through the desktop portal's ScreenCast and PipeWire, frames handed
 # to the encoder as the compositor's DMA-BUFs. Needs PipeWire's development files and libEGL
 # (shell.nix) besides what encode needs. On Windows through Windows Graphics Capture of the window
 # or monitor the host names, frames handed to the encoder as the capture's D3D11 textures
-# (video/windows/capture/), nothing besides what encode needs.
+# (video/windows/capture/), nothing besides what encode needs. With it the share's audio from the
+# OS (native/audio-capture-core: PipeWire on Linux, WASAPI process loopback on Windows), encoded
+# with what `audio` needs.
 capture = [
     "encode",
+    "audio",
+    "dep:audio-capture-core",
     "dep:ashpd",
     "dep:pipewire",
     "dep:async-io",
@@ -37,26 +52,54 @@ capture = [
     "windows?/Win32_System_WinRT_Graphics_Capture",
     "windows?/Win32_UI_HiDpi",
     "windows?/Win32_UI_WindowsAndMessaging",
+    # Cameras (Media Foundation), and the list of what can be shared with its thumbnails.
+    "windows?/Win32_Media_MediaFoundation",
+    "windows?/Win32_System_Com_StructuredStorage",
+    "windows?/Win32_System_Variant",
+    "windows?/Win32_Graphics_Dwm",
+    "windows?/Win32_Storage_Xps",
 ]
+# Opus for the share's audio: the encoder, and the sources that encode (the test tone). libopus
+# 1.5.2 as opusic-sys carries it, built with cmake and linked statically (cmake in shell.nix, and
+# on Windows CMake with the Build Tools). No FFmpeg. With it too the source fed with PCM from a
+# real-time thread, through rtrb's wait-free ring buffer.
+audio = ["dep:opusic-sys", "dep:rtrb"]
+# The stand-in for the node on loopback (stand_in.rs), for the tests of the crates built on this one.
+stand-in = []
 
 [dependencies]
 str0m = { version = "=0.25.0", default-features = false }
 pylon-e2ee = { path = "../../../pylon-e2ee", default-features = false, features = ["frame"] }
+# What the presenter hands pictures to, and the sink id it names them by.
+pylon-video-output = { path = "../pylon-video-output" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 getrandom = "0.3"
 ffmpeg-sys-next = { version = "9.1.0", default-features = false, features = ["avcodec", "avfilter"], optional = true }
+opusic-sys = { version = "=0.6.0", optional = true }
+rtrb = { version = "0.4", optional = true }
+audio-capture-core = { path = "../../audio-capture-core", optional = true }
 
 # Linux's screen capture.
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"], optional = true }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "camera", "screencast"], optional = true }
 pipewire = { version = "0.10.0", features = ["v0_3_44"], optional = true }
 async-io = { version = "2", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 
-# Windows' D3D11 device, textures and video processor for the encoder (encode), and with
-# `capture` the features for Windows Graphics Capture.
+# The receiving session's wait (wait.rs): `poll(2)`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The receiving session's wait (wait.rs): the socket's read event, an event and a waitable timer.
+# Without `encode` too, so not the optional `windows` below.
+[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Threading"]
+
+# Windows' D3D11 device, textures and video processor for the encoder (encode), the decoder's
+# D3D11 device (decode), and with `capture` the features for Windows Graphics Capture.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Foundation",
@@ -72,6 +115,8 @@ windows = { version = "0.62.2", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
+# An output written against the presenter's interface alone, driven by the real presenter in a test.
+pylon-video-count = { path = "../pylon-video-count" }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
 
 [[example]]
@@ -88,4 +133,24 @@ required-features = ["encode"]
 
 [[example]]
 name = "capture_encode_windows"
+required-features = ["capture"]
+
+[[example]]
+name = "decode_hardware"
+required-features = ["decode"]
+
+[[example]]
+name = "convert_bench"
+required-features = ["encode"]
+
+[[example]]
+name = "camera_publish"
+required-features = ["capture"]
+
+[[example]]
+name = "p3_sources"
+required-features = ["capture"]
+
+[[example]]
+name = "p3_camera"
 required-features = ["capture"]

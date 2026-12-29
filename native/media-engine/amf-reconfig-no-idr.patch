@@ -1,0 +1,168 @@
+FFmpeg 9.0.2's AMF encoders set the bitrate and the frame rate only when they open. With this, a
+change of bit_rate, rc_max_rate, rc_buffer_size or framerate on the open h264_amf or av1_amf
+context reaches the encoder with the next frame, as an update of AMF's dynamic properties (target
+bitrate, peak bitrate, VBV buffer size, frame rate): no new Init(), and no picture type is forced,
+so the change itself asks for no key frame. An encoder whose context does not change behaves as
+before. Applied by windows/ffmpeg-build.sh.
+diff --git a/libavcodec/amfenc.c b/libavcodec/amfenc.c
+--- a/libavcodec/amfenc.c
++++ b/libavcodec/amfenc.c
+@@ -299,6 +299,12 @@ int ff_amf_encode_init(AVCodecContext *a
+ 
+     ctx->hwsurfaces_in_queue = 0;
+ 
++    // what the codec's init sets on the encoder from the context
++    ctx->last_bit_rate    = avctx->bit_rate;
++    ctx->last_max_rate    = avctx->rc_max_rate;
++    ctx->last_buffer_size = avctx->rc_buffer_size;
++    ctx->last_framerate   = avctx->framerate;
++
+     if (avctx->hw_device_ctx) {
+         hwdev_ctx = (AVHWDeviceContext*)avctx->hw_device_ctx->data;
+         if (hwdev_ctx->type == AV_HWDEVICE_TYPE_AMF)
+@@ -389,6 +395,98 @@ static AMF_RESULT amf_release_attached_f
+     return res;
+ }
+ 
++/**
++ * The peak bitrate for these context values, by the rule the codec's init follows:
++ * rc_max_rate if it is set, else the target in CBR, else 0 (the encoder keeps its own).
++ */
++static int64_t amf_peak_bitrate(const AMFEncoderContext *ctx, int64_t bit_rate, int64_t max_rate)
++{
++    if (max_rate > 0)
++        return max_rate;
++    return ctx->cbr ? bit_rate : 0;
++}
++
++/**
++ * Give the open encoder the bit_rate, rc_max_rate, rc_buffer_size and framerate that changed in
++ * the context since the last frame. All four are dynamic AMF properties: the encoder takes them up
++ * with the next SubmitInput(), without a new Init() and without a picture type being forced.
++ */
++static void amf_update_rate_control(AVCodecContext *avctx)
++{
++    AMFEncoderContext *ctx = avctx->priv_data;
++    const wchar_t     *target_name, *peak_name, *vbv_name, *framerate_name;
++    AMF_RESULT         res;
++    int                failed = 0;
++
++    switch (avctx->codec->id) {
++    case AV_CODEC_ID_H264:
++        target_name    = AMF_VIDEO_ENCODER_TARGET_BITRATE;
++        peak_name      = AMF_VIDEO_ENCODER_PEAK_BITRATE;
++        vbv_name       = AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE;
++        framerate_name = AMF_VIDEO_ENCODER_FRAMERATE;
++        break;
++    case AV_CODEC_ID_AV1:
++        target_name    = AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE;
++        peak_name      = AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE;
++        vbv_name       = AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE;
++        framerate_name = AMF_VIDEO_ENCODER_AV1_FRAMERATE;
++        break;
++    default:
++        return;
++    }
++
++    if (avctx->bit_rate != ctx->last_bit_rate || avctx->rc_max_rate != ctx->last_max_rate) {
++        int64_t old_peak   = amf_peak_bitrate(ctx, ctx->last_bit_rate, ctx->last_max_rate);
++        int64_t peak       = amf_peak_bitrate(ctx, avctx->bit_rate, avctx->rc_max_rate);
++        int     peak_first = peak > old_peak;
++
++        av_log(avctx, AV_LOG_VERBOSE,
++               "bitrate change: %"PRId64" -> %"PRId64", peak %"PRId64" -> %"PRId64"\n",
++               ctx->last_bit_rate, avctx->bit_rate, old_peak, peak);
++        // the peak must not be below the target, so it goes first on the way up and last on the way down
++        if (peak > 0 && peak_first) {
++            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, peak_name, peak);
++            failed |= res != AMF_OK;
++        }
++        if (avctx->bit_rate > 0) {
++            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, target_name, avctx->bit_rate);
++            failed |= res != AMF_OK;
++        }
++        if (peak > 0 && !peak_first) {
++            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, peak_name, peak);
++            failed |= res != AMF_OK;
++        }
++        ctx->last_bit_rate = avctx->bit_rate;
++        ctx->last_max_rate = avctx->rc_max_rate;
++    }
++
++    if (avctx->rc_buffer_size != ctx->last_buffer_size) {
++        av_log(avctx, AV_LOG_VERBOSE, "VBV buffer size change: %d -> %d\n",
++               ctx->last_buffer_size, avctx->rc_buffer_size);
++        if (avctx->rc_buffer_size > 0) {
++            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, vbv_name, avctx->rc_buffer_size);
++            failed |= res != AMF_OK;
++        }
++        ctx->last_buffer_size = avctx->rc_buffer_size;
++    }
++
++    if (avctx->framerate.num > 0 && avctx->framerate.den > 0 &&
++        (avctx->framerate.num != ctx->last_framerate.num ||
++         avctx->framerate.den != ctx->last_framerate.den)) {
++        AMFRate framerate = AMFConstructRate(avctx->framerate.num, avctx->framerate.den);
++
++        av_log(avctx, AV_LOG_VERBOSE, "frame rate change: %d/%d -> %d/%d\n",
++               ctx->last_framerate.num, ctx->last_framerate.den,
++               avctx->framerate.num, avctx->framerate.den);
++        AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, framerate_name, framerate);
++        failed |= res != AMF_OK;
++        ctx->last_framerate = avctx->framerate;
++    }
++
++    if (failed)
++        av_log(avctx, AV_LOG_WARNING, "the encoder refused a rate control change\n");
++}
++
+ static int amf_submit_frame(AVCodecContext *avctx, AVFrame    *frame, AMFSurface **surface_resubmit)
+ {
+     AMFEncoderContext      *ctx = avctx->priv_data;
+@@ -526,6 +624,7 @@ static int amf_submit_frame(AVCodecConte
+     default:
+         break;
+     }
++    amf_update_rate_control(avctx);
+     // submit surface
+     res = ctx->encoder->pVtbl->SubmitInput(ctx->encoder, (AMFData*)surface);
+     if (res == AMF_INPUT_FULL) { // handle full queue
+diff --git a/libavcodec/amfenc.h b/libavcodec/amfenc.h
+--- a/libavcodec/amfenc.h
++++ b/libavcodec/amfenc.h
+@@ -63,6 +63,13 @@
+     int64_t             encoded_frame;
+     AVFifo             *output_list;
+ 
++    // rate control values the encoder was last given
++    int64_t             last_bit_rate;
++    int64_t             last_max_rate;
++    int                 last_buffer_size;
++    AVRational          last_framerate;
++    int                 cbr;     ///< the rate control method given to the encoder is CBR
++
+     // common encoder options
+ 
+     // Static options, have to be set before Init() call
+diff --git a/libavcodec/amfenc_h264.c b/libavcodec/amfenc_h264.c
+--- a/libavcodec/amfenc_h264.c
++++ b/libavcodec/amfenc_h264.c
+@@ -339,6 +339,7 @@
+ 
+     // Dynamic parameters
+     AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, ctx->rate_control_mode);
++    ctx->cbr = ctx->rate_control_mode == AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR;
+ 
+     /// VBV Buffer
+     if (avctx->rc_buffer_size != 0) {
+diff --git a/libavcodec/amfenc_av1.c b/libavcodec/amfenc_av1.c
+--- a/libavcodec/amfenc_av1.c
++++ b/libavcodec/amfenc_av1.c
+@@ -374,6 +374,7 @@
+     }
+ 
+     AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD, ctx->rate_control_mode);
++    ctx->cbr = ctx->rate_control_mode == AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR;
+ 
+     if (avctx->rc_buffer_size) {
+         AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, avctx->rc_buffer_size);

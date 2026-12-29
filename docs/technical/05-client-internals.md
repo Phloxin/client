@@ -23,6 +23,7 @@ self-check beside it.
 | [`captureTarget.js`](../../src/main/captureTarget.js), [`screenSourceMatch.js`](../../src/main/screenSourceMatch.js), [`windowFollow.js`](../../src/main/windowFollow.js) | Which window/screen a share is actually on, and when a share should follow a replaced window |
 | [`keybinds.js`](../../src/main/keybinds.js) | The passive OS key hook (`uiohook-napi`) and the Wayland portal path |
 | [`tray.js`](../../src/main/tray.js) | Windows tray icon with live mic state and a menu |
+| [`attention.js`](../../src/main/attention.js) | Unread badge on the app icon, taskbar flash, and a record-instead-of-show mode for the test harness |
 | [`osNotifications.js`](../../src/main/osNotifications.js) | Desktop notifications, click routing, and a record-instead-of-show mode for the test harness |
 | [`updater.js`](../../src/main/updater.js) | `electron-updater`: check → download → install, with progress broadcast to all windows |
 | [`diagnostics.js`](../../src/main/diagnostics.js) | A warning/error log ring on disk plus an export-to-file dialog |
@@ -126,6 +127,7 @@ Grouped by purpose. Request/response channels use `invoke`; fire-and-forget use
 | Keybinds | `keybinds:set`, `keybinds:get-status` (+ `keybinds:trigger`) |
 | Notifications | `notifications:supported`, `:show`, `:close` (+ `:activate`); `:test-recorded`, `:test-assume-unfocused` under `PYLON_TEST=1` |
 | Tray | `tray:voice-state` |
+| Unread badge and flash | `attention:badge`, `attention:flash`; `attention:test-state` under `PYLON_TEST=1` |
 | Files | `download-file`, `save-png` |
 | Updates | `updater:check`, `updater:check-on-launch`, `updater:download`, `updater:install`, `get-app-version` |
 | Diagnostics | `diagnostics:is-available`, `diagnostics:log`, `diagnostics:export` |
@@ -317,7 +319,8 @@ a game follows the app's theme without being able to read the page.
 | ------- | -------------- | -------------- |
 | Frameless chrome | `TitleBar.jsx` + `window-*` IPC, resolved from the *calling* window so any frameless window works | Minimise/maximise are hidden on bare window managers — tiling WMs (sway, Hyprland, niri, i3, dwm) have no use for them. An allowlist of known desktop environments decides, because the list of window managers is open-ended; `PYLON_WINDOW_BUTTONS=show\|hide` overrides |
 | Global hotkeys | `uiohook-napi`, **passive** (observes without consuming) | X11, Windows, macOS. Wayland forbids passive observation, so Electron registers each action through the XDG Global Shortcuts portal. Capturing a binding always uses focused renderer key events |
-| Tray | `tray.js` with four generated icons: idle / talking / muted / deafened, plus an Open/Mute/Deafen/Quit menu | Windows; no-op elsewhere |
+| Unread badge and flash | `attention.js`; the renderer counts conversations (unread DMs and mentions) from its read cursors and decides what is worth a flash, main puts both on the desktop | Windows takes a picture drawn by the renderer, plus a dot on the tray icon; Linux shows the count only on docks with the LauncherEntry API |
+| Tray | `tray.js` with four generated icons, each also with an unread dot: idle / talking / muted / deafened, plus an Open/Mute/Deafen/Quit menu | Windows; no-op elsewhere |
 | OS notifications | `osNotifications.js`; the renderer decides *whether* an event deserves a popup, main decides *how* to show it, and clicks route back to the right view | Returns `shown` / `focused` / `unsupported` / `invalid` / `recorded` so the caller knows what happened |
 | Keep awake | `powerSaveBlocker` via `set-idle-inhibitor` | Windows, Linux |
 | Launch on startup | Electron login-item settings, **read back from the OS registry** rather than from app settings | So the UI cannot disagree with reality |

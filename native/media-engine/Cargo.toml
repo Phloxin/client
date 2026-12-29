@@ -1,20 +1,26 @@
-# The native media engine: the `pylon-media` library
-# and the `pylon-media-host` sidecar around it. Own workspace and lock. Builds in the client's
+# The native media engine: the `pylon-media` library, the `pylon-media-host` sidecar around it,
+# `pylon-video-output` (what the presenter hands pictures to) and `pylon-video-count` (an output
+# that only counts). Own workspace and lock. Builds in the client's
 # dev shell:
 #   nix develop ~/dev/pylon/client -c cargo build --release
 # The str0m crypto backend is a feature: `crypto-aws-lc` (default) or
 #   --no-default-features --features crypto-rust
 [workspace]
 resolver = "3"
-members = ["pylon-media", "pylon-media-host"]
+members = ["pylon-media", "pylon-media-host", "pylon-video-output", "pylon-video-count"]
+
+# Optimize third-party crypto/DSP/transport dependencies in dev/test builds while keeping
+# workspace crates fast to rebuild incrementally.
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 debug = false
 # A panic on any thread ends the sidecar, instead of leaving one that captures and sends nothing.
 panic = "abort"
 
-# Our fork of str0m 0.25.0 with the four line fix to the delay controller's timing
-# a submodule pinned to cfb77a1c. Its
+# Our fork of str0m (branch pylon-native-client, pinned to 20c7af5e) with BWE recovery and
+# receive-side fixes (feedback for every packet, repair timing, DLRR). Its
 # helper crates are path dependencies inside it, so they come from the fork too.
 [patch.crates-io]
 str0m = { path = "vendor/str0m" }

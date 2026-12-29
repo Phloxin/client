@@ -1,0 +1,26 @@
+# Clippy diagnostics that were there before the gate and are not being fixed with it. Matched by
+# platform, workspace, file and lint; the last column is how many distinct source positions
+# carry that lint in that file. The gate fails on a diagnostic beyond this list and on a listed
+# one that is gone, so remove a line when its warning is fixed. Files are relative to the
+# workspace root. Windows lines are for check.ps1.
+#
+# platform workspace file lint count
+linux media-engine pylon-media/src/engine.rs clippy::large_enum_variant 1
+linux media-engine pylon-media/src/engine.rs clippy::drop_non_drop 1
+linux media-engine pylon-media-host/src/main.rs clippy::large_enum_variant 1
+linux media-engine pylon-media-host/src/main.rs clippy::enum_variant_names 1
+linux media-engine pylon-media-host/src/protocol.rs clippy::large_enum_variant 1
+linux media-engine pylon-media/src/video/linux/capture/mod.rs clippy::useless_vec 1
+linux media-engine pylon-media/src/video/linux/encoder.rs clippy::unnecessary_cast 1
+linux audio-capture-core src/lib.rs clippy::type_complexity 1
+linux audio-capture-core src/linux.rs clippy::useless_conversion 2
+windows media-engine pylon-media/src/engine.rs clippy::large_enum_variant 1
+windows media-engine pylon-media/src/engine.rs clippy::drop_non_drop 1
+windows media-engine pylon-media-host/src/main.rs clippy::large_enum_variant 1
+windows media-engine pylon-media-host/src/main.rs clippy::enum_variant_names 1
+windows media-engine pylon-media-host/src/protocol.rs clippy::large_enum_variant 1
+windows media-engine pylon-media/src/video/windows/preview.rs clippy::manual_is_multiple_of 2
+windows media-engine pylon-media/src/video/windows/encoder.rs clippy::unnecessary_cast 1
+windows media-engine pylon-media/src/video/windows/capture/mod.rs clippy::type_complexity 1
+windows audio-capture-core src/lib.rs clippy::type_complexity 1
+windows audio-capture-core src/windows.rs clippy::doc_overindented_list_items 3

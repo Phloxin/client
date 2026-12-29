@@ -30,7 +30,7 @@ pub(crate) fn check(code: i32, what: &str) -> Result<i32, Error> {
 pub(crate) fn quiet_logs() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: setting the log level has no preconditions.
-    ONCE.call_once(|| unsafe { ff::av_log_set_level(ff::AV_LOG_WARNING as i32) });
+    ONCE.call_once(|| unsafe { ff::av_log_set_level(ff::AV_LOG_WARNING as _) });
 }
 
 /// An owned `AVBufferRef`.
@@ -116,6 +116,97 @@ impl Drop for Codec {
             // SAFETY: the context is owned and freed once.
             unsafe { ff::avcodec_free_context(&mut self.0) };
         }
+    }
+}
+
+// The decoder's owners.
+#[cfg(feature = "decode")]
+impl Packet {
+    pub(crate) fn alloc() -> Result<Packet, Error> {
+        // SAFETY: plain allocation.
+        let packet = unsafe { ff::av_packet_alloc() };
+        if packet.is_null() {
+            return Err(Error::Media("av_packet_alloc failed".into()));
+        }
+        Ok(Packet(packet))
+    }
+}
+
+#[cfg(feature = "decode")]
+impl Codec {
+    /// The software decoder FFmpeg calls `name` ("h264", "vp9", "libdav1d"), opened with one
+    /// thread and the low delay flag: a frame leaves as soon as its packet has gone in.
+    pub(crate) fn open_decoder(name: &CStr) -> Result<Codec, Error> {
+        // SAFETY: name is a terminated string; the context is checked before use and freed by
+        // Codec's drop on every path.
+        unsafe {
+            let decoder = ff::avcodec_find_decoder_by_name(name.as_ptr());
+            if decoder.is_null() {
+                return Err(Error::Media(format!("no decoder {}", name.to_string_lossy())));
+            }
+            let context = ff::avcodec_alloc_context3(decoder);
+            if context.is_null() {
+                return Err(Error::Media("avcodec_alloc_context3 failed".into()));
+            }
+            let codec = Codec(context);
+            (*context).thread_count = 1;
+            (*context).max_pixels = crate::video::decode::MAX_PICTURE_SIZE.pixels as i64;
+            let low_delay: i32 = ff::AV_CODEC_FLAG_LOW_DELAY as _;
+            (*context).flags |= low_delay;
+            check(ff::avcodec_open2(context, decoder, ptr::null_mut()), &format!("open decoder {}", name.to_string_lossy()))?;
+            Ok(codec)
+        }
+    }
+}
+
+/// A parser that cuts a byte stream (Annex B H264) into the packets a decoder takes: for the tests,
+/// which read their clips as such streams.
+#[cfg(all(test, feature = "decode"))]
+pub(crate) struct Parser(*mut ff::AVCodecParserContext);
+
+#[cfg(all(test, feature = "decode"))]
+impl Parser {
+    pub(crate) fn new(codec: ff::AVCodecID) -> Result<Parser, Error> {
+        // SAFETY: plain allocation.
+        let parser = unsafe { ff::av_parser_init(codec) };
+        if parser.is_null() {
+            return Err(Error::Media("av_parser_init failed".into()));
+        }
+        Ok(Parser(parser))
+    }
+
+    /// Feeds `data` and returns the bytes consumed and a copy of the packet that completed, if
+    /// one did. Empty `data` flushes the last packet.
+    pub(crate) fn parse(&mut self, codec: &Codec, data: &[u8]) -> (usize, Option<Vec<u8>>) {
+        let mut out: *mut u8 = ptr::null_mut();
+        let mut out_size = 0;
+        // SAFETY: the parser and the context are valid, the data pointer and length describe a
+        // live slice.
+        let consumed = unsafe {
+            ff::av_parser_parse2(
+                self.0,
+                codec.0,
+                &mut out,
+                &mut out_size,
+                data.as_ptr(),
+                data.len() as i32,
+                ff::AV_NOPTS_VALUE,
+                ff::AV_NOPTS_VALUE,
+                0,
+            )
+        };
+        // SAFETY: out and out_size describe the packet the parser just produced, in `data` or in
+        // its own buffer, valid until the next call.
+        let packet = (out_size > 0).then(|| unsafe { std::slice::from_raw_parts(out, out_size as usize) }.to_vec());
+        (consumed.max(0) as usize, packet)
+    }
+}
+
+#[cfg(all(test, feature = "decode"))]
+impl Drop for Parser {
+    fn drop(&mut self) {
+        // SAFETY: the parser is owned and closed once.
+        unsafe { ff::av_parser_close(self.0) };
     }
 }
 

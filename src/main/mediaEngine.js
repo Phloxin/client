@@ -16,13 +16,27 @@ import { existsSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { engineGone, failWaiters, refusedAnswer, settleWaiter, waitFor } from './engineWaiters'
 import { mediaEngineHostPath } from './mediaEngineHost'
-import { openBody, openCodec, setCodecBody } from './openRequest'
+import {
+  openAudio,
+  openBody,
+  openCodec,
+  setCodecBody,
+  sidecarArgs,
+  testAudioMode
+} from './openRequest'
 import { previewOverride, previewRequestBody } from './previewRequest'
 import {
   nativeShareSettingApplies,
   nativeShareSource,
   nativeShareSourceKind
 } from './nativeShareSource'
+import {
+  nativeVoiceEnabled,
+  nativeVoiceOverride,
+  nativeVoiceSettingApplies
+} from './nativeVoiceSetting'
+import { frameBridgePath } from './frameBridgePath'
+import { createVoiceHost, voiceVideoStatus } from './voiceHost'
 
 const PROTOCOL = 1
 // A sidecar whose stdin was closed and that hasn't exited by then is killed.
@@ -44,6 +58,8 @@ const EVENTS = new Set([
   'preview_frame',
   // Not fatal: the share changes its codec (set_codec) or goes elsewhere.
   'encoder_failed',
+  // Not fatal: the share's sound ended, its video goes on.
+  'audio_error',
   'closed'
 ])
 // The events that carry the sharer's screen.
@@ -56,7 +72,7 @@ const engines = new Map()
 const isWindows = process.platform === 'win32'
 // On Windows: () => the `capture` target for this share, from main's own state (index.js).
 let windowsCaptureTarget = null
-// () => whether the "Native screen share" setting is on (index.js, app-settings.json).
+// () => whether the "Native Media (Experimental)" setting is on (index.js, app-settings.json).
 let nativeShareSetting = () => false
 // () => the "Native share bitrate limit" setting as stored, or undefined (index.js).
 let nativeShareMaxBitrateSetting = () => undefined
@@ -64,8 +80,10 @@ let unavailableLogged = false
 let quitting = false
 // The last restore token the portal gave, passed with the next capture.
 let restoreToken = null
-// hello.codecs of the last sidecar that said hello, or null before the first.
+// hello.codecs and hello.audio_backends of the last sidecar that said hello, or null before the
+// first.
 let helloCodecs = null
+let helloAudioBackends = null
 // webContents id -> the capture being started for it: { id, cancelled, engine }
 const captures = new Map()
 
@@ -109,6 +127,15 @@ function openSource(configured, requested) {
   return { screen: { fps, max_width: maxWidth, max_height: maxHeight } }
 }
 
+// The test sound native shares send instead of the picker's (openRequest.js testAudioMode):
+// 'tone' or null.
+function testAudio() {
+  return testAudioMode({
+    env: process.env.PYLON_NATIVE_SHARE_AUDIO,
+    harness: process.env.PYLON_TEST === '1'
+  })
+}
+
 // Where the sidecar binary is, or is expected (mediaEngineHost.js).
 function hostBinary() {
   return mediaEngineHostPath({
@@ -143,6 +170,8 @@ function status() {
   return {
     available: available(),
     codecs: helloCodecs ? [...helloCodecs] : null,
+    audioBackends: helloAudioBackends ? [...helloAudioBackends] : null,
+    testAudio: testAudio(),
     source: nativeShareSourceKind(source),
     pattern: source?.pattern ? { ...source.pattern } : null,
     settingShown: settingShown(),
@@ -226,7 +255,7 @@ function lineReader(onEach) {
 
 function startEngine(sender) {
   const binary = hostBinary()
-  const child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn(binary, sidecarArgs(testAudio()), { stdio: ['pipe', 'pipe', 'pipe'] })
   const engine = {
     child,
     pid: child.pid ?? null,
@@ -328,6 +357,12 @@ async function greet(engine, timedOut) {
     : []
   engine.codecs = codecs
   helloCodecs = codecs
+  // Empty for a sidecar built without sound capture.
+  const audioBackends = Array.isArray(greeting.audio_backends)
+    ? greeting.audio_backends.filter((backend) => typeof backend === 'string')
+    : []
+  engine.audioBackends = audioBackends
+  helloAudioBackends = audioBackends
 }
 
 // The window's sidecar, once one that was already shutting down is gone. A share restarted
@@ -438,6 +473,9 @@ async function open(sender, params) {
   if (!configured) throw new Error('The media engine is unavailable')
   const source = openSource(configured, params?.source)
   const body = openBody(params, source)
+  const allowTone = testAudio() != null
+  // Checked before any sidecar is started for it.
+  openAudio(params, { allowTone })
   const existing = await liveEngine(sender)
   const captured = existing && existing.captured && !existing.openSent
   if (existing && !captured) throw new Error('A media engine is already open for this window')
@@ -456,7 +494,17 @@ async function open(sender, params) {
         `media engine cannot send ${body.video.codec} here, its hello lists ${(engine.codecs ?? []).join(', ') || 'none'}`
       )
     }
-    const sent = openBody(params, source, codec)
+    // The share's sound, when this sidecar can capture it; system-exclude-self leaves out this
+    // app's own, whose process tree is main's.
+    const audio = openAudio(params, {
+      allowTone,
+      backends: engine.audioBackends,
+      excludePid: process.pid
+    })
+    if (params?.audio != null && audio == null) {
+      console.log(`[mediaEngine ${engine.pid}] The sidecar captures no sound (no audio backend)`)
+    }
+    const sent = openBody(params, source, codec, audio)
     if (!write(engine, { open: sent })) throw new Error('media engine is gone')
     const opened = waitFor(engine, 'opened')
     const answer = await Promise.race([opened, timedOut])
@@ -496,7 +544,7 @@ async function setCodec(sender, pid, codec) {
 
 // captureTarget: on Windows, () => { target } for the share being started, throwing
 // when there is nothing it may capture (main/captureTarget.js). Unused elsewhere.
-// nativeShareEnabled: () => whether the "Native screen share" setting is on.
+// nativeShareEnabled: () => whether the "Native Media (Experimental)" setting is on.
 // nativeShareMaxBitrate: () => the "Native share bitrate limit" setting as stored.
 export function setupMediaEngine({
   captureTarget,
@@ -538,5 +586,204 @@ export function setupMediaEngine({
     quitting = true
     event.preventDefault()
     Promise.all(live.map(shutdown)).finally(() => app.quit())
+  })
+}
+
+// ---- Voice -------------------------------------------------------------------------------
+// The voice processes (voiceHost.js): one per window, beside the share's sidecar, for a call's
+// voice or the settings' microphone with no call. Whether to start one is the "Native Media
+// (Experimental)" setting's, or PYLON_NATIVE_VOICE's (nativeVoiceSetting.js), read at each
+// start. The renderer reaches it over nativevoice:* IPC (the preload's window.api.nativeVoice)
+// and hears every message of its process, then `exit`, as 'nativevoice:event' messages { pid, name,
+// body }.
+// Requests carry keys: none is logged, here or in voiceHost.js.
+
+// () => whether the "Native Media (Experimental)" setting is on (index.js, app-settings.json).
+let nativeVoiceSetting = () => false
+let voiceUnavailableLogged = false
+let voiceQuitting = false
+
+function readNativeVoiceSetting() {
+  try {
+    return nativeVoiceSetting() === true
+  } catch (err) {
+    console.warn('[nativeVoice] Could not read the native voice setting:', err?.message ?? err)
+    return false
+  }
+}
+
+function voiceEnabled() {
+  return nativeVoiceEnabled({
+    env: process.env.PYLON_NATIVE_VOICE,
+    setting: readNativeVoiceSetting()
+  })
+}
+
+function voiceBinary() {
+  const binary = hostBinary()
+  if ((!binary || !existsSync(binary)) && !voiceUnavailableLogged) {
+    voiceUnavailableLogged = true
+    console.warn(`[nativeVoice] Native voice unavailable: no sidecar at ${binary ?? '(none)'}`)
+  }
+  return binary
+}
+
+// The voice processes run with the sidecar's test hooks only for the e2e harness that asks for
+// them (PYLON_TEST=1 and PYLON_NATIVE_VOICE_TEST_HOOKS=1): its synthetic picture source.
+function voiceTestHooks() {
+  return process.env.PYLON_TEST === '1' && process.env.PYLON_NATIVE_VOICE_TEST_HOOKS === '1'
+}
+
+const voices = createVoiceHost({
+  binary: voiceBinary,
+  exists: existsSync,
+  enabled: voiceEnabled,
+  spawn,
+  testHooks: voiceTestHooks
+})
+
+// ---- The frame channel -------------------------------------------------------------------
+// A window's pictures go from its voice process straight to the window's renderer process,
+// where its preload holds the frame bridge and imports them (src/preload/nativeVideo.js). This
+// process only tells the preload where the bridge is (nativevideo:bridge) and tells the voice
+// process the name the window listens on (nativevideo:connect); it never sees a picture.
+
+// Why this run of the app's windows cannot show native pictures (a window's word, once its
+// pictures could not be read back), or null. Kept until the app is started again: the GPU process
+// that could not show them serves every window.
+let picturesNotShown = null
+
+// Whether Chromium composites on the GPU; any other answer (software compositing) and no window
+// can show a native picture.
+function gpuCompositing() {
+  try {
+    return app.getGPUFeatureStatus()?.gpu_compositing === 'enabled'
+  } catch {
+    return false
+  }
+}
+
+// The frame bridge's path for the preload, or null where there is none or it is not built.
+function frameBridge() {
+  const path = frameBridgePath({
+    env: process.env.PYLON_FRAME_BRIDGE,
+    platform: process.platform,
+    arch: process.arch,
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath()
+  })
+  return path && existsSync(path) ? path : null
+}
+
+// The answer to window.api.nativeVoice.status(): the setting as stored, the override as given,
+// whether native voice is on, whether a sidecar binary is there to try, whether the setting's
+// row belongs in the settings, hello.voice of the last voice sidecar (null before the first),
+// and what is known of its pictures (voiceVideoStatus).
+function voiceStatus() {
+  const binary = hostBinary()
+  const binaryThere = binary != null && existsSync(binary)
+  const enabled = voiceEnabled()
+  return {
+    enabled,
+    available: enabled && binaryThere,
+    settingShown: nativeVoiceSettingApplies({ platform: process.platform }) && binaryThere,
+    setting: readNativeVoiceSetting(),
+    override: nativeVoiceOverride(process.env.PYLON_NATIVE_VOICE),
+    voice: voices.lastVoice(),
+    video: voiceVideoStatus({
+      video: voices.lastVideo(),
+      frameBridge: frameBridge() != null,
+      hardwareAcceleration: app.isHardwareAccelerationEnabled(),
+      gpuCompositing: gpuCompositing(),
+      notShown: picturesNotShown
+    })
+  }
+}
+
+// What closes a window's voice process with it: the window going, the page leaving (a reload or
+// a navigation of the main frame) or the renderer process going, as for the share's sidecar.
+function watchVoiceOwner(sender) {
+  return (closeIt) => {
+    // Gone already: its 'destroyed' will not come again.
+    if (sender.isDestroyed()) {
+      closeIt()
+      return () => {}
+    }
+    const onDestroyed = () => closeIt()
+    const onNavigation = (details) => {
+      if (!details?.isMainFrame || details.isSameDocument) return
+      console.log('[nativeVoice] The page left (navigation), closing the voice sidecar')
+      closeIt()
+    }
+    const onRendererGone = (_event, details) => {
+      console.log(
+        `[nativeVoice] The renderer is gone (${details?.reason}), closing the voice sidecar`
+      )
+      closeIt()
+    }
+    sender.once('destroyed', onDestroyed)
+    sender.on('did-start-navigation', onNavigation)
+    sender.on('render-process-gone', onRendererGone)
+    return () => {
+      if (sender.isDestroyed()) return
+      sender.off('destroyed', onDestroyed)
+      sender.off('did-start-navigation', onNavigation)
+      sender.off('render-process-gone', onRendererGone)
+    }
+  }
+}
+
+function startVoice(sender) {
+  return voices.start(sender.id, {
+    deliver: (event) => {
+      if (!sender.isDestroyed()) sender.send('nativevoice:event', event)
+    },
+    watch: watchVoiceOwner(sender)
+  })
+}
+
+// nativeVoiceEnabled: () => whether the "Native Media (Experimental)" setting is on.
+export function setupNativeVoice({ nativeVoiceEnabled: setting } = {}) {
+  if (setting) nativeVoiceSetting = setting
+  ipcMain.handle('nativevoice:status', () => voiceStatus())
+  ipcMain.handle('nativevoice:start', (event) => startVoice(event.sender))
+  // Written before the handler returns, so requests reach the sidecar in the order they came.
+  ipcMain.handle('nativevoice:request', (event, pid, name, body) =>
+    voices.request(event.sender.id, pid, name, body)
+  )
+  ipcMain.handle('nativevoice:close', (event, pid) => voices.close(event.sender.id, pid))
+  ipcMain.handle('nativevideo:bridge', () => frameBridge())
+  // Only the window's own voice process is told, so a window can bring no other process's
+  // pictures to itself; the window accepts no peer but that process.
+  ipcMain.handle('nativevideo:connect', (event, pid, name) =>
+    voices.connectFrames(event.sender.id, pid, name)
+  )
+  // A window imported pictures and could read none of them back: no window of this run of the
+  // app shows native pictures from now on (status.video.notShown).
+  ipcMain.handle('nativevideo:not-shown', (_event, reason) => {
+    if (picturesNotShown != null) return
+    picturesNotShown =
+      typeof reason === 'string' && reason
+        ? reason.slice(0, 200)
+        : 'native pictures cannot be shown'
+    console.warn(
+      `[nativeVoice] ${picturesNotShown}: native pictures are off until the app restarts`
+    )
+  })
+
+  // Every voice process goes with the app, each given its time to exit. The share's sidecars
+  // are closed by their own handler; the quit waits for them too, so that whichever handler
+  // finishes first does not quit with the other's processes still running.
+  app.on('before-quit', (event) => {
+    const live = voices.live()
+    if (live.length === 0) return
+    event.preventDefault()
+    if (voiceQuitting) return
+    voiceQuitting = true
+    const shares = [...engines.values()].filter((engine) => !engine.gone)
+    Promise.all([voices.closeAll(), ...shares.map((engine) => engine.exited)]).finally(() =>
+      app.quit()
+    )
   })
 }

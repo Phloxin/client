@@ -1,36 +1,400 @@
+# Native Pylon desktop client package for NixOS / Nix.
+#
+# Builds `pylon-client` (linked against our patched LGPL FFmpeg) and `pylon-web-helper`,
+# fetches the pinned prebuilt CEF minimal archive matching `native/web/Cargo.lock`, patches
+# ELF RUNPATHs so neither the client nor the helper relies on wrapper `LD_LIBRARY_PATH`
+# pollution, and installs `bin/pylon`, desktop entry (`app.pylon.client.desktop`), icon,
+# and third-party licence texts.
 {
   lib,
   stdenv,
-  buildNpmPackage,
+  fetchurl,
+  fetchFromGitHub,
   rustPlatform,
+  callPackage,
+  autoPatchelfHook,
   makeWrapper,
   makeDesktopItem,
   copyDesktopItems,
-  nodejs_22,
-  electron_45,
-  python3,
+  patchelf,
   pkg-config,
+  cmake,
+  # Media, graphics, Wayland, and font dependencies for pylon-client
   libva,
+  libdrm,
   pipewire,
+  libglvnd,
+  fontconfig,
+  freetype,
+  libxkbcommon,
+  wayland,
+  vulkan-loader,
+  # CEF runtime dependencies (libcef.so NEEDED + dlopen)
+  glib,
+  nss,
+  nspr,
+  atk,
+  at-spi2-atk,
+  at-spi2-core,
+  cups,
+  dbus,
+  expat,
+  libgbm,
+  pango,
+  cairo,
+  alsa-lib,
+  libGL,
+  udev,
+  libxcb,
   libx11,
-  libxtst,
+  libxcomposite,
+  libxdamage,
+  libxext,
+  libxfixes,
   libxrandr,
-  libxt,
-  lld,
-  buildPackages,
-  callPackage,
-  # Source of the pylon-e2ee crate (the flake's pylon-e2ee input)
+  libxshmfence,
+  libpulseaudio,
+  # Submodule sources (flakes fetched as github: tarballs omit git submodules)
   pylonE2eeSrc,
-  # Source of our str0m fork for the media engine (the flake's str0m input)
   str0mSrc,
+  gpuiSrc ? fetchFromGitHub {
+    owner = "Phloxin";
+    repo = "gpui";
+    rev = "f5236de0ed0e8239377fbd0725a7bdd47004c264";
+    hash = "sha256-Xog1i/6UemlyhuXwrR26goa0V4uy1oR64/ge/Y3rDm4=";
+  },
   preferScreenshareCodec ? null,
   # disableHardwareEncode: true turns VA-API video encoding off entirely
   disableHardwareEncode ? false,
 }:
 
 let
-  # Keep in sync with the electron version in package.json
-  electron = electron_45;
+  clientVersion = (lib.importTOML ../native/client/pylon-client/Cargo.toml).package.version;
+
+  # Parse pinned CEF version from native/web/Cargo.lock (`cef-dll-sys` version after `+`).
+  webLock = lib.importTOML ../native/web/Cargo.lock;
+  cefDllSysPkg = lib.findFirst (p: p.name == "cef-dll-sys") (throw "pylon: cef-dll-sys is missing from native/web/Cargo.lock") webLock.package;
+  lockCefVersion =
+    let
+      parts = lib.splitString "+" cefDllSysPkg.version;
+    in
+    if builtins.length parts >= 2 then
+      builtins.elemAt parts 1
+    else
+      throw "pylon: cef-dll-sys version lacks '+<cef_version>': ${cefDllSysPkg.version}";
+
+  # Pinned Spotify CEF minimal binary archives matching native/web/Cargo.lock.
+  cefVersion = "158.0.7";
+  cefFullVersion = "${cefVersion}+g8900448+chromium-158.0.8127.108";
+  cefArchives = {
+    x86_64-linux = {
+      cefArch = "linux64";
+      osArch = "cef_linux_x86_64";
+      sha1 = "8254a68ce46a6eff19c76ad964dcab5f5d50b02d";
+      hash = "sha256-wwANHEBdCD7MhgeQihwhGh6gacIIoSneMtH99GI4EIU=";
+    };
+    aarch64-linux = {
+      cefArch = "linuxarm64";
+      osArch = "cef_linux_aarch64";
+      sha1 = "3631929f252895b585ed044fa4c3ee26d1d6727d";
+      hash = "sha256-25j/ziLcdtXK3Epco98LhhoXUV1ZfQURLHlmURNS5AU=";
+    };
+  };
+  cefTarget =
+    cefArchives.${stdenv.hostPlatform.system}
+      or (throw "pylon: unsupported Linux architecture for CEF: ${stdenv.hostPlatform.system}");
+  cefArchiveName = "cef_binary_${cefFullVersion}_${cefTarget.cefArch}_minimal.tar.bz2";
+  cefSrc = fetchurl {
+    url = "https://cef-builds.spotifycdn.com/${cefArchiveName}";
+    inherit (cefTarget) hash;
+  };
+
+  cefRuntimeLibs = [
+    glib
+    nss
+    nspr
+    atk
+    at-spi2-atk
+    at-spi2-core
+    cups
+    dbus
+    libdrm
+    expat
+    libxkbcommon
+    libgbm
+    pango
+    cairo
+    alsa-lib
+    libGL
+    libglvnd
+    udev
+    libxcb
+    libx11
+    libxcomposite
+    libxdamage
+    libxext
+    libxfixes
+    libxrandr
+    libxshmfence
+    stdenv.cc.cc.lib
+    libva
+    vulkan-loader
+    wayland
+    pipewire
+    libpulseaudio
+    fontconfig
+    freetype
+  ];
+
+  # Prebuilt CEF archive unpacked into the layout expected by `cef-dll-sys` (`CEF_PATH`),
+  # with ELF RUNPATHs patched for NixOS and `chrome-sandbox` removed.
+  cefDir = stdenv.mkDerivation {
+    pname = "pylon-cef";
+    version = cefVersion;
+    src = cefSrc;
+
+    nativeBuildInputs = [
+      autoPatchelfHook
+    ];
+    buildInputs = cefRuntimeLibs;
+    # Keep $ORIGIN and dlopen runtime libs (Vulkan, VA-API, Wayland, GL, PipeWire/Pulse)
+    # on libcef.so and sibling CEF shared libraries via appendRunpaths (autoPatchelfHook
+    # applies runtimeDependencies only to executables, whereas appendRunpaths applies to
+    # shared libraries too) so the helper never needs LD_LIBRARY_PATH in its environment.
+    runtimeDependencies = cefRuntimeLibs;
+    appendRunpaths = [ "$ORIGIN" ] ++ map (pkg: "${lib.getLib pkg}/lib") cefRuntimeLibs;
+
+    dontConfigure = true;
+    dontBuild = true;
+    dontStrip = true;
+
+    installPhase = ''
+      runHook preInstall
+
+      dest="$out/${cefVersion}/${cefTarget.osArch}"
+      mkdir -p "$dest"
+
+      cp -r Release/* "$dest/"
+      cp -r Resources/* "$dest/"
+      cp -r CMakeLists.txt cmake include libcef_dll CREDITS.html "$dest/"
+
+      # Never ship chrome-sandbox; Pylon uses unprivileged user namespaces.
+      rm -f "$dest/chrome-sandbox"
+
+      cat >"$dest/archive.json" <<'EOF'
+      {
+        "type": "minimal",
+        "name": "${cefArchiveName}",
+        "sha1": "${cefTarget.sha1}"
+      }
+      EOF
+
+      runHook postInstall
+    '';
+
+    postFixup = ''
+      dest="$out/${cefVersion}/${cefTarget.osArch}"
+      # Strip ~1.2 GB of debug symbols from Spotify's prebuilt CEF shared libraries.
+      for so in "$dest"/libcef.so "$dest"/libvk_swiftshader.so "$dest"/libvulkan.so.1; do
+        if [ -f "$so" ]; then
+          strip --strip-unneeded "$so"
+        fi
+      done
+    '';
+  };
+
+  ffmpeg = callPackage ./ffmpeg-pylon.nix { };
+  dav1d =
+    lib.findFirst (p: (p.pname or "") == "dav1d")
+      (throw "pylon: ffmpeg-pylon links no dav1d, whose licence text must be shipped")
+      ffmpeg.buildInputs;
+
+  # Shared path dependencies referenced by both native/web and native/client workspaces.
+  sharedWorkspaceFiles = [
+    ../native/audio-capture-core/Cargo.toml
+    ../native/audio-capture-core/src
+    ../native/activities/Cargo.toml
+    ../native/activities/pylon-activities-api
+    ../native/activities/pylon-activities-bundles
+    ../native/activities/pylon-activities-core
+    ../native/media-engine/Cargo.toml
+    ../native/media-engine/pylon-media
+    ../native/media-engine/pylon-video-count
+    ../native/media-engine/pylon-video-output
+    ../native/voice/Cargo.toml
+    ../native/voice/pylon-call-api
+    ../native/voice/pylon-call-core
+    ../native/voice/pylon-chat-api
+    ../native/voice/pylon-chat-core
+    ../native/voice/pylon-voice-audio
+    ../native/voice/pylon-voice-capture
+    ../native/voice/pylon-voice-cli
+    ../native/voice/pylon-voice-e2ee
+    ../native/voice/pylon-voice-playout
+    ../native/voice/pylon-voice-signal
+  ];
+
+  # Off-screen CEF helper binary (`pylon-web-helper`).
+  webHelper = rustPlatform.buildRustPackage {
+    pname = "pylon-web-helper";
+    version = (lib.importTOML ../native/web/pylon-web-helper/Cargo.toml).package.version;
+
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions (
+        sharedWorkspaceFiles
+        ++ [
+          ../native/web/Cargo.toml
+          ../native/web/Cargo.lock
+          ../native/web/pylon-web-ipc
+          ../native/web/pylon-web-host
+          ../native/web/pylon-web-helper
+        ]
+      );
+    };
+    sourceRoot = "source/native/web";
+
+    postUnpack = ''
+      chmod u+w source source/native source/native/media-engine
+      mkdir -p source/native/media-engine/vendor
+      cp -r ${str0mSrc} source/native/media-engine/vendor/str0m
+      cp -r ${pylonE2eeSrc} source/pylon-e2ee
+      chmod -R u+w source/native/media-engine/vendor source/pylon-e2ee
+    '';
+
+    cargoLock.lockFile = ../native/web/Cargo.lock;
+    cargoBuildFlags = [
+      "-p"
+      "pylon-web-helper"
+      "--bin"
+      "pylon-web-helper"
+    ];
+
+    CEF_PATH = "${cefDir}";
+    CEF_RUNTIME_LIBS = lib.makeLibraryPath cefRuntimeLibs;
+
+    # Keep aws-lc-sys (pulled in by download-cef/ureq build-dep) building vendored AWS-LC.
+    dontCargoUseSystemLibs = true;
+
+    nativeBuildInputs = [
+      pkg-config
+      cmake
+      patchelf
+    ];
+    dontUseCmakeConfigure = true;
+    buildInputs = cefRuntimeLibs;
+
+    doCheck = false;
+
+    postFixup = ''
+      # $ORIGIN is already linked via build.rs; append Nix store runtime libs so libcef.so
+      # and its dlopen dependencies resolve without LD_LIBRARY_PATH.
+      patchelf --add-rpath ${lib.makeLibraryPath cefRuntimeLibs} "$out/bin/pylon-web-helper"
+    '';
+  };
+
+  clientRuntimeLibs = [
+    ffmpeg
+    libva
+    libdrm
+    pipewire
+    libglvnd
+    fontconfig
+    freetype
+    libxkbcommon
+    wayland
+    vulkan-loader
+  ];
+
+  # Native GPUI client binary (`pylon-client`).
+  pylonClient = rustPlatform.buildRustPackage {
+    pname = "pylon-client";
+    version = clientVersion;
+
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions (
+        sharedWorkspaceFiles
+        ++ [
+          ../build/icon.ico
+          ../native/client/Cargo.toml
+          ../native/client/Cargo.lock
+          ../native/client/pylon-client
+          ../native/client/pylon-client-host
+          ../native/client/pylon-client-state
+          ../native/client/pylon-emoji
+          ../native/client/pylon-global-keys
+          ../native/client/pylon-highlight
+          ../native/client/pylon-markdown
+          ../native/client/pylon-native-viewer
+          ../native/client/pylon-ui
+          ../native/client/pylon-video-layer
+          ../native/web/Cargo.lock
+          ../native/web/pylon-web-host
+          ../native/web/pylon-web-ipc
+        ]
+      );
+    };
+    sourceRoot = "source/native/client";
+
+    postUnpack = ''
+      chmod u+w source source/native source/native/client source/native/media-engine
+      mkdir -p source/native/client/vendor source/native/media-engine/vendor
+      cp -r ${gpuiSrc} source/native/client/vendor/gpui
+      cp -r ${str0mSrc} source/native/media-engine/vendor/str0m
+      cp -r ${pylonE2eeSrc} source/pylon-e2ee
+      chmod -R u+w source/native/client/vendor source/native/media-engine/vendor source/pylon-e2ee
+    '';
+
+    cargoLock = {
+      lockFile = ../native/client/Cargo.lock;
+      outputHashes = {
+        "zed-font-kit-0.14.1-zed" = "sha256-KXygi0olNQi5yM8eaJVykNDtbPMDjT+cWPBF8UrtXR4=";
+      };
+    };
+
+    cargoBuildFlags = [
+      "-p"
+      "pylon-client"
+      "--bin"
+      "pylon-client"
+    ];
+
+    # Keep aws-lc-sys building its vendored AWS-LC rather than nixpkgs' system lib.
+    dontCargoUseSystemLibs = true;
+
+    nativeBuildInputs = [
+      pkg-config
+      rustPlatform.bindgenHook
+      cmake
+      patchelf
+    ];
+    dontUseCmakeConfigure = true;
+
+    buildInputs = clientRuntimeLibs ++ [ ffmpeg.dev ];
+
+    doCheck = false;
+
+    postInstall = ''
+      install_licence() {
+        local found=( $2 )
+        if [ "''${#found[@]}" -ne 1 ] || [ ! -f "''${found[0]}" ]; then
+          echo "$1 not found in vendored crates: ''${found[*]}" >&2
+          exit 1
+        fi
+        install -Dm644 "''${found[0]}" "$out/share/licenses/pylon/$1"
+      }
+      install_licence libopus-COPYING "$cargoDeps/opusic-sys-*/opus/COPYING"
+      install_licence sonora-LICENSE "$cargoDeps/sonora-[0-9]*/LICENSE"
+      install_licence nnnoiseless-COPYING "$cargoDeps/nnnoiseless-[0-9]*/COPYING"
+    '';
+
+    postFixup = ''
+      # Bake dlopen'd graphics/Wayland/font libraries into RUNPATH so no LD_LIBRARY_PATH
+      # wrapper is needed (and external browsers spawned via xdg-open stay unpolluted).
+      patchelf --add-rpath ${lib.makeLibraryPath clientRuntimeLibs} "$out/bin/pylon-client"
+    '';
+  };
 
   screenshareCodecs = [
     "H264"
@@ -48,205 +412,109 @@ let
       "VOIP_NO_HW_ENCODE"
       "1"
     ];
-
-  packageJson = lib.importJSON ../package.json;
-
-  # Rust addon that captures app audio for screen share
-  audioCapture = rustPlatform.buildRustPackage {
-    pname = "pylon-audio-capture";
-    version = (lib.importTOML ../native/audio-capture/Cargo.toml).package.version;
-
-    src = lib.fileset.toSource {
-      root = ../native/audio-capture;
-      fileset = lib.fileset.unions [
-        ../native/audio-capture/Cargo.toml
-        ../native/audio-capture/Cargo.lock
-        ../native/audio-capture/build.rs
-        ../native/audio-capture/src
-      ];
-    };
-
-    cargoLock.lockFile = ../native/audio-capture/Cargo.lock;
-
-    nativeBuildInputs = [
-      pkg-config
-      rustPlatform.bindgenHook # needed by the pipewire crates
-    ];
-    buildInputs = [ pipewire ];
-
-    # Tests cannot link outside of node or Electron
-    doCheck = false;
-  };
-
-  # The wasm-bindgen CLI must match the wasm-bindgen crate in Cargo.lock exactly
-  e2eeLock = lib.importTOML "${pylonE2eeSrc}/Cargo.lock";
-  wasmBindgenVersion =
-    (lib.findFirst (p: p.name == "wasm-bindgen")
-      (throw "pylon: wasm-bindgen is missing from pylon-e2ee's Cargo.lock")
-      e2eeLock.package
-    ).version;
-  wasmBindgenAttr = "wasm-bindgen-cli_${lib.replaceStrings [ "." ] [ "_" ] wasmBindgenVersion}";
-  wasmBindgenCli =
-    buildPackages.${wasmBindgenAttr}
-      or (throw "pylon: nixpkgs has no ${wasmBindgenAttr}, which pylon-e2ee's Cargo.lock requires");
-
-  # WASM for the E2EE worker (src/renderer/src/lib/e2ee/pkg), the same output
-  # as `npm run build:e2ee`
-  e2eeWasm = rustPlatform.buildRustPackage {
-    pname = "pylon-e2ee-wasm";
-    version = (lib.importTOML "${pylonE2eeSrc}/Cargo.toml").package.version;
-
-    src = pylonE2eeSrc;
-    cargoLock.lockFile = "${pylonE2eeSrc}/Cargo.lock";
-
-    nativeBuildInputs = [
-      wasmBindgenCli
-      lld # nixpkgs' rustc links wasm32 with a bare `lld`
-    ];
-
-    buildPhase = ''
-      runHook preBuild
-      cargo build --offline --release --features wasm --target wasm32-unknown-unknown
-      runHook postBuild
-    '';
-
-    installPhase = ''
-      runHook preInstall
-      wasm-bindgen --target web --out-dir $out --out-name pylon_e2ee \
-        target/wasm32-unknown-unknown/release/pylon_e2ee.wasm
-      runHook postInstall
-    '';
-
-    doCheck = false;
-  };
-
-  # The native media engine's sidecar (native screen share)
-  mediaEngine = callPackage ./media-engine.nix { inherit pylonE2eeSrc str0mSrc; };
 in
+assert lib.assertMsg (lockCefVersion == cefVersion)
+  "pylon: nix/package.nix pins CEF ${cefVersion}, but native/web/Cargo.lock pins ${lockCefVersion}";
 assert lib.assertMsg
   (preferScreenshareCodec == null || builtins.elem preferScreenshareCodec screenshareCodecs)
   "pylon: preferScreenshareCodec must be one of ${lib.concatStringsSep ", " screenshareCodecs} or null, got \"${toString preferScreenshareCodec}\"";
-buildNpmPackage {
+stdenv.mkDerivation {
   pname = "pylon";
-  inherit (packageJson) version;
+  version = clientVersion;
 
-  src = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ../package.json
-      ../package-lock.json
-      ../electron.vite.config.mjs
-      ../src
-      ../resources
-      ../build
-      ../native/audio-capture/package.json
-      ../native/audio-capture/index.js
-      ../native/audio-capture/index.d.ts
-    ];
-  };
-
-  nodejs = nodejs_22; # matches engines in package.json
-  npmDepsHash = "sha256-t4AXKZZz5Oir33O/v+1j+SD+6JZaYEx+UlHLfwXZRAk=";
-
-  # Skip npm install scripts since the native modules are built below
-  npmRebuildFlags = [ "--ignore-scripts" ];
-  env.ELECTRON_SKIP_BINARY_DOWNLOAD = "1";
+  dontUnpack = true;
+  dontConfigure = true;
+  dontBuild = true;
+  dontStrip = true;
+  dontPatchELF = true;
 
   nativeBuildInputs = [
-    makeWrapper
     copyDesktopItems
-    python3 # needed by node-gyp
+    makeWrapper
   ];
-
-  # X11 libraries used by uiohook-napi
-  buildInputs = [
-    libx11
-    libxtst
-    libxrandr
-    libxt
-  ];
-
-  preBuild = ''
-    # Build uiohook-napi from source instead of using its prebuilt binary
-    npm rebuild uiohook-napi --build-from-source
-    # Keep only the built addon so build files stay out of the closure
-    pushd node_modules/uiohook-napi
-    mv build/Release/uiohook_napi.node .
-    rm -rf build prebuilds
-    install -Dm755 uiohook_napi.node build/Release/uiohook_napi.node
-    rm uiohook_napi.node
-    popd
-
-    cp ${audioCapture}/lib/libaudio_capture.so \
-      native/audio-capture/audio-capture.linux-${stdenv.hostPlatform.node.arch}-gnu.node
-
-    # The E2EE worker imports its WASM from here. It's gitignored, so it isn't in src
-    install -Dm644 -t src/renderer/src/lib/e2ee/pkg ${e2eeWasm}/*
-  '';
 
   installPhase = ''
     runHook preInstall
 
-    npm prune --omit=dev --no-save $npmFlags
+    appDir="$out/libexec/pylon"
+    cefOut="$appDir/cef/${cefVersion}"
+    mkdir -p "$out/bin" "$cefOut/locales" "$appDir/licenses"
 
-    # Replace the audio-capture symlink with a real copy
-    rm node_modules/audio-capture
-    mkdir node_modules/audio-capture
-    cp native/audio-capture/{package.json,index.js,index.d.ts,*.node} node_modules/audio-capture/
+    install -Dm755 "${pylonClient}/bin/pylon-client" "$appDir/pylon"
 
-    appDir=$out/share/pylon
-    mkdir -p $appDir
-    # The app loads icons from ../../resources relative to out/main
-    cp -r package.json out resources node_modules $appDir/
+    # Helper and pinned CEF runtime beside it so discover_helper finds <exe_dir>/cef/<ver>/pylon-web-helper.
+    install -Dm755 "${webHelper}/bin/pylon-web-helper" "$cefOut/pylon-web-helper"
+    cefSrcDir="${cefDir}/${cefVersion}/${cefTarget.osArch}"
+    for item in \
+      libcef.so \
+      libvk_swiftshader.so \
+      libvulkan.so.1 \
+      vk_swiftshader_icd.json \
+      icudtl.dat \
+      resources.pak \
+      chrome_100_percent.pak \
+      chrome_200_percent.pak \
+      v8_context_snapshot.bin \
+      CREDITS.html
+    do
+      cp -a "$cefSrcDir/$item" "$cefOut/$item"
+    done
+    install -Dm644 "$cefSrcDir/locales/en-US.pak" "$cefOut/locales/en-US.pak"
 
-    # The app looks for its sidecar at media-engine/ beside itself
-    install -Dm755 ${lib.getExe mediaEngine} $appDir/media-engine/pylon-media-host
+    # Third-party notices and static dependency licences.
+    install -Dm644 "${../THIRD-PARTY-NOTICES.txt}" "$appDir/THIRD-PARTY-NOTICES.txt"
+    install -Dm644 "${../native/client/THIRD-PARTY-NOTICES.txt}" "$appDir/licenses/NATIVE-CLIENT-NOTICES.txt"
+    install -m644 "${pylonClient}/share/licenses/pylon/"* "$appDir/licenses/"
+    install -Dm644 "${dav1d.src}/COPYING" "$appDir/licenses/dav1d-COPYING"
+    install -Dm644 "${ffmpeg.out}/share/licenses/openh264-LICENSE" "$appDir/licenses/openh264-LICENSE"
 
-    install -Dm644 resources/icon.png $out/share/icons/hicolor/512x512/apps/pylon.png
+    # Icon and bin/pylon entry point.
+    for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
+      install -Dm644 "${../build/icons}/$size.png" "$out/share/icons/hicolor/$size/apps/app.pylon.client.png"
+    done
 
-    # Add libva for hardware video, mark the app as packaged, and bake in the
-    # screen-share switches chosen at build time
-    makeWrapper ${lib.getExe electron} $out/bin/pylon \
-      --add-flags $appDir \
-      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ libva ]} \
-      --set-default ELECTRON_FORCE_IS_PACKAGED 1 \
-      ${lib.escapeShellArgs wrapperEnv}
+    ${if wrapperEnv == [ ] then ''
+      ln -s ../libexec/pylon/pylon "$out/bin/pylon"
+    '' else ''
+      makeWrapper "$appDir/pylon" "$out/bin/pylon" ${lib.escapeShellArgs wrapperEnv}
+    ''}
 
     runHook postInstall
   '';
 
   desktopItems = [
     (makeDesktopItem {
-      # Must match APP_ID in src/main/index.js
       name = "app.pylon.client";
       desktopName = "Pylon";
-      comment = packageJson.description;
+      comment = "A desktop client for voice, video/screen-share, and text chat.";
       exec = "pylon %u";
-      icon = "pylon";
-      startupWMClass = "pylon";
-      # pylon://join invite links (see src/main/index.js).
+      icon = "app.pylon.client";
+      startupWMClass = "app.pylon.client";
       mimeTypes = [ "x-scheme-handler/pylon" ];
       categories = [
         "Network"
-        "Chat"
         "InstantMessaging"
+        "Chat"
       ];
     })
   ];
 
   passthru = {
     inherit
-      audioCapture
-      e2eeWasm
-      mediaEngine
-      electron
+      ffmpeg
+      cefDir
+      webHelper
+      pylonClient
       ;
   };
 
   meta = {
-    description = packageJson.description;
-    homepage = packageJson.homepage;
+    description = "A desktop client for voice, video/screen-share, and text chat.";
+    homepage = "https://github.com/Phloxin/client";
     mainProgram = "pylon";
-    platforms = lib.platforms.linux;
+    platforms = [
+      "x86_64-linux"
+      "aarch64-linux"
+    ];
   };
 }

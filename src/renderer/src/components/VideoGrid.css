@@ -255,6 +255,17 @@
   font-size: 0.78rem;
 }
 
+/* A thumbnail's Play button (46px) sits in the middle of the tile, over the
+   words, which would otherwise be centred under it. The words go to the top
+   edge instead: a thumbnail is 200px wide and 112px high, the button fills
+   the middle 46px (from about 33px to 79px down) and the words are one line
+   about 14px high from 8px down, so they end well above the button, and they
+   are far narrower than the tile. */
+.self-preview-paused.failed.compact {
+  align-items: flex-start;
+  padding-top: 8px;
+}
+
 /* ── Name plate + mute badge ─────────────────────────────────────────────── */
 
 /* Bottom-left of a grid tile / thumbnail: the name plate, then the mute badge

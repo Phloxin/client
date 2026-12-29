@@ -1,0 +1,96 @@
+/* A confirmation over the whole window. Same look as the message delete dialog
+   (chat-confirm-* in ChatPanel.css), plus a title and a body of paragraphs. */
+
+.confirm-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(var(--shadow-tint) / 0.55);
+  backdrop-filter: blur(3px);
+}
+
+.confirm-dialog {
+  width: min(400px, calc(100vw - 48px));
+  background: var(--gradient-surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-3);
+  overflow: hidden;
+}
+
+.confirm-dialog-title {
+  padding: 18px 18px 0;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.35;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.confirm-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 18px 18px;
+  font-size: var(--font-size-md);
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+
+.confirm-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--spacing-sm);
+  padding: 12px 16px;
+  border-top: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--color-background-mute) 40%, transparent);
+}
+
+.confirm-dialog-btn {
+  padding: 8px 16px;
+  border: none;
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  font-family: var(--font-family-primary);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.confirm-dialog-btn:active {
+  transform: scale(0.97);
+}
+
+.confirm-dialog-btn.secondary {
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+}
+
+.confirm-dialog-btn.secondary:hover {
+  color: var(--color-text);
+  background: var(--color-border-light);
+}
+
+.confirm-dialog-btn.danger {
+  background: var(--color-danger);
+  color: #fff;
+}
+
+.confirm-dialog-btn.danger:hover {
+  background: color-mix(in srgb, var(--color-danger) 85%, #fff);
+}
+
+.confirm-dialog-btn.primary {
+  background: var(--gradient-primary);
+  color: var(--color-accent-contrast);
+}
+
+.confirm-dialog-btn.primary:hover {
+  background: var(--gradient-primary-hover);
+}

@@ -1,0 +1,17 @@
+{
+  "name": "frame-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The Electron host's end of the media engine's frame channel: GPU picture handles from the sidecar (Linux DMA-BUF descriptors)",
+  "main": "index.js",
+  "napi": {
+    "binaryName": "frame-bridge"
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0"
+  }
+}

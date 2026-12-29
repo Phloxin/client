@@ -1,0 +1,10 @@
+[package]
+name = "pylon-voice-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Thin binary wrapper over `pylon-call-core` so the native viewer shares the exact same session,
+# signalling, E2EE, audio, and watched-video orchestration.
+[dependencies]
+pylon-call-core = { path = "../pylon-call-core" }

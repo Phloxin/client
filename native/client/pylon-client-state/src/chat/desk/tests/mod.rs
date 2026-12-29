@@ -1,0 +1,16 @@
+mod attachments;
+mod attention;
+mod bookmarks;
+mod center;
+mod composer;
+mod dm;
+mod drafts;
+mod gallery;
+mod idle;
+mod invite;
+mod notify;
+mod popups;
+mod presence;
+mod sounds;
+mod support;
+mod traffic;

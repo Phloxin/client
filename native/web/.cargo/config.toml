@@ -1,0 +1,4 @@
+# Where the build of `cef-dll-sys` finds the browser engine's files, and where it puts them, checked
+# against their published sum, when they are not there: 340 MB for Linux, 180 MB for Windows.
+[env]
+CEF_PATH = { value = "cef", relative = true }

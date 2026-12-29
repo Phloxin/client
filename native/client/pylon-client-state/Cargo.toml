@@ -1,0 +1,17 @@
+[package]
+name = "pylon-client-state"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pylon-call-api = { path = "../../voice/pylon-call-api" }
+pylon-chat-api = { path = "../../voice/pylon-chat-api" }
+pylon-activities-api = { path = "../../activities/pylon-activities-api" }
+pylon-markdown = { path = "../pylon-markdown" }
+pylon-emoji = { path = "../pylon-emoji" }
+serde = { version = "1", features = ["derive"] }
+jiff = "1"
+
+[dev-dependencies]
+serde_json = "1"

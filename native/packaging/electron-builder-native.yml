@@ -1,0 +1,84 @@
+appId: app.pylon.client
+productName: Pylon
+# Pinned so `electron-builder --prepackaged` works without node_modules/electron installed.
+electronVersion: "45.5.0"
+directories:
+  buildResources: build
+  output: dist
+protocols:
+  - name: Pylon
+    schemes:
+      - pylon
+toolsets:
+  # Static FUSE 3 AppImage runtime (no libfuse2 required; desktop entry omits --no-sandbox).
+  appimage: "1.0.3"
+win:
+  executableName: pylon
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  allowElevation: true
+  artifactName: pylon-${version}-setup.exe
+  shortcutName: Pylon
+  uninstallDisplayName: Pylon
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  include: nsis-hooks.nsh
+linux:
+  icon: build/icons
+  executableName: pylon
+  syncDesktopName: true
+  maintainer: Phloxin
+  category: Network;InstantMessaging;Chat
+  target:
+    - AppImage
+    - deb
+appImage:
+  artifactName: pylon-${version}.${ext}
+deb:
+  artifactName: pylon_${version}_${arch}.${ext}
+  appArmorProfile: apparmor-profile
+  recommends: []
+  # Runtime dependencies of pylon-client, bundled FFmpeg (libva/libdrm),
+  # pylon-web-helper + libcef.so, and dlopen'd graphics/Wayland/font libraries.
+  # Debian t64 OR-alternatives keep every entry resolvable on Ubuntu 22.04/24.04
+  # and Debian 12/13 so `dpkg -i && apt-get install -f -y` never removes Pylon.
+  depends:
+    - libpipewire-0.3-0t64 | libpipewire-0.3-0
+    - libasound2t64 | libasound2
+    - libglib2.0-0t64 | libglib2.0-0
+    - libatk1.0-0t64 | libatk1.0-0
+    - libatk-bridge2.0-0t64 | libatk-bridge2.0-0
+    - libatspi2.0-0t64 | libatspi2.0-0
+    - libcups2t64 | libcups2
+    - libnspr4
+    - libnss3
+    - libdbus-1-3
+    - libdrm2
+    - libva2
+    - libva-drm2
+    - libegl1
+    - libgbm1
+    - libvulkan1
+    - libwayland-client0
+    - libwayland-egl1
+    - libxkbcommon0
+    - libfontconfig1
+    - libfreetype6
+    - libexpat1
+    - libxcb1
+    - libcairo2
+    - libpango-1.0-0
+    - libudev1
+    - libx11-6
+    - libxcomposite1
+    - libxdamage1
+    - libxext6
+    - libxfixes3
+    - libxrandr2
+    - xdg-utils
+publish:
+  provider: github
+  owner: Phloxin
+  repo: client

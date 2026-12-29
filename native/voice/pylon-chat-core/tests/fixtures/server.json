@@ -1,0 +1,41 @@
+{
+  "limits": {
+    "about_chars": 500,
+    "attachment_bytes": 524288000,
+    "attachment_description_chars": 512,
+    "attachment_filename_chars": 256,
+    "attachments_per_message": 10,
+    "channel_description_chars": 1024,
+    "channel_name_chars": 100,
+    "embeds_per_message": 10,
+    "image_bytes": 5242880,
+    "message_content_chars": 16384,
+    "message_upload_bytes": 524288000,
+    "poll_answer_chars": 100,
+    "poll_max_answers": 20,
+    "poll_max_duration_ms": 2592000000,
+    "poll_min_answers": 2,
+    "poll_min_duration_ms": 60000,
+    "poll_question_chars": 300,
+    "status_message_chars": 128
+  },
+  "name": "Default Server",
+  "protocols": {
+    "activities": [
+      1
+    ],
+    "api": [
+      1
+    ],
+    "events": [
+      1
+    ],
+    "voice": [
+      1,
+      2
+    ]
+  },
+  "registration": "open",
+  "started_at": 1798007237579,
+  "version": "0.0.6"
+}

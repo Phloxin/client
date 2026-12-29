@@ -1,0 +1,34 @@
+[package]
+name = "pylon-voice-audio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Everything of a voice call that is audio and not signalling, for whoever holds the call: the
+# OS's devices (audio-capture-core: PipeWire on Linux, WASAPI on Windows) with their reopening
+# and fallback, the microphone captured and run through its processing chain
+# (pylon-voice-capture) on a thread of its own, handed to pylon-media's microphone session for
+# encoding, the speaker with the playout's mixer on its real-time thread (pylon-voice-playout),
+# the echo canceller's reference, levels and talking decisions both ways. Hosted by the
+# headless client (pylon-voice-cli) and by the media engine's sidecar, so nothing here brings
+# MLS, TLS or an async runtime: std threads and channels, and an event enum.
+#
+# Features: pylon-media needs exactly one of str0m's crypto backends. `crypto-aws-lc`, on by
+# default, picks pylon-media's own default, for this workspace's builds and tests. A host that
+# runs another backend takes this crate with `default-features = false` and names the backend on
+# its own pylon-media dependency.
+[features]
+default = ["crypto-aws-lc"]
+crypto-aws-lc = ["pylon-media/crypto-aws-lc"]
+
+[dependencies]
+pylon-media = { path = "../../media-engine/pylon-media", default-features = false, features = ["audio"] }
+pylon-voice-playout = { path = "../pylon-voice-playout" }
+pylon-voice-capture = { path = "../pylon-voice-capture" }
+audio-capture-core = { path = "../../audio-capture-core" }
+rtrb = "0.4"
+tracing = "0.1"
+
+# The tests' own Opus packets: the libopus the playout already links.
+[dev-dependencies]
+opusic-sys = "=0.6.0"

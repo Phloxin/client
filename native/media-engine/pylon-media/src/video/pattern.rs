@@ -1,10 +1,13 @@
 // The test pattern: frames drawn on the CPU as BGRx, on any system. The producer that
 // hands them to the encoder is the system's own (`linux/pattern.rs`, `windows/pattern.rs`).
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::font;
-use crate::{Error, source::check_fps};
+use crate::{
+    Error,
+    source::{check_fps, frame_time},
+};
 
 /// What both producers take: a frame rate `check_fps` allows and even sides of 16 to 4096.
 pub(super) fn check_pattern(width: u32, height: u32, fps: u32) -> Result<(), Error> {
@@ -201,14 +204,24 @@ impl ScreenScenes {
     }
 }
 
+/// What a producer draws of its picture for a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Redraw {
+    All,
+    Flash,
+    Nothing,
+}
+
 /// The pattern of one size and kind as each system's producer draws it: which scene frame `n`
-/// shows, drawn with the overlay into a BGRx picture.
+/// shows, drawn with the overlay into a BGRx picture, and the flash when it is on.
 pub(super) struct PatternDrawing {
     width: usize,
     height: usize,
     fps: u32,
     stress: Option<Scenes>,
     screen: Option<ScreenScenes>,
+    /// The epoch the flash keeps to, while it is on.
+    flash: Option<Instant>,
 }
 
 impl PatternDrawing {
@@ -217,11 +230,72 @@ impl PatternDrawing {
             PatternKind::Stress => (Some(Scenes::new(width, height)), None),
             PatternKind::Screen => (None, Some(ScreenScenes::new(width, height))),
         };
-        PatternDrawing { width, height, fps, stress, screen }
+        PatternDrawing { width, height, fps, stress, screen, flash: None }
     }
 
-    /// Draws frame `n` into `picture`, `height` lines of `stride` bytes.
-    pub(super) fn draw(&self, n: u64, picture: &mut [u8], stride: usize) {
+    /// Turns the flash on, lit from each whole second after `epoch`.
+    pub(super) fn flash_from(&mut self, epoch: Instant) {
+        self.flash = Some(epoch);
+    }
+
+    /// Whether the flash is lit for a frame captured at `at`, `None` while it is off.
+    pub(super) fn flash_lit(&self, at: Instant) -> Option<bool> {
+        self.flash.map(|epoch| flash_lit(epoch, at))
+    }
+
+    pub(super) fn flashing(&self) -> bool {
+        self.flash.is_some()
+    }
+
+    /// Where the producer's frame clock starts when its first frame is asked for at `now`, as
+    /// `(start, first)`: its frame `n` is captured at `frame_time(start, first + n, fps)`. Without
+    /// the flash that is `(now, 0)`, a grid of its own. While it flashes it is the epoch's grid,
+    /// from the frame due at or after `now`, so the first lit frame of each second is captured on
+    /// the whole second, as the tone's pulse starts.
+    pub(super) fn frame_clock(&self, now: Instant) -> (Instant, u64) {
+        match self.flash {
+            None => (now, 0),
+            Some(epoch) => {
+                let since = now.saturating_duration_since(epoch).as_nanos();
+                let first = (since * u128::from(self.fps)).div_ceil(1_000_000_000);
+                (epoch, first as u64)
+            }
+        }
+    }
+
+    /// Returns `(frame, at)` for the next frame slot at wall-clock `now`. When on time (earlier
+    /// than the following frame's slot), returns `(frame, at)` unchanged. When at least one frame
+    /// behind, jumps directly to the current wall-clock slot without going backwards so capture
+    /// timestamps and flash timing stay aligned with real time instead of accumulating drift.
+    pub(super) fn advance_slot(&self, start: Instant, first: u64, frame: u64, now: Instant) -> (u64, Instant) {
+        let at = frame_time(start, first + frame, self.fps);
+        let next_slot = frame_time(start, first + frame + 1, self.fps);
+        if now >= next_slot {
+            let mut current = (now.saturating_duration_since(start).as_nanos() * u128::from(self.fps) / 1_000_000_000) as u64;
+            if now >= frame_time(start, current + 1, self.fps) {
+                current += 1;
+            }
+            let next = current.saturating_sub(first).max(frame);
+            return (next, frame_time(start, first + next, self.fps));
+        }
+        (frame, at)
+    }
+
+    /// What of the picture to draw for frame `n` captured at `at`, when the picture shows the flash
+    /// as `shown` (`flash_lit` of the frame before): all of it for a moving pattern and the first
+    /// frame, only the flash's square for a still pattern whose flash changed, else nothing.
+    pub(super) fn redraw(&self, still: bool, n: u64, at: Instant, shown: Option<bool>) -> Redraw {
+        if !still || n == 0 {
+            Redraw::All
+        } else if self.flash_lit(at) != shown {
+            Redraw::Flash
+        } else {
+            Redraw::Nothing
+        }
+    }
+
+    /// Draws frame `n`, captured at `at`, into `picture`, `height` lines of `stride` bytes.
+    pub(super) fn draw(&self, n: u64, at: Instant, picture: &mut [u8], stride: usize) {
         let segment_frames = SCENE_SECONDS * self.fps as u64;
         let segment = (n / segment_frames) % 2;
         if let Some(scenes) = &self.stress {
@@ -232,7 +306,38 @@ impl PatternDrawing {
             screen.draw(text, if text { n % segment_frames } else { n }, self.fps, picture, stride);
         }
         draw_overlay(picture, stride, self.width, self.height, n, &clock_text(SystemTime::now()));
+        self.draw_flash(at, picture, stride);
     }
+
+    /// Draws only the flash's square for a frame captured at `at`, while the flash is on.
+    pub(super) fn draw_flash(&self, at: Instant, picture: &mut [u8], stride: usize) {
+        if let Some(lit) = self.flash_lit(at) {
+            let (x, y, side) = flash_square(self.width, self.height);
+            let colour = if lit { [255, 255, 255, 255] } else { [0, 0, 0, 255] };
+            font::fill(picture, stride, self.width, self.height, x, y, side, side, colour);
+        }
+    }
+}
+
+/// How long the flash stays lit from each whole second after its epoch: as long as the test tone's
+/// pulse (audio/tone.rs), which starts on the same seconds.
+pub(super) const FLASH_LIT: Duration = Duration::from_millis(50);
+
+/// Whether a frame captured at `at` shows the flash lit: in the first 50 ms of a whole second after
+/// `epoch`, never before it.
+pub(super) fn flash_lit(epoch: Instant, at: Instant) -> bool {
+    at.checked_duration_since(epoch).is_some_and(|since| Duration::from_nanos(u64::from(since.subsec_nanos())) < FLASH_LIT)
+}
+
+/// The flash's square in a `width` by `height` picture, as `(x, y, side)` from its top left
+/// corner: `side` is `height / 8` rounded down to even, at least 16; the square sits at the bottom
+/// right, `pad` from both edges, where `pad` is the overlay's (`2 * max(height / 120, 2)`), so
+/// `x = width - pad - side` and `y = height - pad - side` (0 where that would be less). White
+/// while lit, black otherwise, on every frame while the flash is on.
+pub(super) fn flash_square(width: usize, height: usize) -> (usize, usize, usize) {
+    let side = (height / 8 / 2 * 2).max(16);
+    let pad = 2 * (height / 120).max(2);
+    (width.saturating_sub(pad + side), height.saturating_sub(pad + side), side)
 }
 
 /// The wall clock as `HH:MM:SS.mmm`, UTC.
@@ -296,6 +401,144 @@ mod tests {
         }
     }
 
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn the_flash_is_lit_for_the_first_50ms_of_each_second_after_its_epoch() {
+        let epoch = Instant::now() + Duration::from_secs(10);
+        let lit = |ms: u64| flash_lit(epoch, epoch + Duration::from_millis(ms));
+        assert!(lit(0) && lit(16) && lit(49));
+        assert!(flash_lit(epoch, epoch + Duration::from_micros(49_999)));
+        assert!(!lit(50) && !lit(500) && !lit(999));
+        assert!(lit(1000) && lit(1033) && !lit(1050) && lit(7016));
+        // Never before the epoch.
+        assert!(!flash_lit(epoch, epoch - MS));
+        assert!(!flash_lit(epoch, epoch - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn without_the_flash_the_frame_clock_starts_at_the_first_frame_and_with_it_on_the_epochs_grid() {
+        use crate::source::frame_time;
+        // Without the flash: from the moment the first frame is asked for, as always.
+        let now = Instant::now() + Duration::from_secs(10);
+        let plain = PatternDrawing::new(64, 64, 60, PatternKind::Screen);
+        assert_eq!(plain.frame_clock(now), (now, 0));
+        for fps in [60, 30, 24, 50, 144] {
+            for after in [Duration::ZERO, Duration::from_nanos(1), 7 * MS, Duration::from_millis(1234) + Duration::from_nanos(567), Duration::from_secs(3600)] {
+                let epoch = Instant::now() + Duration::from_secs(10);
+                let mut drawing = PatternDrawing::new(64, 64, fps, PatternKind::Screen);
+                drawing.flash_from(epoch);
+                let now = epoch + after;
+                let (start, first) = drawing.frame_clock(now);
+                assert_eq!(start, epoch);
+                // The first frame is the one due at or after `now`, within a frame of it.
+                let at = frame_time(start, first, fps);
+                assert!(at >= now && at - now < Duration::from_nanos(1_000_000_000 / u64::from(fps) + 1), "{fps} fps, {after:?}: {:?}", at - now);
+                // Over the next three seconds: the first lit frame of each is captured on the whole
+                // second exactly, the frame before it is unlit, and as many are lit as fit 50 ms.
+                let frames: Vec<Instant> = (0..3 * u64::from(fps)).map(|n| frame_time(start, first + n, fps)).collect();
+                let mut whole = 0;
+                for (n, at) in frames.iter().enumerate() {
+                    let since = *at - epoch;
+                    if since.subsec_nanos() == 0 {
+                        whole += 1;
+                        assert!(flash_lit(epoch, *at));
+                        if n > 0 {
+                            assert!(!flash_lit(epoch, frames[n - 1]), "{fps} fps: the frame before {since:?} is lit");
+                        }
+                    }
+                }
+                assert!(whole >= 2, "{fps} fps, {after:?}: {whole} frames on a whole second");
+                let lit = frames.iter().filter(|at| flash_lit(epoch, **at)).count();
+                let per_second = (50 * u64::from(fps)).div_ceil(1000) as usize;
+                assert!(lit.abs_diff(3 * per_second) <= per_second, "{fps} fps: {lit} lit");
+            }
+        }
+    }
+
+    #[test]
+    fn the_flash_square_sits_at_the_bottom_right_inside_the_overlays_pad() {
+        // height / 8 rounded down to even, the overlay's pad of 2 * max(height / 120, 2).
+        assert_eq!(flash_square(1920, 1080), (1768, 928, 134));
+        assert_eq!(flash_square(1280, 720), (1178, 618, 90));
+        assert_eq!(flash_square(2560, 1440), (2356, 1236, 180));
+        // At least 16, inside the picture where it fits.
+        assert_eq!(flash_square(64, 64), (44, 44, 16));
+        assert_eq!(flash_square(16, 16), (0, 0, 16));
+    }
+
+    /// Whether every pixel of the square is `value` in its three colours.
+    fn square_is(picture: &[u8], stride: usize, (x, y, side): (usize, usize, usize), value: u8) -> bool {
+        (y..y + side).all(|row| picture[row * stride + x * 4..row * stride + (x + side) * 4].chunks(4).all(|p| p[..3] == [value; 3]))
+    }
+
+    #[test]
+    fn the_flash_square_is_white_while_lit_black_otherwise_and_nothing_else_changes() {
+        let (w, h) = (320, 240);
+        let stride = w * 4 + 32;
+        let epoch = Instant::now() + Duration::from_secs(10);
+        let mut drawing = PatternDrawing::new(w, h, 60, PatternKind::Screen);
+        let square = flash_square(w, h);
+
+        // Off: the picture is drawn as it always was, and the flash draws nothing.
+        let mut off = vec![0u8; stride * h];
+        drawing.draw(7, epoch, &mut off, stride);
+        let before = off.clone();
+        drawing.draw_flash(epoch, &mut off, stride);
+        assert_eq!(off, before);
+        assert_eq!(drawing.flash_lit(epoch), None);
+        assert!(!drawing.flashing());
+        // The bars there are not black or white (the square's place shows the scene).
+        assert!(!square_is(&off, stride, square, 0) && !square_is(&off, stride, square, 255));
+
+        drawing.flash_from(epoch);
+        assert!(drawing.flashing());
+        for (at, value) in [(epoch, 255), (epoch + 20 * MS, 255), (epoch + 60 * MS, 0), (epoch - MS, 0)] {
+            let mut on = vec![0u8; stride * h];
+            drawing.draw(7, at, &mut on, stride);
+            assert!(square_is(&on, stride, square, value), "{value}");
+            // Below the overlay (its clock may have moved on), everything but the square is as off.
+            let (x, y, side) = square;
+            for row in h / 2..h {
+                for column in 0..w {
+                    let inside = (y..y + side).contains(&row) && (x..x + side).contains(&column);
+                    let i = row * stride + column * 4;
+                    assert!(inside || on[i..i + 4] == off[i..i + 4], "{row},{column}");
+                }
+            }
+            // The square alone, on the kept picture.
+            let mut kept = off.clone();
+            drawing.draw_flash(at, &mut kept, stride);
+            assert!(square_is(&kept, stride, square, value));
+        }
+    }
+
+    #[test]
+    fn a_still_pattern_redraws_only_its_flash_and_only_when_it_changes() {
+        let epoch = Instant::now() + Duration::from_secs(10);
+        let mut drawing = PatternDrawing::new(64, 64, 60, PatternKind::Screen);
+        // Without the flash: all of a moving pattern, the first frame of a still one, then nothing.
+        assert_eq!(drawing.redraw(false, 5, epoch, None), Redraw::All);
+        assert_eq!(drawing.redraw(true, 0, epoch, None), Redraw::All);
+        assert_eq!(drawing.redraw(true, 1, epoch, None), Redraw::Nothing);
+        drawing.flash_from(epoch);
+        // With it, a still pattern's frames at 60 a second from just before the epoch: the square
+        // when it lights and when it goes out, nothing between.
+        let mut shown = None;
+        let mut redrawn = Vec::new();
+        for n in 0..70u64 {
+            let at = epoch - 10 * MS + Duration::from_nanos(n * 1_000_000_000 / 60);
+            redrawn.push(drawing.redraw(true, n, at, shown));
+            shown = drawing.flash_lit(at);
+        }
+        let changes: Vec<(usize, Redraw)> = redrawn.iter().copied().enumerate().filter(|(_, r)| *r != Redraw::Nothing).collect();
+        // Frame 0 all; lit at frame 1 (6.7 ms after the epoch) to frame 3 (40 ms), out at frame 4
+        // (56.7 ms); lit again at frame 61 (1006.7 ms).
+        assert_eq!(changes, vec![(0, Redraw::All), (1, Redraw::Flash), (4, Redraw::Flash), (61, Redraw::Flash), (64, Redraw::Flash)]);
+        // A moving pattern draws everything, flash or not.
+        assert_eq!(drawing.redraw(false, 3, epoch, Some(false)), Redraw::All);
+    }
+
     #[test]
     fn overlay_fits_1080p() {
         let (w, h) = (1920, 1080);
@@ -303,5 +546,82 @@ mod tests {
         draw_overlay(&mut picture, w * 4, w, h, 1234567, "23:59:59.999");
         // The box starts at 36,36 for a scale of 9 and is black there.
         assert_eq!(&picture[(36 * w + 36) * 4..][..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn advance_slot_steps_sequentially_when_on_time() {
+        for fps in [24, 30, 50, 60, 144] {
+            let start = Instant::now();
+            let drawing = PatternDrawing::new(64, 64, fps, PatternKind::Screen);
+            let mut frame = 0;
+            for expected in 0..10u64 {
+                let nominal = frame_time(start, expected, fps);
+                // Slightly early and slightly late (still within the same frame slot) both stay sequential.
+                let now = if expected % 2 == 0 {
+                    nominal.checked_sub(Duration::from_micros(500)).unwrap_or(nominal)
+                } else {
+                    nominal + Duration::from_micros(500)
+                };
+                let (got, at) = drawing.advance_slot(start, 0, frame, now);
+                assert_eq!((got, at), (expected, nominal), "{fps} fps, frame {expected}");
+                frame = got + 1;
+            }
+        }
+    }
+
+    #[test]
+    fn advance_slot_skips_directly_to_current_slot_when_behind() {
+        for fps in [24, 30, 60, 144] {
+            let start = Instant::now();
+            let drawing = PatternDrawing::new(64, 64, fps, PatternKind::Screen);
+            // Fall 250 ms behind from frame 0: jumps directly to the current wall-clock slot.
+            let now = start + Duration::from_millis(250);
+            let (frame, at) = drawing.advance_slot(start, 0, 0, now);
+            let expected = (250_000_000u128 * u128::from(fps) / 1_000_000_000) as u64;
+            assert_eq!(frame, expected, "{fps} fps");
+            assert!(at <= now, "{fps} fps: {at:?} > {now:?}");
+            assert!(now < frame_time(start, frame + 1, fps), "{fps} fps: trailed by >= 1 frame");
+
+            // Never goes backwards if `now` is earlier than the next frame's slot.
+            let (mono, mono_at) = drawing.advance_slot(start, 0, frame + 1, now);
+            assert_eq!(mono, frame + 1, "{fps} fps");
+            assert_eq!(mono_at, frame_time(start, frame + 1, fps), "{fps} fps");
+
+            // Exact slot boundary (including non-integer nanosecond intervals like 60 fps slot 2)
+            // never trails by a full frame.
+            for slot in 1..20u64 {
+                let boundary = frame_time(start, slot, fps);
+                let (got, got_at) = drawing.advance_slot(start, 0, 0, boundary);
+                assert_eq!(got, slot, "{fps} fps boundary slot {slot}");
+                assert_eq!(got_at, boundary, "{fps} fps boundary slot {slot}");
+            }
+        }
+    }
+
+    #[test]
+    fn advance_slot_keeps_flash_aligned_with_wall_clock_seconds_after_stalls() {
+        let epoch = Instant::now();
+        let mut drawing = PatternDrawing::new(64, 64, 60, PatternKind::Screen);
+        drawing.flash_from(epoch);
+        let (start, first) = drawing.frame_clock(epoch + Duration::from_millis(120));
+        let mut frame = 0;
+
+        // Simulate repeated producer stalls across multiple seconds; the flash state of each
+        // produced slot matches the wall-clock second without accumulating debt.
+        for (offset_ms, expect_lit) in [
+            (120, false),
+            (370, false),  // 250 ms stall
+            (1000, true),  // jump straight to the next whole-second flash
+            (1020, true),  // still inside the 50 ms flash window
+            (1060, false), // past the 50 ms flash window
+            (2005, true),  // another stall landing inside second 2's flash
+            (2300, false), // 295 ms stall past second 2's flash
+        ] {
+            let now = epoch + Duration::from_millis(offset_ms);
+            let (next, at) = drawing.advance_slot(start, first, frame, now);
+            assert!(now < frame_time(start, first + next + 1, 60), "at {offset_ms} ms: trailed by >= 1 frame");
+            assert_eq!(drawing.flash_lit(at), Some(expect_lit), "at {offset_ms} ms (slot {next})");
+            frame = next + 1;
+        }
     }
 }

@@ -1,0 +1,17 @@
+[package]
+name = "pylon-chat-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# What passes between the chat core and a client's interface, as types and traits only: the
+# commands, the events and the data they carry. No I/O, nothing async, no HTTP client and no media
+# crate, so that an interface and a model can be written and tested without the chat core.
+
+[dependencies]
+pylon-activities-api = { path = "../../activities/pylon-activities-api" }
+pylon-voice-signal = { path = "../pylon-voice-signal" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

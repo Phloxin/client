@@ -1,0 +1,39 @@
+[package]
+name = "pylon-call-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Headless call orchestration shared by `pylon-voice-cli` (counting output, JSON lines on stdout)
+# and `pylon-native-viewer` (custom native video layer output, typed events, runtime commands).
+[dependencies]
+pylon-call-api = { path = "../pylon-call-api" }
+pylon-voice-signal = { path = "../pylon-voice-signal" }
+pylon-voice-e2ee = { path = "../pylon-voice-e2ee" }
+pylon-media = { path = "../../media-engine/pylon-media", features = ["audio", "decode", "encode", "capture"] }
+pylon-video-output = { path = "../../media-engine/pylon-video-output" }
+pylon-video-count = { path = "../../media-engine/pylon-video-count" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "signal", "sync"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+webpki-roots = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+# The body of an upload, read as it is sent: `reqwest` takes it as an `http-body`.
+http-body = "1"
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+pylon-voice-audio = { path = "../pylon-voice-audio" }
+pylon-voice-playout = { path = "../pylon-voice-playout" }
+audio-capture-core = { path = "../../audio-capture-core" }
+pylon-voice-capture = { path = "../pylon-voice-capture" }
+
+[dev-dependencies]
+# The stand-in for the node that a share's engine sends to in the tests.
+pylon-media = { path = "../../media-engine/pylon-media", features = ["stand-in"] }
+opusic-sys = "=0.6.0"
+# Time that passes at once, for waits of minutes.
+tokio = { version = "1", features = ["test-util"] }

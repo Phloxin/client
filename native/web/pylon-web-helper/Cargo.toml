@@ -1,0 +1,38 @@
+[package]
+name = "pylon-web-helper"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The process that runs the browser engine and draws pages off screen, driven by `pylon-web-host`.
+# Linux runs the binary. On Windows the engine's sandbox can only be set up by the engine's own
+# starter, `bootstrap.exe`, so there our code is the library that starter loads: it is shipped as
+# `pylon_web_helper.exe` beside `pylon_web_helper.dll`.
+[lib]
+name = "pylon_web_helper"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "pylon-web-helper"
+path = "src/main.rs"
+
+[features]
+# For one test only, never for a build that ships: the page's side hands the native object to every
+# frame, as a page's process that has been taken over could, to see the browser side refuse.
+bridge-everywhere = []
+
+[dependencies]
+cef = { version = "=158.1.1", default-features = false, features = ["sandbox"] }
+pylon-web-ipc = { path = "../pylon-web-ipc" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }

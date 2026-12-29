@@ -1,0 +1,10 @@
+[package]
+name = "pylon-markdown"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The chat's markdown dialect: parser, source ranges for live styling and the plain preview text.
+# std only.
+
+[dependencies]

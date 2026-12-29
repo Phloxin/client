@@ -1,0 +1,30 @@
+# The native voice client: the wire format of the voice socket (`pylon-voice-signal`), the call's
+# MLS group member (`pylon-voice-e2ee`), playout of received audio (`pylon-voice-playout`), the
+# microphone's processing (`pylon-voice-capture`), the call's audio around them: devices, the
+# chain's thread, the speaker (`pylon-voice-audio`, which the sidecar hosts too), and the headless
+# program around them all (`pylon-voice-cli`), which uses the media engine's library from
+# ../media-engine/pylon-media. Own workspace and lock, apart from the media engine's: what the
+# signalling and group crates and the program depend on (MLS, TLS, an async runtime) must never
+# reach the sidecar that ships, neither through feature unification nor through its lock file;
+# `pylon-voice-audio` and what it depends on bring none of them. Builds in the client's dev shell:
+#   nix develop ~/dev/pylon/client -c cargo build --release
+[workspace]
+resolver = "3"
+members = ["pylon-call-api", "pylon-chat-api", "pylon-chat-core", "pylon-voice-signal", "pylon-voice-e2ee", "pylon-voice-playout", "pylon-voice-capture", "pylon-voice-audio", "pylon-call-core", "pylon-voice-cli"]
+
+# The media engine's fork of str0m, as its own workspace patches it: a patch belongs to the
+# workspace being built, so it is repeated here.
+[patch.crates-io]
+str0m = { path = "../media-engine/vendor/str0m" }
+
+# Optimize third-party DSP/codec/crypto dependencies (sonora, nnnoiseless, rustfft, neteq, ropus)
+# and the two pure-DSP workspace crates in dev/test builds so CPU-bound simulated-time tests run
+# fast while keeping incremental rebuilds of call/signalling/CLI crates unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.pylon-voice-capture]
+opt-level = 2
+
+[profile.dev.package.pylon-voice-playout]
+opt-level = 2

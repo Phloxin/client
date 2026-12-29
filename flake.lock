@@ -19,17 +19,17 @@
     "pylon-e2ee": {
       "flake": false,
       "locked": {
-        "lastModified": 1794426726,
-        "narHash": "sha256-NrzQ60iOONgyx9JJIfQ25qPt9WD+8rFeNKchxUhZbhI=",
+        "lastModified": 1797286147,
+        "narHash": "sha256-EixjHAuJTI3CcjE2WquT9ULf/XwsAcWTzNhosYasGFQ=",
         "owner": "Phloxin",
         "repo": "pylon-e2ee-v1",
-        "rev": "b07608e5e4e801b8d76cfac759c397426d7e54c8",
+        "rev": "9667e27cea554e3fa3d98de37b688d632af6ff1f",
         "type": "github"
       },
       "original": {
         "owner": "Phloxin",
         "repo": "pylon-e2ee-v1",
-        "rev": "b07608e5e4e801b8d76cfac759c397426d7e54c8",
+        "rev": "9667e27cea554e3fa3d98de37b688d632af6ff1f",
         "type": "github"
       }
     },
@@ -37,23 +37,44 @@
       "inputs": {
         "nixpkgs": "nixpkgs",
         "pylon-e2ee": "pylon-e2ee",
+        "rust-overlay": "rust-overlay",
         "str0m": "str0m"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797752985,
+        "narHash": "sha256-7OztTGEjvu6ZBxzPvShvTuGO+hN85R8HHRMrDNWEkFQ=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "61811966f23788444354669db4eaaa843e5a45fb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
       }
     },
     "str0m": {
       "flake": false,
       "locked": {
-        "lastModified": 1794434062,
-        "narHash": "sha256-yTwXa6RF2WDx3IIFQCHN3GWkK5fwc29Bf5TJQlgyOBA=",
+        "lastModified": 1797973378,
+        "narHash": "sha256-P+xiuOuF6/aSl4XUmS8TdRb+NABCHagXsyQ31srYCgg=",
         "owner": "Phloxin",
         "repo": "str0m",
-        "rev": "cfb77a1cdb7279008c3b3c3a047b03e502dc6a57",
+        "rev": "ee2d300570589b4fe79083e5d8aa43f370ec4cfa",
         "type": "github"
       },
       "original": {
         "owner": "Phloxin",
         "repo": "str0m",
-        "rev": "cfb77a1cdb7279008c3b3c3a047b03e502dc6a57",
+        "rev": "ee2d300570589b4fe79083e5d8aa43f370ec4cfa",
         "type": "github"
       }
     }

@@ -1,6 +1,8 @@
 // The E2EE worker. It owns both the MLS group state and every RTCRtpScriptTransform of this
 // client, so secrets never leave it: the main thread only carries group events in and group
-// requests out.
+// requests out. The one exception is per-sender frame keys, handed to registered native encoders
+// (this client's own sending key) and native receivers (the other members' keys of each epoch
+// held); group secrets and epoch roots stay in the session.
 //
 // All of this client's senders share one session (one kid, one counter), so nonces never repeat
 // across sources. Keys follow a barrier: an epoch is decryptable as soon as this member enters
@@ -19,6 +21,7 @@ import init, {
 } from './pkg/pylon_e2ee.js'
 import wasmUrl from './pkg/pylon_e2ee_bg.wasm?url'
 import { createEngineKids, sendingKeyHash } from './engineKids.js'
+import { receiveKeyChanges } from './receiveKeys.js'
 
 const KID = 0
 // A client that isn't keyed this long after asking to join sends a fresh key package.
@@ -70,8 +73,8 @@ let joinTimer = null
 let failedJoins = 0
 // Waiting for CreateGroup or a Welcome after sending a key package.
 let awaitingKeys = false
-// The socket dropped while awaitingKeys, so the key package may have died with it.
-let resendOnResume = false
+// The voice socket is down and the session waits to be resumed: no timer about joining runs.
+let socketDown = false
 // The epoch whose Welcome added us. Its Execute is when video may resume.
 let joinedEpoch = null
 let mediaReady = false
@@ -87,6 +90,15 @@ let nextEngine = 1
 // The hash (sendingKeyHash) of the sending key engines were last told of, or null when not
 // sending. The key itself is not kept.
 let engineKeySeen = null
+
+// ─── Native receivers ────────────────────────────────────────────
+// A native receiver opens the other members' frames itself, with each sender's key of each epoch
+// this member holds. Registered receivers are told of every change to that set, found by comparing
+// after everything that can change it. When epochs come and go stays decided here (entering,
+// the retire timers, eviction, leaving); a receiver only follows.
+const receiveEngines = new Set()
+// What the receivers were last told (receiveKeyChanges), empty while none is registered.
+let receiveKeysTold = new Map()
 
 // ─── Static test mode ────────────────────────────────────────────
 let staticSender = null
@@ -180,10 +192,13 @@ function sendKeyPackage() {
   }
   awaitingKeys = true
   clearJoinTimer()
-  joinTimer = setTimeout(() => {
-    joinTimer = null
-    if (awaitingKeys) failJoin('join timed out')
-  }, JOIN_TIMEOUT_MS)
+  // Detached, nothing can answer it until the resume, which starts the join over.
+  if (!socketDown) {
+    joinTimer = setTimeout(() => {
+      joinTimer = null
+      if (awaitingKeys) failJoin('join timed out')
+    }, JOIN_TIMEOUT_MS)
+  }
   sendRequest({ KeyPackage: { key_package: toBase64(keyPackage) } })
   publishStatus()
 }
@@ -209,7 +224,6 @@ function failCall(reason) {
 
 function markKeyed() {
   awaitingKeys = false
-  resendOnResume = false
   failedJoins = 0
   clearJoinTimer()
 }
@@ -219,7 +233,7 @@ function joinVoice(params, move) {
   inVoice = true
   fatal = null
   failedJoins = 0
-  resendOnResume = false
+  socketDown = false
   if (!ensureSession()) {
     console.error('[E2EE] no client id yet; cannot join')
     return
@@ -235,6 +249,7 @@ function joinVoice(params, move) {
   // the rejoin replaces our leaf in the same group, and its keys bridge the gap.
   if (move) {
     session.leave()
+    clearRetireTimers()
     mediaReady = false
   }
   joinedEpoch = null
@@ -244,16 +259,23 @@ function joinVoice(params, move) {
 function leaveVoice() {
   inVoice = false
   awaitingKeys = false
-  resendOnResume = false
+  socketDown = false
   clearJoinTimer()
-  for (const timer of retireTimers) clearTimeout(timer)
-  retireTimers.clear()
+  clearRetireTimers()
   joinedEpoch = null
   mediaReady = false
   fatal = null
   failedJoins = 0
   session?.leave()
   publishStatus()
+}
+
+// A retire names its epoch by number only, and a new group counts its epochs from the start
+// again. One left over from a group whose keys are gone would take the new group's epoch of the
+// same number, perhaps before its Execute, and then this member never sends.
+function clearRetireTimers() {
+  for (const timer of retireTimers) clearTimeout(timer)
+  retireTimers.clear()
 }
 
 function scheduleRetire(epoch) {
@@ -264,6 +286,7 @@ function scheduleRetire(epoch) {
     } catch {
       // The session moved on; nothing to retire.
     }
+    checkReceiveKeys()
   }, RETIRE_AFTER_MS)
   retireTimers.add(timer)
 }
@@ -308,6 +331,7 @@ function handleGroupEvent(event) {
         console.error('[E2EE] could not found the group:', errorName(err))
         return failJoin('found')
       }
+      clearRetireTimers()
       requestSendKeyframes()
       markKeyed()
       joinedEpoch = 0
@@ -355,9 +379,13 @@ function handleGroupEvent(event) {
       }
       if (next == null) {
         // The commit removed us while we're still in the channel.
+        clearRetireTimers()
         if (!awaitingKeys) failJoin('removed')
         return
       }
+      // The new epoch's keys go to native receivers ahead of Ready: the node's Execute waits for
+      // it, so they are posted before anyone may send under that epoch.
+      checkReceiveKeys()
       sendRequest({ Ready: { epoch: next } })
       break
     }
@@ -368,8 +396,12 @@ function handleGroupEvent(event) {
         session.join(data.epoch, fromBase64(data.welcome), fromBase64(data.ratchet_tree))
       } catch (err) {
         console.warn('[E2EE] rejected a welcome:', errorName(err))
+        // A welcome for the wrong epoch drops the group it joined, and the old keys with it.
+        if (session.sendingEpoch == null) clearRetireTimers()
         return failJoin('welcome')
       }
+      // Nothing being sent under after a welcome means another group's keys were dropped for it.
+      if (session.sendingEpoch == null) clearRetireTimers()
       markKeyed()
       joinedEpoch = data.epoch
       // A rejoin into the group we were already sending in keeps video flowing. A first join
@@ -512,6 +544,90 @@ function registerEngine(request) {
   })
 }
 
+// ─── Native receiver keys ────────────────────────────────────────
+
+// [{ sender, format, epoch, key }] for every other member of every epoch held; `epoch` is the
+// trailer's byte. Our own key is left out: our frames never come back to us. None in the test
+// modes, which have no group.
+function currentReceiveKeys() {
+  if (mode !== 'mls' || !session) return []
+  const exported = session.receiveKeys()
+  try {
+    return exported
+      .filter((one) => one.sender !== selfId)
+      .map((one) => ({ sender: one.sender, format: one.format, epoch: one.epoch, key: one.key }))
+  } finally {
+    for (const one of exported) one.free()
+  }
+}
+
+function wipeKeys(keys) {
+  for (const { key } of keys) key.fill(0)
+}
+
+// What a receiver is posted for a change: the key of an add as base64.
+function postedChange(change) {
+  if (change.type !== 'add') return change
+  const { sender, format, epoch, key } = change.key
+  return { type: 'add', sender, format, epoch, key: toBase64(key) }
+}
+
+// Tells every registered receiver how the keys held changed. It runs after everything that can
+// change them, for every user, so nothing it throws may get out.
+function checkReceiveKeys() {
+  try {
+    notifyReceiveKeys()
+  } catch (err) {
+    console.warn('[E2EE] native receiver key check failed:', errorName(err))
+  }
+}
+
+function notifyReceiveKeys() {
+  if (receiveEngines.size === 0) return
+  const keys = currentReceiveKeys()
+  try {
+    const { told, changes } = receiveKeyChanges(receiveKeysTold, keys)
+    receiveKeysTold = told
+    if (changes.length === 0) return
+    const posted = changes.map(postedChange)
+    for (const engine of receiveEngines) post({ type: 'recv-keys', engine, changes: posted })
+  } finally {
+    wipeKeys(keys)
+  }
+}
+
+// Registers a receiver and hands it every key held now, as adds.
+function registerReceiveEngine(request) {
+  // The receivers already registered catch up first, so all of them hold the same set.
+  checkReceiveKeys()
+  const engine = nextEngine++
+  receiveEngines.add(engine)
+  let keys = []
+  try {
+    keys = currentReceiveKeys()
+  } catch (err) {
+    console.warn('[E2EE] native receiver keys unavailable:', errorName(err))
+  }
+  try {
+    const { told, changes } = receiveKeyChanges(new Map(), keys)
+    receiveKeysTold = told
+    post({
+      type: 'recv-keys-register',
+      request,
+      ok: true,
+      engine,
+      changes: changes.map(postedChange)
+    })
+  } finally {
+    wipeKeys(keys)
+  }
+}
+
+function releaseReceiveEngine(engine) {
+  receiveEngines.delete(engine)
+  if (receiveEngines.size === 0) receiveKeysTold = new Map()
+}
+
 // ─── Messages from the main thread ───────────────────────────────
 
 self.onmessage = async ({ data }) => {
@@ -523,12 +639,14 @@ self.onmessage = async ({ data }) => {
       if (data.selfId !== selfId) {
         // Another account: nothing of the old session applies.
         session?.leave()
+        clearRetireTimers()
         session?.free()
         session = null
         selfId = data.selfId
       }
       rekeyStatic()
       checkEngineKey()
+      checkReceiveKeys()
       break
     }
     case 'formats':
@@ -537,28 +655,36 @@ self.onmessage = async ({ data }) => {
     case 'join':
       joinVoice(data.params, data.move === true)
       checkEngineKey()
+      checkReceiveKeys()
       break
     case 'leave':
       leaveVoice()
       checkEngineKey()
+      checkReceiveKeys()
       break
     case 'suspend':
-      // The socket session ended. Nothing can be sent until the next one joins again.
-      resendOnResume = awaitingKeys
+      // The session ended. Nothing can be sent until the next one joins again.
       awaitingKeys = false
+      socketDown = false
+      clearJoinTimer()
+      break
+    case 'session-detached':
+      // The socket is down until a resume: nothing can answer a join, so its timers stop, and a
+      // member waiting for keys keeps waiting.
+      if (inVoice) socketDown = true
       clearJoinTimer()
       break
     case 'resume':
-      // The node has no timer on a key package, so one lost with the old socket is never answered.
+      // The node has no timer on a key package, and one sent around the drop may never have
+      // reached it: a member without a group, or waiting for keys, sends a fresh one.
+      socketDown = false
       if (!inVoice || fatal || !session) break
-      if (session.epoch == null || resendOnResume) {
-        resendOnResume = false
-        sendKeyPackage()
-      }
+      if (session.epoch == null || awaitingKeys) sendKeyPackage()
       break
     case 'group':
       handleGroupEvent(data.event)
       checkEngineKey()
+      checkReceiveKeys()
       break
     case 'engine-key':
       registerEngine(data.request)
@@ -566,11 +692,19 @@ self.onmessage = async ({ data }) => {
     case 'engine-release':
       engineKids.release(data.engine)
       break
+    case 'recv-keys-register':
+      registerReceiveEngine(data.request)
+      break
+    case 'recv-keys-release':
+      releaseReceiveEngine(data.engine)
+      break
     case 'request-failed':
       // A key package the session refused fails like a join: retry, then give up.
       if (data.request !== 'KeyPackage' || !awaitingKeys) break
       if (data.code === 'RateLimited') {
         clearJoinTimer()
+        // Detached, the resume sends a fresh one instead.
+        if (socketDown) break
         joinTimer = setTimeout(() => {
           joinTimer = null
           sendKeyPackage()

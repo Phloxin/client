@@ -1,0 +1,55 @@
+[
+  {
+    "attachments": [
+      {
+        "content_type": "text/plain",
+        "description": "made by the chat smoke run",
+        "filename": "smoke 1798056644 note #1 & 100% é.txt",
+        "id": "394220322825437184",
+        "public_url": null,
+        "size": 4812,
+        "url": "/files/attachments/channels/390949465667665920/6b9a51489b5088901ad8a6a5ef9cbd7a.txt"
+      },
+      {
+        "content_type": "image/png",
+        "description": "made by the chat smoke run",
+        "filename": "smoke 1798056644 ramp.png",
+        "id": "394220322825437185",
+        "public_url": null,
+        "size": 4908,
+        "url": "/files/attachments/channels/390949465667665920/a3e2533de7735ed040e80164fbfc324e.png"
+      }
+    ],
+    "author": "390935916929089536",
+    "channel_id": "390949465667665920",
+    "content": "chat smoke 1798056644: files",
+    "edited_timestamp": null,
+    "embeds": [],
+    "id": "394220322871574528",
+    "kind": "default",
+    "mention_everyone": false,
+    "mentions": [],
+    "message_reference": {
+      "channel_id": "390949465667665920",
+      "message_id": "394220322598944768"
+    },
+    "reactions": [],
+    "referenced_message": {
+      "attachments": [],
+      "author": "390935916929089536",
+      "channel_id": "390949465667665920",
+      "content": "chat smoke 1798056644: one, edited",
+      "edited_timestamp": 1798056649188,
+      "embeds": [],
+      "id": "394220322598944768",
+      "kind": "default",
+      "mention_everyone": false,
+      "mentions": [],
+      "message_reference": null,
+      "reactions": [],
+      "referenced_message": null,
+      "timestamp": 1798056649167
+    },
+    "timestamp": 1798056649232
+  }
+]

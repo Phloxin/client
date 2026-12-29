@@ -1,0 +1,13 @@
+[package]
+name = "pylon-video-count"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# An output of the video presenter that shows nothing: it lets each picture go at once and counts
+# what the user-facing figures are made of, per sink. Written against `pylon-video-output` alone,
+# so it builds without the media engine, its GPU code or FFmpeg, on every system alike.
+
+[dependencies]
+pylon-video-output = { path = "../pylon-video-output" }
+serde = { version = "1", features = ["derive"] }

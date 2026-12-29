@@ -18,6 +18,7 @@ import {
   nativeShareSource,
   startNativeShare
 } from './nativeShare'
+import { nativeShareAudioRequest } from './nativeShareAudio'
 import {
   nativeOpenRetryCodec,
   nextNativeCodec,
@@ -33,6 +34,7 @@ import {
   videoCodecOfRtpParameters
 } from './protocol'
 import { SHARE_RATE_INTERVAL_MS, chromiumRateSample, createShareRateLog } from './shareRate'
+import { cameraFallbackDue, screenDowngradeTrigger } from './senderCodecDowngrade'
 import { releaseShareStream, setShareStreamKey } from './shareStream'
 import { stopStreamTracks } from './streamTracks'
 
@@ -980,31 +982,23 @@ async function downgradeScreenCodec(ctx, { softwareEncoder, reason }) {
 
 async function maybeDowngradeScreenCodec(ctx, stats) {
   // A paused share encodes a disabled track, so its stats say nothing about
-  // the encoder.
-  if (
-    !isActiveShare(ctx) ||
-    !ctx.producer ||
-    ctx.paused ||
-    ctx.screenTransition ||
-    screenFallbackIsCoolingDown(ctx)
-  )
-    return
-
-  if (screenShareCodecName(ctx) === 'H264') return // already on the lightest codec
-
-  const softwareEncoder = stats.hardware === false
-  if (softwareEncoder) {
-    // A measured software encoder may be caused by the SVC rung itself. Lower
-    // that rung before abandoning AV1/VP9 for H.264.
-    ctx.cpuStrikes = CPU_STRIKES_TO_DOWNGRADE
-  } else {
-    // Hardware (or not-yet-known) encoder: only step down under sustained cpu
-    // limitation. Decay rather than reset so cpu/bandwidth oscillation cannot
-    // avoid a needed fallback forever.
-    ctx.cpuStrikes =
-      stats.qualityLimitationReason === 'cpu' ? ctx.cpuStrikes + 1 : Math.max(0, ctx.cpuStrikes - 1)
-  }
-  if (ctx.cpuStrikes < CPU_STRIKES_TO_DOWNGRADE) return
+  // the encoder. A software encoder may be caused by the SVC rung itself: the
+  // rung is lowered before AV1/VP9 is abandoned for H.264. A hardware (or
+  // not-yet-known) encoder only steps down under sustained cpu limitation.
+  const trigger = screenDowngradeTrigger({
+    active: isActiveShare(ctx),
+    hasProducer: Boolean(ctx.producer),
+    paused: ctx.paused,
+    transition: Boolean(ctx.screenTransition),
+    coolingDown: screenFallbackIsCoolingDown(ctx),
+    codec: screenShareCodecName(ctx),
+    cpuStrikes: ctx.cpuStrikes,
+    stats,
+    strikesNeeded: CPU_STRIKES_TO_DOWNGRADE
+  })
+  ctx.cpuStrikes = trigger.cpuStrikes
+  if (!trigger.due) return
+  const { softwareEncoder } = trigger
 
   // A preferred codec steps down as any other: only its place in the order
   // differs (screenCodecCandidates).
@@ -1383,8 +1377,19 @@ async function startShareAudio(ctx, { audioMode, audioTargets, stream }) {
         console.error(`[Soup] ${message}; sharing video-only`)
         if (!failureAlreadyReported) getCallbacks().onScreenAudioError?.(message)
       } else {
+        // A stop that came as the source was made found no sound to close.
+        if (!isActiveShare(ctx)) {
+          await discardUnadoptedShareProducer(audioProducer)
+          throw shareSupersededError()
+        }
         ctx.audioProducer = audioProducer
         localProducerIds.add(audioProducer.id)
+        // The node starts a new source unpaused, and a pause while it was being made found no
+        // sound to pause: a paused share's sound starts paused. A resume finds it here.
+        if (ctx.paused === true) {
+          audioProducer.pause()
+          void setSourcePaused(audioProducer.id, true)
+        }
         audioTrack.addEventListener(
           'ended',
           () => {
@@ -1510,7 +1515,10 @@ export async function shareScreen({
     // The backend's stream this share publishes into (createStream).
     streamKey: null,
     // The owner's pause (setSharePaused); null until it's first used.
-    paused: null
+    paused: null,
+    // The picker's sound, which Chromium's capture takes over from a native share's sidecar.
+    audioMode,
+    audioTargets
   }
   await claimShareContext(ctx)
 
@@ -1694,6 +1702,8 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
   let codec = sidecarCodecName(codecs[0])
   ctx.nativeCodecOrder = [...codecs]
   ctx.nativeSidecarCodecs = sidecarCodecs
+  // The sound the sidecar is asked for; main leaves it out where the sidecar captures none.
+  const audio = nativeShareAudioRequest({ audioMode, audioTargets, testAudio: status.testAudio })
   let native
   try {
     if (!isActiveShare(ctx)) throw shareSupersededError()
@@ -1718,7 +1728,9 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
           configured,
           previewSeen: () => selfScreenPreviewSeen,
           previewOverride: status.preview,
-          maxBitrateMbps: status.maxBitrateMbps
+          maxBitrateMbps: status.maxBitrateMbps,
+          audio,
+          onAudioError: (message) => nativeShareAudioEnded(ctx, message)
         })
         break
       } catch (error) {
@@ -1764,12 +1776,18 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
   // A stop that came as it went live found no producer to close.
   if (!isActiveShare(ctx)) {
     void closeServerProducer(native.id)
+    if (native.audioProducer) void closeServerProducer(native.audioProducer.id)
     native.close()
     throw shareSupersededError()
   }
   ctx.producer = native
   localProducerIds.add(native.id)
   ctx.previewStream = native.preview
+  // The sidecar's sound, a source of the share beside its picture.
+  if (native.audioProducer) {
+    ctx.audioProducer = native.audioProducer
+    localProducerIds.add(native.audioProducer.id)
+  }
   // The channel's codecs may have changed while it started.
   applyChannelCodecsTo(ctx)
   console.log(`[Soup] Screen sharing natively ${native.codec} [id:${native.id}]`)
@@ -1777,7 +1795,16 @@ async function startNativeScreenShare(ctx, audioMode, audioTargets) {
   // when the share falls back to Chromium and goes with stopShareContext. Not
   // awaited, so a slow or failed start never holds up or fails the share.
   // Chromium's loopback rides its own capture, which a native share has not got.
-  if (audioMode === 'system-legacy') {
+  // A sidecar that took the sound sends it itself, or could not: then the share
+  // is video-only, as when Chromium's capture of it fails.
+  if (native.audioOnSidecar) {
+    if (native.audioError != null) {
+      console.error('[Soup] Native screen audio failed, sharing video-only:', native.audioError)
+      getCallbacks().onScreenAudioError?.(native.audioError)
+    } else if (native.audioProducer) {
+      console.log(`[Soup] Screen audio sent natively [id:${native.audioProducer.id}]`)
+    }
+  } else if (audioMode === 'system-legacy') {
     console.log('[Soup] Stream audio is not sent beside a native screen share in this build')
   } else if (audioMode !== 'none') {
     void startShareAudio(ctx, { audioMode, audioTargets, stream: null }).catch(() => {})
@@ -1873,15 +1900,53 @@ async function nativeEncoderFailed(ctx, failed) {
   await changeNativeShareCodec(ctx, next, 'encoder-failed')
 }
 
+// The native share's sound ended (its sidecar's audio_error), and nativeShare.js closed its
+// source: the share goes on video-only, told as when Chromium's capture of the sound dies.
+function nativeShareAudioEnded(ctx, message) {
+  const audioProducer = ctx.audioProducer
+  if (audioProducer?.native) {
+    ctx.audioProducer = null
+    closeLocalProducer(audioProducer)
+  }
+  console.error('[Soup] Native screen audio failed, sharing video-only:', message)
+  if (isActiveShare(ctx) && ctx.producer) getCallbacks().onScreenAudioError?.(message)
+}
+
+/*
+// Only used by the disabled mid-share Chromium fallback in fallBackFromNativeShare below.
+// A native share's sound goes with its sidecar's transport. Its source leaves the node before
+// that transport does, so the transport's close is not taken for the server ending the share.
+function dropNativeShareAudio(ctx) {
+  const audioProducer = ctx.audioProducer
+  if (!audioProducer?.native) return
+  ctx.audioProducer = null
+  closeLocalProducer(audioProducer)
+  void closeServerProducer(audioProducer.id)
+}
+*/
+
 // The live native share failed: the share carries on through Chromium. A new
 // capture, got the way recovery gets one, is produced with today's code, which
 // replaces the native source (viewers get SourceReplaced, the caller
 // onProducerReplaced). The preview stream keeps its identity and gets the
 // capture's track. Without a capture the share ends as a lost capture does.
+// Sound the sidecar had taken moves to Chromium's capture with the picture.
 async function fallBackFromNativeShare(ctx, reason) {
   const native = ctx.producer
   if (!isActiveShare(ctx) || !native?.native || ctx.nativeFallback) return
   ctx.nativeFallback = true
+
+  // Mid-share Chromium fallback is intentionally disabled: silently migrating a live native
+  // share to Chromium leaves clients with a significantly degraded experience (e.g. libwebrtc
+  // scaling resolution down as low as 320x180) for the remainder of the share. Ending the share
+  // cleanly so the user can restart on the native encoder is preferred.
+  console.warn(
+    `[Soup] Native screen share failed (${reason}); ending share (mid-share Chromium fallback disabled)`
+  )
+  // The sidecar's own reasons are for the log; the caller only tells these two apart.
+  await finalStopShare(ctx, reason === 'codec-not-allowed' ? reason : 'native-failed')
+
+  /*
   console.warn(`[Soup] Native screen share failed (${reason}); carrying on through Chromium`)
 
   const transition = (async () => {
@@ -1920,11 +1985,27 @@ async function fallBackFromNativeShare(ctx, reason) {
         await discardUnadoptedShareProducer(candidate.producer)
         return
       }
+      // Adopting the candidate closes the native share and its transport.
+      dropNativeShareAudio(ctx)
       adoptScreenProducer(ctx, candidate)
       console.log(
         `[Soup] Screen share moved to Chromium ${videoCodecOf(candidate.codec) ?? 'default'} ` +
           `${candidate.rung} [id:${candidate.producer.id}]`
       )
+      // The sidecar's sound ended with it: the picker's goes on through Chromium's capture
+      // (not a test tone in its place, nor Chromium's loopback, which rides a capture of the
+      // screen that asks for sound, unlike this one).
+      const pickerSound = nativeShareAudioRequest({
+        audioMode: ctx.audioMode,
+        audioTargets: ctx.audioTargets
+      })
+      if (native.audioOnSidecar && pickerSound) {
+        void startShareAudio(ctx, {
+          audioMode: ctx.audioMode,
+          audioTargets: ctx.audioTargets,
+          stream: null
+        }).catch(() => {})
+      }
     } catch (error) {
       stopStreamTracks(stream)
       if (isShareSupersededError(error) || !isActiveShare(ctx)) return
@@ -1939,6 +2020,7 @@ async function fallBackFromNativeShare(ctx, reason) {
     if (ctx.screenTransition === transition) ctx.screenTransition = null
   }
   applyChannelCodecsTo(ctx)
+  */
 }
 
 // ─── Camera codec probing and fallback ───────────────────────────
@@ -2076,19 +2158,18 @@ async function downgradeCameraToH264(ctx) {
 function cameraStatsHandler(ctx, stats) {
   if (!isActiveShare(ctx)) return
   ctx.onEncoderStats?.(stats)
-  if (
-    ctx.cameraTransition ||
-    ctx.cameraFallbackAttempted ||
-    ctx.paused ||
-    !ctx.producer ||
-    !/^video\/vp9$/i.test(ctx.cameraCodec?.mimeType ?? '')
-  )
-    return
-
   // A measured libvpx/software VP9 result is the camera probe's negative
   // verdict. Unknown implementations are intentionally left alone, and the
   // verdict is only written after H.264 replacement succeeds.
-  if (stats.hardware !== false) return
+  const due = cameraFallbackDue({
+    transition: Boolean(ctx.cameraTransition),
+    attempted: ctx.cameraFallbackAttempted,
+    paused: ctx.paused,
+    hasProducer: Boolean(ctx.producer),
+    mimeType: ctx.cameraCodec?.mimeType,
+    hardware: stats.hardware
+  })
+  if (!due) return
   ctx.cameraFallbackAttempted = true
   const transition = downgradeCameraToH264(ctx).catch((error) => {
     if (!isShareSupersededError(error)) {

@@ -1,7 +1,15 @@
 // Kids for native encoders, which seal this client's frames with its own sender key. Kid 0 is
-// the worker's own transforms. A kid is never handed out twice under one sending key, so a (key,
-// kid, counter) triple is never reused even when an encoder restarts or a key comes back. Keys
-// are known here only by sendingKeyHash, never by their bytes.
+// the worker's own transforms. Keys are known here only by sendingKeyHash, never by their bytes.
+//
+// What is guaranteed: take never hands out a kid already used under the key it is taken under,
+// released kids included, so an encoder that restarts under the same key never repeats a (key,
+// kid, counter) triple. When the key changes, the registered engines carry their kids onto the
+// new key without looking at what that key already used: two engines could only end up with one
+// kid under one key if a key came back after other engines had taken kids under it. A key never
+// comes back. It is this client's sender key derived from one epoch's exporter secret, the
+// member sends under an epoch only from its Execute until the next one, the node only ever moves
+// a group forward, and a new group (a move, a refounding) has secrets of its own. So every change
+// is to a key never used before, and its used set holds nothing yet.
 //   node --test src/renderer/src/lib/e2ee/engineKids.test.mjs
 
 export const ENGINE_KID_MIN = 1

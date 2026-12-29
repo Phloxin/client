@@ -60,6 +60,13 @@ dmg:
   artifactName: ${name}-${version}.${ext}
 linux:
   syncDesktopName: true
+  # The frame bridge (native/frame-bridge), built by native/media-engine/linux/build-frame-bridge.sh:
+  # the addon through which a window takes the sidecar's pictures. The frame channel exists on
+  # Linux x64 only, so no other platform lists it. A packaged app looks for it in
+  # <resources>/frame-bridge (src/main/frameBridgePath.js).
+  extraResources:
+    - from: native/frame-bridge/frame-bridge.linux-x64-gnu.node
+      to: frame-bridge/frame-bridge.linux-x64-gnu.node
   target:
     - AppImage
     - snap

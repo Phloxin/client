@@ -101,6 +101,11 @@ const OS_TEST_NOTES = {
   unsupported: OS_NOTIFY_UNAVAILABLE
 }
 const OS_TEST_FAILED = 'The test notification could not be sent.'
+// On Linux only docks with the LauncherEntry API (KDE's, Ubuntu's) show the badge, and the
+// flash works on X11 only: Electron's flashFrame does nothing on Wayland.
+const UNREAD_BADGE_DESC = 'Show how many conversations have unread direct messages or mentions.'
+const TASKBAR_FLASH_DESC =
+  "Flash Pylon's taskbar button for a direct message, mention, poke or call while Pylon isn't focused."
 
 // `account` is { connected, username, onChangePassword } from Main. The Account section shows only
 // while connected.
@@ -116,6 +121,10 @@ function Settings({ account }) {
     setOsNotifyEnabled,
     osNotifyState,
     setOsNotifyState,
+    unreadBadge,
+    setUnreadBadge,
+    taskbarFlash,
+    setTaskbarFlash,
     soundpack,
     setSoundpack,
     soundVolume,
@@ -142,6 +151,8 @@ function Settings({ account }) {
       live = false
     }
   }, [hasOsNotify])
+  // The unread badge and the taskbar flash are the desktop app's alone.
+  const hasAttention = !!window.api?.attention
   const osMasterOn = osNotifyEnabled && osSupported !== false
 
   // What the last "Send test" did, shown under the description for a few seconds,
@@ -527,6 +538,42 @@ function Settings({ account }) {
                       </label>
                     </div>
                   </div>
+                )}
+
+                {hasAttention && (
+                  <>
+                    <div className="settings-section settings-toggle-row">
+                      <div className="settings-toggle-copy">
+                        <label htmlFor="unread-badge-toggle">Unread badge on the app icon</label>
+                        <p className="settings-section-desc">{UNREAD_BADGE_DESC}</p>
+                      </div>
+                      <label className="toggle-switch">
+                        <input
+                          type="checkbox"
+                          id="unread-badge-toggle"
+                          checked={unreadBadge}
+                          onChange={(e) => setUnreadBadge(e.target.checked)}
+                        />
+                        <span className="toggle-slider" />
+                      </label>
+                    </div>
+
+                    <div className="settings-section settings-toggle-row">
+                      <div className="settings-toggle-copy">
+                        <label htmlFor="taskbar-flash-toggle">Flash the taskbar</label>
+                        <p className="settings-section-desc">{TASKBAR_FLASH_DESC}</p>
+                      </div>
+                      <label className="toggle-switch">
+                        <input
+                          type="checkbox"
+                          id="taskbar-flash-toggle"
+                          checked={taskbarFlash}
+                          onChange={(e) => setTaskbarFlash(e.target.checked)}
+                        />
+                        <span className="toggle-slider" />
+                      </label>
+                    </div>
+                  </>
                 )}
               </div>
 

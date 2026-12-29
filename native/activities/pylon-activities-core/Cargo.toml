@@ -1,0 +1,31 @@
+[package]
+name = "pylon-activities-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The room sessions: one WebTransport session per activity room this client is in, kept alive and
+# reconnected outside any view.
+
+[features]
+# Builds the run against the dev backend, which needs that backend and a harness account.
+live = []
+
+[dependencies]
+pylon-activities-api = { path = "../pylon-activities-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+# The server's version. aws-lc-rs is the one crypto provider the client has elsewhere; the default
+# features would add ring beside it.
+wtransport = { version = "0.7.2", default-features = false, features = ["aws-lc-rs"] }
+
+[dev-dependencies]
+# Time that passes at once, and more than one worker and plain sockets, for the tests.
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "test-util"] }
+# A certificate for the server the tests run themselves.
+wtransport = { version = "0.7.2", default-features = false, features = ["self-signed"] }
+
+[[test]]
+name = "live"
+required-features = ["live"]

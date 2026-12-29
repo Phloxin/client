@@ -17,7 +17,8 @@ let workletLoaded = false
 
 async function getContext() {
   if (!sharedCtx || sharedCtx.state === 'closed') {
-    sharedCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'playback' })
+    // The least buffering: the captured sound goes out live beside the picture.
+    sharedCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' })
     workletLoaded = false
   }
   if (sharedCtx.state === 'suspended') await sharedCtx.resume()
@@ -157,10 +158,13 @@ export function startScreenAudio(options) {
           if (session.firstFrameTimer !== null) clearTimeout(session.firstFrameTimer)
           session.firstFrameTimer = null
           console.debug('[ScreenAudio] first PCM frame received')
-        } else if (e.data?.type === 'stats' && (e.data.underruns > 0 || e.data.overruns > 0)) {
+        } else if (
+          e.data?.type === 'stats' &&
+          (e.data.underruns > 0 || e.data.overruns > 0 || e.data.trims > 0)
+        ) {
           console.debug(
             `[ScreenAudio] buffer stats: ${e.data.bufferedMs}ms buffered, ` +
-              `${e.data.underruns} underruns, ${e.data.overruns} overruns`
+              `${e.data.underruns} underruns, ${e.data.overruns} overruns, ${e.data.trims} trims`
           )
         }
       }

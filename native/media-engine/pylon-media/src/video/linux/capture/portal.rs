@@ -36,6 +36,12 @@ fn text(what: &str, error: ashpd::Error) -> String {
     format!("portal {what}: {error}")
 }
 
+async fn close_session(session: Session<Screencast>) {
+    if let Err(error) = session.close().await {
+        tracing::debug!(%error, "portal session close");
+    }
+}
+
 /// Asks the portal for one source. A `restore_token` from an earlier capture is tried first,
 /// so the portal may answer without a dialog.
 pub(super) async fn start(restore_token: Option<String>) -> Result<Outcome, String> {
@@ -70,15 +76,28 @@ pub(super) async fn start(restore_token: Option<String>) -> Result<Outcome, Stri
     let selected = screencast.select_sources(&session, options).await;
     match selected.and_then(|request| request.response()) {
         Ok(()) => {}
-        Err(e) if cancelled(&e) => return Ok(Outcome::Cancelled),
-        Err(e) => return Err(text("SelectSources", e)),
+        Err(e) if cancelled(&e) => {
+            close_session(session).await;
+            return Ok(Outcome::Cancelled);
+        }
+        Err(e) => {
+            close_session(session).await;
+            return Err(text("SelectSources", e));
+        }
     }
     let streams = match screencast.start(&session, None, StartCastOptions::default()).await.and_then(|r| r.response()) {
         Ok(streams) => streams,
-        Err(e) if cancelled(&e) => return Ok(Outcome::Cancelled),
-        Err(e) => return Err(text("Start", e)),
+        Err(e) if cancelled(&e) => {
+            close_session(session).await;
+            return Ok(Outcome::Cancelled);
+        }
+        Err(e) => {
+            close_session(session).await;
+            return Err(text("Start", e));
+        }
     };
     let Some(stream) = streams.streams().first() else {
+        close_session(session).await;
         return Err("the portal started a screen cast without a stream".into());
     };
     let source = match stream.source_type() {
@@ -90,10 +109,13 @@ pub(super) async fn start(restore_token: Option<String>) -> Result<Outcome, Stri
     let node_id = stream.pipe_wire_node_id();
     let size = stream.size();
     let restore_token = streams.restore_token().map(str::to_owned);
-    let remote = screencast
-        .open_pipe_wire_remote(&session, Default::default())
-        .await
-        .map_err(|e| text("OpenPipeWireRemote", e))?;
+    let remote = match screencast.open_pipe_wire_remote(&session, Default::default()).await {
+        Ok(remote) => remote,
+        Err(e) => {
+            close_session(session).await;
+            return Err(text("OpenPipeWireRemote", e));
+        }
+    };
     tracing::info!(node_id, ?size, source, restore_token = restore_token.is_some(), "portal screen cast started");
     Ok(Outcome::Started(Box::new(Started {
         screencast,

@@ -8,6 +8,7 @@
 // (frame,ms,bytes,key,encode_ms,delay_ms) and the totals as JSON. The new restore token goes back
 // into `token`.
 
+#[cfg(target_os = "linux")]
 use std::{
     collections::HashMap,
     io::Write,
@@ -15,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
 use pylon_media::{
     SourceControl,
     video::{
@@ -22,8 +24,16 @@ use pylon_media::{
         capture::{CaptureEvent, ScreenCapture, fourcc_text},
     },
 };
+#[cfg(target_os = "linux")]
 use serde_json::json;
 
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("capture_encode runs on Linux only, capture_encode_windows is Windows'");
+    std::process::exit(2);
+}
+
+#[cfg(target_os = "linux")]
 fn median_max(values: &mut [f64]) -> (Option<f64>, Option<f64>) {
     if values.is_empty() {
         return (None, None);
@@ -32,6 +42,7 @@ fn median_max(values: &mut [f64]) -> (Option<f64>, Option<f64>) {
     (Some(values[values.len() / 2]), Some(values[values.len() - 1]))
 }
 
+#[cfg(target_os = "linux")]
 fn main() {
     let args: HashMap<String, String> = std::env::args()
         .skip(1)

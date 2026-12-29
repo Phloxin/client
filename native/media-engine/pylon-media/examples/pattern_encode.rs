@@ -5,13 +5,22 @@
 // Writes the Annex-B stream and one CSV line per frame: frame,bytes,key,encode_ms.
 // `codec` is the H264 profile: `h264` (Constrained Baseline, the default) or `h264high` (High).
 
+#[cfg(target_os = "linux")]
 use std::{collections::HashMap, io::Write, time::Instant};
 
+#[cfg(target_os = "linux")]
 use pylon_media::{
     SourceControl, VideoCodec,
     video::{EncoderConfig, FrameEncoder, FrameProducer, PatternKind, PatternProducer, Produced, VaapiEncoder},
 };
 
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("pattern_encode runs on Linux only: it measures the VA-API encoder");
+    std::process::exit(2);
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     let args: HashMap<String, String> = std::env::args()
         .skip(1)
