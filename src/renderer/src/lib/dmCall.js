@@ -63,3 +63,22 @@ export function callBarEntries({
   const present = entries.filter((e) => e.inCall)
   return joined ? [...present, ...entries.filter((e) => !e.inCall)] : present
 }
+
+// The channel or call being left for another one, as the warnings name it.
+export const leavingText = (name, isDm) => (isDm ? `your call with ${name}` : name)
+
+// The question before a move takes us out of `leaving` (a leavingText) and into
+// `to`: a voice channel ('channel'), a new call ('call') or one already running
+// ('running-call').
+export function voiceSwitchText({ leaving, to, into }) {
+  const action = {
+    channel: `Joining ${to}`,
+    call: `Calling ${to}`,
+    'running-call': `Joining the call with ${to}`
+  }[into]
+  return {
+    title: `Leave ${leaving}?`,
+    body: `${action} will disconnect you from ${leaving}.`,
+    confirmLabel: into === 'call' ? 'Leave and call' : 'Leave and join'
+  }
+}

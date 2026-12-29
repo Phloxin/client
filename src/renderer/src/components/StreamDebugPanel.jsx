@@ -359,24 +359,54 @@ function SendCard({ buf, theme }) {
             ]}
             data={buildData(buf, [(x) => num(x.sendKbps), (x) => kbps(x.targetBitrate)])}
           />
-          <UplotChart
-            title="RTT / jitter"
-            unit="ms"
-            theme={theme}
-            threshold={{ value: LIMITS.rttMs }}
-            series={[
-              { label: 'rtt', color: theme.amber },
-              { label: 'jitter', color: theme.blue }
-            ]}
-            data={buildData(buf, [(x) => num(x.rttMs), (x) => num(x.jitterMs)])}
-          />
-          <StatRow
-            items={[
-              { label: 'sent', value: fmtInt(m.packetsSent) },
-              { label: 'lost', value: fmtInt(m.packetsLost) },
-              { label: 'loss%', value: fmtFixed(pct(m.fractionLost)) }
-            ]}
-          />
+          {/* The native engine's sound has no sender report of its own here: its
+              delays inside the engine instead (capture to encoder, encode). */}
+          {m.native ? (
+            <>
+              <UplotChart
+                title="Capture / encode"
+                unit="ms"
+                theme={theme}
+                series={[
+                  { label: 'capture', color: theme.amber },
+                  { label: 'encode', color: theme.blue }
+                ]}
+                data={buildData(buf, [(x) => num(x.captureDelayMs), (x) => num(x.encodeMs)])}
+              />
+              <StatRow
+                items={[
+                  { label: 'sent', value: fmtInt(m.packetsSent) },
+                  { label: 'frames', value: fmtInt(m.framesSent) },
+                  { label: 'silence', value: fmtInt(m.silenceFramesSent) },
+                  { label: 'dropped', value: fmtInt(m.framesDropped) },
+                  { label: 'capture ms', value: fmtFixed(num(m.captureDelayMs)) },
+                  { label: 'encode ms', value: fmtFixed(num(m.encodeMs), 2) },
+                  { label: 'impl', value: m.implementation || '—' }
+                ]}
+              />
+            </>
+          ) : (
+            <>
+              <UplotChart
+                title="RTT / jitter"
+                unit="ms"
+                theme={theme}
+                threshold={{ value: LIMITS.rttMs }}
+                series={[
+                  { label: 'rtt', color: theme.amber },
+                  { label: 'jitter', color: theme.blue }
+                ]}
+                data={buildData(buf, [(x) => num(x.rttMs), (x) => num(x.jitterMs)])}
+              />
+              <StatRow
+                items={[
+                  { label: 'sent', value: fmtInt(m.packetsSent) },
+                  { label: 'lost', value: fmtInt(m.packetsLost) },
+                  { label: 'loss%', value: fmtFixed(pct(m.fractionLost)) }
+                ]}
+              />
+            </>
+          )}
         </>
       )}
     </div>

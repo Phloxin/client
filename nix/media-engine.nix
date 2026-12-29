@@ -11,6 +11,7 @@
   libdrm,
   pipewire,
   libglvnd,
+  cmake,
   # The flake's pylon-e2ee and str0m inputs, standing in for the two submodules
   pylonE2eeSrc,
   str0mSrc,
@@ -23,11 +24,14 @@ rustPlatform.buildRustPackage {
   pname = "pylon-media-host";
   version = (lib.importTOML ../native/media-engine/pylon-media-host/Cargo.toml).package.version;
 
-  # The workspace sits at native/media-engine and reaches ../../../pylon-e2ee from pylon-media,
-  # so the source keeps the repository's layout from its root
+  # The workspace sits at native/media-engine and reaches ../../../pylon-e2ee and
+  # ../../audio-capture-core from pylon-media, so the source keeps the repository's layout from
+  # its root
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
+      ../native/audio-capture-core/Cargo.toml
+      ../native/audio-capture-core/src
       ../native/media-engine/Cargo.toml
       ../native/media-engine/Cargo.lock
       ../native/media-engine/pylon-media/Cargo.toml
@@ -61,7 +65,10 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     pkg-config
     rustPlatform.bindgenHook # libclang for ffmpeg-sys-next and the pipewire crates
+    cmake # opusic-sys builds the libopus it carries with it, linked statically
   ];
+  # cmake is for that build script only: the package itself is not a CMake project
+  dontUseCmakeConfigure = true;
   buildInputs = [
     ffmpeg
     libva
@@ -72,6 +79,17 @@ rustPlatform.buildRustPackage {
 
   # The tests open the GPU's encoder
   doCheck = false;
+
+  # libopus is linked in statically: its licence text goes with the sidecar, from the opusic-sys
+  # crate it was built from. No build without it.
+  postInstall = ''
+    licences=( "$cargoDeps"/opusic-sys-*/opus/COPYING )
+    if [ "''${#licences[@]}" -ne 1 ] || [ ! -f "''${licences[0]}" ]; then
+      echo "libopus's COPYING not found in the vendored opusic-sys: ''${licences[*]}" >&2
+      exit 1
+    fi
+    install -Dm644 "''${licences[0]}" $out/share/licenses/pylon-media-host/libopus-COPYING
+  '';
 
   passthru = { inherit ffmpeg; };
 

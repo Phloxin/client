@@ -80,12 +80,17 @@ const bridge = {
     return () => bridge.listeners.splice(bridge.listeners.indexOf(cb), 1)
   }
 }
-globalThis.window = { api: { notifications: bridge } }
+// The keys main was asked to flash the taskbar button for.
+const flashed = []
+globalThis.window = {
+  api: { notifications: bridge, attention: { flash: (key) => flashed.push(key) } }
+}
 await osNotifySupported()
 
 function reset() {
   bridge.shown.length = 0
   bridge.closed.length = 0
+  flashed.length = 0
   setOsNotifyPrefs({ enabled: true, rows: {} })
   setOsNotifyDnd(false)
   setOsNotifyServer(null)
@@ -389,4 +394,46 @@ test('Send test skips the row gates and the focus rule', async () => {
   setOsNotifyDnd(true)
   assert.equal(await sendTestOsNotification(), 'dnd')
   assert.equal(bridge.shown.length, 1)
+})
+
+test('the taskbar flashes for a DM, mention, poke or call, and for nothing else', () => {
+  reset()
+  setOsNotifyPrefs({ enabled: true, rows: { stream_started: true, connection_lost: true } })
+  for (const row of OS_ROWS) notifyOs(row, { key: row, title: 'A' })
+  assert.deepEqual(
+    new Set(flashed),
+    new Set(['dm_received', 'mentioned', 'call_ringing', 'you_were_poked'])
+  )
+})
+
+test('the flash does not need the popups', () => {
+  const popup = { key: 'dm:42', title: 'Alice', target: dm }
+  reset()
+  setOsNotifyPrefs({ enabled: false, rows: {} })
+  assert.equal(notifyOs('dm_received', popup), 'master-off')
+  setOsNotifyPrefs({ enabled: true, rows: { dm_received: false } })
+  assert.equal(notifyOs('dm_received', popup), 'row-os-off')
+  assert.deepEqual(flashed, ['dm:42', 'dm:42'])
+  assert.equal(bridge.shown.length, 0)
+})
+
+test('its setting, DND, deafen and an Off row hold the flash back; Pinned passes deafen', () => {
+  const popup = { key: 'dm:42', title: 'Alice', target: dm }
+  const blocked = [
+    () => setOsNotifyPrefs({ enabled: true, rows: {}, flash: false }),
+    () => setOsNotifyDnd(true),
+    () => setSoundsDeafened(true),
+    () => setSoundStateMap({ dm_received: 'off' })
+  ]
+  for (const arrange of blocked) {
+    reset()
+    arrange()
+    notifyOs('dm_received', popup)
+    assert.deepEqual(flashed, [])
+  }
+  reset()
+  setSoundsDeafened(true)
+  setSoundStateMap({ dm_received: 'pin' })
+  notifyOs('dm_received', popup)
+  assert.deepEqual(flashed, ['dm:42'])
 })

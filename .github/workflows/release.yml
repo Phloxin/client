@@ -168,6 +168,7 @@ jobs:
         env:
           FFMPEG_DIR: ${{ github.workspace }}\native\media-engine\ffmpeg-win
           # LLVM's libclang for the FFmpeg bindings, from the runner's own LLVM.
+          # cmake, for the libopus built into the sidecar, is the runner's own too.
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: npm run build:media-engine:win
 
@@ -177,11 +178,12 @@ jobs:
       # libdrm and glibc), then the sidecar built against it and staged with its libraries ($ORIGIN
       # run path) and licence texts into native/media-engine/dist. libva, libdrm, PipeWire and
       # libEGL are the user's system's. The package lists are refreshed by the X11 step above.
+      # CMake builds the libopus that the opusic-sys crate carries.
       - name: Install the media engine's build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y --no-install-recommends \
-            nasm pkg-config patchelf libva-dev libdrm-dev libegl-dev libclang-dev
+            nasm pkg-config patchelf cmake libva-dev libdrm-dev libegl-dev libclang-dev
 
       - name: Read the runner's distribution (Linux)
         id: os-release
@@ -213,6 +215,7 @@ jobs:
       - name: Build and stage the media engine's sidecar (Linux)
         if: runner.os == 'Linux'
         env:
+          # cmake, for the libopus built into the sidecar, is the runner's own.
           FFMPEG_DIR: ${{ github.workspace }}/native/media-engine/ffmpeg-linux
         run: npm run build:media-engine:linux
 
@@ -220,7 +223,8 @@ jobs:
         run: npm run ${{ matrix.script }} -- --publish=never
 
       # The unpacked app holds its sidecar, and the sidecar answers hello from there with no
-      # FFmpeg on PATH (its DLLs are found beside it).
+      # FFmpeg on PATH (its DLLs are found beside it), naming an audio backend; libopus' licence
+      # lies beside it.
       - name: Check the packaged sidecar (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -233,11 +237,13 @@ jobs:
           $answer = cmd /c "echo {""hello"":{""protocol"":1}}| ""$((Resolve-Path $exe).Path)"" 2>nul"
           $hello = @($answer) | Where-Object { $_ -like '{"hello"*' } | Select-Object -First 1
           if (-not $hello) { throw "the packaged sidecar did not answer hello (exit $LASTEXITCODE): $answer" }
+          if ($hello -notmatch '"audio_backends": *\[ *"') { throw "the packaged sidecar lists no audio backend: $hello" }
+          if (-not (Test-Path "$dir\licenses\libopus-COPYING")) { throw "no libopus licence in $dir\licenses" }
           "hello: $hello"
 
       # The unpacked app, the AppImage and the deb each hold the sidecar, its libraries are taken
-      # from its own folder ($ORIGIN) and nothing is missing, and it answers hello. The snap's
-      # listing is printed for the record.
+      # from its own folder ($ORIGIN) and nothing is missing, and it answers hello, naming an audio
+      # backend; libopus' licence lies beside it. The snap's listing is printed for the record.
       - name: Check the packaged sidecar (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -248,6 +254,7 @@ jobs:
             echo "== $2: $dir"
             test -x "$exe" || { echo "::error::no sidecar in the $2 ($exe)"; exit 1; }
             find "$dir" -type f -printf '  %P  %s\n' | sort
+            test -f "$dir/licenses/libopus-COPYING" || { echo "::error::no libopus licence in the $2 ($dir/licenses)"; exit 1; }
             links=$(env -u LD_LIBRARY_PATH ldd "$exe")
             echo "$links"
             if grep -q 'not found' <<<"$links"; then echo "::error::the $2's sidecar is missing a library"; exit 1; fi
@@ -256,6 +263,7 @@ jobs:
             done
             answer=$(printf '{"hello":{"protocol":1}}\n' | env -u LD_LIBRARY_PATH "$exe" 2>/dev/null | grep -m1 '^{"hello"' || true)
             test -n "$answer" || { echo "::error::the $2's sidecar did not answer hello"; exit 1; }
+            grep -q -E '"audio_backends": *\[ *"' <<<"$answer" || { echo "::error::the $2's sidecar lists no audio backend: $answer"; exit 1; }
             echo "hello: $answer"
           }
           check dist/linux-unpacked/resources/media-engine 'unpacked app'

@@ -4,4 +4,4 @@
 [submodule "native/media-engine/vendor/str0m"]
 	path = native/media-engine/vendor/str0m
 	url = https://github.com/Phloxin/str0m.git
-	branch = pylon-0.25.0
+	branch = pylon-0.1.9

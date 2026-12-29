@@ -24,14 +24,14 @@ use crate::{
     sidecar::{Sidecar, SidecarLog},
 };
 
-const STREAM_KEY: &str = "probe-stream";
-const STREAM_TAG: u8 = 3;
-const KID: u8 = 1;
-const EPOCH: u8 = 0;
-const FORMAT: u8 = 1;
+pub(crate) const STREAM_KEY: &str = "probe-stream";
+pub(crate) const STREAM_TAG: u8 = 3;
+pub(crate) const KID: u8 = 1;
+pub(crate) const EPOCH: u8 = 0;
+pub(crate) const FORMAT: u8 = 1;
 // `pylon_e2ee::key::sender_key(b"media-probe static root", 1001)` in base64, the sender key of
 // probe 2. Worked out once with pylon-e2ee, which the probe does not depend on.
-const SENDER_KEY: &str = "1A/XDsQEv9natW8fWSIG8w==";
+pub(crate) const SENDER_KEY: &str = "1A/XDsQEv9natW8fWSIG8w==";
 
 const FPS: u64 = 30;
 

@@ -50,7 +50,9 @@ impl RawFrame for DmaBufFrame {
     }
 }
 
-/// The pattern source of the protocol: a test pattern through the hardware encoder of `codec`.
+/// The pattern source of the protocol: a test pattern through the hardware encoder of `codec`,
+/// with the flash from `flash`'s epoch on when it is given.
+#[allow(clippy::too_many_arguments)]
 pub fn pattern_source(
     width: u32,
     height: u32,
@@ -59,8 +61,12 @@ pub fn pattern_source(
     kind: PatternKind,
     max_bitrate: u64,
     codec: VideoCodec,
+    flash: Option<Instant>,
 ) -> Result<Box<dyn Source>, Error> {
-    let producer = PatternProducer::new(width, height, fps, still, kind)?;
+    let mut producer = PatternProducer::new(width, height, fps, still, kind)?;
+    if let Some(epoch) = flash {
+        producer.flash_from(epoch);
+    }
     let encoder = VaapiEncoder::with_codec(
         EncoderConfig {
             width,

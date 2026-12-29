@@ -2,7 +2,8 @@
 # FFmpeg with ffmpeg-vaapi-rate-change.patch (a changed bit_rate, rc_buffer_size or framerate
 # reaches the open VA-API encoder, and a `filler` option), libva, libdrm, clang for the bindings.
 # The `capture` feature also needs PipeWire's
-# development files and libEGL (the DMA-BUF modifiers the GPU takes).
+# development files and libEGL (the DMA-BUF modifiers the GPU takes). The `audio` feature needs
+# cmake for the libopus opusic-sys carries and builds.
 # Nothing is installed.
 #   nix-shell native/media-engine/shell.nix --run 'cargo build --release --features encode'
 #   nix-shell native/media-engine/shell.nix --run 'cargo build --release --features pylon-media-host/capture'
@@ -13,7 +14,7 @@ let
   ffmpeg = import ../../nix/ffmpeg-pylon.nix { inherit (pkgs) ffmpeg-headless; };
 in
 pkgs.mkShell {
-  packages = with pkgs; [ cargo rustc pkg-config clang ffmpeg ffmpeg.dev libva libdrm pipewire.dev libglvnd ];
+  packages = with pkgs; [ cargo rustc pkg-config clang cmake ffmpeg ffmpeg.dev libva libdrm pipewire.dev libglvnd ];
   LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
   passthru = { inherit ffmpeg; };
 }

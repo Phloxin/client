@@ -59,6 +59,7 @@ mac:
 dmg:
   artifactName: ${name}-${version}.${ext}
 linux:
+  icon: build/icons
   syncDesktopName: true
   target:
     - AppImage

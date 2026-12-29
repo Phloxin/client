@@ -676,6 +676,11 @@
 
   const box = (e, x, y, w, h) =>
     Object.assign(e.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` })
+  // The screen's box, and its height for the text laid over it, which is sized by it.
+  const boxScreen = (x, y, w, h) => {
+    box(screenEl, x, y, w, h)
+    screenEl.style.setProperty('--screen-h', `${h}px`)
+  }
 
   // The scene fitted to the house by width, the space above it in the arch's
   // darkest wood and below it in the carpet's colour; a house wider than the scene fits it by
@@ -690,7 +695,7 @@
     if (expanded()) {
       const sw = Math.min(W, (H * 16) / 9)
       const sh = (sw * 9) / 16
-      box(screenEl, (W - sw) / 2, (H - sh) / 2, sw, sh)
+      boxScreen((W - sw) / 2, (H - sh) / 2, sw, sh)
       arrangeBar('bar')
       place()
       return
@@ -711,7 +716,7 @@
     box($('fill-right'), left + w, top, W - left - w, h)
     const sx = (x) => left + (x - vb.x) * k
     const sy = (y) => top + (y - vb.y) * k
-    box(screenEl, sx(S.screen.x), sy(S.screen.y), S.screen.width * k, S.screen.height * k)
+    boxScreen(sx(S.screen.x), sy(S.screen.y), S.screen.width * k, S.screen.height * k)
     for (const [seat, seatEl] of seatEls) {
       const a = ANCHORS.get(seat)
       const d = 2 * S.portraitRadius * a.scale * k

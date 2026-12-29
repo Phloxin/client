@@ -12,13 +12,13 @@ use crate::{
     video::{
         FrameProducer, Produced,
         ffi::{self, Buffer, Frame, check},
-        pattern::{PatternDrawing, PatternKind, check_pattern},
+        pattern::{PatternDrawing, PatternKind, Redraw, check_pattern},
     },
 };
 
 /// The test pattern as DMA-BUFs: a screen-like picture (or the stress one), a frame counter
 /// and a clock, and a full change of the picture every 10 seconds. `still`: the first frame,
-/// unchanged.
+/// unchanged but for the flash, when it is on.
 pub struct PatternProducer {
     width: u32,
     height: u32,
@@ -29,8 +29,11 @@ pub struct PatternProducer {
     picture: Frame,
     surfaces: Buffer,
     _display: Buffer,
-    start: Option<Instant>,
+    /// The frame clock: frame `n` is captured at `frame_time(start, first + n, fps)`.
+    start: Option<(Instant, u64)>,
     frame: u64,
+    /// The flash as the picture shows it.
+    shown: Option<bool>,
 }
 
 // SAFETY: the FFmpeg objects are only touched by the thread that owns the producer.
@@ -71,11 +74,21 @@ impl PatternProducer {
             _display: display,
             start: None,
             frame: 0,
+            shown: None,
         })
     }
 
-    /// Draws frame `n` into the picture.
-    fn draw(&mut self, n: u64) -> Result<(), Error> {
+    /// Flashes a square at the bottom right for the frames captured in the first 50 ms of each
+    /// whole second after `epoch`, black otherwise (pattern.rs, `flash_square`).
+    pub fn flash_from(&mut self, epoch: Instant) {
+        self.drawing.flash_from(epoch);
+    }
+
+    /// Draws `what` of frame `n`, captured at `at`, into the picture.
+    fn draw(&mut self, what: Redraw, n: u64, at: Instant) -> Result<(), Error> {
+        if what == Redraw::Nothing {
+            return Ok(());
+        }
         // SAFETY: the picture is ours and writable once nothing else references it.
         let (data, stride) = unsafe {
             check(ff::av_frame_make_writable(self.picture.0), "pattern picture")?;
@@ -83,7 +96,11 @@ impl PatternProducer {
         };
         // SAFETY: the plane holds `height` lines of `stride` bytes.
         let picture = unsafe { std::slice::from_raw_parts_mut(data, stride * self.height as usize) };
-        self.drawing.draw(n, picture, stride);
+        match what {
+            Redraw::All => self.drawing.draw(n, at, picture, stride),
+            Redraw::Flash => self.drawing.draw_flash(at, picture, stride),
+            Redraw::Nothing => {}
+        }
         Ok(())
     }
 
@@ -103,14 +120,14 @@ impl FrameProducer for PatternProducer {
     type Frame = DmaBufFrame;
     // On its own clock: it waits for its next frame whatever `until` says.
     fn next_frame(&mut self, control: &SourceControl, _until: Instant) -> Result<Produced<DmaBufFrame>, Error> {
-        let start = *self.start.get_or_insert_with(Instant::now);
-        let at = frame_time(start, self.frame, self.fps);
+        let (start, first) = *self.start.get_or_insert_with(|| self.drawing.frame_clock(Instant::now()));
+        let at = frame_time(start, first + self.frame, self.fps);
         if !wait_until(at, control) {
             return Ok(Produced::End);
         }
-        if !self.still || self.frame == 0 {
-            self.draw(self.frame)?;
-        }
+        let what = self.drawing.redraw(self.still, self.frame, at, self.shown);
+        self.draw(what, self.frame, at)?;
+        self.shown = self.drawing.flash_lit(at);
         self.frame += 1;
         self.export(at).map(Produced::Frame)
     }
@@ -119,8 +136,8 @@ impl FrameProducer for PatternProducer {
         Duration::from_nanos(1_000_000_000 / self.fps as u64)
     }
 
-    // A still pattern hands over its first picture again and again.
+    // A still pattern hands over its first picture again and again, unless it flashes.
     fn repeats_last(&self) -> bool {
-        self.still && self.frame > 1
+        self.still && self.frame > 1 && !self.drawing.flashing()
     }
 }

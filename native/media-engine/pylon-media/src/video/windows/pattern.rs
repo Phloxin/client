@@ -17,13 +17,13 @@ use crate::{
     source::{SourceControl, frame_time, wait_until},
     video::{
         FrameProducer, Produced,
-        pattern::{PatternDrawing, PatternKind, check_pattern},
+        pattern::{PatternDrawing, PatternKind, Redraw, check_pattern},
     },
 };
 
 /// The test pattern as D3D11 textures: a screen-like picture (or the stress one), a frame counter
 /// and a clock, and a full change of the picture every 10 seconds. `still`: the first frame,
-/// unchanged.
+/// unchanged but for the flash, when it is on.
 pub struct PatternProducer {
     width: u32,
     height: u32,
@@ -33,8 +33,11 @@ pub struct PatternProducer {
     /// The picture, `height` lines of `width * 4` bytes.
     picture: Vec<u8>,
     device: Arc<Device>,
-    start: Option<Instant>,
+    /// The frame clock: frame `n` is captured at `frame_time(start, first + n, fps)`.
+    start: Option<(Instant, u64)>,
     frame: u64,
+    /// The flash as the picture shows it.
+    shown: Option<bool>,
 }
 
 impl PatternProducer {
@@ -53,7 +56,14 @@ impl PatternProducer {
             device,
             start: None,
             frame: 0,
+            shown: None,
         })
+    }
+
+    /// Flashes a square at the bottom right for the frames captured in the first 50 ms of each
+    /// whole second after `epoch`, black otherwise (pattern.rs, `flash_square`).
+    pub fn flash_from(&mut self, epoch: Instant) {
+        self.drawing.flash_from(epoch);
     }
 
     /// Uploads the picture into a new texture.
@@ -84,14 +94,18 @@ impl FrameProducer for PatternProducer {
     type Frame = D3d11Frame;
     // On its own clock: it waits for its next frame whatever `until` says.
     fn next_frame(&mut self, control: &SourceControl, _until: Instant) -> Result<Produced<D3d11Frame>, Error> {
-        let start = *self.start.get_or_insert_with(Instant::now);
-        let at = frame_time(start, self.frame, self.fps);
+        let (start, first) = *self.start.get_or_insert_with(|| self.drawing.frame_clock(Instant::now()));
+        let at = frame_time(start, first + self.frame, self.fps);
         if !wait_until(at, control) {
             return Ok(Produced::End);
         }
-        if !self.still || self.frame == 0 {
-            self.drawing.draw(self.frame, &mut self.picture, self.width as usize * 4);
+        let stride = self.width as usize * 4;
+        match self.drawing.redraw(self.still, self.frame, at, self.shown) {
+            Redraw::All => self.drawing.draw(self.frame, at, &mut self.picture, stride),
+            Redraw::Flash => self.drawing.draw_flash(at, &mut self.picture, stride),
+            Redraw::Nothing => {}
         }
+        self.shown = self.drawing.flash_lit(at);
         self.frame += 1;
         self.upload(at).map(Produced::Frame)
     }
@@ -100,8 +114,8 @@ impl FrameProducer for PatternProducer {
         Duration::from_nanos(1_000_000_000 / self.fps as u64)
     }
 
-    // A still pattern hands over its first picture again and again.
+    // A still pattern hands over its first picture again and again, unless it flashes.
     fn repeats_last(&self) -> bool {
-        self.still && self.frame > 1
+        self.still && self.frame > 1 && !self.drawing.flashing()
     }
 }

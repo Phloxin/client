@@ -69,6 +69,16 @@ if (isTestHarness) {
     ipcRenderer.invoke('notifications:test-assume-unfocused', value === true)
 }
 
+// The unread count on the taskbar or dock icon and the flashing taskbar button, both
+// main's (main/attention.js).
+const attention = {
+  // `image`: the count as a PNG data URL, which Windows needs; null elsewhere.
+  setBadge: (count, image) => ipcRenderer.send('attention:badge', count, image),
+  // Flashes until a Pylon window gains the focus or notifications.close(key).
+  flash: (key) => ipcRenderer.send('attention:flash', key)
+}
+if (isTestHarness) attention.testState = () => ipcRenderer.invoke('attention:test-state')
+
 const api = {
   platform: process.platform,
   // Read here rather than over IPC so the title bar knows on its first render
@@ -81,14 +91,19 @@ const api = {
   // Installs window.pylonTest (renderer lib/testHooks.js) for the e2e harness.
   isTestHarness,
   notifications,
+  attention,
   // The native media engine's sidecar (main/mediaEngine.js). Whether a screen share goes
   // through it (PYLON_NATIVE_SHARE, else the "Native screen share" setting) is main's call,
   // told in available()'s reply. onEvent hears
   // ice_state, connected, stats, error, capture_changed, preview, preview_frame,
-  // encoder_failed, closed and exit, as { type, ...fields }.
+  // encoder_failed, audio_error (the share's sound ended, its video goes on), closed and exit,
+  // as { type, ...fields }.
   mediaEngine: {
-    // { available, codecs, source, pattern, settingShown, preview, maxBitrateMbps }: codecs
-    // from the last sidecar's hello, null before the first; source the configured kind
+    // { available, codecs, audioBackends, testAudio, source, pattern, settingShown, preview,
+    // maxBitrateMbps }: codecs and audioBackends from the last sidecar's hello, null before the
+    // first (audioBackends empty for a sidecar that captures no sound); testAudio 'tone' when
+    // native shares send the sidecar's test tone instead of the picker's sound (the e2e
+    // harness's PYLON_NATIVE_SHARE_AUDIO), else null; source the configured kind
     // ('screen', 'file', 'pattern' or null), pattern its { width, height, fps } for
     // 'pattern'; settingShown whether the setting's row belongs in Advanced settings; preview,
     // in development, PYLON_NATIVE_PREVIEW's { fps, max_width, max_height } or null;
@@ -101,7 +116,9 @@ const api = {
     // cancelCapture(options.id) closes it while it is still pending.
     capture: (options) => ipcRenderer.invoke('mediaengine:capture', options),
     cancelCapture: (id) => ipcRenderer.invoke('mediaengine:cancel-capture', id),
-    // Resolves with `opened`'s fields, its pid and the codec it opened with.
+    // Resolves with `opened`'s fields, its pid and the codec it opened with. With params.audio,
+    // `opened` has audio_rtp_parameters or audio_error, or neither when that sidecar captures
+    // no sound.
     open: (params) => ipcRenderer.invoke('mediaengine:open', params),
     // These name the sidecar (open's or capture's pid). Main ignores them for any other.
     // setCodec resolves with codec_set's { codec, rtp_parameters }, rejects when refused.

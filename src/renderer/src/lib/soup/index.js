@@ -266,6 +266,7 @@ configureStreamDiagnostics({
 })
 configureTestHooks({
   getRemoteConsumers: () => remoteConsumers,
+  getConsumerTransport: () => consumerTransport,
   getProducers: () => producers,
   getShareContexts,
   getAttenuation: getAttenuationSnapshot,
@@ -2623,10 +2624,10 @@ function auxTransportAvailable() {
   return signal?.ready === true && !signal.detached
 }
 
-// Resolves with { parameters, connect, createSource, closeSource, close }:
-// the node's transport parameters and what is done with them, bound to this
-// session and media generation. Once either has changed, connect and
-// createSource fail and the closers do nothing.
+// Resolves with { parameters, connect, createSource, createAudioSource,
+// closeSource, close }: the node's transport parameters and what is done with
+// them, bound to this session and media generation. Once either has changed,
+// connect and the creates fail and the closers do nothing.
 async function createAuxTransport() {
   const current = signal
   const generation = mediaStateGeneration
@@ -2649,6 +2650,17 @@ async function createAuxTransport() {
       const node = await createSource(
         rtpParameters,
         { produced: 'ScreenShare', streamKey, replaces },
+        isCurrent,
+        transport
+      )
+      return ownId(node)
+    },
+    // The share's sound when the engine sends it: a StreamAudio source in the
+    // same stream, on this transport beside the video. Resolves with its id.
+    createAudioSource: async (rtpParameters, streamKey) => {
+      const node = await createSource(
+        rtpParameters,
+        { produced: 'ScreenShareAudio', streamKey },
         isCurrent,
         transport
       )
@@ -3811,8 +3823,10 @@ function setAudioJitterBufferTarget(consumer, kind, producedType) {
   if (kind !== 'audio') return
   // Voice deliberately sets NO target: NetEq sizes its own buffer from measured
   // jitter, which is the one thing it is genuinely good at. Screen-share audio
-  // keeps its target: it is music-like, continuity matters more than latency.
-  const targetMs = producedType === 'ScreenShareAudio' ? 120 : null
+  // keeps a floor against jitter, two 20 ms frames and no more: its video
+  // shares its stream id and lip sync holds the picture back to the sound,
+  // so every millisecond of this floor delays the whole stream.
+  const targetMs = producedType === 'ScreenShareAudio' ? 40 : null
   if (targetMs == null) return
 
   const receiver = consumer?.rtpReceiver
@@ -3922,6 +3936,9 @@ async function createSinkFor(id) {
       producerId: id,
       kind,
       rtpParameters: sink.rtp_parameters,
+      // A stream's picture and sound in one media stream, which Chromium plays in sync. The id
+      // goes into the SDP as an msid, whose characters do not include the key's colons.
+      streamId: source.streamKey ? `stream-${source.streamKey.replaceAll(':', '.')}` : undefined,
       // The owner's key decrypts this sink, and only frames sent from this source (lib/e2ee).
       appData: {
         owner: clientId,

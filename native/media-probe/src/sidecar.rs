@@ -140,7 +140,13 @@ pub struct SidecarLog {
     pub ice_states: Vec<(f64, String)>,
     pub key_frame_requests: Vec<(f64, String)>,
     pub stats: Vec<Value>,
+    /// When each of `stats` came, in milliseconds since the Unix epoch on this machine's clock.
+    pub stats_unix_ms: Vec<f64>,
     pub errors: Vec<Value>,
+    /// `codec_set`, `audio_error` and `encoder_failed`, in the order they came.
+    pub codec_set: Vec<Value>,
+    pub audio_errors: Vec<Value>,
+    pub encoder_failed: Vec<Value>,
     /// Every `preview`, with its JPEG decoded.
     pub previews: Vec<PreviewSeen>,
     pub closed: Option<Value>,
@@ -369,7 +375,19 @@ fn record(log: &Mutex<SidecarLog>, line: &str) {
         "connected" => log.connected_ms = Some(t_ms),
         "ice_state" => log.ice_states.push((t_ms, body["state"].as_str().unwrap_or("?").to_owned())),
         "key_frame_request" => log.key_frame_requests.push((t_ms, body["kind"].as_str().unwrap_or("?").to_owned())),
-        "stats" => log.stats.push(body.clone()),
+        "stats" => {
+            log.stats.push(body.clone());
+            log.stats_unix_ms.push(unix_ms());
+        }
+        "codec_set" => log.codec_set.push(body.clone()),
+        "audio_error" => {
+            eprintln!("sidecar: audio_error {body}");
+            log.audio_errors.push(body.clone());
+        }
+        "encoder_failed" => {
+            eprintln!("sidecar: encoder_failed {body}");
+            log.encoder_failed.push(body.clone());
+        }
         "error" => {
             eprintln!("sidecar error: {body}");
             log.errors.push(body.clone());
@@ -393,4 +411,9 @@ fn record(log: &Mutex<SidecarLog>, line: &str) {
         }
         _ => eprintln!("sidecar: unexpected {message}"),
     }
+}
+
+/// This machine's clock, in milliseconds since the Unix epoch.
+pub fn unix_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }

@@ -19,9 +19,13 @@ encode = ["dep:ffmpeg-sys-next", "dep:windows"]
 # to the encoder as the compositor's DMA-BUFs. Needs PipeWire's development files and libEGL
 # (shell.nix) besides what encode needs. On Windows through Windows Graphics Capture of the window
 # or monitor the host names, frames handed to the encoder as the capture's D3D11 textures
-# (video/windows/capture/), nothing besides what encode needs.
+# (video/windows/capture/), nothing besides what encode needs. With it the share's audio from the
+# OS (native/audio-capture-core: PipeWire on Linux, WASAPI process loopback on Windows), encoded
+# with what `audio` needs.
 capture = [
     "encode",
+    "audio",
+    "dep:audio-capture-core",
     "dep:ashpd",
     "dep:pipewire",
     "dep:async-io",
@@ -38,6 +42,10 @@ capture = [
     "windows?/Win32_UI_HiDpi",
     "windows?/Win32_UI_WindowsAndMessaging",
 ]
+# Opus for the share's audio: the encoder, and the sources that encode (the test tone). libopus
+# 1.5.2 as opusic-sys carries it, built with cmake and linked statically (cmake in shell.nix, and
+# on Windows CMake with the Build Tools). No FFmpeg.
+audio = ["dep:opusic-sys"]
 
 [dependencies]
 str0m = { version = "=0.25.0", default-features = false }
@@ -47,6 +55,8 @@ serde_json = "1"
 tracing = "0.1"
 getrandom = "0.3"
 ffmpeg-sys-next = { version = "9.1.0", default-features = false, features = ["avcodec", "avfilter"], optional = true }
+opusic-sys = { version = "=0.6.0", optional = true }
+audio-capture-core = { path = "../../audio-capture-core", optional = true }
 
 # Linux's screen capture.
 [target.'cfg(target_os = "linux")'.dependencies]

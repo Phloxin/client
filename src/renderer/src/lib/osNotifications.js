@@ -14,21 +14,28 @@
 // Main then holds a popup back while any Pylon window has focus, and the OS holds
 // it back during its own Do Not Disturb or Focus, since we never ask to break
 // through.
+//
+// The same events also flash the taskbar button (src/main/attention.js), for the rows
+// in FLASH_ROWS: by the row's three-way state and DND too, but with a setting of its
+// own, so it works with the popups turned off.
 import { OS_DEFAULTS, OS_ROWS, isSoundsDeafened, soundStateOf } from './sounds.js'
 
 const TEST_TITLE = 'Pylon'
 const TEST_BODY = 'This is a test notification.'
 
-// Master switch (absent = on) and per-row toggles (row id -> boolean; absent =
-// the row's default). Pushed in from SettingsContext.
-let prefs = { enabled: true, rows: {} }
+// The rows that flash the taskbar button: someone wants us in particular.
+const FLASH_ROWS = new Set(['dm_received', 'mentioned', 'you_were_poked', 'call_ringing'])
+
+// Master switch (absent = on), per-row toggles (row id -> boolean; absent = the
+// row's default) and the taskbar flash (absent = on). Pushed in from SettingsContext.
+let prefs = { enabled: true, rows: {}, flash: true }
 let dnd = false
 // The connected server's host (Main's connectedHost), carried in each popup's
 // target so a click on a popup from an earlier server only focuses Pylon.
 let server = null
 
-export function setOsNotifyPrefs({ enabled, rows } = {}) {
-  prefs = { enabled: enabled !== false, rows: { ...rows } }
+export function setOsNotifyPrefs({ enabled, rows, flash } = {}) {
+  prefs = { enabled: enabled !== false, rows: { ...rows }, flash: flash !== false }
 }
 
 export function setOsNotifyDnd(value) {
@@ -47,6 +54,14 @@ export function osRowOn(rows, id) {
   return typeof value === 'boolean' ? value : OS_DEFAULTS[id] === true
 }
 
+// What holds back an interruption of any kind, or null when nothing does.
+function heldBy({ rowState, deafened, dnd }) {
+  if (rowState === 'off') return 'row-off'
+  if (dnd) return 'dnd'
+  if (deafened && rowState !== 'pin') return 'deafened'
+  return null
+}
+
 // The gate. Checked in this order; the first that applies wins:
 //   'unsupported'  no notification service (or no bridge)
 //   'master-off'   Desktop notifications is off
@@ -60,10 +75,7 @@ export function osNotifyDecision({ supported, masterOn, rowOs, rowState, deafene
   if (!supported) return 'unsupported'
   if (!masterOn) return 'master-off'
   if (!rowOs) return 'row-os-off'
-  if (rowState === 'off') return 'row-off'
-  if (dnd) return 'dnd'
-  if (deafened && rowState !== 'pin') return 'deafened'
-  return 'ok'
+  return heldBy({ rowState, deafened, dnd }) ?? 'ok'
 }
 
 function bridge() {
@@ -95,19 +107,20 @@ function isSupportedNow() {
   return supportedKnown !== false
 }
 
-// Pops up row `rowId`'s notification if the gate allows it. `key` names the
-// popup: a new one with the same key replaces the old one, and
-// closeOsNotification(key) takes it away. `target` ({ kind: 'dm' | 'channel',
-// channelId, authorId }) is what a click opens; the connected server is added to
-// it. Returns the gate's decision, so a caller can see why nothing showed.
+// Pops up row `rowId`'s notification if the gate allows it, and flashes the taskbar
+// button for a row in FLASH_ROWS. `key` names the popup: a new one with the same key
+// replaces the old one, and closeOsNotification(key) takes it away, the flash with it.
+// `target` ({ kind: 'dm' | 'channel', channelId, authorId }) is what a click opens; the
+// connected server is added to it. Returns the popup gate's decision, so a caller can
+// see why nothing showed.
 export function notifyOs(rowId, { key, title, body, target } = {}) {
+  const hold = { rowState: soundStateOf(rowId), deafened: isSoundsDeafened(), dnd }
+  if (prefs.flash && FLASH_ROWS.has(rowId) && !heldBy(hold)) window.api?.attention?.flash(key)
   const decision = osNotifyDecision({
     supported: isSupportedNow(),
     masterOn: prefs.enabled,
     rowOs: osRowOn(prefs.rows, rowId),
-    rowState: soundStateOf(rowId),
-    deafened: isSoundsDeafened(),
-    dnd
+    ...hold
   })
   if (decision !== 'ok') return decision
   const payload = { key, title, body }
