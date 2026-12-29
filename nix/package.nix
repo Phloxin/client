@@ -469,7 +469,9 @@ stdenv.mkDerivation {
     install -Dm644 "${ffmpeg.out}/share/licenses/openh264-LICENSE" "$appDir/licenses/openh264-LICENSE"
 
     # Icon and bin/pylon entry point.
-    install -Dm644 "${../build/icon.png}" "$out/share/icons/hicolor/512x512/apps/app.pylon.client.png"
+    for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
+      install -Dm644 "${../build/icons}/$size.png" "$out/share/icons/hicolor/$size/apps/app.pylon.client.png"
+    done
 
     ${if wrapperEnv == [ ] then ''
       ln -s ../libexec/pylon/pylon "$out/bin/pylon"

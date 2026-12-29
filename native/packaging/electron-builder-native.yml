@@ -26,6 +26,7 @@ nsis:
   createStartMenuShortcut: true
   include: nsis-hooks.nsh
 linux:
+  icon: build/icons
   executableName: pylon
   syncDesktopName: true
   maintainer: Phloxin

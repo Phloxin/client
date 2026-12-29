@@ -228,6 +228,8 @@ EOF
 : >"$out_dir/index.js"
 install -m644 "$repo/build/icon.png" "$out_dir/build/icon.png"
 install -m644 "$repo/build/icon.ico" "$out_dir/build/icon.ico"
+install -d "$out_dir/build/icons"
+install -m644 "$repo/build/icons/"*.png "$out_dir/build/icons/"
 install -m644 "$here/apparmor-profile" "$out_dir/apparmor-profile"
 install -m644 "$here/nsis-hooks.nsh" "$out_dir/nsis-hooks.nsh"
 install -m644 "$here/electron-builder-native.yml" "$out_dir/electron-builder-native.yml"
